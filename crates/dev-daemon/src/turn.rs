@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_client_protocol::Agent;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, SessionId};
+use agent_client_protocol::{Agent, UntypedMessage};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::registry::AgentSpec;
 use crate::session;
@@ -38,7 +39,9 @@ struct Prepared {
 }
 
 /// Runs one `dev/send` turn and returns `{stop_reason}` once the agent's turn ends.
-/// While another turn runs on the root, the send waits in the root's queue first.
+/// While another turn runs on the root, the send waits in the root's queue first,
+/// unless it is a raw prompt the agent steers into that turn: it then returns
+/// `{steered: true}` at once.
 pub async fn send(
     daemon: &Daemon,
     root: &Arc<Root>,
@@ -56,6 +59,14 @@ pub async fn send(
         return Err(RpcError::new(format!("{error:#}")));
     }
 
+    let gate = root.gate.lock().await;
+    if params.raw
+        && let Some(note) = &note
+        && let Some((cx, session_id)) = root.steerable()
+        && steer(root, &cx, session_id, note).await
+    {
+        return Ok(json!({ "steered": true }));
+    }
     let (epoch, entry) = root.enter(|id| {
         let mut queued = json!({
             "kind": "queued",
@@ -67,6 +78,7 @@ pub async fn send(
         }
         queued
     });
+    drop(gate);
     let (_turn, queue_id) = match entry {
         Entry::Started(turn) => (turn, None),
         Entry::Queued { id, start } => {
@@ -144,6 +156,47 @@ pub async fn send(
             Err(RpcError::new(message))
         }
     }
+}
+
+/// Asks the agent to take `note` into its running turn; true if it did, in which
+/// case the `steered` update is pushed before any output the note causes.
+async fn steer(
+    root: &Arc<Root>,
+    cx: &ConnectionTo<Agent>,
+    session_id: SessionId,
+    note: &str,
+) -> bool {
+    let request = UntypedMessage::new(
+        "_session/steering",
+        json!({
+            "sessionId": session_id,
+            "prompt": [ContentBlock::from(note.to_owned())],
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        }),
+    );
+    let Ok(request) = request else {
+        return false;
+    };
+    let (injected, receiver) = oneshot::channel();
+    let root = root.clone();
+    let note = note.to_owned();
+    let sent = cx
+        .prepare_request(request)
+        .on_receiving_result(move |result| async move {
+            let steered = match result {
+                Ok(response) => response["outcome"] == "injected",
+                Err(error) => {
+                    tracing::warn!("steering failed: {error}");
+                    false
+                }
+            };
+            if steered {
+                root.push(json!({ "kind": "steered", "note": note }));
+            }
+            let _ = injected.send(steered);
+            Ok(())
+        });
+    sent.is_ok() && receiver.await.unwrap_or(false)
 }
 
 /// The agent a send runs with: the requested one, else the session's, else the default.
@@ -265,9 +318,10 @@ async fn ensure_session(
             .as_ref()
             .is_some_and(|s| s.generation == generation);
     match started {
-        Ok((cx, id)) if current => {
+        Ok((cx, id, steering)) if current => {
             if let Some(session) = state.session.as_mut() {
                 session.conn = Some((cx.clone(), id.clone()));
+                session.steering = steering;
             }
             Ok((cx, id, generation))
         }

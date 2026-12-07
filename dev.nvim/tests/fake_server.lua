@@ -316,6 +316,11 @@ local function handle(msg)
     if params.note == "nothing" then
       return respond_error(msg.id, "nothing to send")
     end
+    -- A raw `steer:` prompt goes into the running turn when nothing is queued.
+    if busy and params.raw and #queued == 0 and vim.startswith(params.note, "steer:") then
+      update(params.root, { kind = "steered", note = params.note })
+      return respond(msg.id, { steered = true })
+    end
     if busy then
       next_queue_id = next_queue_id + 1
       queued[#queued + 1] = { id = next_queue_id, msg = msg }

@@ -259,6 +259,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
+        Self::with_agent(tag, "")
+    }
+
+    /// A fixture whose agent does not advertise steering, so raw sends queue.
+    fn without_steering(tag: &str) -> Self {
+        Self::with_agent(tag, " --no-steering")
+    }
+
+    fn with_agent(tag: &str, args: &str) -> Self {
         let dir = temp_dir(tag);
         let repo = dir.join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -281,7 +290,7 @@ impl Fixture {
         let daemon = Daemon(
             Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
                 .env("DEV_SOCKET", &socket)
-                .env("DEV_AGENT_CMD", fake_agent())
+                .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
                 .stdin(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -569,8 +578,97 @@ fn sends_queue_behind_a_running_turn() {
 }
 
 #[test]
+fn raw_sends_steer_a_running_turn() {
+    let fixture = Fixture::new("steer");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let steer = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "also this" }),
+    );
+    assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
+    let steered = client.update(|u| u["kind"] == "steered");
+    assert_eq!(steered["note"], "also this");
+    client.update(|u| u["kind"] == "message" && u["text"] == "\nSTEERED:also this");
+    let steered_at = client.position(|m| m["params"]["update"]["kind"] == "steered");
+    let echoed_at = client.position(|m| m["params"]["update"]["text"] == "\nSTEERED:also this");
+    assert!(steered_at < echoed_at);
+
+    // The agent says no turn runs: the prompt falls back to the queue.
+    let idle = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[idle] later" }),
+    );
+    let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "[idle] later");
+    assert_eq!(queued["mode"], "raw");
+    // A raw send behind a waiting one queues too, so it cannot overtake it.
+    let behind = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "behind" }),
+    );
+    client.update(|u| u["kind"] == "queued" && u["note"] == "behind");
+
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let ended = client.position(|m| m["params"]["update"]["kind"] == "turn_ended");
+    assert!(echoed_at < ended);
+    for send in [idle, behind] {
+        let permission = client.permission();
+        client.allow(&permission);
+        assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    }
+    assert_eq!(
+        client.started_notes(),
+        [json!("first"), json!("[idle] later"), json!("behind")]
+    );
+
+    let subscribed = fixture
+        .client()
+        .call("dev/subscribe", json!({ "root": root }));
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "steered" && e["note"] == "also this")
+    );
+}
+
+#[test]
+fn raw_sends_queue_when_the_agent_cannot_steer() {
+    let fixture = Fixture::without_steering("nosteer");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let second = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    let queued = client.update(|u| u["kind"] == "queued");
+    assert_eq!(queued["note"], "second");
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let started = client.update(|u| u["kind"] == "turn_started" && u["note"] == "second");
+    assert_eq!(started["queue_id"], queued["id"]);
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
+    assert!(updates(&client.seen).iter().all(|u| u["kind"] != "steered"));
+}
+
+#[test]
 fn unqueue_removes_a_waiting_send() {
-    let fixture = Fixture::new("unqueue");
+    let fixture = Fixture::without_steering("unqueue");
     let root = fixture.root();
     let mut client = fixture.client();
 
@@ -621,7 +719,7 @@ fn unqueue_removes_a_waiting_send() {
 
 #[test]
 fn reset_drops_waiting_sends() {
-    let fixture = Fixture::new("reset");
+    let fixture = Fixture::without_steering("reset");
     let root = fixture.root();
     let mut client = fixture.client();
 
@@ -662,7 +760,7 @@ fn reset_drops_waiting_sends() {
 
 #[test]
 fn roots_lists_active_roots() {
-    let fixture = Fixture::new("roots");
+    let fixture = Fixture::without_steering("roots");
     let root = fixture.root();
     let mut client = fixture.client();
     let mut watcher = fixture.client();

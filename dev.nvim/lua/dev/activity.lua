@@ -631,6 +631,8 @@ local function show(v, u, live)
     v.tools, v.plan = {}, nil
     unqueue(v, val(u.queue_id))
     prompt(v, u)
+  elseif kind == "steered" then
+    prompt(v, { mode = "raw", note = u.note })
   elseif kind == "queued" then
     local queue = vim.list_extend({}, v.queue)
     queue[#queue + 1] = { id = u.id, note = val(u.note), mode = u.mode }

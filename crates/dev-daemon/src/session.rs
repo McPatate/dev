@@ -29,6 +29,8 @@ pub struct Session {
     pub turns: u64,
     /// Set once `initialize` and `session/new` succeeded.
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
+    /// The agent accepts `_session/steering` into a running turn.
+    pub steering: bool,
     pid: Option<u32>,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -52,7 +54,7 @@ fn kill_group(pid: u32) {
         .status();
 }
 
-pub type Ready = oneshot::Receiver<Result<(ConnectionTo<Agent>, SessionId), String>>;
+pub type Ready = oneshot::Receiver<Result<(ConnectionTo<Agent>, SessionId, bool), String>>;
 
 /// Spawns `spec` in its own process group with cwd = root and drives the ACP
 /// connection in the background. `Ready` resolves once the ACP session exists.
@@ -109,6 +111,7 @@ pub fn spawn(root: &Arc<Root>, spec: &AgentSpec, generation: u64) -> Result<(Ses
         generation,
         turns: 0,
         conn: None,
+        steering: false,
         pid,
         kill: Some(kill_tx),
     };
@@ -133,7 +136,7 @@ async fn log_stderr(
     }
 }
 
-type ReadySender = oneshot::Sender<Result<(ConnectionTo<Agent>, SessionId), String>>;
+type ReadySender = oneshot::Sender<Result<(ConnectionTo<Agent>, SessionId, bool), String>>;
 
 async fn drive(
     root: Arc<Root>,
@@ -196,13 +199,18 @@ async fn drive(
             async move |cx: ConnectionTo<Agent>| {
                 let initialize = InitializeRequest::new(ProtocolVersion::V1)
                     .client_info(Implementation::new("dev", env!("CARGO_PKG_VERSION")));
-                cx.send_request(initialize).block_task().await?;
+                let initialized = cx.send_request(initialize).block_task().await?;
+                let steering = initialized
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("steering")?.get("supported"))
+                    == Some(&Value::Bool(true));
                 let session = cx
                     .send_request(NewSessionRequest::new(cwd))
                     .block_task()
                     .await?;
                 if let Some(ready) = take(&ready) {
-                    let _ = ready.send(Ok((cx.clone(), session.session_id)));
+                    let _ = ready.send(Ok((cx.clone(), session.session_id, steering)));
                 }
                 cx.incoming_closed().await;
                 Ok(())

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agent_client_protocol::v1::Responder;
+use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
-    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
+    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
 };
+use agent_client_protocol::v1::{ConnectionTo, Responder};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -97,6 +98,9 @@ impl Daemon {
 
 pub struct Root {
     pub path: PathBuf,
+    /// Held by a send from its steering attempt until it has entered, so sends
+    /// reach the agent in the order they arrived.
+    pub gate: tokio::sync::Mutex<()>,
     state: Mutex<RootState>,
     changed: Arc<Notify>,
 }
@@ -157,6 +161,7 @@ impl Root {
     fn new(path: PathBuf, changed: Arc<Notify>) -> Self {
         Self {
             path,
+            gate: tokio::sync::Mutex::default(),
             state: Mutex::default(),
             changed,
         }
@@ -198,6 +203,17 @@ impl Root {
         };
         self.changed.notify_one();
         (epoch, entry)
+    }
+
+    /// The agent connection when a send may steer the running turn instead of
+    /// queueing: a turn runs, no send waits behind it and the agent supports steering.
+    pub fn steerable(&self) -> Option<(ConnectionTo<Agent>, SessionId)> {
+        let state = self.state();
+        let session = state.session.as_ref()?;
+        if !state.busy || !state.queue.is_empty() || !session.steering {
+            return None;
+        }
+        session.conn.clone()
     }
 
     /// Passes the turn on under the lock, so a waiter is either started here or

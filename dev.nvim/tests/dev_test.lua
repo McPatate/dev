@@ -672,6 +672,43 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
     return vim.wo[panel.input_win()].winbar == ""
   end, "bar gone when idle")
 end)
+test("a prompt steered into the running turn is shown as a prompt and the turn goes on", function()
+  local function type_and_send(text)
+    vim.api.nvim_set_current_win(panel.input_win())
+    vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { text })
+    vim.api.nvim_feedkeys("s", "x", false)
+  end
+  type_and_send("hold")
+  wait(has_line("❯ hold"), "turn")
+  notifications = {}
+  type_and_send("steer: also this")
+  wait(has_line("❯ steer: also this"), "steered prompt")
+  eq({ "" }, input_lines(), "input cleared")
+  eq({}, activity.queue(root), "not queued")
+  vim.wait(50)
+  eq({}, notifications, "answered without an error")
+  ok(input_bar():find("is working", 1, true), "still working: " .. input_bar())
+  local win = conv_win()
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { #lines(), 0 })
+  vim.api.nvim_feedkeys("[[", "x", false)
+  eq("❯ steer: also this", lines()[vim.api.nvim_win_get_cursor(win)[1]], "prompt jump reaches it")
+  assert(client():request_sync("test/release", {}, 2000))
+  wait(function()
+    return dev.status() == "OpenCode idle"
+  end, "turn end")
+
+  local r = base .. "/steered"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  activity.apply(r, { kind = "tool_call", id = "a", tool_kind = "execute", title = "make", status = "in_progress" }, false)
+  activity.apply(r, { kind = "steered", note = "and test" }, false)
+  activity.apply(r, { kind = "tool_call_update", id = "a", status = "completed" }, false)
+  local steered = vim.api.nvim_buf_get_lines(activity.buf(r), 0, -1, false)
+  ok(vim.tbl_contains(steered, "✓ execute  make"), "the tool call is still updated: " .. vim.inspect(steered))
+  ok(vim.tbl_contains(steered, "❯ and test"), "steered prompt: " .. vim.inspect(steered))
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(main_buf))
+end)
+
 
 test("the bar lists the agents of the other roots while one of them works", function()
   local function roots(list)

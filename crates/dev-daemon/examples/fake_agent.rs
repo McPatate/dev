@@ -2,7 +2,9 @@
 //!
 //! On each prompt it echoes the prompt back (`ECHO:` chunk), reports a tool
 //! call on `agent_output.txt`, asks for permission, writes that file in the
-//! session cwd, and ends the turn.
+//! session cwd, and ends the turn. It advertises `_session/steering` unless run with
+//! `--no-steering`; a steer during a prompt is echoed as a `STEERED:` chunk, other
+//! steers (and those containing `[idle]`) are answered `promptRequired`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -16,12 +18,38 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use agent_client_protocol::{Agent, Client, Result, Stdio};
+use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Result, Stdio};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Default)]
 struct State {
     cwd: Option<PathBuf>,
     turns: u32,
+    prompting: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_session/steering", response = SteerResponse)]
+#[serde(rename_all = "camelCase")]
+struct SteerRequest {
+    session_id: SessionId,
+    prompt: Vec<ContentBlock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+struct SteerResponse {
+    outcome: String,
+}
+
+fn text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn chunk(text: impl Into<String>) -> SessionUpdate {
@@ -35,14 +63,7 @@ async fn run_turn(
 ) -> Result<StopReason> {
     let session = request.session_id.clone();
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
-    let prompt: String = request
-        .prompt
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect();
+    let prompt = text(&request.prompt);
     let (cwd, turn) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
@@ -99,15 +120,22 @@ async fn run_turn(
 #[tokio::main]
 async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(State::default()));
+    let steering = !std::env::args().any(|arg| arg == "--no-steering");
     Agent
         .v1()
         .name("fake-agent")
         .on_receive_request(
-            async |request: InitializeRequest, responder, _cx| {
-                responder.respond(
-                    InitializeResponse::new(request.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new()),
-                )
+            async move |request: InitializeRequest, responder, _cx| {
+                let mut response = InitializeResponse::new(request.protocol_version)
+                    .agent_capabilities(AgentCapabilities::new());
+                if steering {
+                    response = response.meta(
+                        json!({ "steering": { "supported": true } })
+                            .as_object()
+                            .cloned(),
+                    );
+                }
+                responder.respond(response)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -126,10 +154,33 @@ async fn main() -> Result<()> {
                 let state = state.clone();
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let state = state.clone();
+                    state.lock().unwrap().prompting += 1;
                     cx.clone().spawn(async move {
-                        let stop = run_turn(cx, state, request).await?;
-                        responder.respond(PromptResponse::new(stop))
+                        let stop = run_turn(cx, state.clone(), request).await;
+                        state.lock().unwrap().prompting -= 1;
+                        responder.respond(PromptResponse::new(stop?))
                     })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: SteerRequest, responder, cx: ConnectionTo<Client>| {
+                    let steered = text(&request.prompt);
+                    if state.lock().unwrap().prompting == 0 || steered.contains("[idle]") {
+                        return responder.respond(SteerResponse {
+                            outcome: "promptRequired".into(),
+                        });
+                    }
+                    responder.respond(SteerResponse {
+                        outcome: "injected".into(),
+                    })?;
+                    cx.send_notification(SessionNotification::new(
+                        request.session_id,
+                        chunk(format!("\nSTEERED:{steered}")),
+                    ))
                 }
             },
             agent_client_protocol::on_receive_request!(),

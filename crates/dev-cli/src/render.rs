@@ -79,7 +79,11 @@ impl<W: Write> Renderer<W> {
     pub fn update(&mut self, update: &Value, live: bool) -> io::Result<()> {
         let text = |key: &str| update[key].as_str().unwrap_or_default();
         match text("kind") {
-            "turn_started" => self.turn_started(update),
+            "turn_started" => {
+                self.tools.clear();
+                self.prompt(update)
+            }
+            "steered" => self.prompt(update),
             "message" => self.chunk(Stream::Message, text("text")),
             "thought" => self.chunk(Stream::Thought, text("text")),
             "tool_call" => {
@@ -150,8 +154,7 @@ impl<W: Write> Renderer<W> {
         self.out.flush()
     }
 
-    fn turn_started(&mut self, update: &Value) -> io::Result<()> {
-        self.tools.clear();
+    fn prompt(&mut self, update: &Value) -> io::Result<()> {
         self.end_line()?;
         if self.printed {
             writeln!(self.out)?;
