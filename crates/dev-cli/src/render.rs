@@ -243,6 +243,7 @@ impl<W: Write> Renderer<W> {
                 let line = format!("error: {}", flatten(text("message")));
                 self.line(&self.paint(RED, &line))
             }
+            "note" => self.line(&self.paint(DIM, &flatten(text("text")))),
             "turn_ended" => match text("stop_reason") {
                 "end_turn" => self.end_line(),
                 reason => self.line(&self.paint(YELLOW, &format!("turn ended: {reason}"))),

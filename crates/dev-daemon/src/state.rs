@@ -336,7 +336,7 @@ impl Root {
 
     /// Stops the agent, if `timer` is still the armed idle timer and the agent
     /// still idle and unwatched. The session stays stored, so the next send
-    /// resumes it; nothing is logged.
+    /// resumes it; the transcript gets a `note` saying so.
     fn stop_idle(&self, timer: tokio::task::Id) {
         let session = {
             let mut state = self.state();
@@ -349,7 +349,20 @@ impl Root {
             }
             state.subagents.clear();
             state.open.clear();
-            state.session.take()
+            let session = state.session.take();
+            if let (Some(session), Some(delay)) = (&session, self.idle_stop) {
+                let seconds = delay.as_secs();
+                let idle = match seconds {
+                    60.. => format!("{} min", seconds / 60),
+                    _ => format!("{seconds} s"),
+                };
+                let text = format!(
+                    "{} stopped after {idle} of inactivity; the next prompt resumes it",
+                    session.agent
+                );
+                state.push(&self.path, json!({ "kind": "note", "text": text }));
+            }
+            session
         };
         tracing::info!(root = %self.path.display(), "stopping the idle agent");
         drop(session);

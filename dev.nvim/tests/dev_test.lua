@@ -1210,6 +1210,8 @@ test("a compaction is one line updated in place, its summary folded under it", f
   wait(function()
     return vim.wo[panel.input_win()].winbar == ""
   end, "bar gone again")
+  apply({ kind = "note", text = "claude stopped after 10 min of inactivity" })
+  eq("· claude stopped after 10 min of inactivity", shown()[#shown()], "a note is one quiet line")
 end)
 
 test("the model and effort pickers set the session's config options", function()

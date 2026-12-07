@@ -2145,6 +2145,14 @@ fn an_idle_agent_is_stopped_and_its_session_resumed() {
             .all(|e| e["kind"] != "error"),
         "{events}"
     );
+    let last = events.as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (&last["kind"], &last["text"]),
+        (
+            &json!("note"),
+            &json!("custom stopped after 1 s of inactivity; the next prompt resumes it")
+        )
+    );
 
     let (response, notifications) = fixture
         .client()

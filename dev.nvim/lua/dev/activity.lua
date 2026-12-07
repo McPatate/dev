@@ -1024,6 +1024,8 @@ local function show(v, u, live)
     end
   elseif kind == "error" then
     footer(v, "✗ error: " .. oneline(u.message or ""), "DevError")
+  elseif kind == "note" then
+    footer(v, "· " .. oneline(u.text or ""), "DevFooter")
   end
   if live and kind == "turn_started" then
     require("dev.panel").open(v.root)
