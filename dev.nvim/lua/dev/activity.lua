@@ -1188,10 +1188,9 @@ function M.permission_done(root, id, option)
     return
   end
   local row = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
-  local text = option and ("%s permission: %s"):format(
-    option.kind and option.kind:match("^reject") and "✗" or "✓",
-    option.name
-  ) or "✗ permission: dismissed"
+  local text = option
+      and ("%s permission: %s"):format(option.kind and option.kind:match("^reject") and "✗" or "✓", option.name)
+    or "✗ permission: dismissed"
   edit(v, function()
     local old = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
     api.nvim_buf_set_text(v.buf, row, 0, row, #old, { text })

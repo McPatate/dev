@@ -308,7 +308,8 @@ local requests = {
   ["dev/subscribe"] = function(params)
     local session = vim.NIL
     if #retained > 0 then
-      session = vim.tbl_extend("force", { agent = "opencode", state = busy and "working" or "idle", turns = 1 }, session_extra)
+      session =
+        vim.tbl_extend("force", { agent = "opencode", state = busy and "working" or "idle", turns = 1 }, session_extra)
     end
     return { session = session, events = retained, permissions = {} }
   end,

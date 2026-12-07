@@ -20,7 +20,10 @@ local function group(st)
   if not (st.fg or st.bg or st.bold or st.dim or st.italic) then
     return nil
   end
-  local key = table.concat({ st.fg or "", st.bg or "", st.bold and "b" or "", st.dim and "d" or "", st.italic and "i" or "" }, "_")
+  local key = table.concat(
+    { st.fg or "", st.bg or "", st.bold and "b" or "", st.dim and "d" or "", st.italic and "i" or "" },
+    "_"
+  )
   local name = "DevStatus_" .. key:gsub("[^%w_]", "")
   api.nvim_set_hl(0, name, { fg = st.fg, bg = st.bg, bold = st.bold, dim = st.dim, italic = st.italic })
   return name
@@ -123,14 +126,19 @@ local function refresh(pane)
   end
   pane.running = true
   local input = vim.json.encode(M.opts.context(pane.root))
-  local started = pcall(vim.system, { "sh", "-c", M.opts.command }, { stdin = input, text = true, timeout = 5000 }, function(res)
-    pane.running = false
-    if res.code == 0 then
-      vim.schedule(function()
-        render(pane, res.stdout or "")
-      end)
+  local started = pcall(
+    vim.system,
+    { "sh", "-c", M.opts.command },
+    { stdin = input, text = true, timeout = 5000 },
+    function(res)
+      pane.running = false
+      if res.code == 0 then
+        vim.schedule(function()
+          render(pane, res.stdout or "")
+        end)
+      end
     end
-  end)
+  )
   if not started then
     pane.running = false
   end

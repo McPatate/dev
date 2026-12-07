@@ -60,9 +60,7 @@ end
 
 --- Whether `buf` is a normal file buffer the client should attach to.
 function M.is_file_buf(buf)
-  return api.nvim_buf_is_valid(buf)
-    and vim.bo[buf].buftype == ""
-    and api.nvim_buf_get_name(buf) ~= ""
+  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "" and api.nvim_buf_get_name(buf) ~= ""
 end
 
 local root_cache = {}

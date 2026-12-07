@@ -269,7 +269,8 @@ local function jump(i)
   end
   local loc = locate(entry, buf)
   api.nvim_win_set_cursor(win, { loc.first, 0 })
-  local chunks = { { table.concat(seg_label(entry.seg), " · ") .. (" · %d/%d"):format(entry.n, total()), "DevTourHeader" } }
+  local chunks =
+    { { table.concat(seg_label(entry.seg), " · ") .. (" · %d/%d"):format(entry.n, total()), "DevTourHeader" } }
   if loc.edited then
     chunks[#chunks + 1] = { " · edited since", "DevTourEdited" }
   end

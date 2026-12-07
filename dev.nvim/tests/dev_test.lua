@@ -33,7 +33,9 @@ end
 
 local function eq(expected, actual, what)
   if not vim.deep_equal(expected, actual) then
-    fail(("%s:\nexpected: %s\nactual:   %s"):format(what or "values differ", vim.inspect(expected), vim.inspect(actual)))
+    fail(
+      ("%s:\nexpected: %s\nactual:   %s"):format(what or "values differ", vim.inspect(expected), vim.inspect(actual))
+    )
   end
 end
 
@@ -231,7 +233,11 @@ test("send writes buffers, collects diagnostics, asks for the agent once", funct
   eq("fix it", params.note, "note")
   eq("opencode", params.agent, "agent")
   eq(nil, params.raw, "raw")
-  eq("src/main.lua:1:1: error: bad\nsrc/main.lua:2:5: warning: unused value [lua_ls]", params.diagnostics, "diagnostics")
+  eq(
+    "src/main.lua:1:1: error: bad\nsrc/main.lua:2:5: warning: unused value [lua_ls]",
+    params.diagnostics,
+    "diagnostics"
+  )
   eq({ "local x = 2 -- sketch", "return x" }, vim.fn.readfile(main), "buffer written before sending")
   ok(not vim.bo[main_buf].modified, "buffer not modified after send")
   eq(1, selects.agent, "agent asked once")
@@ -252,7 +258,10 @@ test("activity view streams the turn and updates lines in place", function()
     return has_line("✗ permission: dismissed")() and dev.status() == "OpenCode idle"
   end, "turn end", 8000)
   eq(turn1, lines(), "activity buffer")
-  ok(seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"], "tool call states were shown")
+  ok(
+    seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"],
+    "tool call states were shown"
+  )
   eq("OpenCode idle", dev.status(), "status after the turn")
 end)
 
@@ -327,11 +336,13 @@ test("replaying over a shown conversation does not parse the old trees again", f
   for t = 1, 40 do
     events[#events + 1] = { kind = "turn_started", mode = "raw", note = "turn " .. t }
     events[#events + 1] = { kind = "thought", text = "Let me think.\nOk." }
-    events[#events + 1] = { kind = "message", text = "See `a.rs`, **it**.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n" }
+    events[#events + 1] =
+      { kind = "message", text = "See `a.rs`, **it**.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n" }
     for k = 1, 5 do
       events[#events + 1] = { kind = "tool_call", id = t .. k, title = "x", tool_kind = "read", status = "completed" }
     end
-    events[#events + 1] = { kind = "message", text = "Done:\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAll good, see `x`.\n" }
+    events[#events + 1] =
+      { kind = "message", text = "Done:\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAll good, see `x`.\n" }
     events[#events + 1] = { kind = "turn_ended", stop_reason = "end_turn" }
   end
   panel.open(r)
@@ -431,7 +442,11 @@ test("ask sends a raw prompt with the saved agent", function()
   wait(function()
     return dev.status() == "OpenCode idle"
   end, "turn end")
-  eq({ "", "❯ what?", "", "answer", "✗ error: something went wrong" }, vim.list_slice(lines(), before + 1), "ask turn")
+  eq(
+    { "", "❯ what?", "", "answer", "✗ error: something went wrong" },
+    vim.list_slice(lines(), before + 1),
+    "ask turn"
+  )
   local params = received("dev/send")[2].params
   ok(type(params.client_id) == "string" and params.client_id ~= received("dev/send")[1].params.client_id, "client id")
   params.client_id = nil
@@ -477,7 +492,11 @@ test("only a stop reason other than end_turn gets a footer", function()
   wait(function()
     return lines()[#lines()] == "■ turn stopped: max_tokens"
   end, "footer")
-  eq({ "", "❯ stop:max_tokens", "", "partial", "■ turn stopped: max_tokens" }, vim.list_slice(lines(), before + 1), "turn")
+  eq(
+    { "", "❯ stop:max_tokens", "", "partial", "■ turn stopped: max_tokens" },
+    vim.list_slice(lines(), before + 1),
+    "turn"
+  )
   wait(function()
     return dev.status() == "OpenCode idle"
   end, "turn end")
@@ -516,7 +535,11 @@ end)
 test("a running tool call stays under the fold, which grows as calls finish", function()
   local r = base .. "/folds"
   local function tool(id, status, kind)
-    activity.apply(r, { kind = kind and "tool_call" or "tool_call_update", id = id, tool_kind = kind, title = id, status = status }, false)
+    activity.apply(
+      r,
+      { kind = kind and "tool_call" or "tool_call_update", id = id, tool_kind = kind, title = id, status = status },
+      false
+    )
   end
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
   panel.open(r)
@@ -586,7 +609,11 @@ test("panel: conversation, input and no status pane at the bottom", function()
   ok(vim.wo[inp].winfixheight, "input winfixheight")
   eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
   eq("ask OpenCode · s send · ↑ history · q close", input_hint(), "hint in the empty input")
-  eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
+  eq(
+    "❯ ",
+    vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str,
+    "prompt marker"
+  )
   eq("markdown.dev-input", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
@@ -724,7 +751,10 @@ test("the unsent text is written to disk and comes back in a new input buffer", 
 end)
 
 local function input_bar()
-  return vim.api.nvim_eval_statusline(vim.wo[panel.input_win()].winbar, { winid = panel.input_win(), use_winbar = true }).str
+  return vim.api.nvim_eval_statusline(
+    vim.wo[panel.input_win()].winbar,
+    { winid = panel.input_win(), use_winbar = true }
+  ).str
 end
 
 local pending_ns = vim.api.nvim_get_namespaces()["dev.activity.pending"]
@@ -844,7 +874,11 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
 
   local r = base .. "/steered"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
-  activity.apply(r, { kind = "tool_call", id = "a", tool_kind = "execute", title = "make", status = "in_progress" }, false)
+  activity.apply(
+    r,
+    { kind = "tool_call", id = "a", tool_kind = "execute", title = "make", status = "in_progress" },
+    false
+  )
   activity.apply(r, { kind = "steered", note = "and test" }, false)
   activity.apply(r, { kind = "tool_call_update", id = "a", status = "completed" }, false)
   local steered = vim.api.nvim_buf_get_lines(activity.buf(r), 0, -1, false)
@@ -1129,7 +1163,18 @@ test("a compaction is one line updated in place, its summary folded under it", f
   eq({ 8, 9, "▸ read 2" }, fold_at(r, 8), "tool calls folded")
   apply({ kind = "compaction_summary", id = "k1", text = "\nAnd Z." })
   eq(
-    { "❯ go", "", "some text", "", "◇ compacting…", "The user asked for X.", "Then Y.", "And Z.", "✓ read  f", "✓ read  g" },
+    {
+      "❯ go",
+      "",
+      "some text",
+      "",
+      "◇ compacting…",
+      "The user asked for X.",
+      "Then Y.",
+      "And Z.",
+      "✓ read  f",
+      "✓ read  g",
+    },
     shown(),
     "summary under its line"
   )
@@ -1140,9 +1185,13 @@ test("a compaction is one line updated in place, its summary folded under it", f
   eq("◆ context compacted · 412k → 38k", shown()[5], "completed, in place")
   local ns = vim.api.nvim_get_namespaces()["dev.activity.hl"]
   local marks = vim.api.nvim_buf_get_extmarks(buf, ns, { 4, 0 }, { 4, -1 }, { details = true })
-  eq({ "DevCompaction" }, vim.tbl_map(function(m)
-    return m[4].hl_group
-  end, marks), "highlighted")
+  eq(
+    { "DevCompaction" },
+    vim.tbl_map(function(m)
+      return m[4].hl_group
+    end, marks),
+    "highlighted"
+  )
   apply({ kind = "turn_ended", stop_reason = "end_turn" })
 
   -- Outside any turn, live, its summary in one chunk.
@@ -1160,7 +1209,11 @@ test("a compaction is one line updated in place, its summary folded under it", f
   apply({ kind = "compaction", id = "k3", status = "failed", error = "too\nlong" })
   apply({ kind = "compaction", id = "k4", status = "started" })
   apply({ kind = "compaction", id = "k4", status = "cancelled" })
-  eq({ "✗ compaction failed: too long", "■ compaction cancelled" }, vim.list_slice(shown(), n + 3), "failed and cancelled")
+  eq(
+    { "✗ compaction failed: too long", "■ compaction cancelled" },
+    vim.list_slice(shown(), n + 3),
+    "failed and cancelled"
+  )
 
   local before = shown()
   activity.rebuild(r, {
@@ -1395,14 +1448,21 @@ test("@ in the input completes files, then symbols from the language servers", f
     return vim.tbl_map(function(item)
       local range = item.textEdit.range
       eq("@" .. text:match("@([^@]*)$"), item.filterText, "filter text is what was typed")
-      return { item.label, text:sub(1, range.start.character) .. item.textEdit.newText .. text:sub(range["end"].character + 1) }
-    end, res.result.items), res.result.isIncomplete
+      return {
+        item.label,
+        text:sub(1, range.start.character) .. item.textEdit.newText .. text:sub(range["end"].character + 1),
+      }
+    end, res.result.items),
+      res.result.isIncomplete
   end
   local items, incomplete = complete("see @")
   ok(incomplete, "asked again on every keystroke")
-  ok(vim.iter(items):any(function(i)
-    return vim.deep_equal(i, { "src/main.lua", "see @src/main.lua" })
-  end), "files after a bare @: " .. vim.inspect(items))
+  ok(
+    vim.iter(items):any(function(i)
+      return vim.deep_equal(i, { "src/main.lua", "see @src/main.lua" })
+    end),
+    "files after a bare @: " .. vim.inspect(items)
+  )
   eq(nil, asked, "no symbol query for a bare @")
   items = complete("see @main")
   eq("main", asked, "language servers asked for what was typed")
@@ -1442,9 +1502,14 @@ test("/ at the start of the prompt completes the agent's slash commands", functi
     end, res.result.items)
   end
   eq({}, complete("/"), "no command before the agent lists them")
-  local long = "Review the current diff, or a PR number/branch/path target, for correctness bugs at the effort level given"
+  local long =
+    "Review the current diff, or a PR number/branch/path target, for correctness bugs at the effort level given"
   local commands = {
-    { name = "compact", description = "Clear the conversation history but keep a summary", hint = "<optional instructions>" },
+    {
+      name = "compact",
+      description = "Clear the conversation history but keep a summary",
+      hint = "<optional instructions>",
+    },
     { name = "context", description = "Show the context usage" },
     { name = "frontend-design:frontend-design", description = "Distinctive UI" },
     { name = "code-review", description = long, hint = "[low|medium|high|xhigh|max|ultra] [--fix] [--comment] target" },
@@ -1473,11 +1538,27 @@ test("/ at the start of the prompt completes the agent's slash commands", functi
     res.result.items[4].documentation.value,
     "whole in the documentation"
   )
-  eq({ "/compact", "/context", "/code-review" }, vim.tbl_map(function(i)
-    return i[1]
-  end, complete("/co")), "narrowed as you type")
+  eq(
+    { "/compact", "/context", "/code-review" },
+    vim.tbl_map(function(i)
+      return i[1]
+    end, complete("/co")),
+    "narrowed as you type"
+  )
   eq("/co", complete("/co")[1][5], "filter text is what was typed")
-  eq({ { "/frontend-design:frontend-design", nil, "Distinctive UI", "/frontend-design:frontend-design", "/frontend-design:f" } }, complete("/frontend-design:f"), "a name with : and -")
+  eq(
+    {
+      {
+        "/frontend-design:frontend-design",
+        nil,
+        "Distinctive UI",
+        "/frontend-design:frontend-design",
+        "/frontend-design:f",
+      },
+    },
+    complete("/frontend-design:f"),
+    "a name with : and -"
+  )
   eq({}, complete("/compact now"), "nothing once the name is typed")
   eq({}, complete("ask /co"), "nothing after the start")
   eq({}, complete(" /co"), "nothing after a space")
@@ -1542,8 +1623,16 @@ test("a long tool call description is cut until the cursor is on it", function()
   local title = ("x"):rep(70) .. " tail"
   local cut = "● execute  " .. ("x"):rep(59) .. "…  in_progress"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
-  activity.apply(r, { kind = "tool_call", id = "a", tool_kind = "execute", title = title, status = "in_progress" }, false)
-  activity.apply(r, { kind = "tool_call", id = "b", tool_kind = "execute", title = "short", status = "in_progress" }, false)
+  activity.apply(
+    r,
+    { kind = "tool_call", id = "a", tool_kind = "execute", title = title, status = "in_progress" },
+    false
+  )
+  activity.apply(
+    r,
+    { kind = "tool_call", id = "b", tool_kind = "execute", title = "short", status = "in_progress" },
+    false
+  )
   local buf = activity.buf(r)
   local function line()
     return vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1]
@@ -1807,7 +1896,8 @@ test(":DevTop lists what every agent does, refreshed in place while open, and on
     rss = 300 * 1024 * 1024,
     subagents = { { id = "a1", name = "Explore the tour", tools = 2, since = now - 5, activity = "Read x.lua" } },
   }
-  local other = { root = "/w/hippo", agent = "claude", state = "working", turns = 1, queued = 0, tools = 0, permission = true }
+  local other =
+    { root = "/w/hippo", agent = "claude", state = "working", turns = 1, queued = 0, tools = 0, permission = true }
   set_top({ here, other })
   local main_win = vim.api.nvim_get_current_win()
   vim.cmd("DevTop")
@@ -1937,7 +2027,11 @@ test(":DevRestart asks while an agent is busy; restart now gives the waiting pro
     vim.cmd("DevRestart")
   end, 300), "cancel keeps the daemon")
   eq({ "restart now", "restart when idle", "cancel" }, selects.restart_shown, "choices")
-  eq({ "dev: busy agents\n" .. root .. ": cargo build · 1 queued\n  ↳ Explore · Read y" }, messages(), "what is busy")
+  eq(
+    { "dev: busy agents\n" .. root .. ": cargo build · 1 queued\n  ↳ Explore · Read y" },
+    messages(),
+    "what is busy"
+  )
   eq(0, #received("dev/shutdown"), "no shutdown")
 
   type_and_send("hold")
@@ -1951,9 +2045,12 @@ test(":DevRestart asks while an agent is busy; restart now gives the waiting pro
   set_top(busy_top)
   notifications = {}
   selects.restart = "restart now"
-  ok(restarting(function()
-    vim.cmd("DevRestart")
-  end, 4000), "restarted")
+  ok(
+    restarting(function()
+      vim.cmd("DevRestart")
+    end, 4000),
+    "restarted"
+  )
   eq({ "waiting one", "", "waiting two", "", "typed" }, input_lines(), "prompts back in the input, in send order")
   eq("dev: 2 prompts are back in the input box", messages()[2], "said so")
   eq(2, #messages(), "no error")
@@ -1994,23 +2091,35 @@ test(":DevRestart can wait for every agent to be idle, told by dev/roots", funct
   wait(function()
     return input_bar():find("↻ restart pending", 1, true) ~= nil
   end, "waiting again")
-  roots({ vim.tbl_extend("force", busy, { state = "idle" }), { root = "/w/other", state = "idle", turns = 0, queued = 2 } })
+  roots({
+    vim.tbl_extend("force", busy, { state = "idle" }),
+    { root = "/w/other", state = "idle", turns = 0, queued = 2 },
+  })
   vim.wait(100)
   eq(0, #received("dev/shutdown"), "still a queued send")
   notifications = {}
-  ok(restarting(function()
-    roots({})
-  end, 4000), "restarted once idle")
-  ok(vim.tbl_contains(messages(), "dev: every agent is idle, restarting the daemon"), "said so: " .. vim.inspect(messages()))
+  ok(
+    restarting(function()
+      roots({})
+    end, 4000),
+    "restarted once idle"
+  )
+  ok(
+    vim.tbl_contains(messages(), "dev: every agent is idle, restarting the daemon"),
+    "said so: " .. vim.inspect(messages())
+  )
   ok(not input_bar():find("restart pending", 1, true), "marker gone after the restart")
 end)
 
 test(":DevRestart! restarts without asking", function()
   set_top(busy_top)
   selects.restart, selects.restart_shown = nil, nil
-  ok(restarting(function()
-    vim.cmd("DevRestart!")
-  end, 4000), "restarted")
+  ok(
+    restarting(function()
+      vim.cmd("DevRestart!")
+    end, 4000),
+    "restarted"
+  )
   eq(nil, selects.restart_shown, "not asked")
 end)
 
@@ -2089,7 +2198,11 @@ test("the change tour walks hunks by segment, file and line, mapped onto the buf
   eq(13, tour_step("DevTourNext", turn .. "3/6 · edited since"), "rewritten hunk: closest position")
   eq({}, messages(), "no message yet")
   eq(4, tour_step("DevTourNext", "you · 5/6"), "second segment")
-  eq({ "dev: skipped src/img.png (binary)", "dev: skipped src/gone.lua: the file no longer exists" }, messages(), "skipped files")
+  eq(
+    { "dev: skipped src/img.png (binary)", "dev: skipped src/gone.lua: the file no longer exists" },
+    messages(),
+    "skipped files"
+  )
   eq(13, tour_step("DevTourPrev", turn .. "3/6 · edited since"), "back over the skipped files")
   tour_step("DevTourNext", "you · 5/6")
   eq(1, tour_step("DevTourNext", "you · 6/6"), "added file")
@@ -2123,7 +2236,11 @@ test("the inline diff of the tour hunk under the cursor toggles", function()
   end
   vim.api.nvim_win_set_cursor(0, { 7, 0 })
   vim.cmd("DevTourDiff")
-  eq({ { { 6, true, "l2", "DevTourDelete" } }, { { 6, "DevTourAdd" } } }, diff(), "removed line above, added line highlighted")
+  eq(
+    { { { 6, true, "l2", "DevTourDelete" } }, { { 6, "DevTourAdd" } } },
+    diff(),
+    "removed line above, added line highlighted"
+  )
   local text_diff, diffs = vim.text.diff, 0
   vim.text.diff = function(...)
     diffs = diffs + 1
@@ -2148,7 +2265,11 @@ test("the inline diff of the tour hunk under the cursor toggles", function()
     { 9, true, "l5", "DevTourDelete" },
   }, virt_lines(), "header above the removed lines")
   vim.cmd("DevTourDiff")
-  eq({ { 9, true, "Claude Code · turn 4 · fix the flaky test · 2/6", "DevTourHeader" } }, virt_lines(), "header kept")
+  eq(
+    { { 9, true, "Claude Code · turn 4 · fix the flaky test · 2/6", "DevTourHeader" } },
+    virt_lines(),
+    "header kept"
+  )
 end)
 
 --- Runs `keys` (with `\` as the leader) and returns the input lines, and the window and cursor
@@ -2192,8 +2313,16 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   vim.api.nvim_set_current_win(main_win)
   vim.api.nvim_win_set_cursor(0, { 10, 0 })
   lines = ask_keys("\\aa")
-  eq({ "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" }, vim.list_slice(lines, #patch, #patch + 3), "deletion appended")
-  eq({ " l3", " l4", "-l5", " l6", " l7", " l8", "```", "" }, vim.list_slice(lines, #patch + 4), "deletion with context")
+  eq(
+    { "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" },
+    vim.list_slice(lines, #patch, #patch + 3),
+    "deletion appended"
+  )
+  eq(
+    { " l3", " l4", "-l5", " l6", " l7", " l8", "```", "" },
+    vim.list_slice(lines, #patch + 4),
+    "deletion with context"
+  )
 
   local q = root .. "/src/q.lua"
   vim.fn.writefile({ "local s = [[", "```x```", "]]" }, q)

@@ -751,11 +751,9 @@ function M.show_status()
     vim.notify("dev: no session for " .. root)
     return
   end
-  vim.notify(("dev: %s (%d turns)%s"):format(
-    M.status(),
-    session.turns or 0,
-    conn.get(root) and "" or ", client not running"
-  ))
+  vim.notify(
+    ("dev: %s (%d turns)%s"):format(M.status(), session.turns or 0, conn.get(root) and "" or ", client not running")
+  )
 end
 
 local function commands()
