@@ -100,7 +100,6 @@ local function view(root)
   vim.bo[buf].filetype = "markdown"
   pcall(vim.treesitter.start, buf, "markdown")
   vim.bo[buf].modifiable = false
-  vim.bo[buf].filetype = "devactivity"
   vim.b[buf].dev_root = root
   vim.keymap.set("n", "<CR>", function()
     open_location(root)
