@@ -34,14 +34,30 @@ local function prompt(p)
   end)
 end
 
+local deferred = false
+
 --- Prompts for the request being asked again (another picker may have replaced its prompt),
---- else for the next waiting one; false when none waits.
+--- else for the next waiting one; false when none waits. Outside normal mode the prompt waits
+--- for it: a picker opening while the user types would take the keys.
 function M.ask()
   active = active or table.remove(queue, 1)
-  if active then
-    prompt(active)
+  if not active then
+    return false
   end
-  return active ~= nil
+  if vim.api.nvim_get_mode().mode:sub(1, 1) == "n" then
+    prompt(active)
+  elseif not deferred then
+    deferred = true
+    vim.api.nvim_create_autocmd("ModeChanged", {
+      pattern = "*:n",
+      once = true,
+      callback = function()
+        deferred = false
+        vim.schedule(M.ask)
+      end,
+    })
+  end
+  return true
 end
 
 --- `vim.ui.select` for dev's own questions: a permission prompt it replaced comes back once

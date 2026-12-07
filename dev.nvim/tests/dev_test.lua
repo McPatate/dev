@@ -568,6 +568,23 @@ test("a running tool call stays under the fold, which grows as calls finish", fu
   panel.close()
 end)
 
+test("the panel opens on the end of a long conversation, also with splitkeep=screen", function()
+  local r = base .. "/splitkeep"
+  local events = { { kind = "turn_started", mode = "raw", note = "go" } }
+  for i = 1, 100 do
+    events[#events + 1] = { kind = "message", text = "line " .. i .. "\n" }
+  end
+  activity.rebuild(r, events)
+  vim.o.splitkeep = "screen"
+  panel.open(r)
+  vim.o.splitkeep = "cursor"
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  eq(vim.api.nvim_buf_line_count(activity.buf(r)), vim.api.nvim_win_get_cursor(conv)[1], "cursor on the last line")
+  activity.apply(r, { kind = "message", text = "more" }, false)
+  eq(vim.api.nvim_buf_line_count(activity.buf(r)), vim.api.nvim_win_get_cursor(conv)[1], "follows the stream")
+  panel.close()
+end)
+
 test("the conversation scrolls with a paragraph that grows past the window", function()
   local r = base .. "/scroll"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
@@ -2487,6 +2504,19 @@ test("a permission prompt another picker replaced is asked again", function()
   eq({ root = root, id = "px", option_id = "allow" }, received("dev/permissionReply")[replies + 1].params, "reply")
   vim.cmd("DevPermission")
   eq(4, #asked, "nothing left to ask")
+
+  local get_mode = vim.api.nvim_get_mode
+  vim.api.nvim_get_mode = function()
+    return { mode = "i", blocking = false }
+  end
+  permission.push({ root = root, id = "py", title = "Typing", options = { { id = "allow", name = "Allow once" } } })
+  eq(4, #asked, "no prompt while typing")
+  vim.api.nvim_get_mode = get_mode
+  vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
+  wait(function()
+    return #asked == 5
+  end, "asked once back in normal mode")
+  asked[5].cb(asked[5].items[1])
   vim.ui.select = real
 end)
 
