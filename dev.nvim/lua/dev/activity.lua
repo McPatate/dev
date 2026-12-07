@@ -16,6 +16,9 @@ end
 ---@type table<string, table>
 local views = {}
 
+-- Display cells of a tool call's description shown while the cursor is not on its line.
+local TOOL_WIDTH = 60
+
 -- Wider than any window: overlay text is cut at the window's edge instead of wrapping.
 local SEPARATOR = string.rep("─", 1000)
 
@@ -65,6 +68,7 @@ local function reset(v)
   v.tools, v.marks, v.perms = {}, {}, {}
   v.plan, v.stream, v.empty = nil, nil, true
   v.blocks, v.block, v.folds, v.fold_sig = {}, nil, nil, nil
+  v.prompts, v.queue, v.expanded = {}, {}, nil
 end
 
 local function done(t)
@@ -196,13 +200,21 @@ local function target_win()
   end
 end
 
-local function open_location(root)
-  local v = views[root]
+local expand
+
+--- The tool call on the cursor line of the current window, if any.
+local function tool_at_cursor(v)
   local row = api.nvim_win_get_cursor(0)[1] - 1
   local tool
   for _, m in ipairs(api.nvim_buf_get_extmarks(v.buf, ns, { row, 0 }, { row, -1 }, {})) do
     tool = tool or v.marks[m[1]]
   end
+  return tool
+end
+
+local function open_location(root)
+  local v = views[root]
+  local tool = tool_at_cursor(v)
   local loc = tool and tool.locations and tool.locations[1]
   if not loc then
     return
@@ -252,11 +264,96 @@ local function view(root)
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel" })
+  api.nvim_create_autocmd("CursorMoved", {
+    buf = buf,
+    callback = function()
+      local view = api.nvim_win_call(0, vim.fn.winsaveview)
+      expand(v, tool_at_cursor(v))
+      vim.fn.winrestview(view)
+    end,
+  })
+  api.nvim_create_autocmd("BufLeave", {
+    buf = buf,
+    callback = function()
+      expand(v, nil)
+    end,
+  })
+  vim.keymap.set("n", "[[", function()
+    M.jump(root, -vim.v.count1)
+  end, { buf = buf, desc = "dev: previous prompt" })
+  vim.keymap.set("n", "]]", function()
+    M.jump(root, vim.v.count1)
+  end, { buf = buf, desc = "dev: next prompt" })
   return v
 end
 
 function M.buf(root)
   return view(root).buf
+end
+
+--- Moves the cursor of the current window `count` prompts down (up when negative) and puts
+--- that prompt at the top of the window.
+function M.jump(root, count)
+  local v = view(root)
+  local rows = {}
+  for i, mark in ipairs(v.prompts) do
+    rows[i] = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1] + 1
+  end
+  local line = api.nvim_win_get_cursor(0)[1]
+  local target
+  if count > 0 then
+    for _, row in ipairs(rows) do
+      if row > line then
+        count = count - 1
+        target = row
+        if count == 0 then
+          break
+        end
+      end
+    end
+  else
+    for i = #rows, 1, -1 do
+      if rows[i] < line then
+        count = count + 1
+        target = rows[i]
+        if count == 0 then
+          break
+        end
+      end
+    end
+  end
+  if target then
+    vim.cmd("normal! m'")
+    api.nvim_win_set_cursor(0, { target, 0 })
+    vim.cmd("normal! zt")
+  end
+end
+
+--- The sends of `root` waiting for the running turn to end: `{ id, note?, mode }[]`.
+function M.queue(root)
+  return view(root).queue
+end
+
+local function set_queue(v, queue)
+  v.queue = queue
+  require("dev.input").set_queue(v.root, queue)
+end
+
+--- Forgets the waiting sends of `root`, which the daemon dropped with the session.
+function M.clear_queue(root)
+  set_queue(view(root), {})
+end
+
+local function unqueue(v, id)
+  if id == nil then
+    return
+  end
+  set_queue(
+    v,
+    vim.tbl_filter(function(q)
+      return q.id ~= id
+    end, v.queue)
+  )
 end
 
 --- Runs `fn` with the buffer modifiable. Windows that showed the end keep showing it: those with
@@ -369,7 +466,9 @@ local function stream(v, kind, text)
   end
 end
 
-local function tool_text(root, t)
+--- Line of tool call `t`, the byte length of its icon and the icon's highlight group. The
+--- description is cut at TOOL_WIDTH unless `full`; `t.long` tells whether there is more.
+local function tool_text(root, t, full)
   local icon = tool_icons[t.status] or "●"
   local what
   local loc = t.locations and t.locations[1]
@@ -384,7 +483,12 @@ local function tool_text(root, t)
   else
     what = t.title or ""
   end
-  local line = ("%s %s  %s"):format(icon, t.tool_kind or "tool", oneline(what))
+  what = oneline(what)
+  t.long = vim.fn.strdisplaywidth(what) > TOOL_WIDTH
+  if t.long and not full then
+    what = vim.fn.strcharpart(what, 0, TOOL_WIDTH - 1) .. "…"
+  end
+  local line = ("%s %s  %s"):format(icon, t.tool_kind or "tool", what)
   if t.status and t.status ~= "completed" then
     line = line .. "  " .. t.status
   end
@@ -392,7 +496,7 @@ local function tool_text(root, t)
 end
 
 local function put_tool(v, t)
-  local line, icon_len, group = tool_text(v.root, t)
+  local line, icon_len, group = tool_text(v.root, t, v.expanded == t)
   local row
   if t.mark then
     row = api.nvim_buf_get_extmark_by_id(v.buf, ns, t.mark, {})[1]
@@ -406,6 +510,27 @@ local function put_tool(v, t)
     block_add(v, row, t)
   end
   range_hl(v, row, icon_len, group)
+end
+
+--- Shows the description of tool call `t` in full and cuts the one shown in full before; nil
+--- cuts them all.
+function expand(v, t)
+  if t and not t.long then
+    t = nil
+  end
+  local old = v.expanded
+  if old == t then
+    return
+  end
+  v.expanded = t
+  vim.bo[v.buf].modifiable = true
+  if old then
+    put_tool(v, old)
+  end
+  if t then
+    put_tool(v, t)
+  end
+  vim.bo[v.buf].modifiable = false
 end
 
 local function tool_call(v, u)
@@ -485,6 +610,7 @@ local function prompt(v, u)
     separator(v)
   end
   local row = append(v, lines)
+  v.prompts[#v.prompts + 1] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
   for r = row, row + #lines - 1 do
     line_hl(v, r, "DevPrompt")
   end
@@ -507,7 +633,14 @@ local function show(v, u, live)
   local kind = u.kind
   if kind == "turn_started" then
     v.tools, v.plan = {}, nil
+    unqueue(v, val(u.queue_id))
     prompt(v, u)
+  elseif kind == "queued" then
+    local queue = vim.list_extend({}, v.queue)
+    queue[#queue + 1] = { id = u.id, note = val(u.note), mode = u.mode }
+    set_queue(v, queue)
+  elseif kind == "unqueued" then
+    unqueue(v, u.id)
   elseif kind == "message" or kind == "thought" then
     stream(v, kind, u.text or "")
   elseif kind == "tool_call" or kind == "tool_call_update" then
@@ -550,6 +683,7 @@ function M.rebuild(root, events)
       show(v, ev.update or ev, false)
     end
   end)
+  require("dev.input").set_queue(root, v.queue)
 end
 
 --- Shows permission request `p` unless the view already does.

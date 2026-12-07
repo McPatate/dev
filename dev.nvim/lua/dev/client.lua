@@ -216,15 +216,24 @@ function M.ensure(root, buf)
 end
 
 --- Sends `method` to the client of `root` (started on demand, deferred until initialized).
---- Errors are notified; `cb(err, result)` is called either way.
-function M.request(root, method, params, cb)
+--- Errors are notified unless `quiet`; `cb(err, result)` is called either way, with an `err`
+--- of the same shape when the request could not be made at all.
+function M.request(root, method, params, cb, quiet)
+  local function failed(message)
+    if not quiet then
+      M.notify_error(message)
+    end
+    if cb then
+      cb({ message = message })
+    end
+  end
   local client = M.ensure(root)
   if not client then
-    return
+    return failed(method .. ": no dev client")
   end
   local function go(c)
     local ok = c:request(method, params, function(err, result)
-      if err then
+      if err and not quiet then
         M.notify_error(err.message or vim.inspect(err))
       end
       if cb then
@@ -232,7 +241,7 @@ function M.request(root, method, params, cb)
       end
     end)
     if not ok then
-      M.notify_error(method .. ": client is not running")
+      failed(method .. ": client is not running")
     end
   end
   if client.initialized then

@@ -477,7 +477,7 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
   ok(vim.wo[inp].winfixheight, "input winfixheight")
   eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
-  eq("ask OpenCode · ⏎ send · q close", input_hint(), "hint in the empty input")
+  eq("ask OpenCode · s send · ^p history · q close", input_hint(), "hint in the empty input")
   eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
   eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
@@ -513,7 +513,7 @@ test("ask without text focuses the input in insert mode at the end", function()
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
 end)
 
-test("the input sends on <CR>, :w and <C-s>, and stays open", function()
+test("the input sends on s and :w in normal mode, and stays open", function()
   local buf = input.buf(root)
   local function check(n, note, how)
     wait(function()
@@ -531,8 +531,8 @@ test("the input sends on <CR>, :w and <C-s>, and stays open", function()
 
   local n, answers = #received("dev/send"), count("answer")
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "why?", "", "```rs", "fn f() {}", "```" })
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
-  check(n, "why?\n\n```rs\nfn f() {}\n```", "<CR>")
+  vim.api.nvim_feedkeys("s", "x", false)
+  check(n, "why?\n\n```rs\nfn f() {}\n```", "s")
   wait(has_line("  ```rs"), "multi-line prompt indented in the conversation")
   raw_turn_done(answers)
 
@@ -543,15 +543,175 @@ test("the input sends on <CR>, :w and <C-s>, and stays open", function()
   raw_turn_done(answers)
 
   n, answers = #received("dev/send"), count("answer")
-  vim.api.nvim_feedkeys(vim.keycode("ihello<CR>world<C-s>"), "x", false)
-  check(n, "hello\nworld", "<C-s>")
+  vim.api.nvim_feedkeys(vim.keycode("ihello<CR>world<C-s><Esc>"), "x", false)
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq(n, #received("dev/send"), "<CR> and <C-s> do not send")
+  vim.api.nvim_feedkeys("s", "x", false)
+  check(n, "hello\nworld", "s after insert")
   raw_turn_done(answers)
 
   notifications = {}
   n = #received("dev/send")
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.api.nvim_feedkeys("s", "x", false)
   eq({ { msg = "dev: nothing to send", level = vim.log.levels.WARN } }, notifications, "empty input warns")
   eq(n, #received("dev/send"), "empty input not sent")
+end)
+
+local history = require("dev.history")
+
+local function input_lines()
+  return vim.api.nvim_buf_get_lines(input.buf(root), 0, -1, false)
+end
+
+test("sent prompts are kept on disk and recalled with <C-p> and <C-n>", function()
+  local sent = history.list(root)
+  eq({ "why?\n\n```rs\nfn f() {}\n```", "written", "hello\nworld" }, vim.list_slice(sent, #sent - 2), "history")
+  local on_disk = {}
+  for line in io.lines(vim.fn.stdpath("state") .. "/dev/prompts/" .. root:gsub("/", "%%")) do
+    on_disk[#on_disk + 1] = vim.json.decode(line).text
+  end
+  eq(sent, on_disk, "file")
+
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "half typed" })
+  local function key(k)
+    vim.api.nvim_feedkeys(vim.keycode(k), "x", false)
+  end
+  key("<C-p>")
+  eq({ "hello", "world" }, input_lines(), "newest prompt")
+  key("<C-p>")
+  eq({ "written" }, input_lines(), "older prompt")
+  key("<C-n>")
+  key("<C-n>")
+  eq({ "half typed" }, input_lines(), "what was being typed comes back")
+  key("<C-n>")
+  eq({ "half typed" }, input_lines(), "nothing newer")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+end)
+
+test("the unsent text is written to disk and comes back in a new input buffer", function()
+  local file = vim.fn.stdpath("state") .. "/dev/drafts/" .. root:gsub("/", "%%")
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_feedkeys(vim.keycode("inot sent<CR>yet<Esc>"), "x", false)
+  eq({ "not sent", "yet" }, vim.fn.readfile(file), "draft file after leaving insert mode")
+  local old = input.buf(root)
+  panel.close()
+  vim.api.nvim_buf_delete(old, { force = true })
+  ok(input.buf(root) ~= old, "new buffer")
+  eq({ "not sent", "yet" }, input_lines(), "draft restored")
+  ok(not vim.bo[input.buf(root)].modified, "restored draft is not a pending write")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+  input.save_draft(root)
+  eq(0, vim.fn.filereadable(file), "no draft file for an empty input")
+  panel.open(root)
+end)
+
+local function input_bar()
+  return vim.api.nvim_eval_statusline(vim.wo[panel.input_win()].winbar, { winid = panel.input_win(), use_winbar = true }).str
+end
+
+test("a prompt sent during a turn is queued, can be taken back, and runs after the turn", function()
+  local function type_and_send(text)
+    vim.api.nvim_set_current_win(panel.input_win())
+    vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { text })
+    vim.api.nvim_feedkeys("s", "x", false)
+  end
+  eq("", vim.wo[panel.input_win()].winbar, "no queue bar")
+  type_and_send("hold")
+  wait(has_line("❯ hold"), "first turn")
+  notifications = {}
+  type_and_send("second thing")
+  wait(function()
+    return #activity.queue(root) == 1
+  end, "queued")
+  eq({ "" }, input_lines(), "input cleared")
+  eq(" ⧗ 1 queued · second thing", input_bar(), "queue bar")
+  ok(not has_line("❯ second thing")(), "not started")
+
+  vim.cmd("DevUnqueue")
+  wait(function()
+    return #activity.queue(root) == 0
+  end, "unqueued")
+  wait(function()
+    return input_lines()[1] == "second thing"
+  end, "prompt back in the input")
+  eq("", vim.wo[panel.input_win()].winbar, "queue bar gone")
+  eq({}, notifications, "taking a prompt back is not an error")
+
+  vim.api.nvim_feedkeys("s", "x", false)
+  wait(function()
+    return #activity.queue(root) == 1
+  end, "queued again")
+  local answers = count("answer")
+  assert(client():request_sync("test/release", {}, 2000))
+  wait(has_line("❯ second thing"), "queued prompt started")
+  eq({}, activity.queue(root), "queue empty")
+  eq("", vim.wo[panel.input_win()].winbar, "queue bar gone after the start")
+  raw_turn_done(answers)
+end)
+
+test("a prompt that fails to send goes back to the empty input", function()
+  notifications = {}
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "nothing" })
+  vim.api.nvim_feedkeys("s", "x", false)
+  eq({ "" }, input_lines(), "cleared on send")
+  wait(function()
+    return input_lines()[1] == "nothing"
+  end, "prompt restored")
+  eq({ msg = "dev: nothing to send", level = vim.log.levels.ERROR }, notifications[1], "error shown")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+end)
+
+test("a long tool call description is cut until the cursor is on it", function()
+  local r = base .. "/tools"
+  local title = ("x"):rep(70) .. " tail"
+  local cut = "● execute  " .. ("x"):rep(59) .. "…  in_progress"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  activity.apply(r, { kind = "tool_call", id = "a", tool_kind = "execute", title = title, status = "in_progress" }, false)
+  activity.apply(r, { kind = "tool_call", id = "b", tool_kind = "execute", title = "short", status = "in_progress" }, false)
+  local buf = activity.buf(r)
+  local function line()
+    return vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1]
+  end
+  eq(cut, line(), "cut")
+  panel.open(r)
+  local win = vim.fn.win_findbuf(buf)[1]
+  local back = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { 3, 4 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  eq("● execute  " .. title .. "  in_progress", line(), "full with the cursor on it")
+  eq({ 3, 4 }, vim.api.nvim_win_get_cursor(win), "cursor kept")
+  activity.apply(r, { kind = "tool_call_update", id = "a", status = "completed" }, false)
+  eq("✓ execute  " .. title, line(), "still full after an update")
+  vim.api.nvim_win_set_cursor(win, { 4, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  eq("✓ execute  " .. ("x"):rep(59) .. "…", line(), "cut again when the cursor leaves")
+  ok(not vim.bo[buf].modifiable, "buffer left unmodifiable")
+  vim.api.nvim_set_current_win(back)
+  panel.close()
+  panel.open(root)
+end)
+
+test("[[ and ]] jump between prompts in the conversation", function()
+  local win = conv_win()
+  vim.api.nvim_set_current_win(win)
+  local prompts = {}
+  for i, l in ipairs(lines()) do
+    if vim.startswith(l, "❯ ") then
+      prompts[#prompts + 1] = i
+    end
+  end
+  ok(#prompts >= 3, "several prompts")
+  vim.api.nvim_win_set_cursor(win, { #lines(), 0 })
+  vim.api.nvim_feedkeys("[[", "x", false)
+  eq(prompts[#prompts], vim.api.nvim_win_get_cursor(win)[1], "last prompt")
+  vim.api.nvim_feedkeys("2[[", "x", false)
+  eq(prompts[#prompts - 2], vim.api.nvim_win_get_cursor(win)[1], "two prompts up")
+  vim.api.nvim_feedkeys("]]", "x", false)
+  eq(prompts[#prompts - 1], vim.api.nvim_win_get_cursor(win)[1], "one prompt down")
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(main_buf))
 end)
 
 test("the input grows and shrinks with its content", function()

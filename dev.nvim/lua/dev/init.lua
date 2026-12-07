@@ -2,6 +2,7 @@ local api = vim.api
 local conn = require("dev.client")
 local activity = require("dev.activity")
 local permission = require("dev.permission")
+local history = require("dev.history")
 local input = require("dev.input")
 local panel = require("dev.panel")
 local statusline = require("dev.statusline")
@@ -84,8 +85,9 @@ local function pick_agent(list, cb)
 end
 
 --- Calls `cb(agent_id_or_nil)` with the agent to send to; asks once if nothing was chosen yet
---- and several agents are available. Not called if the user dismisses that question.
-local function resolve_agent(root, cb)
+--- and several agents are available. Calls `dismissed()` instead if the user dismisses that
+--- question.
+local function resolve_agent(root, cb, dismissed)
   local id = M.opts.agent or saved_agent()
   if id then
     return cb(id)
@@ -97,6 +99,8 @@ local function resolve_agent(root, cb)
     pick_agent(list, function(choice)
       if choice then
         cb(choice)
+      else
+        dismissed()
       end
     end)
   end)
@@ -162,18 +166,41 @@ local function collect_diagnostics(root)
   return table.concat(lines, "\n")
 end
 
+local UNQUEUED = "removed from the queue"
+
+--- Sends `params` as a turn; the daemon queues it behind a running turn. A raw prompt that
+--- does not get its turn goes back to the input box when that is empty; it is in the prompt
+--- history either way.
 local function send(root, params)
+  local function failed(message)
+    if message then
+      conn.notify_error(message)
+    end
+    if params.raw and input.restore(root, params.note) then
+      vim.notify("dev: your prompt is back in the input box")
+    end
+  end
   resolve_agent(root, function(agent)
     params.agent = agent
     conn.state(root).agent = agent
     conn.request(root, "dev/send", params, function(err)
-      local st = conn.state(root)
-      if not err and st.session then
-        st.session.state = "idle"
-        vim.cmd.redrawstatus()
+      if err then
+        local message = err.message or vim.inspect(err)
+        -- `unqueue` already put the prompt back.
+        if not message:find(UNQUEUED, 1, true) then
+          failed(message)
+        end
       end
-    end)
-  end)
+    end, true)
+  end, failed)
+end
+
+--- Records `text` in the prompt history of `root` before it is sent.
+local function remember(root, text)
+  local err = history.add(root, text)
+  if err then
+    conn.notify_error("prompt not saved to the history: " .. err)
+  end
 end
 
 --- Sends the working-tree edits since the agent's last turn, with an optional `note`.
@@ -181,6 +208,9 @@ function M.send(note)
   local root = conn.root()
   write_buffers(root)
   local diagnostics = collect_diagnostics(root)
+  if note and note ~= "" then
+    remember(root, note)
+  end
   send(root, {
     root = root,
     note = note ~= "" and note or nil,
@@ -205,6 +235,7 @@ end
 function M.ask(text)
   local root = conn.root()
   if text and text ~= "" then
+    remember(root, text)
     send(root, { root = root, note = text, raw = true })
     return
   end
@@ -226,7 +257,29 @@ function M.reset()
   conn.request(root, "dev/reset", { root = root }, function(err)
     if not err then
       conn.state(root).session = nil
+      activity.clear_queue(root)
       vim.cmd.redrawstatus()
+    end
+  end)
+end
+
+--- Takes the last prompt waiting behind the running turn out of the queue and puts it back in
+--- the input box, which must be empty.
+function M.unqueue()
+  local root = conn.root()
+  local queue = activity.queue(root)
+  local last = queue[#queue]
+  if not last then
+    vim.notify("dev: nothing is queued")
+    return
+  end
+  if last.note and not input.is_empty(root) then
+    vim.notify("dev: the input box is not empty", vim.log.levels.WARN)
+    return
+  end
+  conn.request(root, "dev/unqueue", { root = root, id = last.id }, function(err)
+    if not err and last.note then
+      input.restore(root, last.note)
     end
   end)
 end
@@ -336,6 +389,7 @@ local function commands()
     M.ask(o.args)
   end, { nargs = "?", desc = "dev: send a prose prompt" })
   cmd("DevCancel", M.cancel, { desc = "dev: cancel the agent's turn" })
+  cmd("DevUnqueue", M.unqueue, { desc = "dev: take the last queued prompt back into the input" })
   cmd("DevReset", M.reset, { desc = "dev: drop the session" })
   cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
   cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
@@ -361,6 +415,7 @@ local function keymaps()
     M.ask()
   end, "dev: ask in the panel")
   map("<leader>ac", M.cancel, "dev: cancel")
+  map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -407,10 +462,9 @@ function M.setup(opts)
     input.highlights()
   end
   highlights()
-  api.nvim_create_autocmd("ColorScheme", {
-    group = api.nvim_create_augroup("dev", { clear = true }),
-    callback = highlights,
-  })
+  local group = api.nvim_create_augroup("dev", { clear = true })
+  api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+  api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   conn.setup(M.opts.cmd)
   commands()
   if M.opts.keys then

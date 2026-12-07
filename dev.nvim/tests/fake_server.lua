@@ -14,6 +14,12 @@ local seq = 0
 local busy = false
 local retained = {}
 local permission_waiters = {}
+-- Sends waiting for the running turn: `{ id, msg }` in order; `queue_id` is that of the turn
+-- being started.
+local queued = {}
+local next_queue_id = 0
+local queue_id
+local release
 local exit = false
 
 local function write(msg)
@@ -34,6 +40,10 @@ local function notify(method, params)
 end
 
 local function update(root, u)
+  if u.kind == "turn_started" then
+    u.queue_id = queue_id
+    queue_id = nil
+  end
   seq = seq + 1
   local params = { root = root, seq = seq, update = u }
   retained[#retained + 1] = params
@@ -163,8 +173,24 @@ local function sketch_turn(root, params, reply)
   script(s, reply)
 end
 
--- A raw prompt `stop:<reason>` ends its turn with that stop reason.
+-- A raw prompt `stop:<reason>` ends its turn with that stop reason; `hold` runs until
+-- `test/release`.
 local function raw_turn(root, params, reply)
+  if params.note == "hold" then
+    return script({
+      function()
+        update(root, { kind = "turn_started", mode = "raw", note = params.note })
+      end,
+      {
+        wait = function(k)
+          release = k
+        end,
+      },
+      function()
+        update(root, { kind = "turn_ended", stop_reason = "end_turn" })
+      end,
+    }, reply)
+  end
   local stop = params.note:match("^stop:(%S+)$")
   if stop then
     return script({
@@ -222,6 +248,14 @@ local requests = {
     end
     return { session = session, events = retained, permissions = {} }
   end,
+  ["test/release"] = function()
+    local k = release
+    release = nil
+    if k then
+      vim.schedule(k)
+    end
+    return vim.empty_dict()
+  end,
   ["dev/cancel"] = function()
     return vim.empty_dict()
   end,
@@ -245,6 +279,21 @@ local requests = {
   end,
 }
 
+local function start_turn(msg)
+  local params = msg.params
+  busy = true
+  local turn = params.raw and raw_turn or sketch_turn
+  turn(params.root, params, function()
+    busy = false
+    respond(msg.id, { stop_reason = "end_turn" })
+    local next = table.remove(queued, 1)
+    if next then
+      queue_id = next.id
+      start_turn(next.msg)
+    end
+  end)
+end
+
 local function handle(msg)
   if msg.method then
     received[#received + 1] = { method = msg.method, params = msg.params }
@@ -257,19 +306,27 @@ local function handle(msg)
   end
   if msg.method == "dev/send" then
     local params = msg.params
-    if busy then
-      return respond_error(msg.id, "busy")
-    end
     if params.note == "nothing" then
       return respond_error(msg.id, "nothing to send")
     end
-    busy = true
-    local turn = params.raw and raw_turn or sketch_turn
-    turn(params.root, params, function()
-      busy = false
-      respond(msg.id, { stop_reason = "end_turn" })
-    end)
-    return
+    if busy then
+      next_queue_id = next_queue_id + 1
+      queued[#queued + 1] = { id = next_queue_id, msg = msg }
+      update(params.root, { kind = "queued", id = next_queue_id, mode = params.raw and "raw" or "sketch", note = params.note })
+      return
+    end
+    return start_turn(msg)
+  end
+  if msg.method == "dev/unqueue" then
+    for i, q in ipairs(queued) do
+      if q.id == msg.params.id then
+        table.remove(queued, i)
+        respond_error(q.msg.id, "removed from the queue")
+        update(msg.params.root, { kind = "unqueued", id = q.id })
+        return respond(msg.id, vim.empty_dict())
+      end
+    end
+    return respond_error(msg.id, "no such queued send")
   end
   local fn = requests[msg.method]
   if fn then
