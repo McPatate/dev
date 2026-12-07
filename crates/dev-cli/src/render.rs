@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, bail};
 use serde_json::Value;
 
 const BOLD: &str = "1";
@@ -12,10 +13,29 @@ const CYAN: &str = "36";
 
 const THOUGHT: &str = "┊ ";
 
+/// The tools whose calls run a subagent (Claude Code's).
+const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Stream {
     Message,
     Thought,
+}
+
+/// What the last lines written were, so prose and tool lines are set apart.
+#[derive(Clone, Copy, PartialEq)]
+enum Block {
+    Other,
+    Text,
+    Tools,
+}
+
+/// Whose activity a [`Renderer`] prints.
+pub enum View {
+    /// The main agent's, each subagent being one line.
+    Main,
+    /// Only the subagent of this call id.
+    Subagent(String),
 }
 
 struct Tool {
@@ -24,6 +44,88 @@ struct Tool {
     title: String,
     locations: Vec<Value>,
     status: String,
+    subagent: bool,
+}
+
+/// A subagent seen in the updates: a call of one of [`SUBAGENT_TOOLS`].
+struct Subagent {
+    id: String,
+    name: String,
+    tools: u64,
+    /// Its call returned and it went on working.
+    background: bool,
+    done: bool,
+}
+
+/// The subagents of the updates seen, in the order they started.
+#[derive(Default)]
+pub struct Subagents(Vec<Subagent>);
+
+impl Subagents {
+    /// Follows the subagents through one `dev/update` payload.
+    pub fn track(&mut self, update: &Value) {
+        let text = |key: &str| update[key].as_str();
+        if text("kind") == Some("tool_call")
+            && let Some(parent) = text("parent")
+            && let Some(subagent) = self.0.iter_mut().find(|s| s.id == parent)
+        {
+            subagent.tools += 1;
+            subagent.background |= subagent.done;
+        }
+        let Some(id) = text("id") else { return };
+        let subagent = match self.0.iter_mut().position(|s| s.id == id) {
+            Some(index) => &mut self.0[index],
+            None if text("kind") == Some("tool_call")
+                && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name)) =>
+            {
+                self.0.push(Subagent {
+                    id: id.to_owned(),
+                    name: String::new(),
+                    tools: 0,
+                    background: false,
+                    done: false,
+                });
+                self.0.last_mut().expect("just pushed")
+            }
+            None => return,
+        };
+        if let Some(title) = text("title") {
+            subagent.name = flatten(title);
+        }
+        subagent.done |= matches!(text("status"), Some("completed" | "failed"));
+    }
+
+    /// The call id of the subagent called `name`, else of the latest one whose
+    /// name starts with it, case aside.
+    pub fn find(&self, name: &str) -> Result<String> {
+        let wanted = name.to_lowercase();
+        let found = self.0.iter().rev().find(|s| s.name == name).or_else(|| {
+            self.0
+                .iter()
+                .rev()
+                .find(|s| s.name.to_lowercase().starts_with(&wanted))
+        });
+        if let Some(subagent) = found {
+            return Ok(subagent.id.clone());
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for subagent in &self.0 {
+            if !names.contains(&subagent.name.as_str()) {
+                names.push(&subagent.name);
+            }
+        }
+        if names.is_empty() {
+            bail!("no subagent named {name}: the log has none");
+        }
+        bail!(
+            "no subagent named {name}; the log has: {}",
+            names.join(", ")
+        )
+    }
+
+    fn get(&self, id: &str) -> Option<&Subagent> {
+        self.0.iter().find(|s| s.id == id)
+    }
 }
 
 impl Tool {
@@ -54,29 +156,48 @@ pub struct Renderer<W: Write> {
     out: W,
     color: bool,
     root: PathBuf,
+    view: View,
+    /// The subagents of the replayed updates, then of the live ones too.
+    subagents: Subagents,
     /// The streamed text the cursor is in, if the last write was a chunk.
     stream: Option<Stream>,
     at_line_start: bool,
     printed: bool,
+    block: Block,
     /// The current turn's tool calls, in the order they started.
     tools: Vec<Tool>,
 }
 
 impl<W: Write> Renderer<W> {
-    pub fn new(out: W, color: bool, root: PathBuf) -> Self {
+    /// `subagents` has followed the updates to replay already.
+    pub fn new(out: W, color: bool, root: PathBuf, view: View, subagents: Subagents) -> Self {
         Self {
             out,
             color,
             root,
+            view,
+            subagents,
             stream: None,
             at_line_start: true,
             printed: false,
+            block: Block::Other,
             tools: Vec::new(),
         }
     }
 
     /// Renders one update; `live` ones also announce tool calls as they start.
     pub fn update(&mut self, update: &Value, live: bool) -> io::Result<()> {
+        if live {
+            self.subagents.track(update);
+        }
+        let parent = update["parent"].as_str();
+        let shown = match &self.view {
+            View::Main => parent.is_none(),
+            View::Subagent(id) => parent == Some(id.as_str()),
+        };
+        if !shown {
+            return Ok(());
+        }
         let text = |key: &str| update[key].as_str().unwrap_or_default();
         match text("kind") {
             "turn_started" => {
@@ -93,6 +214,7 @@ impl<W: Write> Renderer<W> {
                     title: text("title").to_owned(),
                     locations: update["locations"].as_array().cloned().unwrap_or_default(),
                     status: text("status").to_owned(),
+                    subagent: SUBAGENT_TOOLS.contains(&text("tool_name")),
                 });
                 let index = self.tools.len() - 1;
                 if live || self.tools[index].done() {
@@ -141,7 +263,8 @@ impl<W: Write> Renderer<W> {
     /// Renders a pending `dev/permission` request.
     pub fn permission(&mut self, permission: &Value) -> io::Result<()> {
         let title = flatten(permission["title"].as_str().unwrap_or_default());
-        self.line(&self.paint(YELLOW, &format!("? permission requested: {title}")))
+        let line = self.paint(YELLOW, &format!("? permission requested: {title}"));
+        self.block_line(Block::Tools, &line)
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -200,6 +323,7 @@ impl<W: Write> Renderer<W> {
                     title: String::new(),
                     locations: Vec::new(),
                     status: String::new(),
+                    subagent: false,
                 });
                 self.tools.len() - 1
             }
@@ -224,12 +348,16 @@ impl<W: Write> Renderer<W> {
     fn tool_line(&mut self, index: usize) -> io::Result<()> {
         let tool = &self.tools[index];
         let label = tool.label(&self.root);
-        let line = match tool.status.as_str() {
-            "completed" => format!("{} {}  {label}", self.paint(GREEN, "✓"), tool.kind),
-            "failed" => format!("{} {}  {label} failed", self.paint(RED, "✗"), tool.kind),
-            _ => self.paint(DIM, &format!("▸ {}  {label}", tool.kind)),
+        let (kind, detail) = match self.subagents.get(&tool.id).filter(|_| tool.subagent) {
+            Some(subagent) => ("subagent", subagent_detail(subagent)),
+            None => (tool.kind.as_str(), String::new()),
         };
-        self.line(&line)
+        let line = match tool.status.as_str() {
+            "completed" => format!("{} {kind}  {label}{detail}", self.paint(GREEN, "✓")),
+            "failed" => format!("{} {kind}  {label} failed{detail}", self.paint(RED, "✗")),
+            _ => self.paint(DIM, &format!("▸ {kind}  {label}")),
+        };
+        self.block_line(Block::Tools, &line)
     }
 
     /// Writes streamed text, prefixing each thought line so it stays apart from
@@ -239,6 +367,10 @@ impl<W: Write> Renderer<W> {
         if self.stream != Some(stream) {
             self.end_line()?;
             text = text.trim_start_matches('\n');
+            if text.is_empty() {
+                return Ok(());
+            }
+            self.separate(Block::Text)?;
         }
         if text.is_empty() {
             return Ok(());
@@ -265,9 +397,24 @@ impl<W: Write> Renderer<W> {
     }
 
     fn line(&mut self, text: &str) -> io::Result<()> {
+        self.block_line(Block::Other, text)
+    }
+
+    fn block_line(&mut self, block: Block, text: &str) -> io::Result<()> {
         self.end_line()?;
+        self.separate(block)?;
         writeln!(self.out, "{text}")?;
         self.printed = true;
+        Ok(())
+    }
+
+    /// Starts lines of `block`, after a blank line when they follow lines of the
+    /// other of text and tools.
+    fn separate(&mut self, block: Block) -> io::Result<()> {
+        if block != Block::Other && self.block != Block::Other && self.block != block {
+            writeln!(self.out)?;
+        }
+        self.block = block;
         Ok(())
     }
 
@@ -286,6 +433,22 @@ impl<W: Write> Renderer<W> {
         } else {
             text.to_owned()
         }
+    }
+}
+
+/// What a subagent's line tells besides its name: its tool calls and whether
+/// it went on in the background.
+fn subagent_detail(subagent: &Subagent) -> String {
+    let calls = match subagent.tools {
+        0 => String::new(),
+        1 => "1 tool call".to_owned(),
+        n => format!("{n} tool calls"),
+    };
+    match (calls.is_empty(), subagent.background) {
+        (true, false) => String::new(),
+        (true, true) => "  (in the background)".to_owned(),
+        (false, false) => format!("  ({calls})"),
+        (false, true) => format!("  ({calls}, in the background)"),
     }
 }
 

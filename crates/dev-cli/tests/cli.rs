@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -28,8 +28,13 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-/// Builds dev-daemon and the fake agent (no-ops when fresh); returns their paths.
-fn daemon_and_agent() -> (PathBuf, PathBuf) {
+/// Builds dev-daemon and the fake agent once per test run; returns their paths.
+fn daemon_and_agent() -> &'static (PathBuf, PathBuf) {
+    static BUILT: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    BUILT.get_or_init(build)
+}
+
+fn build() -> (PathBuf, PathBuf) {
     let output = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -226,7 +231,11 @@ fn without_a_daemon_it_fails_and_starts_none() {
     let dir = temp_dir("none");
     let socket = dir.join("d.sock");
     let root = dir.to_str().unwrap();
-    for args in [&["ps"][..], &["logs", root], &["logs", root, "-f"]] {
+    for args in [
+        &["ps"][..],
+        &["logs", "-p", root],
+        &["logs", "-p", root, "-f"],
+    ] {
         let (output, stdout, stderr) = run(dev(&socket, args));
         assert!(!output.status.success(), "{args:?}");
         assert_eq!(stdout, "", "{args:?}");
@@ -253,13 +262,14 @@ fn usage() {
         &["ps", "x"],
         &["logs", "a", "b"],
         &["logs", "-x"],
+        &["logs", "-p"],
     ] {
         let (output, stdout, stderr) = run(dev(socket, args));
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(stdout, "");
         assert!(stderr.contains("usage: dev ps"), "{args:?}: {stderr}");
     }
-    let (output, _, stderr) = run(dev(socket, &["logs", "/nonexistent/dir"]));
+    let (output, _, stderr) = run(dev(socket, &["logs", "-p", "/nonexistent/dir"]));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr.starts_with("dev: cannot open the directory /nonexistent/dir: "),
@@ -295,12 +305,12 @@ fn ps_and_logs() {
     let row = stdout.lines().nth(1).unwrap();
     assert_eq!(header.find("AGENT"), row.find("custom"), "{stdout}");
 
-    let (output, stdout, stderr) = run(fixture.dev(&["logs", root]));
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
         stdout,
         "❯ say hi\n  briefly\n┊ thinking\nECHO:say hi\nbriefly\nworking on it\n\
-         PERMISSION:allow\n✓ edit  Write agent_output.txt\n"
+         PERMISSION:allow\n\n✓ edit  Write agent_output.txt\n"
     );
 
     let mut from_subdir = fixture.dev(&["logs"]);
@@ -308,6 +318,84 @@ fn ps_and_logs() {
     let (output, implicit, stderr) = run(from_subdir);
     assert!(output.status.success(), "{stderr}");
     assert_eq!(implicit, stdout);
+    let sub = fixture.repo.join("sub");
+    let (_, main, _) = run(fixture.dev(&["logs", "main", "--project", sub.to_str().unwrap()]));
+    assert_eq!(main, stdout);
+}
+
+#[test]
+fn logs_of_subagents() {
+    let fixture = Fixture::new("subagents");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "[subagent] go");
+    client.turn(root, "[subagent] again");
+
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
+    assert!(output.status.success(), "{stderr}");
+    let second = stdout.split("\n\n❯ ").nth(1).unwrap();
+    assert_eq!(
+        second,
+        "[subagent] again\n┊ thinking\nECHO:[subagent] again\nworking on it\nPERMISSION:allow\n\n\
+         ✓ subagent  Explore the code  (2 tool calls)\n\nsubagent reported\n\n\
+         ✓ edit  Write agent_output.txt\n"
+    );
+    assert!(!stdout.contains("SUB:"), "{stdout}");
+
+    // The most recent subagent whose name starts with this, case aside.
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "explore", "-p", root]));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        "┊ sub thinking\nSUB:looking\n\n✓ read  Read sub-2-1.rs\n✓ read  Read sub-2-2.rs\n\n\
+         SUB:done\n"
+    );
+    let (_, exact, _) = run(fixture.dev(&["logs", "Explore the code", "-p", root]));
+    assert_eq!(exact, stdout);
+
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "nope", "-p", root]));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "dev: no subagent named nope; the log has: Explore the code\n"
+    );
+}
+
+#[test]
+fn ps_lists_running_subagents() {
+    let fixture = Fixture::new("ps-subagents");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] go" }),
+    );
+    let permission = loop {
+        let message = client.read();
+        if message["method"] == "dev/permission" {
+            break message["params"].clone();
+        }
+    };
+    let (output, stdout, stderr) = run(fixture.dev(&["ps"]));
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(lines[1].starts_with(root), "{stdout}");
+    assert_eq!(lines[2], "  Explore the code  (1 tool call)");
+
+    client.send(
+        "dev/permissionReply",
+        json!({ "root": root, "id": permission["id"], "option_id": "allow" }),
+    );
+    loop {
+        let message = client.read();
+        if message["id"] == send && message.get("method").is_none() {
+            break;
+        }
+    }
+    let (_, stdout, _) = run(fixture.dev(&["ps"]));
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
 }
 
 /// Collects a child's stdout lines on a thread, so a test can wait for one with a timeout.
@@ -360,7 +448,7 @@ fn logs_follow() {
     let mut client = fixture.client();
     client.turn(root, "first");
 
-    let mut follow = fixture.dev(&["logs", "-f", root]);
+    let mut follow = fixture.dev(&["logs", "-f", "-p", root]);
     let mut child = follow
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -384,9 +472,12 @@ fn logs_follow() {
             "┊ thinking",
             "ECHO:second",
             "working on it",
+            "",
             "▸ edit  Write agent_output.txt",
             "? permission requested: Write agent_output.txt",
+            "",
             "PERMISSION:allow",
+            "",
             done,
         ]
     );

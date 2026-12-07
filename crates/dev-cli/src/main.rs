@@ -12,17 +12,20 @@ use anyhow::{Result, anyhow, bail};
 use lsp_server::{Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
 
-use crate::render::Renderer;
+use crate::render::{Renderer, Subagents, View};
 
 const USAGE: &str = "\
 usage: dev ps
-       dev logs [DIR] [-f|--follow]
+       dev logs [NAME] [-p PATH] [-f|--follow]
 
 commands:
-  ps     list the workspace roots dev-daemon has sessions for
-  logs   print the conversation of the workspace holding DIR, a path to a
-         directory (the workspace is its nearest ancestor holding .git);
-         without DIR, the current directory. With -f, keep printing
+  ps     list the workspace roots dev-daemon has sessions for, with their
+         running subagents
+  logs   print the conversation of a workspace: the main agent's (NAME
+         main, the default), where each subagent is one line, or only what
+         the subagent NAME did (its name, or the start of it). The
+         workspace is the nearest ancestor holding .git of the current
+         directory, or of PATH with -p/--project. With -f, keep printing
          updates as they arrive
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
@@ -31,7 +34,11 @@ $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
 enum Command {
     Help,
     Ps,
-    Logs { root: Option<PathBuf>, follow: bool },
+    Logs {
+        name: Option<String>,
+        project: Option<PathBuf>,
+        follow: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -45,7 +52,11 @@ fn main() -> ExitCode {
     let result = match command {
         Command::Help => writeln!(io::stdout(), "{USAGE}").map_err(Into::into),
         Command::Ps => ps(),
-        Command::Logs { root, follow } => logs(root, follow),
+        Command::Logs {
+            name,
+            project,
+            follow,
+        } => logs(name, project, follow),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -85,18 +96,27 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
             None => Ok(Command::Ps),
         },
         Some("logs") => {
-            let (mut root, mut follow) = (None, false);
-            for arg in rest {
+            let (mut name, mut project, mut follow) = (None, None, false);
+            let mut rest = rest.into_iter();
+            while let Some(arg) = rest.next() {
                 match arg.to_str() {
                     Some("-f" | "--follow") => follow = true,
-                    Some(option) if option.starts_with('-') && option != "-" => {
+                    Some("-p" | "--project") => match rest.next() {
+                        Some(path) => project = Some(PathBuf::from(path)),
+                        None => return Err("-p needs a PATH".into()),
+                    },
+                    Some(option) if option.starts_with('-') => {
                         return Err(format!("unknown option {option}"));
                     }
-                    _ if root.is_none() => root = Some(PathBuf::from(arg)),
+                    Some(arg) if name.is_none() => name = Some(arg.to_owned()),
                     _ => return Err(format!("unexpected argument {}", arg.display())),
                 }
             }
-            Ok(Command::Logs { root, follow })
+            Ok(Command::Logs {
+                name,
+                project,
+                follow,
+            })
         }
         _ => Err(format!("unknown command {}", command.display())),
     }
@@ -125,7 +145,8 @@ fn ps() -> Result<()> {
             *width = (*width).max(cell.chars().count());
         }
     }
-    for row in &rows {
+    let subagents = [&Value::Null].into_iter().chain(&roots);
+    for (row, root) in rows.iter().zip(subagents) {
         let mut line = String::new();
         for (i, (cell, width)) in row.iter().zip(widths).enumerate() {
             if i + 1 == row.len() {
@@ -135,13 +156,21 @@ fn ps() -> Result<()> {
             }
         }
         writeln!(out, "{line}")?;
+        for subagent in root["subagents"].as_array().into_iter().flatten() {
+            let name = subagent["name"].as_str().unwrap_or_default();
+            let calls = match subagent["tools"].as_u64().unwrap_or_default() {
+                1 => "1 tool call".to_owned(),
+                n => format!("{n} tool calls"),
+            };
+            writeln!(out, "  {name}  ({calls})")?;
+        }
     }
     out.flush()?;
     Ok(())
 }
 
-fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
-    let root = match root {
+fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<()> {
+    let root = match project {
         Some(path) => workspace_root(&path)
             .map_err(|error| anyhow!("cannot open the directory {}: {error}", path.display()))?,
         None => workspace_root(Path::new("."))?,
@@ -152,13 +181,23 @@ fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
     let mut daemon = Daemon::connect()?;
     let replay = daemon.request("dev/subscribe", json!({ "root": root_str }))?;
 
-    let stdout = io::stdout();
-    let color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    let mut out = Renderer::new(stdout.lock(), color, root.clone());
     let events = replay["events"].as_array().map_or(&[][..], Vec::as_slice);
     let permissions = replay["permissions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let mut subagents = Subagents::default();
+    for event in events {
+        subagents.track(event);
+    }
+    let view = match name.as_deref() {
+        None | Some("main") => View::Main,
+        Some(name) => View::Subagent(subagents.find(name)?),
+    };
+    let main = matches!(view, View::Main);
+
+    let stdout = io::stdout();
+    let color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let mut out = Renderer::new(stdout.lock(), color, root.clone(), view, subagents);
     if replay["session"].is_null() && events.is_empty() && permissions.is_empty() {
         let _ = writeln!(io::stderr(), "dev: no activity on {}", root.display());
     }
@@ -168,7 +207,7 @@ fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
     if follow && replay["session"]["state"] == "working" {
         out.running_tools()?;
     }
-    for permission in permissions {
+    for permission in permissions.iter().filter(|_| main) {
         out.permission(permission)?;
     }
     out.flush()?;
@@ -184,7 +223,7 @@ fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
         };
         match method.as_str() {
             "dev/update" => out.update(&params["update"], true)?,
-            "dev/permission" => out.permission(&params)?,
+            "dev/permission" if main => out.permission(&params)?,
             _ => {}
         }
         out.flush()?;
