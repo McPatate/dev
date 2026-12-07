@@ -408,20 +408,27 @@ local function step(dir, again)
 end
 
 --- Goes to the next (`dir` = 1) or previous (-1) hunk of the change tour of the current root,
---- starting the tour or refreshing a stale one first.
-function M.go(dir)
+--- or to its hunk number `nth` when given, starting the tour or refreshing a stale one first.
+function M.go(dir, nth)
   if loading then
     return
   end
+  local function move()
+    if nth and nth > 0 then
+      tour.pos = math.min(nth, #tour.entries) - 1
+      dir = 1
+    end
+    step(dir, true)
+  end
   local root = conn.root()
   if tour and tour.root == root and not tour.stale then
-    return step(dir, true)
+    return move()
   end
   load(root, function()
     if #tour.entries == 0 then
       return finish()
     end
-    step(dir, true)
+    move()
   end)
 end
 

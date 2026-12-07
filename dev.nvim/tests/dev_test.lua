@@ -1162,22 +1162,18 @@ test("a compaction is one line updated in place, its summary folded under it", f
   apply({ kind = "tool_call", id = "u", tool_kind = "read", title = "g", status = "completed" })
   eq({ 8, 9, "▸ read 2" }, fold_at(r, 8), "tool calls folded")
   apply({ kind = "compaction_summary", id = "k1", text = "\nAnd Z." })
-  eq(
-    {
-      "❯ go",
-      "",
-      "some text",
-      "",
-      "◇ compacting…",
-      "The user asked for X.",
-      "Then Y.",
-      "And Z.",
-      "✓ read  f",
-      "✓ read  g",
-    },
-    shown(),
-    "summary under its line"
-  )
+  eq({
+    "❯ go",
+    "",
+    "some text",
+    "",
+    "◇ compacting…",
+    "The user asked for X.",
+    "Then Y.",
+    "And Z.",
+    "✓ read  f",
+    "✓ read  g",
+  }, shown(), "summary under its line")
   eq({ 6, 8, "▸ summary · 3 lines" }, fold_at(r, 6), "summary folded")
   eq({ 9, 10, "▸ read 2" }, fold_at(r, 9), "the fold below moved with its lines")
   eq(nil, fold_at(r, 5), "the compaction line is not folded")
@@ -1546,19 +1542,15 @@ test("/ at the start of the prompt completes the agent's slash commands", functi
     "narrowed as you type"
   )
   eq("/co", complete("/co")[1][5], "filter text is what was typed")
-  eq(
+  eq({
     {
-      {
-        "/frontend-design:frontend-design",
-        nil,
-        "Distinctive UI",
-        "/frontend-design:frontend-design",
-        "/frontend-design:f",
-      },
+      "/frontend-design:frontend-design",
+      nil,
+      "Distinctive UI",
+      "/frontend-design:frontend-design",
+      "/frontend-design:f",
     },
-    complete("/frontend-design:f"),
-    "a name with : and -"
-  )
+  }, complete("/frontend-design:f"), "a name with : and -")
   eq({}, complete("/compact now"), "nothing once the name is typed")
   eq({}, complete("ask /co"), "nothing after the start")
   eq({}, complete(" /co"), "nothing after a space")
@@ -2207,6 +2199,8 @@ test("the change tour walks hunks by segment, file and line, mapped onto the buf
   tour_step("DevTourNext", "you · 5/6")
   eq(1, tour_step("DevTourNext", "you · 6/6"), "added file")
   eq(root .. "/src/c.lua", vim.api.nvim_buf_get_name(0), "c.lua")
+  eq(10, tour_step("2DevTourNext", turn .. "2/6"), "a count goes to that hunk")
+  eq(1, tour_step("9DevTourNext", "you · 6/6"), "a count past the end goes to the last hunk")
   eq("lua", vim.bo.filetype, "file type detected")
   eq(main_win, vim.api.nvim_get_current_win(), "same editor window")
   eq({ 0, true }, vim.list_slice(virt_lines("DevTourHeader")[1], 1, 2), "header above the first line")
