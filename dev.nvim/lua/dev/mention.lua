@@ -1,0 +1,171 @@
+local api = vim.api
+local conn = require("dev.client")
+
+local M = {}
+
+M.MAX_ITEMS = 50
+--- Milliseconds language servers get to answer `workspace/symbol` before the menu shows.
+M.SYMBOL_TIMEOUT = 300
+--- Milliseconds the file list of a root is reused.
+M.FILES_TTL = 5000
+
+local NAME = "dev-mention"
+local FILE_KIND = vim.lsp.protocol.CompletionItemKind.File
+local REFERENCE_KIND = vim.lsp.protocol.CompletionItemKind.Reference
+
+---@type table<string, { list: string[], at: integer }>
+local files = {}
+
+--- Calls `cb` with the files of `root` that git tracks or does not ignore, relative to it.
+local function list_files(root, cb)
+  local cached = files[root]
+  if cached and vim.uv.now() - cached.at < M.FILES_TTL then
+    return cb(cached.list)
+  end
+  local cmd = { "git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard" }
+  vim.system(
+    cmd,
+    { text = true },
+    vim.schedule_wrap(function(res)
+      local list = res.code == 0 and vim.split(res.stdout, "\n", { plain = true, trimempty = true }) or {}
+      files[root] = { list = list, at = vim.uv.now() }
+      cb(list)
+    end)
+  )
+end
+
+--- Calls `cb` once with the `workspace/symbol` results for `query` of the language servers
+--- working on files of `root`, as `{ name, path, line }[]` with paths relative to `root`.
+local function list_symbols(root, query, cb)
+  local clients = vim.tbl_filter(function(c)
+    return c.name ~= NAME
+      and c.name ~= "dev"
+      and c.root_dir ~= nil
+      and (c.root_dir == root or conn.under(root, c.root_dir))
+      and c:supports_method("workspace/symbol")
+  end, vim.lsp.get_clients())
+  if query == "" or #clients == 0 then
+    return cb({})
+  end
+  local found, pending, done = {}, #clients, false
+  local function finish()
+    if not done then
+      done = true
+      cb(found)
+    end
+  end
+  for _, client in ipairs(clients) do
+    client:request("workspace/symbol", { query = query }, function(_, result)
+      for _, s in ipairs(result or {}) do
+        local path = s.location and s.location.uri and vim.uri_to_fname(s.location.uri)
+        if path and conn.under(root, path) then
+          found[#found + 1] = {
+            name = s.containerName and s.containerName ~= "" and (s.containerName .. "::" .. s.name) or s.name,
+            path = path:sub(#root + 2),
+            line = s.location.range and s.location.range.start.line + 1,
+          }
+        end
+      end
+      pending = pending - 1
+      if pending == 0 then
+        finish()
+      end
+    end)
+  end
+  vim.defer_fn(finish, M.SYMBOL_TIMEOUT)
+end
+
+--- Answers `textDocument/completion` in an input buffer: after an `@` that starts a word, the
+--- files of the root matching what follows it, then the symbols language servers find for it.
+local function complete(root, params, callback)
+  local empty = { isIncomplete = false, items = {} }
+  local buf = vim.uri_to_bufnr(params.textDocument.uri)
+  local row, col = params.position.line, params.position.character
+  local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+  local at, query = line:sub(1, col):match("()@([^%s@]*)$")
+  if not at or (at > 1 and not line:sub(at - 1, at - 1):match("[%s%p]")) then
+    return callback(nil, empty)
+  end
+  local range = { start = { line = row, character = at - 1 }, ["end"] = { line = row, character = col } }
+  -- Matching is done here, on every keystroke: the same filter text on every item keeps the
+  -- client from filtering them again by prefix.
+  local filter = "@" .. query
+  list_files(root, function(list)
+    local paths = query == "" and list or vim.fn.matchfuzzy(list, query)
+    list_symbols(root, query, function(symbols)
+      local items = {}
+      for i = 1, math.min(#paths, M.MAX_ITEMS) do
+        items[#items + 1] = {
+          label = paths[i],
+          kind = FILE_KIND,
+          filterText = filter,
+          sortText = ("%04d"):format(#items),
+          textEdit = { range = range, newText = "@" .. paths[i] },
+        }
+      end
+      for i = 1, math.min(#symbols, M.MAX_ITEMS) do
+        local s = symbols[i]
+        local where = s.line and ("%s:%d"):format(s.path, s.line) or s.path
+        items[#items + 1] = {
+          label = s.name,
+          labelDetails = { description = where },
+          kind = REFERENCE_KIND,
+          filterText = filter,
+          sortText = ("%04d"):format(#items),
+          textEdit = { range = range, newText = ("@%s (%s)"):format(s.name, where) },
+        }
+      end
+      callback(nil, { isIncomplete = true, items = items })
+    end)
+  end)
+end
+
+--- An in-process language server for the input buffer of `root`, offering completion on `@`.
+local function server(root)
+  return function()
+    local closing = false
+    return {
+      request = function(method, params, callback)
+        if method == "initialize" then
+          callback(nil, {
+            capabilities = {
+              positionEncoding = "utf-8",
+              completionProvider = { triggerCharacters = { "@" } },
+            },
+            serverInfo = { name = NAME },
+          })
+        elseif method == "textDocument/completion" then
+          complete(root, params, callback)
+        else
+          callback(nil, nil)
+        end
+        return true, 1
+      end,
+      notify = function(method)
+        if method == "exit" then
+          closing = true
+        end
+        return true
+      end,
+      is_closing = function()
+        return closing
+      end,
+      terminate = function()
+        closing = true
+      end,
+    }
+  end
+end
+
+--- Turns on `@` mentions in input buffer `buf` of `root`: Neovim's own completion menu,
+--- opened by typing `@`.
+function M.attach(buf, root)
+  local id = vim.lsp.start({ name = NAME, cmd = server(root), root_dir = root }, { bufnr = buf, silent = true })
+  if id then
+    -- Nothing is inserted until an item is picked, whatever the user's global setting.
+    vim.bo[buf].completeopt = "menu,menuone,noselect"
+    vim.lsp.completion.enable(true, id, buf, { autotrigger = true })
+  end
+end
+
+return M

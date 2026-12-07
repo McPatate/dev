@@ -221,8 +221,10 @@ function M.buf(root)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.b[buf].dev_root = root
-  -- blink.cmp's opt-out: the prompt is prose, word and snippet popups are noise there.
+  -- blink.cmp's opt-out: the prompt is prose, word and snippet popups are noise there. The
+  -- only completion is the `@` mentions, through Neovim's own menu.
   vim.b[buf].completion = false
+  require("dev.mention").attach(buf, root)
   local draft = history.draft(root)
   if draft then
     api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(draft, "\n", { plain = true }))

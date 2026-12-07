@@ -698,6 +698,86 @@ test("the bar lists the agents of the other roots while one of them works", func
   end, "bar gone")
 end)
 
+test("@ in the input completes files, then symbols from the language servers", function()
+  vim.fn.system({ "git", "init", "-q", root })
+  local mention = require("dev.mention")
+  -- A language server of the project that knows one symbol.
+  local asked
+  local symbols = vim.lsp.start({
+    name = "fake-symbols",
+    root_dir = root,
+    cmd = function()
+      return {
+        request = function(method, params, callback)
+          if method == "initialize" then
+            callback(nil, { capabilities = { workspaceSymbolProvider = true } })
+          elseif method == "workspace/symbol" then
+            asked = params.query
+            callback(nil, {
+              {
+                name = "main_loop",
+                containerName = "app",
+                kind = 12,
+                location = {
+                  uri = vim.uri_from_fname(main),
+                  range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 4 } },
+                },
+              },
+            })
+          else
+            callback(nil, nil)
+          end
+          return true, 1
+        end,
+        notify = function()
+          return true
+        end,
+        is_closing = function()
+          return false
+        end,
+        terminate = function() end,
+      }
+    end,
+  }, { bufnr = main_buf })
+  wait(function()
+    local c = vim.lsp.get_client_by_id(symbols)
+    return c and c.initialized
+  end, "symbol server")
+
+  local buf = input.buf(root)
+  local provider = vim.lsp.get_clients({ bufnr = buf, name = "dev-mention" })[1]
+  ok(provider ~= nil, "mention provider attached to the input")
+  eq({ "@" }, provider.server_capabilities.completionProvider.triggerCharacters, "triggered by @")
+  --- The completion items for the cursor at the end of `text`, as `{ label, inserted line }`.
+  local function complete(text)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
+    local res = assert(provider:request_sync("textDocument/completion", {
+      textDocument = { uri = vim.uri_from_bufnr(buf) },
+      position = { line = 0, character = #text },
+    }, 2000, buf))
+    return vim.tbl_map(function(item)
+      local range = item.textEdit.range
+      eq("@" .. text:match("@([^@]*)$"), item.filterText, "filter text is what was typed")
+      return { item.label, text:sub(1, range.start.character) .. item.textEdit.newText .. text:sub(range["end"].character + 1) }
+    end, res.result.items), res.result.isIncomplete
+  end
+  local items, incomplete = complete("see @")
+  ok(incomplete, "asked again on every keystroke")
+  ok(vim.iter(items):any(function(i)
+    return vim.deep_equal(i, { "src/main.lua", "see @src/main.lua" })
+  end), "files after a bare @: " .. vim.inspect(items))
+  eq(nil, asked, "no symbol query for a bare @")
+  items = complete("see @main")
+  eq("main", asked, "language servers asked for what was typed")
+  eq({ "src/main.lua", "see @src/main.lua" }, items[1], "files first")
+  eq({ "app::main_loop", "see @app::main_loop (src/main.lua:2)" }, items[#items], "then symbols, with their place")
+  eq({}, (complete("mail me@x")), "nothing for an @ inside a word")
+  eq({}, (complete("no mention here")), "nothing without an @")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  vim.lsp.get_client_by_id(symbols):stop()
+  eq(50, mention.MAX_ITEMS, "item limit")
+end)
+
 test("a prompt that fails to send goes back to the empty input", function()
   notifications = {}
   vim.api.nvim_set_current_win(panel.input_win())
