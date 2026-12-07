@@ -72,6 +72,7 @@ async fn run(socket: &Path) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         () = server::serve(daemon.clone(), listener) => {}
+        () = daemon.broadcast_summary() => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

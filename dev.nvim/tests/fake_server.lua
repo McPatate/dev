@@ -248,6 +248,13 @@ local requests = {
     end
     return { session = session, events = retained, permissions = {} }
   end,
+  ["dev/watch"] = function()
+    return { roots = {} }
+  end,
+  ["test/roots"] = function(params)
+    notify("dev/roots", params)
+    return vim.empty_dict()
+  end,
   ["test/release"] = function()
     local k = release
     release = nil

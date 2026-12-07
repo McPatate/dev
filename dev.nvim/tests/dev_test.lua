@@ -671,6 +671,31 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   end, "bar gone when idle")
 end)
 
+test("the bar lists the agents of the other roots while one of them works", function()
+  local function roots(list)
+    assert(client():request_sync("test/roots", { roots = list }, 2000))
+  end
+  local here = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0 }
+  roots({ here, { root = "/w/hippo", agent = "claude", state = "idle", turns = 1, queued = 0 } })
+  vim.wait(100)
+  eq("", vim.wo[panel.input_win()].winbar, "nothing while every agent is idle")
+  roots({
+    here,
+    { root = "/w/hippo", agent = "claude", state = "idle", turns = 1, queued = 0 },
+    { root = "/w/safetensors", agent = "claude", state = "working", turns = 4, queued = 2 },
+  })
+  wait(function()
+    return vim.wo[panel.input_win()].winbar ~= ""
+  end, "bar shown")
+  local bar = input_bar()
+  ok(bar:match("○ hippo  [⠀-⣿]+ safetensors ⧗2 $"), "other roots on the bar: " .. bar)
+  ok(not bar:find(vim.fs.basename(root), 1, true), "this root is not listed")
+  roots({ here })
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "bar gone")
+end)
+
 test("a prompt that fails to send goes back to the empty input", function()
   notifications = {}
   vim.api.nvim_set_current_win(panel.input_win())

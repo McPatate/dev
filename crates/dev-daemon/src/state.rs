@@ -27,6 +27,9 @@ pub struct Daemon {
     pub registry: Registry,
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     pub shutdown: Notify,
+    /// Signalled by a [`Root`] when its [`Root::summary`] may have changed.
+    changed: Arc<Notify>,
+    watchers: Mutex<HashMap<u64, Outbox>>,
 }
 
 impl Daemon {
@@ -35,6 +38,8 @@ impl Daemon {
             registry,
             roots: Mutex::default(),
             shutdown: Notify::new(),
+            changed: Arc::default(),
+            watchers: Mutex::default(),
         }
     }
 
@@ -42,7 +47,7 @@ impl Daemon {
         let mut roots = lock(&self.roots);
         roots
             .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::new(Root::new(path.to_path_buf())))
+            .or_insert_with(|| Arc::new(Root::new(path.to_path_buf(), self.changed.clone())))
             .clone()
     }
 
@@ -50,7 +55,40 @@ impl Daemon {
         lock(&self.roots).values().cloned().collect()
     }
 
+    /// The `dev/roots` result: every root with something going on, sorted by path.
+    pub fn summary(&self) -> Value {
+        let mut roots = self.roots();
+        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        let roots: Vec<Value> = roots.iter().filter_map(|root| root.summary()).collect();
+        json!({ "roots": roots })
+    }
+
+    /// Answers `id` with [`Daemon::summary`] and from then on sends `conn` a `dev/roots`
+    /// notification whenever it changes.
+    pub fn watch(&self, conn: u64, outbox: &Outbox, id: &Value) {
+        let mut watchers = lock(&self.watchers);
+        watchers.insert(conn, outbox.clone());
+        let _ = outbox.send(Outgoing::Message(wire::response(id, self.summary())));
+    }
+
+    /// Sends [`Daemon::summary`] to the watchers each time it changes; never returns.
+    pub async fn broadcast_summary(&self) {
+        let mut last = self.summary();
+        loop {
+            self.changed.notified().await;
+            let mut watchers = lock(&self.watchers);
+            let summary = self.summary();
+            if summary == last {
+                continue;
+            }
+            let message = wire::notification("dev/roots", summary.clone());
+            watchers.retain(|_, outbox| outbox.send(Outgoing::Message(message.clone())).is_ok());
+            last = summary;
+        }
+    }
+
     pub fn disconnect(&self, conn: u64) {
+        lock(&self.watchers).remove(&conn);
         for root in self.roots() {
             root.state().subscribers.remove(&conn);
         }
@@ -60,6 +98,7 @@ impl Daemon {
 pub struct Root {
     pub path: PathBuf,
     state: Mutex<RootState>,
+    changed: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -115,10 +154,11 @@ struct Pending {
 }
 
 impl Root {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, changed: Arc<Notify>) -> Self {
         Self {
             path,
             state: Mutex::default(),
+            changed,
         }
     }
 
@@ -127,7 +167,11 @@ impl Root {
     }
 
     pub fn push(&self, update: Value) {
+        let streamed = update["kind"] == "message" || update["kind"] == "thought";
         self.state().push(&self.path, update);
+        if !streamed {
+            self.changed.notify_one();
+        }
     }
 
     /// Takes the root's [`Turn`] if it is free, or else joins the FIFO queue and pushes
@@ -140,6 +184,7 @@ impl Root {
             let turn = Turn {
                 root: Some(self.clone()),
             };
+            self.changed.notify_one();
             return (epoch, Entry::Started(turn));
         }
         state.next_queued += 1;
@@ -151,12 +196,14 @@ impl Root {
             id,
             start: receiver,
         };
+        self.changed.notify_one();
         (epoch, entry)
     }
 
     /// Passes the turn on under the lock, so a waiter is either started here or
     /// removed by [`Root::unqueue`]/[`Root::reset`], never both.
     fn hand_off(self: &Arc<Self>) {
+        self.changed.notify_one();
         let mut state = self.state();
         while let Some(waiter) = state.queue.pop_front() {
             let turn = Turn {
@@ -185,6 +232,7 @@ impl Root {
             .start
             .send(Err(RpcError::new("removed from the queue")));
         state.push(&self.path, json!({ "kind": "unqueued", "id": id }));
+        self.changed.notify_one();
         true
     }
 
@@ -302,6 +350,7 @@ impl Root {
         state.baseline = None;
         state.permissions.retain(|_, p| p.generation != generation);
         state.push(&self.path, json!({ "kind": "error", "message": message }));
+        self.changed.notify_one();
     }
 
     /// Kills the agent, fails every waiting send and forgets the session, baseline,
@@ -322,6 +371,7 @@ impl Root {
         };
         drop(session);
         self.cancel_permissions();
+        self.changed.notify_one();
     }
 }
 

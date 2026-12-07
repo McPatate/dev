@@ -28,6 +28,12 @@ M.status = function()
   return nil
 end
 
+--- The other roots the daemon has agents on, as `dev/roots` reports them; set by `dev`.
+---@type fun(root: string): table[]
+M.others = function()
+  return {}
+end
+
 ---@type table<string, integer>
 local bufs = {}
 
@@ -277,8 +283,9 @@ local function escape(text)
   return (text:gsub("%%", "%%%%"))
 end
 
---- Winbar of an input window: a spinner with what the agent is doing while a turn runs, then
---- the sends waiting for that turn; empty when idle.
+--- Winbar of an input window: a spinner with what the agent is doing while a turn runs, the
+--- sends waiting for that turn, and on the right the agents of the other roots. Empty while
+--- no agent works anywhere and nothing is queued. Also returns whether it shows a spinner.
 local function bar(root)
   local parts = {}
   local status = M.status(root)
@@ -291,16 +298,31 @@ local function bar(root)
     local note = last.note and vim.split(vim.trim(last.note), "\n", { plain = true })[1] or "sketch"
     parts[#parts + 1] = ("%%#DevInputQueue# ⧗ %d queued%%#DevInputHint# · %s"):format(#queue, escape(note))
   end
-  return table.concat(parts, " ")
+  local others, working = {}, false
+  for _, r in ipairs(M.others(root)) do
+    local busy = r.state == "working"
+    working = working or busy
+    local name = escape(vim.fs.basename(r.root))
+    if (r.queued or 0) > 0 then
+      name = ("%s ⧗%d"):format(name, r.queued)
+    end
+    others[#others + 1] = busy and ("%%#DevInputSpinner#%s %%#DevInputHint#%s"):format(FRAMES[frame], name)
+      or ("%%#DevInputHint#○ %s"):format(name)
+  end
+  local text = table.concat(parts, " ")
+  if #others > 0 and (text ~= "" or working) then
+    text = ("%s%%=%s "):format(text, table.concat(others, "  "))
+  end
+  return text, status ~= nil or working
 end
 
---- Updates the winbar of every input window; returns whether a turn is running somewhere.
+--- Updates the winbar of every input window; returns whether one of them shows a spinner.
 local function update_bars()
   local running = false
   for root, buf in pairs(bufs) do
     if api.nvim_buf_is_valid(buf) then
-      running = running or M.status(root) ~= nil
-      local text = bar(root)
+      local text, spinning = bar(root)
+      running = running or spinning
       for _, w in ipairs(vim.fn.win_findbuf(buf)) do
         local old = vim.wo[w].winbar
         if old ~= text then
@@ -350,7 +372,7 @@ function M.setup_win(win)
     cursorline = false,
     wrap = true,
     linebreak = true,
-    winbar = bar(vim.b[api.nvim_win_get_buf(win)].dev_root),
+    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root)),
     statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })

@@ -245,6 +245,13 @@ function input.status(root)
   return text
 end
 
+--- The other roots the daemon has agents on.
+function input.others(root)
+  return vim.tbl_filter(function(r)
+    return r.root ~= root
+  end, conn.roots)
+end
+
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box.
 function M.ask(text)

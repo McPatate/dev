@@ -694,12 +694,34 @@ fn roots_lists_active_roots() {
     let permission = client.permission();
     client.allow(&permission);
     assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
-    assert_eq!(
-        watcher.call("dev/roots", json!({})),
-        json!({ "roots": [
-            { "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0 },
-        ] })
+    let idle = json!({ "roots": [
+        { "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0 },
+    ] });
+    assert_eq!(watcher.call("dev/roots", json!({})), idle);
+
+    let mut late = fixture.client();
+    assert_eq!(late.call("dev/watch", json!({})), idle);
+    let third = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "third" }),
     );
+    let working = loop {
+        let message = late.read();
+        if message["method"] == "dev/roots" {
+            break message["params"]["roots"][0].clone();
+        }
+    };
+    assert_eq!(working["state"], "working");
+    let permission = client.permission();
+    client.allow(&permission);
+    client.response(third);
+    loop {
+        let message = late.read();
+        if message["method"] == "dev/roots" && message["params"]["roots"][0]["turns"] == 3 {
+            assert_eq!(message["params"]["roots"][0]["state"], "idle");
+            break;
+        }
+    }
 }
 
 #[test]

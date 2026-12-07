@@ -8,6 +8,11 @@ local M = {}
 ---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, queue: function[]}>
 M.states = {}
 
+--- Every root the daemon has something going on for, as `dev/roots` reports them:
+--- `{ root, agent?, state, turns, queued }[]`.
+---@type table[]
+M.roots = {}
+
 --- Agents from the last `dev/agents` answer, by id.
 ---@type table<string, table>
 M.agents = {}
@@ -110,6 +115,11 @@ local function on_update(_, params)
   vim.cmd.redrawstatus()
 end
 
+local function on_roots(_, params)
+  M.roots = val(params.roots) or {}
+  require("dev.input").refresh()
+end
+
 local function on_permission(_, params)
   require("dev.permission").push(params)
 end
@@ -150,6 +160,11 @@ local function on_init(client)
       end
     end
   end)
+  client:request("dev/watch", {}, function(err, result)
+    if not err and result then
+      on_roots(nil, result)
+    end
+  end)
   local queue = st.queue
   st.queue = {}
   for _, fn in ipairs(queue) do
@@ -180,7 +195,7 @@ function M.config()
         on_dir(M.root(buf))
       end
     end,
-    handlers = { ["dev/update"] = on_update, ["dev/permission"] = on_permission },
+    handlers = { ["dev/update"] = on_update, ["dev/permission"] = on_permission, ["dev/roots"] = on_roots },
     on_init = on_init,
     on_exit = function(_, _, client_id)
       local client = vim.lsp.get_client_by_id(client_id)
