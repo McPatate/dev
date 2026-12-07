@@ -2,7 +2,8 @@ local api = vim.api
 local conn = require("dev.client")
 local activity = require("dev.activity")
 local permission = require("dev.permission")
-local compose = require("dev.compose")
+local input = require("dev.input")
+local panel = require("dev.panel")
 local statusline = require("dev.statusline")
 
 local M = {}
@@ -13,9 +14,9 @@ local defaults = {
   ---@type string? agent id; nil = saved choice, else the daemon's default
   agent = nil,
   keys = true,
-  ---@type number width of the activity window, as a fraction of the editor width
-  width = 0.4,
-  ---@type false|{ command: string?, interval: number? }|nil status pane under the activity view;
+  ---@type number height of the conversation window, as a fraction of the editor height
+  height = 0.4,
+  ---@type false|{ command: string?, interval: number? }|nil status pane under the input box;
   --- nil = Claude Code's `statusLine` command when one is configured, false = none
   statusline = nil,
 }
@@ -28,20 +29,27 @@ local function agent_file()
   return vim.fn.stdpath("state") .. "/dev/agent"
 end
 
+-- Cached because the input box's winbar asks for it on every redraw; false = no saved choice.
+local saved
+
 local function saved_agent()
-  local f = io.open(agent_file(), "r")
-  if not f then
-    return nil
+  if saved == nil then
+    saved = false
+    local f = io.open(agent_file(), "r")
+    if f then
+      local id = vim.trim(f:read("*a") or "")
+      f:close()
+      saved = id ~= "" and id
+    end
   end
-  local id = vim.trim(f:read("*a") or "")
-  f:close()
-  return id ~= "" and id or nil
+  return saved or nil
 end
 
 local function save_agent(id)
   local path = agent_file()
   vim.fn.mkdir(vim.fs.dirname(path), "p")
   vim.fn.writefile({ id }, path)
+  saved = id
 end
 
 local function available_agents(root, cb)
@@ -180,16 +188,32 @@ function M.send(note)
   })
 end
 
---- Sends `text` as a plain prose prompt (opens the compose buffer when nil or empty).
+input.on_send = function(root, text)
+  send(root, { root = root, note = text, raw = true })
+end
+
+--- Name of the agent the next send of `root` goes to, as far as known.
+function input.agent_name(root)
+  local st = conn.states[root]
+  local id = st and (st.session and st.session.agent or st.agent) or M.opts.agent or saved_agent()
+  local agent = id and conn.agents[id]
+  return agent and agent.name or id or "agent"
+end
+
+--- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
+--- insert mode at the end of its input box.
 function M.ask(text)
   local root = conn.root()
-  if not text or text == "" then
-    compose.open(function(input)
-      send(root, { root = root, note = input, raw = true })
-    end)
+  if text and text ~= "" then
+    send(root, { root = root, note = text, raw = true })
     return
   end
-  send(root, { root = root, note = text, raw = true })
+  panel.open(root)
+  local win = panel.input_win()
+  api.nvim_set_current_win(win)
+  local buf = api.nvim_win_get_buf(win)
+  api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(buf), 0 })
+  vim.cmd.startinsert({ bang = true })
 end
 
 function M.cancel()
@@ -207,8 +231,9 @@ function M.reset()
   end)
 end
 
+--- Opens or closes the panel of the current root, without moving the cursor into it.
 function M.toggle()
-  activity.toggle(conn.root())
+  panel.toggle(conn.root())
 end
 
 --- Asks which agent to use for later sends and remembers the choice.
@@ -313,7 +338,7 @@ local function commands()
   cmd("DevCancel", M.cancel, { desc = "dev: cancel the agent's turn" })
   cmd("DevReset", M.reset, { desc = "dev: drop the session" })
   cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
-  cmd("DevActivity", M.toggle, { desc = "dev: toggle the activity window" })
+  cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
   cmd("DevRestart", M.restart, { desc = "dev: restart the daemon and the client" })
 end
@@ -334,9 +359,8 @@ local function keymaps()
   end, "dev: send sketch with a note")
   map("<leader>aa", function()
     M.ask()
-  end, "dev: ask")
+  end, "dev: ask in the panel")
   map("<leader>ac", M.cancel, "dev: cancel")
-  map("<leader>av", M.toggle, "dev: toggle activity")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -367,7 +391,7 @@ end
 
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-  activity.opts.width = M.opts.width
+  panel.opts.height = M.opts.height
   if M.opts.statusline ~= false then
     local own = M.opts.statusline or {}
     local command, interval = claude_statusline()
@@ -378,10 +402,14 @@ function M.setup(opts)
     }
   end
   vim.o.autoread = true
-  activity.highlights()
+  local function highlights()
+    activity.highlights()
+    input.highlights()
+  end
+  highlights()
   api.nvim_create_autocmd("ColorScheme", {
     group = api.nvim_create_augroup("dev", { clear = true }),
-    callback = activity.highlights,
+    callback = highlights,
   })
   conn.setup(M.opts.cmd)
   commands()

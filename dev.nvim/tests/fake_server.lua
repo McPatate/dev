@@ -163,7 +163,22 @@ local function sketch_turn(root, params, reply)
   script(s, reply)
 end
 
+-- A raw prompt `stop:<reason>` ends its turn with that stop reason.
 local function raw_turn(root, params, reply)
+  local stop = params.note:match("^stop:(%S+)$")
+  if stop then
+    return script({
+      function()
+        update(root, { kind = "turn_started", mode = "raw", note = params.note })
+      end,
+      function()
+        update(root, { kind = "message", text = "partial" })
+      end,
+      function()
+        update(root, { kind = "turn_ended", stop_reason = stop })
+      end,
+    }, reply)
+  end
   script({
     function()
       update(root, { kind = "turn_started", mode = "raw", note = params.note })

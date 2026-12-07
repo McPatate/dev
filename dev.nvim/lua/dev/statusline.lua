@@ -132,25 +132,30 @@ local function refresh(pane)
   end
 end
 
---- Shows the output of `opts.command` in a pane under the activity window `win`, refreshed
---- every `opts.interval` seconds until either window closes. The command gets a JSON
---- object on stdin, shaped like the one Claude Code gives its `statusLine` command.
+--- Shows the output of `opts.command` in a pane under window `win`, refreshed every
+--- `opts.interval` seconds. The command gets a JSON object on stdin, shaped like the one
+--- Claude Code gives its `statusLine` command. Returns nil without a command, else
+--- `{ win, stop }`: the caller owns the pane's window and calls `stop()` when it closes.
 function M.open(win, root)
   if not M.opts.command then
-    return
+    return nil
   end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   local pane_win = api.nvim_open_win(buf, false, { split = "below", win = win, height = 1 })
-  local wo = vim.wo[pane_win]
-  wo.winfixheight = true
-  wo.number = false
-  wo.relativenumber = false
-  wo.signcolumn = "no"
-  wo.foldcolumn = "0"
-  wo.statuscolumn = ""
-  wo.wrap = false
-  wo.cursorline = false
+  for name, value in pairs({
+    winfixheight = true,
+    number = false,
+    relativenumber = false,
+    signcolumn = "no",
+    foldcolumn = "0",
+    statuscolumn = "",
+    winbar = "",
+    wrap = false,
+    cursorline = false,
+  }) do
+    api.nvim_set_option_value(name, value, { scope = "local", win = pane_win })
+  end
   local pane = { root = root, buf = buf, win = pane_win, timer = vim.uv.new_timer() }
   pane.timer:start(
     0,
@@ -159,17 +164,15 @@ function M.open(win, root)
       refresh(pane)
     end)
   )
-  api.nvim_create_autocmd("WinClosed", {
-    pattern = { tostring(win), tostring(pane_win) },
-    once = true,
-    callback = function()
-      pane.timer:stop()
-      pane.timer:close()
-      vim.schedule(function()
-        pcall(api.nvim_win_close, pane_win, true)
-      end)
+  return {
+    win = pane_win,
+    stop = function()
+      if not pane.timer:is_closing() then
+        pane.timer:stop()
+        pane.timer:close()
+      end
     end,
-  })
+  }
 end
 
 return M

@@ -2,8 +2,6 @@ local api = vim.api
 
 local M = {}
 
-M.opts = { width = 0.4 }
-
 -- `ns` holds the marks that track tool-call, plan and permission lines; `hl_ns` holds highlights.
 local ns = api.nvim_create_namespace("dev.activity")
 local hl_ns = api.nvim_create_namespace("dev.activity.hl")
@@ -18,6 +16,9 @@ end
 ---@type table<string, table>
 local views = {}
 
+-- Wider than any window: overlay text is cut at the window's edge instead of wrapping.
+local SEPARATOR = string.rep("─", 1000)
+
 local tool_icons = { pending = "○", in_progress = "●", completed = "✓", failed = "✗" }
 local tool_hl = {
   pending = "DevPending",
@@ -28,7 +29,9 @@ local tool_hl = {
 
 function M.highlights()
   local links = {
-    DevHeader = "Title",
+    DevPrompt = "Title",
+    DevPromptStat = "Comment",
+    DevSeparator = "WinSeparator",
     DevFooter = "Comment",
     DevThought = "Comment",
     DevPending = "Comment",
@@ -59,6 +62,27 @@ local function reset(v)
   v.plan, v.stream, v.empty = nil, nil, true
 end
 
+local function editor_win(win)
+  return win ~= 0
+    and api.nvim_win_is_valid(win)
+    and api.nvim_win_get_config(win).relative == ""
+    and not require("dev.panel").owns(win)
+end
+
+--- The window to open a location in: the previous window unless it is part of the panel,
+--- else the first other window of the tabpage; nil when there is none.
+local function target_win()
+  local prev = vim.fn.win_getid(vim.fn.winnr("#"))
+  if editor_win(prev) then
+    return prev
+  end
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if editor_win(w) then
+      return w
+    end
+  end
+end
+
 local function open_location(root)
   local v = views[root]
   local row = api.nvim_win_get_cursor(0)[1] - 1
@@ -74,10 +98,11 @@ local function open_location(root)
   if path:sub(1, 1) ~= "/" then
     path = root .. "/" .. path
   end
-  local win = api.nvim_get_current_win()
-  vim.cmd.wincmd("p")
-  if api.nvim_get_current_win() == win then
-    vim.cmd("aboveleft split")
+  local target = target_win()
+  if target then
+    api.nvim_set_current_win(target)
+  else
+    vim.cmd("topleft split")
   end
   vim.cmd.edit(vim.fn.fnameescape(path))
   local line = val(loc.line)
@@ -104,6 +129,9 @@ local function view(root)
   vim.keymap.set("n", "<CR>", function()
     open_location(root)
   end, { buf = buf, desc = "dev: open tool call location" })
+  vim.keymap.set("n", "q", function()
+    require("dev.panel").close()
+  end, { buf = buf, desc = "dev: close the panel" })
   return v
 end
 
@@ -266,27 +294,47 @@ local function plan(v, entries)
   end
 end
 
-local function header(v, u)
-  local parts = { u.mode == "raw" and "ask" or "sketch" }
-  local note = val(u.note)
-  local body = note and note:find("\n") and vim.split(vim.trim(note), "\n", { plain = true })
-  if note and note ~= "" and not body then
-    parts[#parts + 1] = note
+--- Lines of a prompt block: `❯ ` before the first line of `text`, two spaces before the others.
+local function prompt_lines(text)
+  local lines = {}
+  for i, l in ipairs(vim.split(text, "\n", { plain = true })) do
+    lines[i] = (i == 1 and "❯ " or "  ") .. l
   end
-  local stat = val(u.diff_stat)
-  if stat then
-    parts[#parts + 1] = "(" .. oneline(type(stat) == "string" and stat or vim.json.encode(stat)) .. ")"
+  return lines
+end
+
+local function separator(v)
+  local row = append(v, { "" })
+  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, {
+    virt_text = { { SEPARATOR, "DevSeparator" } },
+    virt_text_pos = "overlay",
+  })
+end
+
+local function prompt(v, u)
+  local note = val(u.note)
+  note = note and vim.trim(note) or ""
+  local lines
+  if u.mode == "raw" then
+    lines = prompt_lines(note)
+  else
+    lines = prompt_lines(note == "" and "sketch" or "sketch " .. note)
   end
   close_stream(v)
   if not v.empty then
-    append(v, { "" })
+    separator(v)
   end
-  local row = append(v, { "── " .. table.concat(parts, "  ") })
-  line_hl(v, row, "DevHeader")
-  if body then
-    append(v, body)
-    append(v, { "" })
+  local row = append(v, lines)
+  for r = row, row + #lines - 1 do
+    line_hl(v, r, "DevPrompt")
   end
+  local stat = val(u.diff_stat)
+  if stat then
+    stat = type(stat) == "string" and stat or vim.json.encode(stat)
+    local summary = vim.split(vim.trim(stat), "\n", { plain = true })
+    line_hl(v, append(v, { "  " .. vim.trim(summary[#summary]) }), "DevPromptStat")
+  end
+  append(v, { "" })
 end
 
 local function footer(v, text, group)
@@ -298,7 +346,7 @@ local function show(v, u, live)
   local kind = u.kind
   if kind == "turn_started" then
     v.tools, v.plan = {}, nil
-    header(v, u)
+    prompt(v, u)
   elseif kind == "message" or kind == "thought" then
     stream(v, kind, u.text or "")
   elseif kind == "tool_call" or kind == "tool_call_update" then
@@ -306,12 +354,17 @@ local function show(v, u, live)
   elseif kind == "plan" then
     plan(v, val(u.entries) or {})
   elseif kind == "turn_ended" then
-    footer(v, "── " .. tostring(val(u.stop_reason) or "ended"), "DevFooter")
+    local reason = val(u.stop_reason)
+    if reason == "end_turn" then
+      close_stream(v)
+    else
+      footer(v, "── " .. tostring(reason or "ended"), "DevFooter")
+    end
   elseif kind == "error" then
     footer(v, "✗ error: " .. oneline(u.message or ""), "DevError")
   end
-  if live and kind == "turn_started" and not M.visible(v.root) then
-    M.open(v.root, false)
+  if live and kind == "turn_started" then
+    require("dev.panel").open(v.root)
   end
 end
 
@@ -368,50 +421,6 @@ function M.permission_done(root, id, option)
     api.nvim_buf_set_text(v.buf, row, 0, row, #old, { text })
     range_hl(v, row, #text:match("^%S+"), text:match("^✓") and "DevDone" or "DevFailed")
   end)
-end
-
-local function wins(root)
-  local v = views[root]
-  if not v or not api.nvim_buf_is_valid(v.buf) then
-    return {}
-  end
-  return vim.tbl_filter(function(w)
-    return api.nvim_win_get_tabpage(w) == api.nvim_get_current_tabpage()
-  end, vim.fn.win_findbuf(v.buf))
-end
-
-function M.visible(root)
-  return #wins(root) > 0
-end
-
---- Opens the view of `root` in a full-height split on the right; focuses it only if `enter`.
-function M.open(root, enter)
-  local v = view(root)
-  local win = api.nvim_open_win(v.buf, enter, {
-    split = "right",
-    win = -1,
-    width = math.max(40, math.floor(vim.o.columns * M.opts.width)),
-  })
-  vim.wo[win].winfixwidth = true
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-  vim.wo[win].conceallevel = 2
-  api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(v.buf), 0 })
-  require("dev.statusline").open(win, root)
-end
-
-function M.toggle(root)
-  local open = wins(root)
-  if #open > 0 then
-    for _, w in ipairs(open) do
-      pcall(api.nvim_win_close, w, false)
-    end
-  else
-    M.open(root, false)
-  end
 end
 
 return M

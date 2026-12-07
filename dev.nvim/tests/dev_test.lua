@@ -56,10 +56,10 @@ local function test(name, fn)
   end)
   if success then
     passed = passed + 1
-    print("ok   " .. name)
+    io.stdout:write("ok   " .. name .. "\n")
   else
     failures[#failures + 1] = name
-    print("FAIL " .. name .. "\n" .. err)
+    io.stdout:write("FAIL " .. name .. "\n" .. err .. "\n")
   end
 end
 
@@ -92,6 +92,8 @@ end
 local dev = require("dev")
 local dev_client = require("dev.client")
 local activity = require("dev.activity")
+local panel = require("dev.panel")
+local input = require("dev.input")
 
 dev.setup({ cmd = { vim.v.progpath, "--clean", "-l", plugin .. "/tests/fake_server.lua" }, statusline = false })
 
@@ -117,6 +119,42 @@ local function has_line(line)
   end
 end
 
+local function conv_win()
+  return vim.fn.win_findbuf(activity.buf(root))[1]
+end
+
+local function screen_row(win)
+  return vim.fn.win_screenpos(win)[1]
+end
+
+--- 0-based rows of the activity buffer that carry a turn separator.
+local function separators()
+  local rows = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(activity.buf(root), -1, 0, -1, { details = true })) do
+    local vt = m[4].virt_text
+    if vt and vt[1][2] == "DevSeparator" then
+      rows[#rows + 1] = m[2]
+    end
+  end
+  return rows
+end
+
+local function count(line)
+  return #vim.tbl_filter(function(l)
+    return l == line
+  end, lines())
+end
+
+--- Waits for the end of a raw turn started after `answers` "answer" lines were shown.
+local function raw_turn_done(answers)
+  wait(function()
+    return count("answer") > answers
+  end, "answer")
+  wait(function()
+    return dev.status() == "OpenCode idle"
+  end, "turn end")
+end
+
 -- Every line the activity buffer ever held, to check transient states.
 local seen = {}
 
@@ -124,7 +162,9 @@ local main = root .. "/src/main.lua"
 local main_buf
 
 local turn1 = {
-  "── sketch  fix it  (1 file, +2 -0)",
+  "❯ sketch fix it",
+  "  1 file, +2 -0",
+  "",
   "Let me think.",
   "Ok.",
   "Hello world",
@@ -137,7 +177,6 @@ local turn1 = {
   "after plan",
   "✓ permission: Allow once",
   "✗ permission: dismissed",
-  "── end_turn",
 }
 
 test("state dir is redirected for the tests", function()
@@ -199,16 +238,19 @@ end)
 
 test("activity view streams the turn and updates lines in place", function()
   wait(function()
-    return activity.visible(root)
-  end, "activity window opened")
+    return panel.is_open(root)
+  end, "panel opened")
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus stays in the file")
   eq("OpenCode working", dev.status(), "status while working")
   wait(function()
     return #selects.permission >= 1
   end, "permission prompt")
   eq("OpenCode waiting for permission", dev.status(), "status while waiting")
-  wait(has_line("── end_turn"), "turn end", 8000)
+  wait(function()
+    return has_line("✗ permission: dismissed")() and dev.status() == "OpenCode idle"
+  end, "turn end", 8000)
   eq(turn1, lines(), "activity buffer")
+  eq({}, separators(), "no separator before the first turn")
   ok(seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"], "tool call states were shown")
   ok(seen["Hel"] and seen["Hello wor"], "chunks were streamed")
   eq("OpenCode idle", dev.status(), "status after the turn")
@@ -224,8 +266,17 @@ test("thoughts are dimmed", function()
     end
     return false
   end
-  ok(dimmed(1) and dimmed(2), "thought lines highlighted")
-  ok(not dimmed(3), "message line not highlighted")
+  ok(dimmed(3) and dimmed(4), "thought lines highlighted")
+  ok(not dimmed(5), "message line not highlighted")
+  local function line_group(row)
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, { row, 0 }, { row, -1 }, { details = true })) do
+      if m[4].line_hl_group then
+        return m[4].line_hl_group
+      end
+    end
+  end
+  eq("DevPrompt", line_group(0), "prompt line")
+  eq("DevPromptStat", line_group(1), "diff stat line")
 end)
 
 test("permission requests queue and round trip", function()
@@ -247,14 +298,20 @@ test("buffers edited by the agent are reloaded", function()
 end)
 
 test("<CR> on a tool call opens its location in the previous window", function()
-  local win = vim.fn.win_findbuf(activity.buf(root))[1]
-  vim.api.nvim_set_current_win(win)
+  local main_win = vim.api.nvim_get_current_win()
+  local win = conv_win()
   local row = vim.fn.index(lines(), "✓ edit  src/main.lua:2") + 1
-  vim.api.nvim_win_set_cursor(win, { row, 0 })
-  vim.fn.maparg("<CR>", "n", false, true).callback()
-  eq(main_buf, vim.api.nvim_get_current_buf(), "buffer")
-  eq(2, vim.api.nvim_win_get_cursor(0)[1], "line")
-  ok(vim.api.nvim_get_current_win() ~= win, "left the activity window")
+  local function open_from(prev)
+    vim.api.nvim_set_current_win(prev)
+    vim.api.nvim_set_current_win(win)
+    vim.api.nvim_win_set_cursor(win, { row, 0 })
+    vim.fn.maparg("<CR>", "n", false, true).callback()
+    eq(main_win, vim.api.nvim_get_current_win(), "window")
+    eq(main_buf, vim.api.nvim_get_current_buf(), "buffer")
+    eq(2, vim.api.nvim_win_get_cursor(0)[1], "line")
+  end
+  open_from(main_win)
+  open_from(panel.input_win())
 end)
 
 test("resubscribing rebuilds the view from the replayed events", function()
@@ -274,34 +331,207 @@ test("ask sends a raw prompt with the saved agent", function()
   dev.ask("what?")
   wait(has_line("✗ error: something went wrong"), "error line")
   wait(function()
-    return lines()[#lines()] == "── end_turn" and #lines() > before + 1
+    return dev.status() == "OpenCode idle"
   end, "turn end")
-  eq({ "", "── ask  what?", "answer", "✗ error: something went wrong", "── end_turn" }, vim.list_slice(lines(), before + 1), "ask turn")
+  eq({ "", "❯ what?", "", "answer", "✗ error: something went wrong" }, vim.list_slice(lines(), before + 1), "ask turn")
   local params = received("dev/send")[2].params
   eq({ root = root, note = "what?", raw = true, agent = "opencode" }, params, "params")
   eq(1, selects.agent, "agent not asked again")
 end)
 
-test("ask without text composes in a buffer and sends on write", function()
-  local origin = vim.api.nvim_get_current_win()
-  local n = #received("dev/send")
-  dev.ask()
-  local buf = vim.api.nvim_get_current_buf()
-  eq("dev://ask", vim.api.nvim_buf_get_name(buf), "compose buffer is current")
-  vim.cmd.stopinsert()
+test("turns are separated by a full-width rule", function()
+  local rows = separators()
+  eq({ #turn1 - 2 }, rows, "one separator, before the second turn (after the rebuild)")
+  eq("", lines()[rows[1] + 1], "separator line is empty")
+  local mark = vim.api.nvim_buf_get_extmarks(activity.buf(root), -1, { rows[1], 0 }, { rows[1], 0 }, { details = true })
+  local vt
+  for _, m in ipairs(mark) do
+    vt = vt or (m[4].virt_text_pos == "overlay" and m[4].virt_text[1][1])
+  end
+  ok(vt and vim.fn.strdisplaywidth(vt) >= 500 and vt:gsub("─", "") == "", "overlay rule")
+  eq("❯ what?", lines()[rows[1] + 2], "next prompt right after the separator")
+end)
+
+test("only a stop reason other than end_turn gets a footer", function()
+  for _, l in ipairs(lines()) do
+    ok(not vim.startswith(l, "── "), "unexpected footer " .. l)
+  end
+  local before = #lines()
+  dev.ask("stop:max_tokens")
+  wait(function()
+    return lines()[#lines()] == "── max_tokens"
+  end, "footer")
+  eq({ "", "❯ stop:max_tokens", "", "partial", "── max_tokens" }, vim.list_slice(lines(), before + 1), "turn")
+  wait(function()
+    return dev.status() == "OpenCode idle"
+  end, "turn end")
+end)
+
+test("panel: conversation, input and no status pane at the bottom", function()
+  panel.close()
+  vim.cmd("DevActivity")
+  ok(panel.is_open(root), "open")
+  local conv, inp = conv_win(), panel.input_win()
+  eq("dev://input" .. root, vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(inp)), "input buffer")
+  local tab_wins = vim.api.nvim_tabpage_list_wins(0)
+  eq(3, #tab_wins, "file, conversation and input windows")
+  eq(math.max(10, math.floor(vim.o.lines * 0.4)), vim.api.nvim_win_get_height(conv), "conversation height")
+  eq(3, vim.fn.winheight(inp), "input text height")
+  for _, w in ipairs({ conv, inp }) do
+    eq(vim.o.columns, vim.api.nvim_win_get_width(w), "full width")
+  end
+  eq(screen_row(conv) + vim.api.nvim_win_get_height(conv) + 1, screen_row(inp), "input under the conversation")
+  eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
+  ok(vim.wo[inp].winfixheight, "input winfixheight")
+  ok(vim.wo[inp].winbar ~= "", "input winbar")
+  local bar = vim.api.nvim_eval_statusline(vim.wo[inp].winbar, { winid = inp, use_winbar = true }).str
+  ok(bar:find("ask OpenCode", 1, true) and bar:find("⏎ send", 1, true), "winbar text: " .. bar)
+  eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
+  eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
+  eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
+  eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
+end)
+
+test("ask without text focuses the input in insert mode at the end", function()
+  local entered
+  local au = vim.api.nvim_create_autocmd("InsertEnter", {
+    callback = function()
+      entered = { vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0) }
+    end,
+  })
+  local main_win = vim.fn.bufwinid(main_buf)
+  local buf = input.buf(root)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "a", "bc" })
+  for _, open in ipairs({ false, true }) do
+    if not open then
+      panel.close()
+    end
+    vim.api.nvim_set_current_win(main_win)
+    local n = #vim.api.nvim_tabpage_list_wins(0)
+    entered = nil
+    dev.ask()
+    ok(panel.is_open(root), "panel open")
+    eq(open and n or n + 2, #vim.api.nvim_tabpage_list_wins(0), "windows")
+    eq(panel.input_win(), vim.api.nvim_get_current_win(), "cursor in the input")
+    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "x", false)
+    eq({ panel.input_win(), { 2, 2 } }, entered, "insert mode at the end")
+  end
+  vim.api.nvim_del_autocmd(au)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+end)
+
+test("the input sends on <CR>, :w and <C-s>, and stays open", function()
+  local buf = input.buf(root)
+  local function check(n, note, how)
+    wait(function()
+      return #received("dev/send") == n + 1
+    end, how .. " send")
+    eq(note, received("dev/send")[n + 1].params.note, how .. " note")
+    eq(true, received("dev/send")[n + 1].params.raw, how .. " raw")
+    eq({ "" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), how .. " cleared")
+    ok(not vim.bo[buf].modified, how .. " unmodified")
+    ok(panel.is_open(root), how .. " panel open")
+    eq(panel.input_win(), vim.api.nvim_get_current_win(), how .. " cursor in the input")
+    eq("n", vim.api.nvim_get_mode().mode, how .. " normal mode")
+  end
+  vim.api.nvim_set_current_win(panel.input_win())
+
+  local n, answers = #received("dev/send"), count("answer")
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "why?", "", "```rs", "fn f() {}", "```" })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  check(n, "why?\n\n```rs\nfn f() {}\n```", "<CR>")
+  wait(has_line("  ```rs"), "multi-line prompt indented in the conversation")
+  raw_turn_done(answers)
+
+  n, answers = #received("dev/send"), count("answer")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "written" })
   vim.cmd.write()
-  eq(0, #vim.fn.win_findbuf(buf), "compose window closed")
-  eq(origin, vim.api.nvim_get_current_win(), "focus back on the origin window")
-  wait(function()
-    return #received("dev/send") == n + 1
-  end, "compose send")
-  local note = "why?\n\n```rs\nfn f() {}\n```"
-  eq(note, received("dev/send")[n + 1].params.note, "multi-line note")
-  wait(has_line("```rs"), "multi-line question shown in the activity view")
-  wait(function()
-    return lines()[#lines()] == "── end_turn"
-  end, "compose turn end")
+  check(n, "written", ":w")
+  raw_turn_done(answers)
+
+  n, answers = #received("dev/send"), count("answer")
+  vim.api.nvim_feedkeys(vim.keycode("ihello<CR>world<C-s>"), "x", false)
+  check(n, "hello\nworld", "<C-s>")
+  raw_turn_done(answers)
+
+  notifications = {}
+  n = #received("dev/send")
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq({ { msg = "dev: nothing to send", level = vim.log.levels.WARN } }, notifications, "empty input warns")
+  eq(n, #received("dev/send"), "empty input not sent")
+end)
+
+test("the input grows and shrinks with its content", function()
+  local win = panel.input_win()
+  local buf = input.buf(root)
+  local function set(n)
+    local l = {}
+    for i = 1, n do
+      l[i] = "line " .. i
+    end
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, l)
+    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    return vim.fn.winheight(win)
+  end
+  -- The test screen has 24 lines: make room for the input's maximum height.
+  vim.api.nvim_win_set_height(conv_win(), 5)
+  local conv_height = vim.api.nvim_win_get_height(conv_win())
+  eq(6, set(6), "grows")
+  eq(10, set(20), "capped")
+  eq(3, set(1), "shrinks back")
+  eq(3, set(0), "minimum")
+  eq(conv_height, vim.api.nvim_win_get_height(conv_win()), "conversation height kept")
+end)
+
+test("closing any panel window closes the others", function()
+  local main_win = vim.fn.bufwinid(main_buf)
+  local function closed()
+    return not panel.is_open() and #vim.api.nvim_tabpage_list_wins(0) == 1
+  end
+  local closers = {
+    function()
+      vim.api.nvim_win_close(conv_win(), false)
+    end,
+    function()
+      vim.api.nvim_set_current_win(panel.input_win())
+      vim.cmd.quit()
+    end,
+    function()
+      vim.api.nvim_set_current_win(conv_win())
+      vim.api.nvim_feedkeys(vim.keycode("<C-w>c"), "x", false)
+    end,
+    function()
+      vim.api.nvim_set_current_win(conv_win())
+      vim.api.nvim_feedkeys("q", "x", false)
+    end,
+    function()
+      vim.api.nvim_set_current_win(panel.input_win())
+      vim.api.nvim_feedkeys("q", "x", false)
+    end,
+  }
+  for i, close in ipairs(closers) do
+    vim.api.nvim_set_current_win(main_win)
+    panel.open(root)
+    ok(panel.is_open(root), "open " .. i)
+    close()
+    wait(closed, "panel closed by closer " .. i)
+    eq(main_win, vim.api.nvim_get_current_win(), "back in the file " .. i)
+  end
+end)
+
+test("the input draft survives closing and reopening the panel", function()
+  local buf = input.buf(root)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "draft", "kept" })
+  vim.cmd("DevActivity")
+  ok(panel.is_open(root), "opened")
+  vim.cmd("DevActivity")
+  ok(not panel.is_open(root), "closed")
+  eq(0, #vim.fn.win_findbuf(buf), "input window closed")
+  vim.cmd("DevActivity")
+  eq(buf, vim.api.nvim_win_get_buf(panel.input_win()), "same buffer")
+  eq({ "draft", "kept" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "draft")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  vim.bo[buf].modified = false
 end)
 
 test("request errors are notified", function()
@@ -320,14 +550,14 @@ test("reset drops the session", function()
   end, "status cleared")
 end)
 
-test("toggle closes and reopens the activity window", function()
+test("toggle closes and reopens the panel", function()
   vim.cmd("DevActivity")
-  ok(not activity.visible(root), "closed")
+  ok(not panel.is_open(root), "closed")
   vim.cmd("DevActivity")
-  ok(activity.visible(root), "opened")
+  ok(panel.is_open(root), "opened")
 end)
 
-test("status pane renders the command's coloured output under the activity view", function()
+test("status pane renders the command's coloured output under the input", function()
   local sl = require("dev.statusline")
   sl.opts = {
     command = [[cat; printf '\n\033[38;2;255;0;0mred\033[0m plain']],
@@ -340,7 +570,7 @@ test("status pane renders the command's coloured output under the activity view"
   vim.cmd("DevActivity")
   local pane
   wait(function()
-    for _, w in ipairs(vim.api.nvim_list_wins()) do
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       if vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false)[2] == "red plain" then
         pane = w
         return true
@@ -354,10 +584,27 @@ test("status pane renders the command's coloured output under the activity view"
   eq({ 0, 3 }, { marks[1][3], marks[1][4].end_col }, "span covers `red`")
   eq(0xff0000, vim.api.nvim_get_hl(0, { name = marks[1][4].hl_group }).fg, "span colour")
   eq(2, vim.api.nvim_win_get_height(pane), "pane height follows the output")
+  local inp = panel.input_win()
+  eq(screen_row(inp) + vim.api.nvim_win_get_height(inp) + 1, screen_row(pane), "pane under the input")
+  eq(vim.o.lines - vim.o.cmdheight, screen_row(pane) + vim.api.nvim_win_get_height(pane), "pane at the bottom")
+  ok(vim.wo[pane].winfixheight, "pane winfixheight")
   vim.cmd("DevActivity")
   wait(function()
     return not vim.api.nvim_win_is_valid(pane)
-  end, "pane closes with the activity window")
+  end, "pane closes with the panel")
+  vim.cmd("DevActivity")
+  wait(function()
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false)[2] == "red plain" then
+        pane = w
+        return true
+      end
+    end
+  end, "status pane reopened")
+  vim.api.nvim_win_close(pane, false)
+  wait(function()
+    return not panel.is_open()
+  end, "closing the pane closes the panel")
   sl.opts.command = nil
   vim.cmd("DevActivity")
 end)
@@ -427,6 +674,6 @@ for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
   c:stop(true)
 end
 
-print(("%d passed, %d failed"):format(passed, #failures))
+io.stdout:write(("%d passed, %d failed\n"):format(passed, #failures))
 vim.fn.delete(base, "rf")
 os.exit(#failures == 0 and 0 or 1)
