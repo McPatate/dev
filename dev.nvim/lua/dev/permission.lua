@@ -8,12 +8,9 @@ local function same(a, b)
   return a and a.root == b.root and a.id == b.id
 end
 
-local function next_request()
-  if active or #queue == 0 then
-    return
-  end
-  active = table.remove(queue, 1)
-  local p = active
+local function prompt(p)
+  p.asked = (p.asked or 0) + 1
+  local asked = p.asked
   vim.ui.select(p.options or {}, {
     prompt = "dev: " .. (p.title or "permission"),
     kind = "dev.permission",
@@ -21,6 +18,10 @@ local function next_request()
       return o.name
     end,
   }, function(choice)
+    -- A prompt another picker replaced may never answer, or answer after it was asked again.
+    if active ~= p or p.asked ~= asked then
+      return
+    end
     active = nil
     require("dev.client").request(p.root, "dev/permissionReply", {
       root = p.root,
@@ -29,7 +30,29 @@ local function next_request()
     })
     require("dev.activity").permission_done(p.root, p.id, choice)
     vim.cmd.redrawstatus()
-    vim.schedule(next_request)
+    vim.schedule(M.ask)
+  end)
+end
+
+--- Prompts for the request being asked again (another picker may have replaced its prompt),
+--- else for the next waiting one; false when none waits.
+function M.ask()
+  active = active or table.remove(queue, 1)
+  if active then
+    prompt(active)
+  end
+  return active ~= nil
+end
+
+--- `vim.ui.select` for dev's own questions: a permission prompt it replaced comes back once
+--- it is answered.
+function M.select(items, opts, on_choice)
+  local waiting = active
+  vim.ui.select(items, opts, function(...)
+    on_choice(...)
+    if waiting and active == waiting then
+      vim.schedule(M.ask)
+    end
   end)
 end
 
@@ -46,7 +69,9 @@ function M.push(p)
   end
   queue[#queue + 1] = p
   vim.cmd.redrawstatus()
-  next_request()
+  if not active then
+    M.ask()
+  end
 end
 
 --- Drops the not yet prompted requests of `root` (its turn is over).

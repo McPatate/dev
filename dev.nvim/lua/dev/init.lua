@@ -72,7 +72,7 @@ local function available_agents(root, cb)
 end
 
 local function pick_agent(list, cb)
-  vim.ui.select(list, {
+  permission.select(list, {
     prompt = "dev agent",
     kind = "dev.agent",
     format_item = function(a)
@@ -417,7 +417,7 @@ local function pick_config(id, category, label)
     vim.notify(("dev: no %s to choose from yet: the agent tells them once a session runs"):format(label))
     return
   end
-  vim.ui.select(option.options, {
+  permission.select(option.options, {
     prompt = "dev " .. label,
     kind = "dev.config",
     format_item = function(c)
@@ -690,7 +690,7 @@ function M.restart(force)
     return restart_now()
   end
   if restart_waiting then
-    vim.ui.select({ "restart now", "cancel the wait" }, {
+    permission.select({ "restart now", "cancel the wait" }, {
       prompt = "dev: the restart waits for the agents to be idle",
       kind = "dev.restart",
     }, function(choice)
@@ -709,7 +709,7 @@ function M.restart(force)
       return restart_now()
     end
     vim.notify("dev: busy agents\n" .. describe(busy))
-    vim.ui.select({ "restart now", "restart when idle", "cancel" }, {
+    permission.select({ "restart now", "restart when idle", "cancel" }, {
       prompt = "dev: restarting cuts their turns",
       kind = "dev.restart",
     }, function(choice)
@@ -768,6 +768,11 @@ local function commands()
   end, { nargs = "?", desc = "dev: send a prose prompt" })
   cmd("DevCancel", M.cancel, { desc = "dev: cancel the agent's turn" })
   cmd("DevUnqueue", M.unqueue, { desc = "dev: take the last queued prompt back into the input" })
+  cmd("DevPermission", function()
+    if not permission.ask() then
+      vim.notify("dev: no permission is waiting")
+    end
+  end, { desc = "dev: show the permission prompt that is waiting again" })
   cmd("DevReset", M.reset, { desc = "dev: drop the session" })
   cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
   cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
@@ -806,6 +811,7 @@ local function keymaps()
   end, { desc = "dev: ask in the panel, about the selection or tour hunk" })
   map("<leader>ac", M.cancel, "dev: cancel")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
+  map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the waiting permission")
   map("<leader>am", M.model, "dev: choose the model")
   map("<leader>ae", M.effort, "dev: choose the effort")
   map("<leader>n", function()

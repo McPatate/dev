@@ -2334,6 +2334,36 @@ test("sources use no soft-deprecated API", function()
   eq({}, hits, "soft-deprecated names")
 end)
 
+test("a permission prompt another picker replaced is asked again", function()
+  local permission = require("dev.permission")
+  local real, asked = vim.ui.select, {}
+  vim.ui.select = function(items, opts, cb)
+    asked[#asked + 1] = { items = items, opts = opts, cb = cb }
+  end
+  local replies = #received("dev/permissionReply")
+  permission.push({ root = root, id = "px", title = "Replaced", options = { { id = "allow", name = "Allow once" } } })
+  eq(1, #asked, "prompted")
+  permission.select({ "a" }, { kind = "dev.restart" }, function() end)
+  asked[2].cb("a")
+  wait(function()
+    return #asked == 3
+  end, "asked again after dev's own question")
+  eq("dev: Replaced", asked[3].opts.prompt, "the same request")
+  asked[1].cb(asked[1].items[1])
+  eq(replies, #received("dev/permissionReply"), "the replaced prompt answers nothing")
+  vim.cmd("DevPermission")
+  eq(4, #asked, ":DevPermission asks again")
+  asked[4].cb(asked[4].items[1])
+  asked[3].cb(asked[3].items[1])
+  wait(function()
+    return #received("dev/permissionReply") == replies + 1
+  end, "answered once")
+  eq({ root = root, id = "px", option_id = "allow" }, received("dev/permissionReply")[replies + 1].params, "reply")
+  vim.cmd("DevPermission")
+  eq(4, #asked, "nothing left to ask")
+  vim.ui.select = real
+end)
+
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
   c:stop(true)
 end
