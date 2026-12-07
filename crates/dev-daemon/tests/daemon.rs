@@ -58,6 +58,9 @@ struct Client {
     writer: UnixStream,
     next_id: u64,
     notifications: Vec<Value>,
+    /// Every message read by [`Client::find`], in arrival order.
+    seen: Vec<Value>,
+    answered: Vec<Value>,
 }
 
 impl Client {
@@ -78,6 +81,8 @@ impl Client {
             writer: stream,
             next_id: 0,
             notifications: Vec::new(),
+            seen: Vec::new(),
+            answered: Vec::new(),
         }
     }
 
@@ -132,6 +137,61 @@ impl Client {
             "{method} failed: {response}"
         );
         response["result"].clone()
+    }
+
+    /// Returns the first message in [`Client::seen`] matching `pred`, reading more if none does.
+    fn find(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(message) = self.seen.iter().find(|m| pred(m)) {
+            return message.clone();
+        }
+        loop {
+            let message = self.read();
+            self.seen.push(message.clone());
+            if pred(&message) {
+                return message;
+            }
+        }
+    }
+
+    fn position(&self, pred: impl Fn(&Value) -> bool) -> usize {
+        self.seen.iter().position(pred).expect("message not seen")
+    }
+
+    fn response(&mut self, id: u64) -> Value {
+        self.find(|m| m["id"] == id && m.get("method").is_none())
+    }
+
+    fn update(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        self.find(|m| m["method"] == "dev/update" && pred(&m["params"]["update"]))["params"]
+            ["update"]
+            .clone()
+    }
+
+    /// Waits for a permission request not answered yet, i.e. a turn blocked on it.
+    fn permission(&mut self) -> Value {
+        let answered = self.answered.clone();
+        let permission =
+            self.find(|m| {
+                m["method"] == "dev/permission" && !answered.contains(&m["params"]["id"])
+            })["params"]
+                .clone();
+        self.answered.push(permission["id"].clone());
+        permission
+    }
+
+    fn allow(&mut self, permission: &Value) {
+        self.send(
+            "dev/permissionReply",
+            json!({ "root": permission["root"], "id": permission["id"], "option_id": "allow" }),
+        );
+    }
+
+    fn started_notes(&self) -> Vec<Value> {
+        updates(&self.seen)
+            .into_iter()
+            .filter(|u| u["kind"] == "turn_started")
+            .map(|u| u["note"].clone())
+            .collect()
     }
 
     /// Runs a `dev/send` turn, allowing the one permission the fake agent asks for.
@@ -189,34 +249,75 @@ impl Drop for Daemon {
     }
 }
 
+/// A daemon on a fresh git repo whose `main.rs` has an uncommitted edit.
+struct Fixture {
+    dir: PathBuf,
+    repo: PathBuf,
+    socket: PathBuf,
+    daemon: Daemon,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = temp_dir(tag);
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "test"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        );
+        std::fs::write(
+            repo.join("main.rs"),
+            "fn main() {\n    // dev: print hello\n}\n",
+        )
+        .unwrap();
+
+        let socket = dir.join("d.sock");
+        let daemon = Daemon(
+            Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
+                .env("DEV_SOCKET", &socket)
+                .env("DEV_AGENT_CMD", fake_agent())
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            dir,
+            repo,
+            socket,
+            daemon,
+        }
+    }
+
+    fn root(&self) -> &str {
+        self.repo.to_str().unwrap()
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.socket)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.daemon.0.kill();
+        let _ = self.daemon.0.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[test]
 fn daemon_end_to_end() {
-    let dir = temp_dir("daemon");
-    let repo = dir.join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "user.email", "test@example.com"]);
-    git(&repo, &["config", "user.name", "test"]);
-    std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(
-        &repo,
-        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
-    );
-    std::fs::write(
-        repo.join("main.rs"),
-        "fn main() {\n    // dev: print hello\n}\n",
-    )
-    .unwrap();
-
-    let socket = dir.join("d.sock");
-    let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
-            .env("DEV_SOCKET", &socket)
-            .env("DEV_AGENT_CMD", fake_agent())
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap(),
+    let mut fixture = Fixture::new("daemon");
+    let (dir, repo, socket) = (
+        fixture.dir.clone(),
+        fixture.repo.clone(),
+        fixture.socket.clone(),
     );
     let mut client = Client::connect(&socket);
     let root = repo.to_str().unwrap();
@@ -364,11 +465,232 @@ fn daemon_end_to_end() {
 
     assert_eq!(client.call("dev/shutdown", json!({})), json!({}));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while daemon.0.try_wait().unwrap().is_none() {
+    while fixture.daemon.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "daemon did not exit");
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!socket.exists());
     assert!(dir.join("daemon.log").exists());
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn error_message(response: &Value) -> &str {
+    response["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an error: {response}"))
+}
+
+#[test]
+fn sends_queue_behind_a_running_turn() {
+    let fixture = Fixture::new("queue");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let second = client.send("dev/send", json!({ "root": root, "note": "second" }));
+    let queued = client.find(|m| m["params"]["update"]["kind"] == "queued")["params"].clone();
+    let (seq, queued) = (queued["seq"].clone(), queued["update"].clone());
+    let id = queued["id"].clone();
+    assert!(id.is_u64(), "{queued}");
+    assert_eq!(
+        queued,
+        json!({ "kind": "queued", "id": id, "mode": "sketch", "note": "second" })
+    );
+
+    let mut watcher = fixture.client();
+    let subscribed = watcher.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(subscribed["session"]["state"], "working");
+    assert!(subscribed["events"].as_array().unwrap().contains(&json!({
+        "kind": "queued", "id": id, "mode": "sketch", "note": "second", "seq": seq,
+    })));
+
+    client.allow(&permission);
+    let response = client.response(first);
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    let started = client.update(|u| u["kind"] == "turn_started" && u["note"] == "second");
+    assert_eq!(started["queue_id"], id);
+    assert_eq!(started["mode"], "sketch");
+    // The first turn's baseline already holds the main.rs edit: the diff was taken at start.
+    assert!(started.get("diff_stat").is_none(), "{started}");
+    let permission = client.permission();
+    client.allow(&permission);
+    let response = client.response(second);
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+
+    let first_started = client.position(|m| m["params"]["update"]["note"] == "first");
+    assert!(
+        client.seen[first_started]["params"]["update"]
+            .get("queue_id")
+            .is_none()
+    );
+    let first_ended = client.position(|m| m["params"]["update"]["kind"] == "turn_ended");
+    let second_started = client.position(|m| m["params"]["update"]["queue_id"] == id);
+    let first_response = client.position(|m| m["id"] == first);
+    let second_response = client.position(|m| m["id"] == second);
+    assert!(first_ended < second_started);
+    assert!(first_response < second_response);
+    assert_eq!(client.started_notes(), [json!("first"), json!("second")]);
+    let prompt = echoed_prompt(&updates(&client.seen[second_started..]));
+    assert_eq!(prompt, "second");
+
+    let live: Vec<u64> = client
+        .seen
+        .iter()
+        .filter(|m| m["method"] == "dev/update" && m["params"]["update"]["kind"] == "message")
+        .map(|m| m["params"]["seq"].as_u64().unwrap())
+        .collect();
+    let subscribed = fixture
+        .client()
+        .call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(subscribed["session"]["state"], "idle");
+    let events = subscribed["events"].as_array().unwrap();
+    for pair in events.windows(2) {
+        let merged = ["message", "thought"].map(Value::from);
+        assert!(
+            !(pair[0]["kind"] == pair[1]["kind"] && merged.contains(&pair[0]["kind"])),
+            "unmerged chunks {pair:?}"
+        );
+    }
+    let messages: Vec<&Value> = events.iter().filter(|e| e["kind"] == "message").collect();
+    assert_eq!(messages[0]["text"], "ECHO:first\nworking on it");
+    let retained: Vec<u64> = messages
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(retained.iter().all(|seq| live.contains(seq)));
+    let chunk_after = |seq: u64| live.iter().any(|&s| s == seq + 1);
+    assert!(
+        !chunk_after(retained[0]),
+        "merged entry must carry its last chunk's seq: {retained:?} {live:?}"
+    );
+}
+
+#[test]
+fn unqueue_removes_a_waiting_send() {
+    let fixture = Fixture::new("unqueue");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let second = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    let removed = client.update(|u| u["kind"] == "queued")["id"].clone();
+    let third = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "third" }),
+    );
+    let kept = client.update(|u| u["kind"] == "queued" && u["note"] == "third")["id"].clone();
+    assert_ne!(removed, kept);
+
+    let unqueue = client.send("dev/unqueue", json!({ "root": root, "id": removed }));
+    assert_eq!(client.response(unqueue)["result"], json!({}));
+    assert_eq!(
+        error_message(&client.response(second)),
+        "removed from the queue"
+    );
+    assert_eq!(
+        client.update(|u| u["kind"] == "unqueued"),
+        json!({ "kind": "unqueued", "id": removed })
+    );
+    let again = client.send("dev/unqueue", json!({ "root": root, "id": removed }));
+    assert_eq!(
+        error_message(&client.response(again)),
+        "no such queued send"
+    );
+
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let started = client.update(|u| u["kind"] == "turn_started" && u["note"] == "third");
+    assert_eq!(started["queue_id"], kept);
+    let late = client.send("dev/unqueue", json!({ "root": root, "id": kept }));
+    assert_eq!(error_message(&client.response(late)), "no such queued send");
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(third)["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.started_notes(), [json!("first"), json!("third")]);
+}
+
+#[test]
+fn reset_drops_waiting_sends() {
+    let fixture = Fixture::new("reset");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    client.permission();
+    let second = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    let id = client.update(|u| u["kind"] == "queued")["id"].clone();
+
+    let reset = client.send("dev/reset", json!({ "root": root }));
+    assert_eq!(client.response(reset)["result"], json!({}));
+    assert_eq!(
+        error_message(&client.response(second)),
+        "the session was reset"
+    );
+    assert_eq!(
+        client.update(|u| u["kind"] == "unqueued"),
+        json!({ "kind": "unqueued", "id": id })
+    );
+    client.response(first);
+
+    let third = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "third" }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(third)["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.started_notes(), [json!("first"), json!("third")]);
+    let started = client.update(|u| u["kind"] == "turn_started" && u["note"] == "third");
+    assert!(started.get("queue_id").is_none(), "{started}");
+}
+
+#[test]
+fn turn_survives_its_client_disconnecting() {
+    let fixture = Fixture::new("disconnect");
+    let root = fixture.root();
+
+    let mut client = fixture.client();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    client.permission();
+    drop(client);
+
+    let mut client = fixture.client();
+    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(subscribed["session"]["state"], "working", "{subscribed}");
+    let permissions = subscribed["permissions"].as_array().unwrap();
+    assert_eq!(permissions.len(), 1, "{subscribed}");
+    client.allow(&permissions[0]);
+    let ended = client.update(|u| u["kind"] == "turn_ended");
+    assert_eq!(ended["stop_reason"], "end_turn");
+
+    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": "again" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("agent_output.txt")).unwrap(),
+        "written by the agent on turn 2\n"
+    );
+    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(
+        subscribed["session"],
+        json!({ "agent": "custom", "state": "idle", "turns": 2 })
+    );
 }

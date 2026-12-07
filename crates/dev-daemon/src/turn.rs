@@ -7,9 +7,10 @@ use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::registry::AgentSpec;
 use crate::session;
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Root};
+use crate::state::{Daemon, Entry, Root, RootState};
 use crate::wire::RpcError;
 
 const DIFF_LIMIT: usize = 200_000;
@@ -28,87 +29,70 @@ pub struct SendParams {
     raw: bool,
 }
 
-/// Clears the root's busy flag when the turn ends, however it ends.
-struct Busy<'a>(&'a Root);
-
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.state().busy = false;
-    }
+struct Prepared {
+    cx: ConnectionTo<Agent>,
+    session_id: SessionId,
+    generation: u64,
+    prompt: String,
+    started: Value,
 }
 
 /// Runs one `dev/send` turn and returns `{stop_reason}` once the agent's turn ends.
+/// While another turn runs on the root, the send waits in the root's queue first.
 pub async fn send(
     daemon: &Daemon,
     root: &Arc<Root>,
     params: SendParams,
 ) -> Result<Value, RpcError> {
-    let (agent, epoch) = {
-        let mut state = root.state();
-        let agent = match (&params.agent, &state.session) {
-            (Some(wanted), Some(session)) if *wanted != session.agent => {
-                return Err(RpcError::new(format!(
-                    "this root has a session with {}; reset it to switch to {wanted}",
-                    session.agent
-                )));
-            }
-            (Some(wanted), _) => wanted.clone(),
-            (None, Some(session)) => session.agent.clone(),
-            (None, None) => daemon
-                .registry
-                .default_id()
-                .ok_or_else(|| RpcError::new("no agent available on the daemon's PATH"))?
-                .to_owned(),
-        };
-        if state.busy {
-            return Err(RpcError::new(
-                "busy: the agent is already working on a turn",
-            ));
-        }
-        state.busy = true;
-        (agent, state.epoch)
-    };
-    let _busy = Busy(root);
-    let spec = daemon
-        .registry
-        .get(&agent)
-        .ok_or_else(|| RpcError::new(format!("unknown agent {agent}")))?;
-
-    let note = params.note.filter(|note| !note.trim().is_empty());
-    let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
+    let note = params.note.clone().filter(|note| !note.trim().is_empty());
+    agent(daemon, &root.state(), params.agent.as_deref())?;
+    if params.raw && note.is_none() {
+        return Err(RpcError::new("raw mode needs a note"));
+    }
     let repo = Repo::open(&root.path).await;
-    let (prompt, started) = if params.raw {
-        let note = note.ok_or_else(|| RpcError::new("raw mode needs a note"))?;
-        let started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
-        (note, started)
-    } else {
-        let repo = repo.as_ref().map_err(|e| RpcError::new(format!("{e:#}")))?;
-        let baseline = root.state().baseline.clone();
-        let baseline = match baseline {
-            Some(tree) => tree,
-            None => repo.head_tree().await?,
-        };
-        let current = repo.snapshot().await?;
-        let diff = repo.diff(&baseline, &current).await?;
-        if diff.is_empty() && note.is_none() {
-            return Err(RpcError::new(
-                "nothing to send: no edits since the agent's last turn",
-            ));
-        }
-        let mut started = json!({ "kind": "turn_started", "mode": "sketch" });
+    if !params.raw
+        && let Err(error) = &repo
+    {
+        return Err(RpcError::new(format!("{error:#}")));
+    }
+
+    let (epoch, entry) = root.enter(|id| {
+        let mut queued = json!({
+            "kind": "queued",
+            "id": id,
+            "mode": if params.raw { "raw" } else { "sketch" },
+        });
         if let Some(note) = &note {
-            started["note"] = note.as_str().into();
+            queued["note"] = note.as_str().into();
         }
-        if !diff.is_empty() {
-            started["diff_stat"] = repo.diff_stat(&baseline, &current).await?.into();
+        queued
+    });
+    let (_turn, queue_id) = match entry {
+        Entry::Started(turn) => (turn, None),
+        Entry::Queued { id, start } => {
+            let turn = start
+                .await
+                .unwrap_or_else(|_| Err(RpcError::new("the session was reset")))?;
+            (turn, Some(id))
         }
-        (
-            sketch_prompt(&diff, diagnostics.as_deref(), note.as_deref()),
-            started,
-        )
     };
 
-    let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
+    let prepared = match prepare(daemon, root, params, note, &repo, epoch, queue_id).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if let Some(id) = queue_id {
+                root.push(json!({ "kind": "unqueued", "id": id, "error": error.message }));
+            }
+            return Err(error);
+        }
+    };
+    let Prepared {
+        cx,
+        session_id,
+        generation,
+        prompt,
+        started,
+    } = prepared;
     root.push(started);
     let result = cx
         .send_request(PromptRequest::new(
@@ -162,9 +146,99 @@ pub async fn send(
     }
 }
 
+/// The agent a send runs with: the requested one, else the session's, else the default.
+fn agent<'a>(
+    daemon: &'a Daemon,
+    state: &RootState,
+    wanted: Option<&str>,
+) -> Result<&'a AgentSpec, RpcError> {
+    let id = match (wanted, &state.session) {
+        (Some(wanted), Some(session)) if wanted != session.agent => {
+            return Err(RpcError::new(format!(
+                "this root has a session with {}; reset it to switch to {wanted}",
+                session.agent
+            )));
+        }
+        (Some(wanted), _) => wanted,
+        (None, Some(session)) => &session.agent,
+        (None, None) => daemon
+            .registry
+            .default_id()
+            .ok_or_else(|| RpcError::new("no agent available on the daemon's PATH"))?,
+    };
+    daemon
+        .registry
+        .get(id)
+        .ok_or_else(|| RpcError::new(format!("unknown agent {id}")))
+}
+
+/// Builds the prompt against the working tree as it is now and makes sure a
+/// session is up; fails if the root was reset since `epoch`.
+async fn prepare(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    params: SendParams,
+    note: Option<String>,
+    repo: &anyhow::Result<Repo>,
+    epoch: u64,
+    queue_id: Option<u64>,
+) -> Result<Prepared, RpcError> {
+    let spec = {
+        let state = root.state();
+        if state.epoch != epoch {
+            return Err(RpcError::new("the session was reset"));
+        }
+        agent(daemon, &state, params.agent.as_deref())?
+    };
+    let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
+    let (prompt, mut started) = match note {
+        Some(note) if params.raw => {
+            let started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
+            (note, started)
+        }
+        note => {
+            let repo = repo.as_ref().map_err(|e| RpcError::new(format!("{e:#}")))?;
+            let baseline = root.state().baseline.clone();
+            let baseline = match baseline {
+                Some(tree) => tree,
+                None => repo.head_tree().await?,
+            };
+            let current = repo.snapshot().await?;
+            let diff = repo.diff(&baseline, &current).await?;
+            if diff.is_empty() && note.is_none() {
+                return Err(RpcError::new(
+                    "nothing to send: no edits since the agent's last turn",
+                ));
+            }
+            let mut started = json!({ "kind": "turn_started", "mode": "sketch" });
+            if let Some(note) = &note {
+                started["note"] = note.as_str().into();
+            }
+            if !diff.is_empty() {
+                started["diff_stat"] = repo.diff_stat(&baseline, &current).await?.into();
+            }
+            (
+                sketch_prompt(&diff, diagnostics.as_deref(), note.as_deref()),
+                started,
+            )
+        }
+    };
+    if let Some(id) = queue_id {
+        started["queue_id"] = id.into();
+    }
+    let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
+    Ok(Prepared {
+        cx,
+        session_id,
+        generation,
+        prompt,
+        started,
+    })
+}
+
 async fn ensure_session(
     root: &Arc<Root>,
-    spec: &crate::registry::AgentSpec,
+    spec: &AgentSpec,
     epoch: u64,
 ) -> Result<(ConnectionTo<Agent>, SessionId, u64), RpcError> {
     static GENERATION: AtomicU64 = AtomicU64::new(0);

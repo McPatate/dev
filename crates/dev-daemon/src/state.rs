@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::registry::Registry;
 use crate::session::Session;
-use crate::wire;
+use crate::wire::{self, RpcError};
 
 const LOG_LIMIT: usize = 2000;
 
@@ -69,11 +69,43 @@ pub struct RootState {
     subscribers: HashMap<u64, Outbox>,
     pub session: Option<Session>,
     pub baseline: Option<String>,
-    pub busy: bool,
+    /// Set while a [`Turn`] exists for this root, including while it is handed to a waiter.
+    busy: bool,
+    queue: VecDeque<Waiter>,
+    next_queued: u64,
     /// Bumped by `dev/reset`, so a turn in flight can tell its session was replaced.
     pub epoch: u64,
     permissions: BTreeMap<u64, Pending>,
     next_permission: u64,
+}
+
+struct Waiter {
+    id: u64,
+    start: oneshot::Sender<Result<Turn, RpcError>>,
+}
+
+/// The right to run a turn on a root; at most one exists per root. Dropping it
+/// hands the root to the oldest waiting send, or marks the root idle.
+pub struct Turn {
+    root: Option<Arc<Root>>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            root.hand_off();
+        }
+    }
+}
+
+pub enum Entry {
+    Started(Turn),
+    /// Resolves to the [`Turn`] once every send ahead of it is done, or to an
+    /// error if it was unqueued or the root was reset meanwhile.
+    Queued {
+        id: u64,
+        start: oneshot::Receiver<Result<Turn, RpcError>>,
+    },
 }
 
 struct Pending {
@@ -96,6 +128,64 @@ impl Root {
 
     pub fn push(&self, update: Value) {
         self.state().push(&self.path, update);
+    }
+
+    /// Takes the root's [`Turn`] if it is free, or else joins the FIFO queue and pushes
+    /// the update `queued(id)` under the same lock. Also returns the current epoch.
+    pub fn enter(self: &Arc<Self>, queued: impl FnOnce(u64) -> Value) -> (u64, Entry) {
+        let mut state = self.state();
+        let epoch = state.epoch;
+        if !state.busy {
+            state.busy = true;
+            let turn = Turn {
+                root: Some(self.clone()),
+            };
+            return (epoch, Entry::Started(turn));
+        }
+        state.next_queued += 1;
+        let id = state.next_queued;
+        let (start, receiver) = oneshot::channel();
+        state.queue.push_back(Waiter { id, start });
+        state.push(&self.path, queued(id));
+        let entry = Entry::Queued {
+            id,
+            start: receiver,
+        };
+        (epoch, entry)
+    }
+
+    /// Passes the turn on under the lock, so a waiter is either started here or
+    /// removed by [`Root::unqueue`]/[`Root::reset`], never both.
+    fn hand_off(self: &Arc<Self>) {
+        let mut state = self.state();
+        while let Some(waiter) = state.queue.pop_front() {
+            let turn = Turn {
+                root: Some(self.clone()),
+            };
+            match waiter.start.send(Ok(turn)) {
+                Ok(()) => return,
+                Err(rejected) => {
+                    if let Ok(mut turn) = rejected {
+                        turn.root = None;
+                    }
+                }
+            }
+        }
+        state.busy = false;
+    }
+
+    /// Removes the waiting send `id`, failing its request; false if it is not waiting.
+    pub fn unqueue(&self, id: u64) -> bool {
+        let mut state = self.state();
+        let Some(index) = state.queue.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let waiter = state.queue.remove(index).expect("index from position");
+        let _ = waiter
+            .start
+            .send(Err(RpcError::new("removed from the queue")));
+        state.push(&self.path, json!({ "kind": "unqueued", "id": id }));
+        true
     }
 
     /// Registers `conn` and enqueues the subscribe response under the same lock,
@@ -196,11 +286,18 @@ impl Root {
         state.push(&self.path, json!({ "kind": "error", "message": message }));
     }
 
-    /// Kills the agent and forgets the session, baseline, pending permissions and event log.
+    /// Kills the agent, fails every waiting send and forgets the session, baseline,
+    /// pending permissions and event log. A running turn ends on its own.
     pub fn reset(&self) {
         let session = {
             let mut state = self.state();
             state.epoch += 1;
+            for waiter in std::mem::take(&mut state.queue) {
+                let _ = waiter
+                    .start
+                    .send(Err(RpcError::new("the session was reset")));
+                state.push(&self.path, json!({ "kind": "unqueued", "id": waiter.id }));
+            }
             state.baseline = None;
             state.log.clear();
             state.session.take()
@@ -211,11 +308,23 @@ impl Root {
 }
 
 impl RootState {
-    /// Broadcasts `update` and retains it for replay, with its `seq` added.
+    /// Broadcasts `update` and retains it for replay, with its `seq` added. A
+    /// `message` or `thought` chunk is appended to the last retained entry when
+    /// that entry has the same kind, which then takes the chunk's `seq`.
     fn push(&mut self, root: &Path, mut update: Value) {
         self.seq += 1;
         let params = json!({ "root": root, "seq": self.seq, "update": update });
         self.broadcast(&wire::notification("dev/update", params));
+        if (update["kind"] == "message" || update["kind"] == "thought")
+            && let Some(last) = self.log.back_mut()
+            && last["kind"] == update["kind"]
+            && let (Some(Value::String(retained)), Some(text)) =
+                (last.get_mut("text"), update["text"].as_str())
+        {
+            retained.push_str(text);
+            last["seq"] = self.seq.into();
+            return;
+        }
         update["seq"] = self.seq.into();
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();

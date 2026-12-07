@@ -88,6 +88,19 @@ struct PermissionReply {
     option_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Unqueue {
+    id: Value,
+}
+
+fn numeric_id(id: &Value) -> Option<u64> {
+    match id {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
 fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
     let params = if params.is_null() {
         json!({})
@@ -168,15 +181,21 @@ async fn handle(
             daemon.root(&root_path(params)?).reset();
             json!({})
         }
+        "dev/unqueue" => {
+            let root = daemon.root(&root_path(params)?);
+            let Unqueue { id } = parse(params)?;
+            let id = numeric_id(&id)
+                .ok_or_else(|| RpcError::invalid_params("id must be a queued send id"))?;
+            if !root.unqueue(id) {
+                return Err(RpcError::new("no such queued send"));
+            }
+            json!({})
+        }
         "dev/permissionReply" => {
             let root = daemon.root(&root_path(params)?);
             let reply: PermissionReply = parse(params)?;
-            let permission = match &reply.id {
-                Value::Number(n) => n.as_u64(),
-                Value::String(s) => s.parse().ok(),
-                _ => None,
-            }
-            .ok_or_else(|| RpcError::invalid_params("id must be a permission id"))?;
+            let permission = numeric_id(&reply.id)
+                .ok_or_else(|| RpcError::invalid_params("id must be a permission id"))?;
             if !root.answer_permission(permission, reply.option_id) {
                 return Err(RpcError::new("no such pending permission"));
             }
