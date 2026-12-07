@@ -194,6 +194,10 @@ pub struct RootState {
     usage: Option<Value>,
     /// The session's options as the latest `config` update lists them.
     config: Option<Vec<Value>>,
+    /// The slash commands as the latest `commands` update lists them.
+    commands: Option<Vec<Value>>,
+    /// The session's latest compaction.
+    compaction: Option<Compaction>,
     /// The session's subagents, finished ones too, in the order they started.
     subagents: Vec<Subagent>,
     /// When the running turn started, in unix seconds.
@@ -226,6 +230,17 @@ struct Subagent {
     live: bool,
     /// When it started, in unix seconds.
     since: u64,
+}
+
+/// A compaction of the agent's context.
+struct Compaction {
+    /// Its `compaction` update with every field known so far.
+    entry: Value,
+    /// Its `completed` entry waits for the usage update that follows it, which
+    /// tells the context size left (`after`) when the agent did not.
+    held: bool,
+    /// Its summary came in chunks, so a summary on its last update repeats them.
+    streamed: bool,
 }
 
 /// A tool call still pending or in progress.
@@ -356,21 +371,41 @@ impl Root {
     }
 
     /// Takes in an update of the agent; `background` when it is about a tool
-    /// call whose input asks to run in the background. A `usage` or `config`
-    /// update is broadcast and kept as the latest, not logged.
+    /// call whose input asks to run in the background. A `usage`, `config` or
+    /// `commands` update is broadcast and kept as the latest, not logged.
     pub fn agent_update(self: &Arc<Self>, mut update: Value, background: bool) {
         let mut state = self.state();
-        if update["kind"] == "usage" {
-            state.usage(&self.path, update);
-            return;
-        }
-        if update["kind"] == "config" {
-            if let Value::Array(options) = update["options"].take()
-                && state.config(&self.path, options)
-            {
-                self.changed.notify_one();
+        match update["kind"].as_str() {
+            Some("usage") => return state.usage(&self.path, update),
+            Some("config") => {
+                if let Value::Array(options) = update["options"].take()
+                    && state.config(&self.path, options)
+                {
+                    self.changed.notify_one();
+                }
+                return;
             }
-            return;
+            Some("commands") => {
+                if let Value::Array(commands) = update["commands"].take() {
+                    state.commands(&self.path, commands);
+                }
+                return;
+            }
+            Some("compaction") => {
+                if state.compaction(&self.path, update) {
+                    self.settle(&mut state);
+                    self.changed.notify_one();
+                }
+                return;
+            }
+            Some("compaction_summary") => {
+                if let Some(compaction) = &mut state.compaction
+                    && compaction.entry["id"] == update["id"]
+                {
+                    compaction.streamed = true;
+                }
+            }
+            _ => {}
         }
         let changed = state.track(&update, background);
         state.follow_call(&update);
@@ -488,6 +523,12 @@ impl Root {
             }
             if let Some(config) = &state.config {
                 session["config"] = config.clone().into();
+            }
+            if let Some(commands) = &state.commands {
+                session["commands"] = commands.clone().into();
+            }
+            if state.compacting() {
+                session["compacting"] = true.into();
             }
             session
         });
@@ -679,6 +720,7 @@ impl Root {
         state.subagents.clear();
         state.open.clear();
         state.permissions.retain(|_, p| p.generation != generation);
+        state.end_compaction(&self.path);
         self.settle(&mut state);
         state.push(&self.path, json!({ "kind": "error", "message": message }));
         self.changed.notify_one();
@@ -700,6 +742,8 @@ impl Root {
             };
             state.usage = None;
             state.config = None;
+            state.commands = None;
+            state.compaction = None;
             state.subagents.clear();
             state.since = None;
             state.tools = 0;
@@ -721,6 +765,7 @@ impl Root {
     pub fn shutdown(&self) {
         let session = {
             let mut state = self.state();
+            state.flush_compaction(&self.path);
             state.store_unstored();
             state.store = None;
             state.session.take()
@@ -738,7 +783,10 @@ pub fn with_client_id(mut update: Value, client_id: Option<&str>) -> Value {
 }
 
 fn streamed(update: &Value) -> bool {
-    update["kind"] == "message" || update["kind"] == "thought"
+    matches!(
+        update["kind"].as_str(),
+        Some("message" | "thought" | "compaction_summary")
+    )
 }
 
 impl RootState {
@@ -759,6 +807,7 @@ impl RootState {
             && self.permissions.is_empty()
             && self.subscribers.is_empty()
             && !self.subagents.iter().any(|s| s.live)
+            && !self.compacting()
             && self.store.is_some()
     }
 
@@ -768,8 +817,18 @@ impl RootState {
         }
     }
 
-    /// Broadcasts `update`, stores it and retains it for replay, with its `seq` added.
+    /// Broadcasts `update`, stores it and retains it for replay, with its `seq`
+    /// added, after the compaction entry held back if any. A turn's end ends a
+    /// compaction the agent left running.
     pub fn push(&mut self, root: &Path, update: Value) {
+        self.flush_compaction(root);
+        if update["kind"] == "turn_ended" {
+            self.end_compaction(root);
+        }
+        self.append(root, update);
+    }
+
+    fn append(&mut self, root: &Path, update: Value) {
         let mut message = self.broadcast_update(root, update);
         let mut update = message["params"]["update"].take();
         update["seq"] = self.seq.into();
@@ -816,8 +875,24 @@ impl RootState {
         message
     }
 
-    /// Broadcasts a `usage` update and keeps it as the latest, unless it repeats it.
-    fn usage(&mut self, root: &Path, update: Value) {
+    /// Broadcasts a `usage` update and keeps it as the latest, unless it repeats
+    /// it; one without a cost keeps the last known cost. The compaction entry
+    /// held back gets its context size from it.
+    fn usage(&mut self, root: &Path, mut update: Value) {
+        // The cost is cumulative, and only the update ending a turn carries it.
+        if update.get("cost").is_none()
+            && let Some(cost) = self.usage.as_ref().and_then(|usage| usage.get("cost"))
+        {
+            update["cost"] = cost.clone();
+        }
+        if let Some(compaction) = &mut self.compaction
+            && compaction.held
+        {
+            if let Some(used) = update["used"].as_u64().filter(|&used| used > 0) {
+                compaction.entry["after"] = used.into();
+            }
+            self.flush_compaction(root);
+        }
         let mut usage = update.clone();
         if let Some(fields) = usage.as_object_mut() {
             fields.remove("kind");
@@ -842,6 +917,107 @@ impl RootState {
         true
     }
 
+    /// Broadcasts a `commands` update and keeps its commands as the latest,
+    /// unless they repeat them.
+    fn commands(&mut self, root: &Path, commands: Vec<Value>) {
+        if self.commands.as_ref() == Some(&commands) {
+            return;
+        }
+        self.broadcast_update(
+            root,
+            json!({ "kind": "commands", "commands": commands.clone() }),
+        );
+        self.commands = Some(commands);
+    }
+
+    fn compacting(&self) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|c| c.entry["status"] == "started")
+    }
+
+    /// Takes in a `compaction` update: merged into what is known of its
+    /// compaction, it is logged unless it tells nothing new. A summary it
+    /// carries is logged as a `compaction_summary` before it, unless it came in
+    /// chunks already. `before` defaults to the context size last reported.
+    /// Returns whether [`RootState::compacting`] changed.
+    fn compaction(&mut self, root: &Path, mut update: Value) -> bool {
+        let compacting = self.compacting();
+        let summary = update
+            .as_object_mut()
+            .and_then(|fields| fields.remove("summary"));
+        let known = self
+            .compaction
+            .as_ref()
+            .is_some_and(|c| c.entry["id"] == update["id"]);
+        let compaction = match &mut self.compaction {
+            Some(compaction) if known => {
+                let mut entry = compaction.entry.clone();
+                if let (Some(entry), Value::Object(fields)) = (entry.as_object_mut(), update) {
+                    entry.extend(fields);
+                }
+                if entry == compaction.entry {
+                    return false;
+                }
+                compaction.entry = entry;
+                compaction
+            }
+            _ if update.get("status").is_none() => return false,
+            _ => {
+                self.flush_compaction(root);
+                if update.get("before").is_none()
+                    && let Some(used) = self.usage.as_ref().and_then(|u| u.get("used"))
+                {
+                    update["before"] = used.clone();
+                }
+                self.compaction.insert(Compaction {
+                    entry: update,
+                    held: false,
+                    streamed: false,
+                })
+            }
+        };
+        let entry = compaction.entry.clone();
+        let summary = summary
+            .filter(|summary| summary.as_str().is_some_and(|s| !s.is_empty()))
+            .filter(|_| !compaction.streamed);
+        compaction.held = entry["status"] == "completed" && entry.get("after").is_none();
+        let held = compaction.held;
+        if let Some(text) = summary {
+            let id = entry["id"].clone();
+            self.append(
+                root,
+                json!({ "kind": "compaction_summary", "id": id, "text": text }),
+            );
+        }
+        if !held {
+            self.append(root, entry);
+        }
+        compacting != self.compacting()
+    }
+
+    /// Logs the compaction entry held back, if any.
+    fn flush_compaction(&mut self, root: &Path) {
+        if let Some(compaction) = &mut self.compaction
+            && compaction.held
+        {
+            compaction.held = false;
+            let entry = compaction.entry.clone();
+            self.append(root, entry);
+        }
+    }
+
+    /// Logs the running compaction, if any, as cancelled: nothing will end it.
+    fn end_compaction(&mut self, root: &Path) {
+        if let Some(compaction) = &mut self.compaction
+            && compaction.entry["status"] == "started"
+        {
+            compaction.entry["status"] = "cancelled".into();
+            let entry = compaction.entry.clone();
+            self.append(root, entry);
+        }
+    }
+
     /// [`Root::summary`] of the root at `root`.
     fn summary(&self, root: &Path, tools: bool) -> Option<Value> {
         if self.agent().is_none() && !self.busy && self.queue.is_empty() && self.log.is_empty() {
@@ -855,6 +1031,9 @@ impl RootState {
             "queued": self.queue.len(),
             "subagents": self.subagents(tools),
         });
+        if self.compacting() {
+            summary["compacting"] = true.into();
+        }
         for (key, category) in [("model", "model"), ("effort", "thought_level")] {
             if let Some(name) = self.picked(category) {
                 summary[key] = name.into();
@@ -1017,13 +1196,15 @@ impl RootState {
     }
 
     /// Keeps `update`, which carries its `seq`, for replay; true if it was merged.
-    /// A `message` or `thought` chunk is appended to the last retained entry when
-    /// that entry has the same kind and `parent`, which then takes the chunk's `seq`.
+    /// A `message`, `thought` or `compaction_summary` chunk is appended to the
+    /// last retained entry when that entry has the same kind, `parent` and `id`,
+    /// which then takes the chunk's `seq`.
     fn retain(&mut self, update: Value) -> bool {
         if streamed(&update)
             && let Some(last) = self.log.back_mut()
             && last["kind"] == update["kind"]
             && last.get("parent") == update.get("parent")
+            && last.get("id") == update.get("id")
             && let (Some(Value::String(retained)), Some(text)) =
                 (last.get_mut("text"), update["text"].as_str())
         {

@@ -31,6 +31,17 @@
 //! `n` counting the options set so far, and a prompt containing `[switch]`
 //! sets the effort to `high` itself, sending `config_option_update`.
 //!
+//! A prompt starting with `/compact` only compacts, as Claude Code's adapter
+//! reports it: with `compaction_update`s and `compaction_summary_chunk`s to a
+//! client that declares `session.compaction` (unless run with
+//! `--legacy-compaction`), else as a `compact` tool call with the facts in
+//! `rawOutput`; then a usage update with the size left. `[fail]` makes it fail,
+//! `[whole]` sends the summary on the last update instead of in chunks, `[hold]`
+//! asks for a permission once started, and `[dangle]` leaves it running.
+//!
+//! `--commands` sends `available_commands_update` after each session setup,
+//! and again with one more command on a prompt containing `[commands]`.
+//!
 //! It exits once its stdin closes or its parent goes away.
 
 use std::path::PathBuf;
@@ -38,16 +49,17 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
-    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UsageUpdate,
+    AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
+    CancelNotification, CompactionStatus, CompactionSummaryChunk, CompactionUpdate,
+    ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectGroup, SessionConfigSelectOption, SessionId,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, UsageUpdate,
 };
 use agent_client_protocol::{
     Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
@@ -69,6 +81,8 @@ struct State {
     effort: String,
     /// The `session/set_config_option` requests it took.
     sets: u32,
+    /// The client takes the compaction updates.
+    compaction: bool,
 }
 
 const EFFORTS: [(&str, &str); 4] = [
@@ -162,6 +176,117 @@ struct SteerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 struct SteerResponse {
     outcome: String,
+}
+
+/// The slash commands it offers, one more once `changed`.
+fn commands(changed: bool) -> SessionUpdate {
+    let hinted = |name: &str, description: &str, hint: &str| {
+        AvailableCommand::new(name, description).input(AvailableCommandInput::Unstructured(
+            UnstructuredCommandInput::new(hint),
+        ))
+    };
+    let mut commands = vec![
+        hinted(
+            "compact",
+            "Clear conversation history but keep a summary in context",
+            "<optional custom summarization instructions>",
+        ),
+        AvailableCommand::new("review", "Review a pull request"),
+    ];
+    if changed {
+        commands.push(hinted("deploy", "", "<env>"));
+    }
+    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands))
+}
+
+/// Runs a `/compact` prompt; see the module docs.
+async fn compact(
+    cx: &ConnectionTo<Client>,
+    session: &SessionId,
+    id: String,
+    prompt: &str,
+    structured: bool,
+) -> Result<()> {
+    let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
+    let call = |fields: ToolCallUpdateFields| {
+        SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(id.clone(), fields).meta(claude_code(Some("compact"), None)),
+        )
+    };
+    let status =
+        |status| SessionUpdate::CompactionUpdate(CompactionUpdate::new(id.clone(), status));
+    if structured {
+        send(status(CompactionStatus::InProgress))?;
+    } else {
+        send(SessionUpdate::ToolCall(
+            ToolCall::new(id.clone(), "Compact conversation")
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::InProgress)
+                .meta(claude_code(Some("compact"), None)),
+        ))?;
+    }
+    if prompt.contains("[hold]") {
+        cx.send_request(RequestPermissionRequest::new(
+            session.clone(),
+            ToolCallUpdate::new(
+                id.clone(),
+                ToolCallUpdateFields::new().title("Compact conversation"),
+            ),
+            vec![PermissionOption::new(
+                "allow",
+                "Allow",
+                PermissionOptionKind::AllowOnce,
+            )],
+        ))
+        .block_task()
+        .await?;
+    }
+    if prompt.contains("[dangle]") {
+        return Ok(());
+    }
+    let error = "Conversation too long";
+    if prompt.contains("[fail]") {
+        return send(if structured {
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new(id.clone(), CompactionStatus::Failed).error(error),
+            )
+        } else {
+            call(
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::Failed)
+                    .content(vec![format!("Compaction failed: {error}").into()])
+                    .raw_output(json!({ "error": error })),
+            )
+        });
+    }
+    if structured {
+        let summary = "The user said hi.";
+        if prompt.contains("[whole]") {
+            send(SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new(id.clone(), CompactionStatus::Completed)
+                    .summary(vec![summary.into()]),
+            ))?;
+        } else {
+            for piece in ["The user ", "said hi."] {
+                send(SessionUpdate::CompactionSummaryChunk(
+                    CompactionSummaryChunk::new(id.clone(), piece.into()),
+                ))?;
+            }
+            send(status(CompactionStatus::Completed))?;
+        }
+        send(status(CompactionStatus::Completed))?;
+        send(SessionUpdate::UsageUpdate(UsageUpdate::new(300, 200_000)))
+    } else {
+        send(call(
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        ))?;
+        send(call(ToolCallUpdateFields::new().raw_output(json!({
+            "trigger": "manual", "preTokens": 412_000, "postTokens": 38_000, "durationMs": 1500,
+        }))))?;
+        send(SessionUpdate::UsageUpdate(UsageUpdate::new(
+            38_000, 200_000,
+        )))
+    }
 }
 
 fn text(blocks: &[ContentBlock]) -> String {
@@ -278,6 +403,25 @@ async fn run_turn(
     let session = request.session_id.clone();
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let prompt = text(&request.prompt);
+    if prompt.starts_with("/compact") {
+        let (turn, structured) = {
+            let mut state = state.lock().unwrap();
+            state.turns += 1;
+            (state.turns, state.compaction)
+        };
+        compact(
+            &cx,
+            &session,
+            format!("compact-{turn}"),
+            &prompt,
+            structured,
+        )
+        .await?;
+        return Ok(StopReason::EndTurn);
+    }
+    if prompt.contains("[commands]") {
+        send(commands(true))?;
+    }
     let (cwd, turn, thought, draft, config) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
@@ -420,42 +564,40 @@ async fn main() {
     }));
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
+    let (legacy_compaction, with_commands) = (flag("--legacy-compaction"), flag("--commands"));
+    let session_set_up = move |cx: &ConnectionTo<Client>, id: SessionId| {
+        if with_commands {
+            cx.send_notification(SessionNotification::new(id, commands(false)))?;
+        }
+        Ok(())
+    };
     let connected = Agent
         .v1()
         .name("fake-agent")
         .on_receive_request(
-            async move |request: InitializeRequest, responder, _cx| {
-                let mut sessions = SessionCapabilities::new();
-                if resume {
-                    sessions = sessions.resume(SessionResumeCapabilities::new());
-                }
-                let capabilities = AgentCapabilities::new()
-                    .load_session(load)
-                    .session_capabilities(sessions);
-                let mut response = InitializeResponse::new(request.protocol_version)
-                    .agent_capabilities(capabilities);
-                if steering {
-                    response = response.meta(
-                        json!({ "steering": { "supported": true } })
-                            .as_object()
-                            .cloned(),
-                    );
-                }
-                responder.respond(response)
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
             {
                 let state = state.clone();
-                async move |request: NewSessionRequest, responder, _cx| {
-                    let id = SessionId::new(format!("fake-session-{}", std::process::id()));
-                    let mut state = state.lock().unwrap();
-                    state.cwd = Some(request.cwd);
-                    if resume || load {
-                        state.session = Some((id.clone(), "new"));
+                async move |request: InitializeRequest, responder, _cx| {
+                    let session = request.client_capabilities.session.as_ref();
+                    state.lock().unwrap().compaction = !legacy_compaction
+                        && session.is_some_and(|session| session.compaction.is_some());
+                    let mut sessions = SessionCapabilities::new();
+                    if resume {
+                        sessions = sessions.resume(SessionResumeCapabilities::new());
                     }
-                    responder.respond(NewSessionResponse::new(id).config_options(state.options()))
+                    let capabilities = AgentCapabilities::new()
+                        .load_session(load)
+                        .session_capabilities(sessions);
+                    let mut response = InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(capabilities);
+                    if steering {
+                        response = response.meta(
+                            json!({ "steering": { "supported": true } })
+                                .as_object()
+                                .cloned(),
+                        );
+                    }
+                    responder.respond(response)
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -463,14 +605,39 @@ async fn main() {
         .on_receive_request(
             {
                 let state = state.clone();
-                async move |request: ResumeSessionRequest, responder, _cx| {
+                async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                    let id = SessionId::new(format!("fake-session-{}", std::process::id()));
+                    let options = {
+                        let mut state = state.lock().unwrap();
+                        state.cwd = Some(request.cwd);
+                        if resume || load {
+                            state.session = Some((id.clone(), "new"));
+                        }
+                        state.options()
+                    };
+                    responder
+                        .respond(NewSessionResponse::new(id.clone()).config_options(options))?;
+                    session_set_up(&cx, id)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: ResumeSessionRequest, responder, cx: ConnectionTo<Client>| {
                     if fail_restore {
                         return responder.respond_with_internal_error("no such session");
                     }
-                    let mut state = state.lock().unwrap();
-                    state.cwd = Some(request.cwd);
-                    state.session = Some((request.session_id, "resumed"));
-                    responder.respond(ResumeSessionResponse::new().config_options(state.options()))
+                    let id = request.session_id;
+                    let options = {
+                        let mut state = state.lock().unwrap();
+                        state.cwd = Some(request.cwd);
+                        state.session = Some((id.clone(), "resumed"));
+                        state.options()
+                    };
+                    responder.respond(ResumeSessionResponse::new().config_options(options))?;
+                    session_set_up(&cx, id)
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -487,10 +654,14 @@ async fn main() {
                         id.clone(),
                         chunk(format!("REPLAYED:{id}")),
                     ))?;
-                    let mut state = state.lock().unwrap();
-                    state.cwd = Some(request.cwd);
-                    state.session = Some((id, "loaded"));
-                    responder.respond(LoadSessionResponse::new().config_options(state.options()))
+                    let options = {
+                        let mut state = state.lock().unwrap();
+                        state.cwd = Some(request.cwd);
+                        state.session = Some((id.clone(), "loaded"));
+                        state.options()
+                    };
+                    responder.respond(LoadSessionResponse::new().config_options(options))?;
+                    session_set_up(&cx, id)
                 }
             },
             agent_client_protocol::on_receive_request!(),

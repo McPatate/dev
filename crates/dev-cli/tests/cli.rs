@@ -591,3 +591,51 @@ fn top_prints_once_when_not_a_terminal() {
         }
     }
 }
+
+#[test]
+fn logs_show_compactions_in_one_line() {
+    let fixture = Fixture::new("compact");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "hi");
+
+    let mut follow = fixture.dev(&["logs", "-f", "-p", root]);
+    let mut child = follow.stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = Lines::new(child.stdout.take().unwrap());
+    lines.wait_for("✓ edit  Write agent_output.txt", 1);
+    let replayed = lines.seen.len();
+    client.turn(root, "/compact");
+    client.turn(root, "/compact [fail]");
+    lines.wait_for("compaction failed: Conversation too long", 1);
+    assert_eq!(
+        lines.seen[replayed..],
+        [
+            "",
+            "❯ /compact",
+            "compacting…",
+            "context compacted  1.0k → 300",
+            "",
+            "❯ /compact [fail]",
+            "compacting…",
+            "compaction failed: Conversation too long",
+        ]
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stdout.contains("said hi"), "{stdout}");
+    assert!(
+        stdout.ends_with(
+            "\n\n❯ /compact\ncontext compacted  1.0k → 300\n\n\
+             ❯ /compact [fail]\ncompaction failed: Conversation too long\n"
+        ),
+        "{stdout}"
+    );
+
+    let legacy = Fixture::with_agent("compact-tool", " --legacy-compaction");
+    legacy.client().turn(legacy.root(), "/compact");
+    let (_, stdout, _) = run(legacy.dev(&["logs", "-p", legacy.root()]));
+    assert_eq!(stdout, "❯ /compact\ncontext compacted  412k → 38k\n");
+}

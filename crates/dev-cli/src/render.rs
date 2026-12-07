@@ -224,6 +224,7 @@ impl<W: Write> Renderer<W> {
                 }
             }
             "tool_call_update" => self.tool_call_update(update),
+            "compaction" => self.compaction(update, live),
             "queued" => {
                 let mut line = format!("+ queued #{} ({})", update["id"], text("mode"));
                 if !text("note").is_empty() {
@@ -258,6 +259,38 @@ impl<W: Write> Renderer<W> {
             }
         }
         Ok(())
+    }
+
+    /// Announces a compaction running.
+    pub fn compacting(&mut self) -> io::Result<()> {
+        let line = self.paint(DIM, "compacting…");
+        self.line(&line)
+    }
+
+    /// Renders a compaction once it ends, and as it starts when `live`; never its summary.
+    fn compaction(&mut self, update: &Value, live: bool) -> io::Result<()> {
+        let line = match update["status"].as_str() {
+            Some("started") if live => return self.compacting(),
+            Some("completed") => {
+                let size = |key: &str| update[key].as_u64().map(tokens);
+                let sizes = match (size("before"), size("after")) {
+                    (Some(before), Some(after)) => format!("  {before} → {after}"),
+                    (None, Some(after)) => format!("  → {after}"),
+                    _ => String::new(),
+                };
+                self.paint(DIM, &format!("context compacted{sizes}"))
+            }
+            Some("failed") => {
+                let mut line = "compaction failed".to_owned();
+                if let Some(error) = update["error"].as_str() {
+                    line.push_str(&format!(": {}", flatten(error)));
+                }
+                self.paint(RED, &line)
+            }
+            Some("cancelled") => self.paint(YELLOW, "compaction cancelled"),
+            _ => return Ok(()),
+        };
+        self.line(&line)
     }
 
     /// Renders a pending `dev/permission` request.
@@ -449,6 +482,17 @@ fn subagent_detail(subagent: &Subagent) -> String {
         (true, true) => "  (in the background)".to_owned(),
         (false, false) => format!("  ({calls})"),
         (false, true) => format!("  ({calls}, in the background)"),
+    }
+}
+
+/// A token count as `950`, `1.5k`, `412k` or `1.2M`.
+fn tokens(count: u64) -> String {
+    let count = count as f64;
+    match count {
+        ..1e3 => format!("{count}"),
+        ..1e4 => format!("{:.1}k", count / 1e3),
+        ..1e6 => format!("{:.0}k", count / 1e3),
+        _ => format!("{:.1}M", count / 1e6),
     }
 }
 

@@ -271,6 +271,8 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
         let memory = root["rss"].as_u64().map_or_else(|| "-".into(), bytes);
         let activity = if root["permission"] == true {
             "waiting for permission".into()
+        } else if root["compacting"] == true {
+            "compacting…".into()
         } else {
             doing(&root["activity"])
         };
@@ -383,6 +385,9 @@ fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<
     }
     if follow && replay["session"]["state"] == "working" {
         out.running_tools()?;
+    }
+    if follow && main && replay["session"]["compacting"] == true {
+        out.compacting()?;
     }
     for permission in permissions.iter().filter(|_| main) {
         out.permission(permission)?;

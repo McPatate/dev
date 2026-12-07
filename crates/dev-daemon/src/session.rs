@@ -5,12 +5,14 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, LoadSessionRequest, Meta,
-    NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
+    AgentCapabilities, AvailableCommandInput, ClientCapabilities, ClientSessionCapabilities,
+    CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, InitializeRequest,
+    LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, ToolCallLocation, ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -267,7 +269,10 @@ async fn drive(
             let ready = ready.clone();
             let root = root.clone();
             async move |cx: ConnectionTo<Agent>| {
+                let session =
+                    ClientSessionCapabilities::new().compaction(CompactionCapabilities::new());
                 let initialize = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(ClientCapabilities::new().session(session))
                     .client_info(Implementation::new("dev", env!("CARGO_PKG_VERSION")));
                 let initialized = cx.send_request(initialize).block_task().await?;
                 let steering = initialized
@@ -548,11 +553,78 @@ fn chunk(kind: &str, chunk: &ContentChunk) -> Option<Value> {
     Some(value)
 }
 
+/// The `compaction` update of a compaction that Claude Code's adapter reports as
+/// a `compact` tool call, as it does to a client without the compaction updates:
+/// its facts are in `rawOutput`. `None` for any other tool call.
+fn compact_call(
+    id: &str,
+    status: Option<&ToolCallStatus>,
+    facts: Option<&Value>,
+    meta: Option<&Meta>,
+) -> Option<Value> {
+    if meta?.get("claudeCode")?.get("toolName")? != "compact" {
+        return None;
+    }
+    let mut value = json!({ "kind": "compaction", "id": id });
+    if let Some(status) = status {
+        value["status"] = match status {
+            ToolCallStatus::Completed => "completed",
+            ToolCallStatus::Failed => "failed",
+            _ => "started",
+        }
+        .into();
+    }
+    let Some(facts) = facts else {
+        return Some(value);
+    };
+    for (key, fact) in [("before", "preTokens"), ("after", "postTokens")] {
+        if let Some(tokens) = facts[fact].as_u64() {
+            value[key] = tokens.into();
+        }
+    }
+    if let Some(trigger) = facts["trigger"].as_str() {
+        let trigger = if trigger == "automatic" {
+            "auto"
+        } else {
+            trigger
+        };
+        value["trigger"] = trigger.into();
+    }
+    if let Some(error) = facts["error"].as_str() {
+        value["error"] = error.into();
+    }
+    Some(value)
+}
+
+fn texts(blocks: &[ContentBlock]) -> String {
+    blocks.iter().filter_map(text).collect()
+}
+
 /// Maps an ACP `session/update` onto a `dev/update` payload; `None` for variants dev does not show.
 pub fn map_update(update: SessionUpdate) -> Option<Value> {
     Some(match update {
         SessionUpdate::AgentMessageChunk(content) => chunk("message", &content)?,
         SessionUpdate::AgentThoughtChunk(content) => chunk("thought", &content)?,
+        SessionUpdate::ToolCall(call)
+            if let Some(compaction) = compact_call(
+                &call.tool_call_id.0,
+                Some(&call.status),
+                call.raw_output.as_ref(),
+                call.meta.as_ref(),
+            ) =>
+        {
+            compaction
+        }
+        SessionUpdate::ToolCallUpdate(update)
+            if let Some(compaction) = compact_call(
+                &update.tool_call_id.0,
+                update.fields.status.as_ref(),
+                update.fields.raw_output.as_ref(),
+                update.meta.as_ref(),
+            ) =>
+        {
+            compaction
+        }
         SessionUpdate::ToolCall(call) => {
             let mut value = json!({
                 "kind": "tool_call",
@@ -589,6 +661,46 @@ pub fn map_update(update: SessionUpdate) -> Option<Value> {
         }
         SessionUpdate::ConfigOptionUpdate(update) => {
             json!({ "kind": "config", "options": config(&update.config_options) })
+        }
+        SessionUpdate::CompactionUpdate(update) => {
+            let status = match update.status {
+                CompactionStatus::InProgress => "started",
+                CompactionStatus::Completed => "completed",
+                CompactionStatus::Failed => "failed",
+                CompactionStatus::Cancelled => "cancelled",
+                _ => return None,
+            };
+            let mut value =
+                json!({ "kind": "compaction", "id": update.compaction_id.0, "status": status });
+            if let MaybeUndefined::Value(summary) = &update.summary {
+                value["summary"] = texts(summary).into();
+            }
+            if let MaybeUndefined::Value(error) = update.error {
+                value["error"] = error.into();
+            }
+            value
+        }
+        SessionUpdate::CompactionSummaryChunk(chunk) => json!({
+            "kind": "compaction_summary",
+            "id": chunk.compaction_id.0,
+            "text": text(&chunk.content)?,
+        }),
+        SessionUpdate::AvailableCommandsUpdate(update) => {
+            let commands: Vec<Value> = update
+                .available_commands
+                .into_iter()
+                .map(|command| {
+                    let mut value = json!({ "name": command.name.trim_start_matches('/') });
+                    if !command.description.is_empty() {
+                        value["description"] = command.description.into();
+                    }
+                    if let Some(AvailableCommandInput::Unstructured(input)) = command.input {
+                        value["hint"] = input.hint.into();
+                    }
+                    value
+                })
+                .collect();
+            json!({ "kind": "commands", "commands": commands })
         }
         SessionUpdate::Plan(plan) => json!({
             "kind": "plan",

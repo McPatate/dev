@@ -2222,3 +2222,225 @@ fn an_idle_stop_of_zero_keeps_agents() {
     std::thread::sleep(PAST_IDLE);
     assert!(alive(pid) && agent_pid(&fixture) == Some(pid));
 }
+
+/// The `compaction` and `compaction_summary` updates of `updates`, without their `seq`.
+fn compactions(updates: &[Value]) -> Vec<Value> {
+    updates
+        .iter()
+        .filter(|u| {
+            u["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("compaction"))
+        })
+        .map(|u| {
+            let mut update = u.clone();
+            update.as_object_mut().unwrap().remove("seq");
+            update
+        })
+        .collect()
+}
+
+/// Runs a raw send that asks for no permission; returns its updates.
+fn compact(client: &mut Client, root: &str, note: &str) -> Vec<Value> {
+    client.notifications.clear();
+    let result = client.call(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    assert_eq!(result["stop_reason"], "end_turn", "{result}");
+    updates(&std::mem::take(&mut client.notifications))
+}
+
+#[test]
+fn compactions_are_logged_with_their_summary() {
+    let mut fixture = Fixture::new("compact");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "/compact [hold]" }),
+    );
+    let started = json!({
+        "kind": "compaction", "id": "compact-2", "status": "started", "before": 1000,
+    });
+    assert_eq!(client.update(|u| u["kind"] == "compaction"), started);
+    let permission = client.permission();
+    let mut other = fixture.client();
+    assert_eq!(
+        other.call("dev/roots", json!({}))["roots"][0]["compacting"],
+        true
+    );
+    assert_eq!(top(&mut other)["compacting"], true);
+    assert_eq!(subscribe(&fixture)["session"]["compacting"], true);
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    let completed = json!({
+        "kind": "compaction", "id": "compact-2", "status": "completed",
+        "before": 1000, "after": 300,
+    });
+    let summary =
+        |text: &str| json!({ "kind": "compaction_summary", "id": "compact-2", "text": text });
+    let live = updates(&client.seen);
+    assert_eq!(
+        compactions(&live),
+        [
+            started.clone(),
+            summary("The user "),
+            summary("said hi."),
+            completed.clone()
+        ]
+    );
+    let after = live
+        .iter()
+        .position(|u| u["kind"] == "usage" && u["used"] == 300);
+    let logged = live.iter().position(|u| *u == completed);
+    assert!(logged < after, "{live:?}");
+    let entry = other.call("dev/roots", json!({}))["roots"][0].clone();
+    assert!(entry.get("compacting").is_none(), "{entry}");
+    let subscribed = subscribe(&fixture);
+    assert!(subscribed["session"].get("compacting").is_none());
+    assert_eq!(
+        compactions(subscribed["events"].as_array().unwrap()),
+        [started, summary("The user said hi."), completed]
+    );
+
+    // A summary on the last update; a failure.
+    let live = compact(&mut client, &root, "/compact [whole]");
+    let id = json!("compact-3");
+    assert_eq!(
+        compactions(&live),
+        [
+            json!({ "kind": "compaction", "id": id, "status": "started", "before": 300 }),
+            json!({ "kind": "compaction_summary", "id": id, "text": "The user said hi." }),
+            json!({
+                "kind": "compaction", "id": id, "status": "completed", "before": 300, "after": 300,
+            }),
+        ]
+    );
+    let live = compact(&mut client, &root, "/compact [fail]");
+    let id = json!("compact-4");
+    assert_eq!(
+        compactions(&live),
+        [
+            json!({ "kind": "compaction", "id": id, "status": "started", "before": 300 }),
+            json!({
+                "kind": "compaction", "id": id, "status": "failed", "before": 300,
+                "error": "Conversation too long",
+            }),
+        ]
+    );
+    assert!(top(&mut other).get("compacting").is_none());
+
+    let events = subscribe(&fixture)["events"].clone();
+    fixture.restart(false);
+    assert_eq!(subscribe(&fixture)["events"], events);
+}
+
+#[test]
+fn a_compaction_reported_as_a_tool_call() {
+    let fixture = Fixture::with_agent("compact-tool", " --legacy-compaction");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let live = compact(&mut client, &root, "/compact");
+    assert!(
+        live.iter()
+            .all(|u| !u["kind"].as_str().unwrap().starts_with("tool_call")),
+        "{live:?}"
+    );
+    assert_eq!(
+        compactions(&live),
+        [
+            json!({ "kind": "compaction", "id": "compact-1", "status": "started" }),
+            json!({
+                "kind": "compaction", "id": "compact-1", "status": "completed",
+                "before": 412_000, "after": 38_000, "trigger": "manual",
+            }),
+        ]
+    );
+
+    let live = compact(&mut client, &root, "/compact [fail]");
+    assert_eq!(
+        compactions(&live)[1],
+        json!({
+            "kind": "compaction", "id": "compact-2", "status": "failed", "before": 38_000,
+            "error": "Conversation too long",
+        })
+    );
+
+    // Left running by the agent, it ends with the turn.
+    let live = compact(&mut client, &root, "/compact [dangle]");
+    let cancelled = json!({
+        "kind": "compaction", "id": "compact-3", "status": "cancelled", "before": 38_000,
+    });
+    assert_eq!(compactions(&live)[1], cancelled);
+    let ended = live.iter().position(|u| u["kind"] == "turn_ended");
+    assert_eq!(
+        live.iter().position(|u| *u == cancelled),
+        ended.map(|e| e - 1)
+    );
+    assert!(top(&mut client).get("compacting").is_none());
+}
+
+#[test]
+fn commands_are_live_and_kept_until_reset() {
+    let fixture = Fixture::stopping_idle("commands", " --commands --resume", Some("1"));
+    let root = fixture.root().to_owned();
+    let commands = |changed: bool| {
+        let mut commands = vec![
+            json!({
+                "name": "compact",
+                "description": "Clear conversation history but keep a summary in context",
+                "hint": "<optional custom summarization instructions>",
+            }),
+            json!({ "name": "review", "description": "Review a pull request" }),
+        ];
+        if changed {
+            commands.push(json!({ "name": "deploy", "hint": "<env>" }));
+        }
+        Value::from(commands)
+    };
+    let listed = |notifications: &[Value]| -> Vec<Value> {
+        updates(notifications)
+            .into_iter()
+            .filter(|u| u["kind"] == "commands")
+            .map(|u| u["commands"].clone())
+            .collect()
+    };
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    assert_eq!(listed(&notifications), [commands(false)]);
+    assert_eq!(subscribe(&fixture)["session"]["commands"], commands(false));
+
+    let pid = agent_pid(&fixture).expect("a live agent");
+    wait_for_stop(&fixture, pid);
+    assert_eq!(subscribe(&fixture)["session"]["commands"], commands(false));
+
+    // A resumed session lists the same ones, which is no change.
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({
+        "root": root, "raw": true, "note": "/review 12 [commands]",
+    }));
+    let live = updates(&notifications);
+    assert_eq!(echoed_prompt(&live), "/review 12 [commands]");
+    assert_eq!(listed(&notifications), [commands(true)]);
+    let subscribed = subscribe(&fixture);
+    assert_eq!(subscribed["session"]["commands"], commands(true));
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(
+        events.iter().all(|e| e["kind"] != "commands"),
+        "{subscribed}"
+    );
+    let transcript = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .map(|entry| {
+            std::fs::read_to_string(entry.unwrap().path().join("transcript.jsonl")).unwrap()
+        })
+        .collect::<String>();
+    assert!(!transcript.contains("\"commands\""), "{transcript}");
+
+    client.call("dev/reset", json!({ "root": root }));
+    assert!(subscribe(&fixture)["session"].is_null());
+}
