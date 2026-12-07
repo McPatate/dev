@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,10 +9,17 @@ use tokio::process::Command;
 
 const BASELINE_REF: &str = "refs/dev/baseline";
 
+/// Keeps the user's hooks out of the daemon's git runs (`post-index-change` on the
+/// private index, `reference-transaction` on `refs/dev/*`).
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
 /// A git work tree containing a workspace root.
 pub struct Repo {
     root: PathBuf,
     git_dir: PathBuf,
+    /// Where this work tree's `refs/dev/*` refs go: linked worktrees share their
+    /// main one's refs, so each gets its own namespace under `refs/dev/worktrees/`.
+    refs: String,
 }
 
 impl Repo {
@@ -19,7 +27,13 @@ impl Repo {
     pub async fn open(root: &Path) -> Result<Self> {
         let out = git(
             root,
-            &["rev-parse", "--is-inside-work-tree", "--absolute-git-dir"],
+            &[
+                "rev-parse",
+                "--is-inside-work-tree",
+                "--absolute-git-dir",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
             &[],
         )
         .await
@@ -28,15 +42,51 @@ impl Repo {
         if lines.next() != Some("true") {
             bail!("{} is not inside a git work tree", root.display());
         }
-        let git_dir = lines.next().context("git did not report a git dir")?.into();
+        let git_dir: PathBuf = lines.next().context("git did not report a git dir")?.into();
+        let common_dir = Path::new(lines.next().context("git did not report a common dir")?);
+        let refs = match git_dir.file_name() {
+            Some(name) if git_dir != common_dir => {
+                format!("refs/dev/worktrees/{}", name.to_string_lossy())
+            }
+            _ => "refs/dev".to_owned(),
+        };
         Ok(Self {
             root: root.to_path_buf(),
             git_dir,
+            refs,
         })
     }
 
-    async fn git(&self, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    /// The full name of this work tree's ref `refs/dev/<name>`.
+    pub fn dev_ref(&self, name: &str) -> String {
+        format!("{}/{name}", self.refs)
+    }
+
+    /// Runs git in the root.
+    pub async fn git(&self, args: &[&str], env: &[(&str, &OsStr)]) -> Result<String> {
         git(&self.root, args, env).await
+    }
+
+    pub async fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        output(&self.root, args, &[]).await
+    }
+
+    pub async fn git_stdin(&self, args: &[&str], input: &[u8]) -> Result<String> {
+        git_stdin(&self.root, args, input).await
+    }
+
+    /// A path for a private index, unique to this call; the caller removes it.
+    pub fn temp_index(&self) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        self.git_dir.join(format!(
+            "dev-snapshot-{}-{}.index",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
     /// HEAD's tree, or the empty tree when there are no commits yet.
@@ -47,12 +97,9 @@ impl Repo {
         {
             Ok(tree) => Ok(tree.trim().to_owned()),
             Err(_) => {
-                let tree = git_stdin(
-                    &self.root,
-                    &["hash-object", "-t", "tree", "-w", "--stdin"],
-                    b"",
-                )
-                .await?;
+                let tree = self
+                    .git_stdin(&["hash-object", "-t", "tree", "-w", "--stdin"], b"")
+                    .await?;
                 Ok(tree.trim().to_owned())
             }
         }
@@ -61,13 +108,8 @@ impl Repo {
     /// Writes the whole working tree (respecting ignores) as a tree object,
     /// through a temporary index so the user's index is untouched.
     pub async fn snapshot(&self) -> Result<String> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let index = self.git_dir.join(format!(
-            "dev-snapshot-{}-{}.index",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let env = [("GIT_INDEX_FILE", index.as_path())];
+        let index = self.temp_index();
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let result = async {
             if self
                 .git(&["rev-parse", "--verify", "-q", "HEAD"], &[])
@@ -122,9 +164,18 @@ impl Repo {
     }
 }
 
-async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+async fn git(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<String> {
+    let out = output(cwd, args, env).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn output(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
-    command.current_dir(cwd).args(args).stdin(Stdio::null());
+    command
+        .current_dir(cwd)
+        .args(NO_HOOKS)
+        .args(args)
+        .stdin(Stdio::null());
     for (key, value) in env {
         command.env(key, value);
     }
@@ -134,6 +185,7 @@ async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String>
 async fn git_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     let mut child = Command::new("git")
         .current_dir(cwd)
+        .args(NO_HOOKS)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -142,10 +194,11 @@ async fn git_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     let mut stdin = child.stdin.take().context("git stdin")?;
     stdin.write_all(input).await?;
     drop(stdin);
-    finish(args, child.wait_with_output().await?)
+    let out = finish(args, child.wait_with_output().await?)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn finish(args: &[&str], output: std::process::Output) -> Result<String> {
+fn finish(args: &[&str], output: std::process::Output) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!(
             "git {} failed: {}",
@@ -153,5 +206,5 @@ fn finish(args: &[&str], output: std::process::Output) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }

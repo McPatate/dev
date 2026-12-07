@@ -10,7 +10,9 @@ use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::state::{Daemon, Outbox, Outgoing};
+use crate::changes;
+use crate::snapshot::Repo;
+use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::turn;
 use crate::wire::{self, RpcError};
 
@@ -93,6 +95,29 @@ struct Unqueue {
     id: Value,
 }
 
+#[derive(Deserialize)]
+struct Changes {
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+struct ChangeFile {
+    id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct Toured {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    path: PathBuf,
+    before: Option<String>,
+}
+
 fn numeric_id(id: &Value) -> Option<u64> {
     match id {
         Value::Number(n) => n.as_u64(),
@@ -117,6 +142,13 @@ fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
         return Err(RpcError::invalid_params("root must be an absolute path"));
     }
     Ok(path.components().collect())
+}
+
+/// The root's git work tree, for the change sets which need one.
+async fn repo(root: &Root) -> Result<Repo, RpcError> {
+    Repo::open(&root.path)
+        .await
+        .map_err(|error| RpcError::new(format!("change sets are unavailable: {error:#}")))
 }
 
 async fn request(
@@ -204,6 +236,28 @@ async fn handle(
             if !root.answer_permission(permission, reply.option_id) {
                 return Err(RpcError::new("no such pending permission"));
             }
+            json!({})
+        }
+        "dev/changes" => {
+            let root = daemon.root(&root_path(params)?);
+            let Changes { all } = parse(params)?;
+            changes::list(&root, &repo(&root).await?, all).await?
+        }
+        "dev/changeFile" => {
+            let root = daemon.root(&root_path(params)?);
+            let ChangeFile { id, path } = parse(params)?;
+            changes::file(&repo(&root).await?, &id, &path).await?
+        }
+        "dev/toured" => {
+            let root = daemon.root(&root_path(params)?);
+            let Toured { id } = parse(params)?;
+            changes::tour(&repo(&root).await?, &id).await?;
+            json!({})
+        }
+        "dev/saved" => {
+            let root = daemon.root(&root_path(params)?);
+            let Saved { path, before } = parse(params)?;
+            changes::saved(&root, &repo(&root).await?, &path, before.as_deref()).await?;
             json!({})
         }
         "dev/shutdown" => json!({}),

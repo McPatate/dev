@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::changes::{self, Running};
 use crate::registry::AgentSpec;
 use crate::session;
 use crate::snapshot::Repo;
@@ -31,6 +32,7 @@ pub struct SendParams {
 }
 
 struct Prepared {
+    agent: String,
     cx: ConnectionTo<Agent>,
     session_id: SessionId,
     generation: u64,
@@ -89,6 +91,7 @@ pub async fn send(
         }
     };
 
+    let title = changes::title(note.as_deref());
     let prepared = match prepare(daemon, root, params, note, &repo, epoch, queue_id).await {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -99,12 +102,18 @@ pub async fn send(
         }
     };
     let Prepared {
+        agent,
         cx,
         session_id,
         generation,
         prompt,
         started,
     } = prepared;
+    if let Ok(repo) = &repo {
+        let turn = root.state().saved.turns + 1;
+        let running = Running { agent, turn, title };
+        changes::turn_started(root, repo, running).await;
+    }
     root.push(started);
     let result = cx
         .send_request(PromptRequest::new(
@@ -123,16 +132,14 @@ pub async fn send(
                 .is_some_and(|s| s.generation == generation)
     };
     let mut baseline = None;
-    if alive && let Ok(repo) = &repo {
-        match repo.snapshot().await {
-            Ok(tree) => {
-                if let Err(error) = repo.keep(&tree).await {
-                    tracing::warn!("cannot keep baseline: {error:#}");
-                }
-                baseline = Some(tree);
-            }
-            Err(error) => tracing::warn!("cannot snapshot after turn: {error:#}"),
+    if let Ok(repo) = &repo
+        && let Some(tree) = changes::turn_ended(root, repo).await
+        && alive
+    {
+        if let Err(error) = repo.keep(&tree).await {
+            tracing::warn!("cannot keep baseline: {error:#}");
         }
+        baseline = Some(tree);
     }
     if alive {
         let mut state = root.state();
@@ -285,6 +292,7 @@ async fn prepare(
     }
     let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
     Ok(Prepared {
+        agent: spec.id.clone(),
         cx,
         session_id,
         generation,

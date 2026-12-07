@@ -10,6 +10,7 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::changes::Running;
 use crate::registry::Registry;
 use crate::session::Session;
 use crate::store::{Saved, Store};
@@ -136,6 +137,8 @@ pub struct RootState {
     pub epoch: u64,
     permissions: BTreeMap<u64, Pending>,
     next_permission: u64,
+    /// The agent turn the work tree's changes are attributed to, once it has started.
+    pub running: Option<Running>,
 }
 
 struct Waiter {

@@ -1,3 +1,4 @@
+mod changes;
 mod registry;
 mod server;
 mod session;

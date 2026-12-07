@@ -10,6 +10,9 @@
 //! (which replays a `REPLAYED:` chunk), and `--fail-restore` refuses both. With
 //! either, its thought chunk names its session and how it got it (`new`,
 //! `resumed` or `loaded`).
+//!
+//! `--draft` also writes `agent_draft.txt` before asking for permission, so the
+//! turn has edited the root while it waits.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -35,6 +38,7 @@ struct State {
     session: Option<(SessionId, &'static str)>,
     turns: u32,
     prompting: u32,
+    draft: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
@@ -72,14 +76,15 @@ async fn run_turn(
     let session = request.session_id.clone();
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let prompt = text(&request.prompt);
-    let (cwd, turn, thought) = {
+    let (cwd, turn, thought, draft) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
         let thought = match &state.session {
             Some((id, how)) => format!("thinking in {id} ({how})"),
             None => "thinking".to_owned(),
         };
-        (state.cwd.clone().unwrap_or_default(), state.turns, thought)
+        let cwd = state.cwd.clone().unwrap_or_default();
+        (cwd, state.turns, thought, state.draft)
     };
     let file = cwd.join("agent_output.txt");
 
@@ -100,6 +105,13 @@ async fn run_turn(
             .locations(vec![ToolCallLocation::new(file.clone()).line(1)]),
     ))?;
 
+    if draft {
+        std::fs::write(
+            cwd.join("agent_draft.txt"),
+            format!("draft on turn {turn}\n"),
+        )
+        .map_err(agent_client_protocol::Error::into_internal_error)?;
+    }
     let permission = cx
         .send_request(RequestPermissionRequest::new(
             session.clone(),
@@ -131,8 +143,11 @@ async fn run_turn(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let state = Arc::new(Mutex::new(State::default()));
     let flag = |name: &str| std::env::args().any(|arg| arg == name);
+    let state = Arc::new(Mutex::new(State {
+        draft: flag("--draft"),
+        ..State::default()
+    }));
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
     Agent
