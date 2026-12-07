@@ -366,6 +366,26 @@ local requests = {
     session_extra = params
     return vim.empty_dict()
   end,
+  -- Sets the option of the session's config, which refuses values it does not list.
+  ["dev/setConfig"] = function(params)
+    local options = session_extra.config
+    for _, o in ipairs(options or {}) do
+      if o.id == params.id then
+        local listed = vim.iter(o.options):any(function(c)
+          return c.value == params.value
+        end)
+        if params.value == "haiku" then
+          return nil, "haiku is not available on this plan"
+        end
+        if not listed then
+          return nil, ("Invalid value for config option %s: %s"):format(params.id, params.value)
+        end
+        o.value = params.value
+        notify("dev/update", { root = params.root, update = { kind = "config", options = options } })
+      end
+    end
+    return vim.empty_dict()
+  end,
   ["dev/reset"] = function()
     retained = {}
     return vim.empty_dict()
@@ -449,7 +469,11 @@ local function handle(msg)
   end
   local fn = requests[msg.method]
   if fn then
-    respond(msg.id, fn(msg.params))
+    local result, err = fn(msg.params)
+    if err then
+      return respond_error(msg.id, err)
+    end
+    respond(msg.id, result)
   else
     respond_error(msg.id, "unknown method " .. msg.method)
   end

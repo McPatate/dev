@@ -27,6 +27,30 @@ local THOUGHT = {}
 -- Lines of a pending prompt shown before the rest is summed up.
 local PENDING_LINES = 5
 
+-- Milliseconds the streamed text waits to be written with the chunks that follow it.
+M.FRAME = 40
+
+-- Markdown injections of the conversation: Neovim's own but html's, which is combined and so
+-- makes every change scan the whole conversation.
+local INJECTIONS = [[
+(fenced_code_block
+  (info_string
+    (language) @injection.language)
+  (code_fence_content) @injection.content)
+
+([
+  (inline)
+  (pipe_table_cell)
+] @injection.content
+  (#set! injection.language "markdown_inline"))
+]]
+
+-- Lines a markdown tree of the conversation holds before the next prompt starts another one.
+local REGION_LINES = 400
+
+-- End of a treesitter range that has none.
+local OPEN = 2 ^ 32 - 1
+
 -- Tools that run a subagent, by the agent's name for them.
 local AGENT_TOOLS = { Agent = true, Task = true }
 
@@ -101,6 +125,7 @@ local function reset(v)
   v.plan, v.stream, v.empty = nil, nil, true
   v.blocks, v.block, v.folds = {}, nil, nil
   v.prompts, v.pending, v.expanded = {}, {}, nil
+  v.regions = {}
 end
 
 local function done(t)
@@ -301,6 +326,7 @@ local function view(root)
   api.nvim_buf_set_name(buf, "dev://activity" .. root)
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].filetype = "markdown"
+  pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
   pcall(vim.treesitter.start, buf, "markdown")
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_root = root
@@ -417,6 +443,84 @@ local function show_end(w)
   end
 end
 
+--- Splits the conversation into markdown trees of about REGION_LINES lines that start at a
+--- prompt (`v.regions` holds the marks of those prompts), so that a change re-parses the last
+--- one only: the markdown parser reads its whole tree again on every change, and the injections
+--- are looked for in every tree. Checks every region against the marks when `all`, else only
+--- adds back the regions that lost their tree to an edit (the LanguageTree keeps only those
+--- that have one). Uses private fields of the LanguageTree: without them, it is one tree.
+local function regions(v, all)
+  local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
+  if not (parser and parser._trees and parser._valid_regions and parser._num_valid_regions) then
+    return
+  end
+  local have = parser._regions or {}
+  local count = #v.regions + 1
+  if not all then
+    local whole = true
+    for i = 1, count do
+      whole = whole and have[i] ~= nil
+    end
+    if whole then
+      return
+    end
+  end
+  local buf = v.buf
+  local starts = { 0 }
+  for _, mark in ipairs(v.regions) do
+    starts[#starts + 1] = math.max(mark_row(v, mark), starts[#starts])
+  end
+  local want = {}
+  for i, row in ipairs(starts) do
+    local stop = starts[i + 1]
+    -- The last region has no end, for the lines appended after it to be in it.
+    local stop_byte = stop and api.nvim_buf_get_offset(buf, stop) or OPEN
+    want[i] = { { row, 0, api.nvim_buf_get_offset(buf, row), stop or OPEN, stop and 0 or OPEN, stop_byte } }
+  end
+  local changed = false
+  for i = 1, math.max(#want, vim.tbl_count(have)) do
+    if have[i] and want[i] and (not all or vim.deep_equal(have[i], want[i])) then
+      want[i] = have[i]
+    else
+      changed = true
+      parser._valid_regions[i] = nil
+      if not want[i] then
+        parser._trees[i] = nil
+      end
+    end
+  end
+  if not changed then
+    return
+  end
+  parser._regions = want
+  parser._num_regions = #want
+  parser._num_valid_regions = vim.tbl_count(parser._valid_regions)
+  parser._is_entirely_valid = false
+end
+
+--- Parses the regions of the conversation that have no tree yet, a few milliseconds per event
+--- loop tick: an edit drops the regions without a tree, `regions` adds them back.
+local function parse_regions(v)
+  local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
+  if not (parser and parser._trees and parser._regions) then
+    return
+  end
+  local start = vim.uv.hrtime()
+  for i, region in pairs(parser._regions) do
+    if not parser._trees[i] then
+      parser:parse({ region[1][1], 0, region[1][4], 0 })
+      if vim.uv.hrtime() - start > 4e6 then
+        vim.schedule(function()
+          if api.nvim_buf_is_valid(v.buf) then
+            parse_regions(v)
+          end
+        end)
+        return
+      end
+    end
+  end
+end
+
 --- Runs `fn` with the buffer modifiable. Windows that showed the end keep showing it: those with
 --- the cursor on the last line, and those the user is not in whose last line was on screen.
 local function edit(v, fn)
@@ -433,14 +537,20 @@ local function edit(v, fn)
   vim.bo[buf].modifiable = true
   fn()
   vim.bo[buf].modifiable = false
+  regions(v, v.split)
+  v.split = nil
   local lo, hi, new = refold(v)
   if lo then
     for _, w in ipairs(wins) do
       if vim.wo[w].foldmethod == "expr" then
         -- A fold can grow over lines that did not change, which 'foldexpr' is not asked about
-        -- again. Setting 'foldmethod' would ask about every line; this is what treesitter folds
-        -- use for a range.
-        vim._foldupdate(w, lo - 1, hi)
+        -- again. `_foldupdate` (private, used by treesitter folds) asks about these lines only;
+        -- setting 'foldmethod' asks about all of them.
+        if vim._foldupdate then
+          vim._foldupdate(w, lo - 1, hi)
+        else
+          vim.wo[w].foldmethod = "expr"
+        end
         -- A new fold is created open when the user opened the one before it.
         api.nvim_win_call(w, function()
           for _, lnum in ipairs(new) do
@@ -552,6 +662,9 @@ local function tool_text(root, t, full)
     what = vim.fn.strcharpart(what, 0, TOOL_WIDTH - 1) .. "…"
   end
   local line = ("%s %s  %s"):format(icon, t.agent and "agent" or t.tool_kind or "tool", what)
+  if t.settings then
+    line = ("%s (%s)"):format(line, t.settings)
+  end
   if t.calls then
     line = ("%s · %d tool call%s"):format(line, t.calls, t.calls == 1 and "" or "s")
   end
@@ -734,6 +847,11 @@ local function prompt(v, u)
   end
   local row = append(v, lines)
   v.prompts[#v.prompts + 1] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
+  local start = v.regions[1] and mark_row(v, v.regions[#v.regions]) or 0
+  if row - start >= REGION_LINES then
+    v.regions[#v.regions + 1] = v.prompts[#v.prompts]
+    v.split = true
+  end
   for r = row, row + #lines - 1 do
     line_hl(v, r, "DevPrompt")
   end
@@ -812,9 +930,53 @@ local function show(v, u, live)
   end
 end
 
---- Renders one `dev/update` payload; `live` is false while replaying retained events.
+--- Writes the streamed text waiting for its frame.
+local function flush(v)
+  local chunks = v.chunks
+  if not chunks then
+    return
+  end
+  v.chunks = nil
+  edit(v, function()
+    for _, c in ipairs(chunks) do
+      stream(v, c[1], c[2])
+    end
+  end)
+end
+
+--- Renders one `dev/update` payload; `live` is false while replaying retained events. Live
+--- text chunks are written together once per FRAME, and before anything else.
 function M.apply(root, u, live)
   local v = view(root)
+  local kind = u.kind
+  if kind == "message" or kind == "thought" then
+    if val(u.parent) then
+      return
+    end
+    if live then
+      local chunks = v.chunks
+      if not chunks then
+        chunks = {}
+        v.chunks = chunks
+        v.timer = v.timer or assert(vim.uv.new_timer())
+        v.timer:start(
+          M.FRAME,
+          0,
+          vim.schedule_wrap(function()
+            flush(v)
+          end)
+        )
+      end
+      local last = chunks[#chunks]
+      if last and last[1] == kind then
+        last[2] = last[2] .. (u.text or "")
+      else
+        chunks[#chunks + 1] = { kind, u.text or "" }
+      end
+      return
+    end
+  end
+  flush(v)
   edit(v, function()
     show(v, u, live)
   end)
@@ -827,6 +989,8 @@ function M.rebuild(root, events)
   local unanswered = vim.tbl_filter(function(p)
     return p.id == nil
   end, v.pending)
+  -- The events hold them.
+  v.chunks = nil
   edit(v, function()
     api.nvim_buf_clear_namespace(v.buf, ns, 0, -1)
     api.nvim_buf_clear_namespace(v.buf, hl_ns, 0, -1)
@@ -838,6 +1002,7 @@ function M.rebuild(root, events)
     end
     draw_pending(v)
   end)
+  parse_regions(v)
 end
 
 --- Shows the prompt of a send of `root` as pending until the daemon reports it taken (by
@@ -867,12 +1032,34 @@ function M.clear_queue(root)
   draw_pending(v)
 end
 
+--- Shows `settings` (its model and effort where they differ from its session's, or nil) on the
+--- line of the tool call `id` that runs a subagent of `root`.
+function M.subagent_settings(root, id, settings)
+  local v = view(root)
+  local t = v.tools[id]
+  if not t then
+    t = { id = id, agent = true }
+    v.tools[id] = t
+  end
+  if t.settings == settings then
+    return
+  end
+  t.settings = settings
+  if t.mark then
+    flush(v)
+    edit(v, function()
+      put_tool(v, t)
+    end)
+  end
+end
+
 --- Shows permission request `p` unless the view already does.
 function M.permission(root, p)
   local v = view(root)
   if v.perms[p.id] then
     return
   end
+  flush(v)
   edit(v, function()
     close_stream(v)
     block_end(v)

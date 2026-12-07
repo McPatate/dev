@@ -78,6 +78,12 @@ vim.ui.select = function(items, opts, cb)
     cb(items[2])
     return
   end
+  if opts.kind == "dev.config" then
+    -- Answers the choice at index `selects.config`.
+    selects.shown = { opts.prompt, vim.tbl_map(opts.format_item, items) }
+    cb(items[selects.config])
+    return
+  end
   local perms = selects.permission
   perms[#perms + 1] = opts.prompt
   open_selects = open_selects + 1
@@ -241,8 +247,72 @@ test("activity view streams the turn and updates lines in place", function()
   end, "turn end", 8000)
   eq(turn1, lines(), "activity buffer")
   ok(seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"], "tool call states were shown")
-  ok(seen["Hel"] and seen["Hello wor"], "chunks were streamed")
   eq("OpenCode idle", dev.status(), "status after the turn")
+end)
+
+test("live text chunks are written once per frame, and before any other update", function()
+  local r = base .. "/frames"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  local buf = activity.buf(r)
+  local ticks = 0
+  vim.api.nvim_buf_attach(buf, false, {
+    on_lines = function()
+      ticks = ticks + 1
+    end,
+  })
+  for _, text in ipairs({ "one ", "two\n", "three" }) do
+    activity.apply(r, { kind = "message", text = text }, true)
+  end
+  activity.apply(r, { kind = "thought", text = "hm" }, true)
+  eq(0, ticks, "nothing written yet")
+  wait(function()
+    return ticks > 0
+  end, "frame")
+  eq({ "❯ go", "", "one two", "three", "", "hm" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "all chunks")
+  activity.apply(r, { kind = "message", text = "four" }, true)
+  activity.apply(r, { kind = "tool_call", id = "a", tool_kind = "read", title = "x", status = "pending" }, true)
+  eq(
+    { "", "four", "", "○ read  x  pending" },
+    vim.api.nvim_buf_get_lines(buf, 6, -1, false),
+    "flushed before the tool call"
+  )
+end)
+
+test("a long conversation is parsed in parts that a change re-parses one at a time", function()
+  local r = base .. "/regions"
+  local events = {}
+  for t = 1, 6 do
+    events[#events + 1] = { kind = "turn_started", mode = "raw", note = "turn " .. t }
+    events[#events + 1] = { kind = "message", text = ("`code` and words\n\n"):rep(100) }
+    events[#events + 1] = { kind = "turn_ended", stop_reason = "end_turn" }
+  end
+  activity.rebuild(r, events)
+  local buf = activity.buf(r)
+  local parser = vim.treesitter.get_parser(buf, "markdown")
+  wait(function()
+    return vim.tbl_count(parser:trees()) == #parser:included_regions()
+  end, "every part parsed")
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "more" }, false)
+  parser:parse(true)
+  local parts = #parser:included_regions()
+  ok(parts >= 2, "several parts: " .. parts)
+  activity.apply(r, { kind = "message", text = "new `text`" }, false)
+  eq(parts, #parser:included_regions(), "parts kept")
+  local invalid = {}
+  for i = 1, parts do
+    if not parser:is_valid(true, { parser:included_regions()[i][1][1], 0, parser:included_regions()[i][1][4], 0 }) then
+      invalid[#invalid + 1] = i
+    end
+  end
+  eq({ parts }, invalid, "only the last part to parse again")
+  parser:parse(true)
+  local function raw(row, col)
+    return vim.iter(vim.treesitter.get_captures_at_pos(buf, row, col)):any(function(c)
+      return c.capture == "markup.raw"
+    end)
+  end
+  ok(raw(2, 1), "first turn highlighted")
+  ok(raw(vim.api.nvim_buf_line_count(buf) - 1, 6), "last turn highlighted")
 end)
 
 test("thoughts are dimmed", function()
@@ -795,13 +865,14 @@ test("cancel puts the prompts of the waiting sends back in the input, in send or
     for _, text in ipairs({ "one", "two\nlines", "three" }) do
       type_and_send(text)
     end
+    dev.send("the note of a sketch")
     wait(function()
-      return #activity.queue(root) == 3
+      return #activity.queue(root) == 4
     end, "queued " .. order)
     -- A send of another client, whose drop the daemon reports later.
     push({ kind = "queued", id = 100 + i, mode = "raw", note = "theirs", client_id = "other-" .. i })
     wait(function()
-      return #activity.queue(root) == 4
+      return #activity.queue(root) == 5
     end, "queued theirs " .. order)
     vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "mine" })
     notifications = {}
@@ -810,7 +881,7 @@ test("cancel puts the prompts of the waiting sends back in the input, in send or
       return not working()
     end, "cancelled " .. order)
     push({ kind = "unqueued", id = 100 + i, client_id = "other-" .. i })
-    local expected = { "one", "", "two", "lines", "", "three", "", "theirs", "", "mine" }
+    local expected = { "one", "", "two", "lines", "", "three", "", "the note of a sketch", "", "theirs", "", "mine" }
     wait(function()
       return vim.deep_equal(expected, input_lines())
     end, "prompts back " .. order)
@@ -1005,6 +1076,126 @@ test("subagents: their work is a count on their tool call line, their tasks are 
   wait(function()
     return vim.wo[panel.input_win()].winbar == ""
   end, "gone after a new subscribe")
+end)
+
+test("the model and effort pickers set the session's config options", function()
+  local function options()
+    return {
+      {
+        id = "model",
+        name = "Model",
+        category = "model",
+        value = "sonnet",
+        options = {
+          { value = "haiku", name = "Haiku" },
+          { value = "sonnet", name = "Sonnet", description = "Balanced" },
+          { value = "opus", name = "Opus" },
+        },
+      },
+      {
+        id = "thinking",
+        name = "Thinking",
+        category = "thought_level",
+        value = "medium",
+        options = { { value = "low", name = "Low" }, { value = "medium", name = "Medium" } },
+      },
+    }
+  end
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+  notifications = {}
+  vim.cmd("DevModel")
+  eq(
+    { { msg = "dev: no model to choose from yet: the agent tells them once a session runs" } },
+    notifications,
+    "nothing to choose"
+  )
+
+  assert(client():request_sync("test/session", { config = options() }, 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return input_hint() == "ask OpenCode · Sonnet · Medium · s send · ↑ history · q close"
+  end, "model and effort in the hint")
+
+  selects.config = 3
+  vim.cmd("DevModel")
+  eq(
+    { "dev model", { "  Haiku", "● Sonnet — Balanced", "  Opus" } },
+    selects.shown,
+    "choices, the current one marked"
+  )
+  wait(function()
+    return #received("dev/setConfig") == 1
+  end, "dev/setConfig")
+  eq({ root = root, id = "model", value = "opus" }, received("dev/setConfig")[1].params, "set the model")
+  wait(function()
+    return input_hint() == "ask OpenCode · Opus · Medium · s send · ↑ history · q close"
+  end, "new model in the hint")
+
+  notifications = {}
+  selects.config = 1
+  vim.cmd("DevModel")
+  wait(function()
+    return #notifications > 0
+  end, "refused")
+  eq(
+    { msg = "dev: haiku is not available on this plan", level = vim.log.levels.ERROR },
+    notifications[1],
+    "the agent's message"
+  )
+  eq("ask OpenCode · Opus · Medium · s send · ↑ history · q close", input_hint(), "model kept")
+
+  selects.config = 1
+  vim.cmd("DevEffort")
+  eq({ "dev effort", { "  Low", "● Medium" } }, selects.shown, "found by category")
+  wait(function()
+    return #received("dev/setConfig") == 3
+  end, "dev/setConfig effort")
+  eq({ root = root, id = "thinking", value = "low" }, received("dev/setConfig")[3].params, "set the effort")
+
+  push(
+    { kind = "config", options = { { id = "model", value = "gone", options = { { value = "gone", name = "Gone" } } } } },
+    true
+  )
+  wait(function()
+    return input_hint() == "ask OpenCode · Gone · s send · ↑ history · q close"
+  end, "live config update")
+  selects.config = 1
+  vim.cmd("DevModel")
+  vim.wait(50)
+  eq(3, #received("dev/setConfig"), "the current choice is not set again")
+  selects.config = nil
+
+  local here = {
+    root = root,
+    state = "working",
+    turns = 3,
+    queued = 0,
+    model = "Gone",
+    subagents = {
+      { id = "ag-1", name = "Look around", tools = 1, model = "Haiku" },
+      { id = "ag-2", name = "Same", model = "Gone" },
+    },
+  }
+  activity.apply(root, { kind = "turn_started", mode = "raw", note = "agents" }, false)
+  activity.apply(
+    root,
+    { kind = "tool_call", id = "ag-1", tool_name = "Agent", title = "Look around", status = "in_progress" },
+    false
+  )
+  assert(client():request_sync("test/roots", { roots = { here } }, 2000))
+  wait(function()
+    return input_bar():find("2 agents: Look around (Haiku) · Same", 1, true) ~= nil
+  end, "subagent model in the bar")
+  wait(has_line("● agent  Look around (Haiku)  in_progress"), "subagent model on its line")
+  activity.apply(root, { kind = "turn_ended", stop_reason = "end_turn" }, false)
+  assert(
+    client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 4, queued = 0 } } }, 2000)
+  )
+  assert(client():request_sync("test/session", vim.empty_dict(), 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return input_hint() == "ask OpenCode · s send · ↑ history · q close"
+  end, "config gone with the session")
 end)
 
 test("@ in the input completes files, then symbols from the language servers", function()

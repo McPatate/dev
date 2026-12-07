@@ -22,6 +22,13 @@ M.agent_name = function()
   return "agent"
 end
 
+--- The model and effort of the agent of `root`, e.g. `opus 5.5 · medium`, nil when unknown;
+--- set by `dev`.
+---@type fun(root: string): string?
+M.settings = function()
+  return nil
+end
+
 --- What the agent of `root` is doing while a turn runs, nil when idle; set by `dev`.
 ---@type fun(root: string): string?
 M.status = function()
@@ -120,7 +127,9 @@ function M.hint(root)
   end
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   if api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
-    local text = ("ask %s · s send · ↑ history · q close"):format(M.agent_name(root))
+    local settings = M.settings(root)
+    local agent = settings and ("%s · %s"):format(M.agent_name(root), settings) or M.agent_name(root)
+    local text = ("ask %s · s send · ↑ history · q close"):format(agent)
     api.nvim_buf_set_extmark(buf, ns, 0, 0, {
       virt_text = { { text, "DevInputHint" } },
       virt_text_pos = "overlay",

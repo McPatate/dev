@@ -172,7 +172,7 @@ local UNQUEUED = "removed from the queue"
 local sends = 0
 
 --- Sends not taken yet by the agent, by `client_id`: `{ root, note?, seq }`, `note` being the
---- text of a raw prompt.
+--- text the user typed (a raw prompt, or the note of a sketch).
 ---@type table<string, table>
 local unsent = {}
 
@@ -191,15 +191,15 @@ local function give_back(client_id)
   return false
 end
 
---- Sends `params` as a turn; the daemon queues it behind a running turn. A raw prompt that
---- does not get its turn (failed, taken out of the queue, dropped by a cancel) goes back to
---- the input box; it is in the prompt history either way.
+--- Sends `params` as a turn; the daemon queues it behind a running turn. The text of a send
+--- that does not get its turn (failed, taken out of the queue, dropped by a cancel) goes back
+--- to the input box; it is in the prompt history either way.
 local function send(root, params)
   sends = sends + 1
   local client_id = ("%d-%d"):format(vim.fn.getpid(), sends)
   params.client_id = client_id
   local seq = activity.pend(root, client_id, params.note, params.raw and "raw" or "sketch")
-  unsent[client_id] = { root = root, note = params.raw and params.note or nil, seq = seq }
+  unsent[client_id] = { root = root, note = params.note, seq = seq }
   local function failed(message)
     if message then
       conn.notify_error(message)
@@ -243,7 +243,7 @@ conn.on_update = function(root, u)
       local p = vim.iter(activity.queue(root)):find(function(q)
         return q.id == u.id
       end)
-      if p and p.mode == "raw" and p.note then
+      if p and p.note then
         input.restore(root, p.note, p.seq)
       end
     end
@@ -323,9 +323,113 @@ function input.usage(root)
   return ("ctx %d%%"):format(math.floor(used / size * 100 + 0.5))
 end
 
+--- The config option `id` of the session of `root`, else its first option of `category`.
+local function config_option(root, id, category)
+  local options = conn.states[root] and conn.states[root].config or {}
+  for _, o in ipairs(options) do
+    if o.id == id then
+      return o
+    end
+  end
+  for _, o in ipairs(options) do
+    if conn.val(o.category) == category then
+      return o
+    end
+  end
+end
+
+--- Name of the current choice of config option `o`.
+local function chosen(o)
+  for _, c in ipairs(o and o.options or {}) do
+    if c.value == o.value then
+      return c.name
+    end
+  end
+end
+
+--- The model and effort of the session of `root`, by display name.
+local function model_effort(root)
+  local entry = vim.iter(conn.roots):find(function(r)
+    return r.root == root
+  end) or {}
+  return chosen(config_option(root, "model", "model")) or conn.val(entry.model),
+    chosen(config_option(root, "effort", "thought_level")) or conn.val(entry.effort)
+end
+
+function input.settings(root)
+  local model, effort = model_effort(root)
+  local parts = vim.tbl_filter(function(p)
+    return p ~= nil
+  end, { model, effort })
+  return #parts > 0 and table.concat(parts, " · ") or nil
+end
+
+--- The model and effort of subagent `a` of `root` where they differ from its session's,
+--- e.g. `haiku · low`; nil when they do not.
+local function subagent_settings(root, a)
+  local model, effort = model_effort(root)
+  local parts = {}
+  for _, p in ipairs({ { conn.val(a.model), model }, { conn.val(a.effort), effort } }) do
+    if p[1] and p[1] ~= p[2] then
+      parts[#parts + 1] = p[1]
+    end
+  end
+  return #parts > 0 and table.concat(parts, " · ") or nil
+end
+
 function input.subagents(root)
   local st = conn.states[root]
-  return st and st.subagents or {}
+  return vim.tbl_map(function(a)
+    local settings = subagent_settings(root, a)
+    return settings and vim.tbl_extend("force", a, { name = ("%s (%s)"):format(a.name, settings) }) or a
+  end, st and st.subagents or {})
+end
+
+conn.on_roots = function(entry)
+  input.hint(entry.root)
+  for _, a in ipairs(conn.val(entry.subagents) or {}) do
+    activity.subagent_settings(entry.root, a.id, subagent_settings(entry.root, a))
+  end
+end
+
+--- Asks for the choice of config option `id` (else the first of `category`) of the session of
+--- the current root, and sets it; `label` names it for the user.
+local function pick_config(id, category, label)
+  local root = conn.root()
+  local option = config_option(root, id, category)
+  if not option then
+    vim.notify(("dev: no %s to choose from yet: the agent tells them once a session runs"):format(label))
+    return
+  end
+  vim.ui.select(option.options, {
+    prompt = "dev " .. label,
+    kind = "dev.config",
+    format_item = function(c)
+      local text = (c.value == option.value and "● " or "  ") .. c.name
+      local description = conn.val(c.description)
+      return description and ("%s — %s"):format(text, description) or text
+    end,
+  }, function(choice)
+    if not choice or choice.value == option.value then
+      return
+    end
+    conn.request(root, "dev/setConfig", { root = root, id = option.id, value = choice.value }, function(err)
+      if not err then
+        option.value = choice.value
+        input.hint(root)
+      end
+    end)
+  end)
+end
+
+--- Asks for the model of the agent of the current root.
+function M.model()
+  pick_config("model", "model", "model")
+end
+
+--- Asks for the effort of the agent of the current root.
+function M.effort()
+  pick_config("effort", "thought_level", "effort")
 end
 
 --- The other roots the daemon has agents on.
@@ -552,6 +656,8 @@ local function commands()
   cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
   cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
+  cmd("DevModel", M.model, { desc = "dev: choose the agent's model" })
+  cmd("DevEffort", M.effort, { desc = "dev: choose the agent's effort" })
   cmd("DevRestart", M.restart, { desc = "dev: restart the daemon and the client" })
   cmd("DevTourNext", function()
     tour.go(1)
@@ -581,6 +687,8 @@ local function keymaps()
   end, { desc = "dev: ask in the panel, about the selection or tour hunk" })
   map("<leader>ac", M.cancel, "dev: cancel")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
+  map("<leader>am", M.model, "dev: choose the model")
+  map("<leader>ae", M.effort, "dev: choose the effort")
   map("<leader>n", function()
     tour.go(1)
   end, "dev: next hunk of the change tour")

@@ -5,17 +5,22 @@ local M = {}
 --- Per-root state: session (as reported by the daemon), seq of the last update applied,
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
---- usage (`{ used, size, cost? }`), the live subagents (`{ id, name, tools }[]`), and requests
---- queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, subagents: table[], queue: function[]}>
+--- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
+--- value, options }[]`), the live subagents (`{ id, name, tools, model?, effort? }[]`), and
+--- requests queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], queue: function[]}>
 M.states = {}
 
 --- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
 ---@type fun(root: string, u: table)
 M.on_update = function() end
 
+--- Called with each entry of a `dev/roots` notification; set by `dev`.
+---@type fun(entry: table)
+M.on_roots = function() end
+
 --- Every root the daemon has something going on for, as `dev/roots` reports them:
---- `{ root, agent?, state, turns, queued, subagents? }[]`.
+--- `{ root, agent?, state, turns, queued, model?, effort?, subagents? }[]`.
 ---@type table[]
 M.roots = {}
 
@@ -108,6 +113,10 @@ local function on_update(_, params)
   elseif kind == "usage" then
     st.usage = u
     return
+  elseif kind == "config" then
+    st.config = val(u.options)
+    require("dev.input").hint(root)
+    return
   elseif kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
     st.session.state = "working"
@@ -140,6 +149,7 @@ local function on_roots(_, params)
   M.roots = val(params.roots) or {}
   for _, r in ipairs(M.roots) do
     M.state(r.root).subagents = val(r.subagents) or {}
+    M.on_roots(r)
   end
   require("dev.input").refresh()
 end
@@ -158,6 +168,7 @@ function M.subscribe(root)
     st.session = val(result.session)
     st.turn_started = nil
     st.usage = st.session and val(st.session.usage)
+    st.config = st.session and val(st.session.config)
     st.subagents = st.session and val(st.session.subagents) or {}
     local events = val(result.events) or {}
     st.seq = nil
@@ -179,6 +190,7 @@ function M.subscribe(root)
       require("dev.permission").push(p)
     end
     require("dev.input").refresh()
+    require("dev.input").hint(root)
     require("dev.statusline").update(root)
     vim.cmd.redrawstatus()
   end)
