@@ -45,6 +45,52 @@ local INJECTIONS = [[
   (#set! injection.language "markdown_inline"))
 ]]
 
+local inline_highlights
+
+--- The markdown_inline highlights of the conversation: the user's, but bracketed text that is
+--- not a link (`[slow]`, `arr[i]`, a shortcut link to the parser) keeps its brackets. The query
+--- text differs from the shared one by a comment, so that the patterns disabled here are those
+--- of a query of its own (`query.parse` caches by text). Nil when there is no such query.
+local function inline_query()
+  if inline_highlights ~= nil then
+    return inline_highlights or nil
+  end
+  inline_highlights = false
+  local files = vim.treesitter.query.get_files("markdown_inline", "highlights")
+  if #files == 0 then
+    return nil
+  end
+  local text = table.concat(
+    vim.tbl_map(function(f)
+      return table.concat(vim.fn.readfile(f), "\n")
+    end, files),
+    "\n"
+  ) .. "\n; dev conversation\n"
+  local sample = "[x]"
+  local ok, query = pcall(vim.treesitter.query.parse, "markdown_inline", text)
+  local parsed, trees = pcall(function()
+    return vim.treesitter.get_string_parser(sample, "markdown_inline"):parse()
+  end)
+  if not (ok and parsed) then
+    return nil
+  end
+  local shortcut = {}
+  for pattern, match, metadata in query:iter_matches(trees[1]:root(), sample) do
+    for id, nodes in pairs(match) do
+      local parent = nodes[1]:parent()
+      local conceal = metadata.conceal or metadata[id] and metadata[id].conceal
+      if conceal and parent and parent:type() == "shortcut_link" then
+        shortcut[pattern] = true
+      end
+    end
+  end
+  for pattern in pairs(shortcut) do
+    query.query:disable_pattern(pattern)
+  end
+  inline_highlights = text
+  return text
+end
+
 -- Lines a markdown tree of the conversation holds before the next prompt starts another one.
 local REGION_LINES = 400
 
@@ -101,6 +147,7 @@ function M.highlights()
     DevFailed = "DiagnosticError",
     DevError = "DiagnosticError",
     DevPermission = "DiagnosticInfo",
+    DevPermissionHint = "Comment",
     DevFold = "Comment",
     DevPendingPrompt = "Comment",
     DevCompaction = "DiagnosticHint",
@@ -346,8 +393,10 @@ local function view(root)
   api.nvim_buf_set_name(buf, "dev://activity" .. root)
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].filetype = "markdown"
-  pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
-  pcall(vim.treesitter.start, buf, "markdown")
+  local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
+  if ok and parser then
+    pcall(vim.treesitter.highlighter.new, parser, { queries = { markdown_inline = inline_query() } })
+  end
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_root = root
   vim.keymap.set("n", "<CR>", function()
@@ -1164,11 +1213,11 @@ function M.subagent_settings(root, id, settings)
   end
 end
 
---- Shows permission request `p` unless the view already does.
+--- Shows permission request `p` unless the view already does; returns whether it did not.
 function M.permission(root, p)
   local v = view(root)
   if v.perms[p.id] then
-    return
+    return false
   end
   flush(v)
   edit(v, function()
@@ -1178,9 +1227,27 @@ function M.permission(root, p)
     v.perms[p.id] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
     range_hl(v, row, 1, "DevPermission")
   end)
+  return true
 end
 
---- Marks permission `id` as answered with `option` (nil when dismissed).
+--- Shows at the end of the line of permission `id` that `key` asks it, or nothing when nil.
+function M.permission_hint(root, id, key)
+  local v = view(root)
+  local mark = v.perms[id]
+  if not mark then
+    return
+  end
+  local row = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
+  range_hl(v, row, 1, "DevPermission")
+  if key then
+    api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, {
+      virt_text = { { ("· %s to answer"):format(key), "DevPermissionHint" } },
+      virt_text_pos = "eol",
+    })
+  end
+end
+
+--- Marks permission `id` as answered with `option`.
 function M.permission_done(root, id, option)
   local v = view(root)
   local mark = v.perms[id]
@@ -1188,9 +1255,10 @@ function M.permission_done(root, id, option)
     return
   end
   local row = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
-  local text = option
-      and ("%s permission: %s"):format(option.kind and option.kind:match("^reject") and "✗" or "✓", option.name)
-    or "✗ permission: dismissed"
+  local text = ("%s permission: %s"):format(
+    option.kind and option.kind:match("^reject") and "✗" or "✓",
+    option.name
+  )
   edit(v, function()
     local old = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
     api.nvim_buf_set_text(v.buf, row, 0, row, #old, { text })

@@ -96,14 +96,11 @@ end
 
 local pad_ns = api.nvim_create_namespace("dev.input.pad")
 
---- Keeps an empty line between the bar and the first line of input buffer `buf` while a bar
---- shows above it.
-local function pad(buf, on)
-  local has = #api.nvim_buf_get_extmarks(buf, pad_ns, 0, -1, { limit = 1 }) > 0
-  if on and not has then
+--- Keeps an empty line above the first line of input buffer `buf`, under the bar. It is never
+--- removed: a window still scrolled onto a virtual line that is gone draws diff filler there.
+local function pad(buf)
+  if #api.nvim_buf_get_extmarks(buf, pad_ns, 0, -1, { limit = 1 }) == 0 then
     api.nvim_buf_set_extmark(buf, pad_ns, 0, 0, { virt_lines = { { { "", "" } } }, virt_lines_above = true })
-  elseif has and not on then
-    api.nvim_buf_clear_namespace(buf, pad_ns, 0, -1)
   end
 end
 
@@ -237,13 +234,16 @@ function M.restore(root, text, seq)
   set_text(root, out)
 end
 
---- Appends `lines` to the input of `root` on a new line after its text, followed by an empty
---- line; returns the number of that empty line.
+--- Appends `lines` to the input of `root` after its text and an empty line, followed by an
+--- empty line; returns the number of that last empty line.
 function M.append(root, lines)
   local buf = M.buf(root)
   local text = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
   while #text > 0 and vim.trim(text[#text]) == "" do
     text[#text] = nil
+  end
+  if #text > 0 then
+    text[#text + 1] = ""
   end
   vim.list_extend(text, lines)
   text[#text + 1] = ""
@@ -310,6 +310,7 @@ function M.buf(root)
   -- mentions, the only completion in the prompt.
   vim.bo[buf].filetype = "markdown." .. require("dev.mention").FILETYPE
   vim.b[buf].dev_root = root
+  pad(buf)
   require("dev.mention").attach(buf, root)
   local draft = history.draft(root)
   if draft then
@@ -473,7 +474,6 @@ local function update_bars()
         if old ~= text then
           api.nvim_set_option_value("winbar", text, { scope = "local", win = w })
           if (old == "") ~= (text == "") then
-            pad(buf, text ~= "")
             M.resize(w)
           end
         end

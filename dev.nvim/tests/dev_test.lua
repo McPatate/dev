@@ -71,7 +71,7 @@ vim.notify = function(msg, level)
 end
 
 -- Agent questions answer "opencode" at once; permission questions answer after a delay, the
--- first with its first option and the second dismissed.
+-- first with its first option and the second with its second (a refusal).
 local selects = { agent = 0, permission = {} }
 local open_selects, overlapped = 0, false
 vim.ui.select = function(items, opts, cb)
@@ -99,7 +99,7 @@ vim.ui.select = function(items, opts, cb)
   local first = #perms == 1
   vim.defer_fn(function()
     open_selects = open_selects - 1
-    cb(first and items[1] or nil)
+    cb(first and items[1] or items[2])
   end, 50)
 end
 
@@ -180,7 +180,7 @@ local turn1 = {
   "  ● test",
   "after plan",
   "✓ permission: Allow once",
-  "✗ permission: dismissed",
+  "✗ permission: Reject",
 }
 
 test("state dir is redirected for the tests", function()
@@ -255,7 +255,7 @@ test("activity view streams the turn and updates lines in place", function()
   end, "permission prompt")
   eq("OpenCode waiting for permission", dev.status(), "status while waiting")
   wait(function()
-    return has_line("✗ permission: dismissed")() and dev.status() == "OpenCode idle"
+    return has_line("✗ permission: Reject")() and dev.status() == "OpenCode idle"
   end, "turn end", 8000)
   eq(turn1, lines(), "activity buffer")
   ok(
@@ -356,6 +356,39 @@ test("replaying over a shown conversation does not parse the old trees again", f
   panel.open(root)
 end)
 
+test("bracketed text keeps its brackets, links stay concealed, in the conversation only", function()
+  local r = base .. "/brackets"
+  panel.open(r)
+  activity.rebuild(r, {
+    { kind = "turn_started", mode = "raw", note = "Stream something [slow]" },
+    { kind = "message", text = "See arr[i] and [the docs](https://x.org)." },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+  })
+  local win = vim.fn.win_findbuf(activity.buf(r))[1]
+  local function screen(w, count)
+    vim.cmd.redraw()
+    local pos, out = vim.fn.win_screenpos(w), {}
+    for row = pos[1], pos[1] + count - 1 do
+      local chars = {}
+      for col = pos[2], pos[2] + vim.api.nvim_win_get_width(w) - 1 do
+        chars[#chars + 1] = vim.fn.screenstring(row, col)
+      end
+      out[#out + 1] = vim.trim(table.concat(chars))
+    end
+    return out
+  end
+  eq({ "❯ Stream something [slow]", "", "See arr[i] and the docs." }, screen(win, 3), "conversation on screen")
+
+  local other = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(other, 0, -1, false, { "a [b] c" })
+  local w = vim.api.nvim_open_win(other, false, { split = "above", win = -1, height = 1 })
+  vim.wo[w].conceallevel = 2
+  vim.treesitter.start(other, "markdown")
+  eq({ "a b c" }, screen(w, 1), "other markdown buffers keep their conceal")
+  vim.api.nvim_win_close(w, true)
+  panel.open(root)
+end)
+
 test("thoughts are dimmed", function()
   local buf = activity.buf(root)
   local function dimmed(row)
@@ -387,7 +420,7 @@ test("permission requests queue and round trip", function()
   end, received("dev/permissionReply"))
   eq({
     { root = root, id = "p1", option_id = "allow" },
-    { root = root, id = "p2", option_id = vim.NIL },
+    { root = root, id = "p2", option_id = "reject" },
   }, replies, "replies")
 end)
 
@@ -1454,9 +1487,11 @@ test("@ in the input completes files, then symbols from the language servers", f
   ok(provider ~= nil, "mention provider attached to the input")
   local triggers = provider.server_capabilities.completionProvider.triggerCharacters
   eq({ "@", "/", ".", "-", ":" }, triggers, "triggered by @, / and the punctuation of paths and command names")
-  --- The completion items for the cursor at the end of `text`, as `{ label, inserted line }`.
-  local function complete(text)
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
+  --- The completion items for the cursor at the end of `text`, followed by `after`, as
+  --- `{ label, inserted line }`.
+  local function complete(text, after)
+    after = after or ""
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text .. after })
     local res = assert(provider:request_sync("textDocument/completion", {
       textDocument = { uri = vim.uri_from_bufnr(buf) },
       position = { line = 0, character = #text },
@@ -1466,7 +1501,7 @@ test("@ in the input completes files, then symbols from the language servers", f
       eq("@" .. text:match("@([^@]*)$"), item.filterText, "filter text is what was typed")
       return {
         item.label,
-        text:sub(1, range.start.character) .. item.textEdit.newText .. text:sub(range["end"].character + 1),
+        text:sub(1, range.start.character) .. item.textEdit.newText .. (text .. after):sub(range["end"].character + 1),
       }
     end, res.result.items),
       res.result.isIncomplete
@@ -1475,16 +1510,20 @@ test("@ in the input completes files, then symbols from the language servers", f
   ok(incomplete, "asked again on every keystroke")
   ok(
     vim.iter(items):any(function(i)
-      return vim.deep_equal(i, { "src/main.lua", "see @src/main.lua" })
+      return vim.deep_equal(i, { "src/main.lua", "see @src/main.lua " })
     end),
     "files after a bare @: " .. vim.inspect(items)
   )
   eq(nil, asked, "no symbol query for a bare @")
   items = complete("see @main")
   eq("main", asked, "language servers asked for what was typed")
-  eq({ "src/main.lua", "see @src/main.lua" }, items[1], "files first")
-  eq({ "app::main_loop", "see @app::main_loop (src/main.lua:2)" }, items[#items], "then symbols, with their place")
-  eq({ "src/main.lua", "see @src/main.lua" }, (complete("see @src/ma"))[1], "a path with its punctuation")
+  eq({ "src/main.lua", "see @src/main.lua " }, items[1], "files first, with a space after")
+  eq({ "app::main_loop", "see @app::main_loop (src/main.lua:2) " }, items[#items], "then symbols, with their place")
+  eq({ "src/main.lua", "see @src/main.lua " }, (complete("see @src/ma"))[1], "a path with its punctuation")
+  eq({ "src/main.lua", "see @src/main.lua and" }, (complete("see @src/ma", "and"))[1], "a space before the next word")
+  eq({ "src/main.lua", "see @src/main.lua and" }, (complete("see @src/ma", " and"))[1], "none before a space")
+  items = complete("see @main", "\tx")
+  eq({ "app::main_loop", "see @app::main_loop (src/main.lua:2)\tx" }, items[#items], "none before a tab")
   eq({}, (complete("mail me@x")), "nothing for an @ inside a word")
   eq({}, (complete("no mention here")), "nothing without an @")
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
@@ -1704,7 +1743,7 @@ test("the input grows and shrinks with its content", function()
   -- The test screen has 24 lines: make room for the input's maximum height.
   vim.api.nvim_win_set_height(conv_win(), 5)
   local conv_height = vim.api.nvim_win_get_height(conv_win())
-  eq(6, set(6), "grows")
+  eq(7, set(6), "grows, with the empty line kept above the text")
   eq(10, set(20), "capped")
   eq(3, set(1), "shrinks back")
   eq(3, set(0), "minimum")
@@ -2328,13 +2367,13 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   vim.api.nvim_win_set_cursor(0, { 10, 0 })
   lines = ask_keys("\\aa")
   eq(
-    { "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" },
-    vim.list_slice(lines, #patch, #patch + 3),
-    "deletion appended"
+    { "```", "", "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" },
+    vim.list_slice(lines, #patch - 1, #patch + 4),
+    "deletion appended after an empty line"
   )
   eq(
     { " l3", " l4", "-l5", " l6", " l7", " l8", "```", "" },
-    vim.list_slice(lines, #patch + 4),
+    vim.list_slice(lines, #patch + 5),
     "deletion with context"
   )
 
@@ -2345,7 +2384,7 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "about this:", "" })
   vim.api.nvim_win_set_cursor(0, { 1, 6 })
   lines, entered = ask_keys("vj$\\aa")
-  local expected = { "about this:", "src/q.lua:1-2", "````lua", "s = [[", "```x```", "````", "" }
+  local expected = { "about this:", "", "src/q.lua:1-2", "````lua", "s = [[", "```x```", "````", "" }
   eq(expected, lines, "charwise selection with its place, after the text, in a longer fence")
   eq({ panel.input_win(), { #expected, 0 } }, entered, "insert mode below")
   eq(vim.list_slice(expected, 1, #expected - 1), vim.fn.readfile(draft), "draft persisted")
@@ -2358,8 +2397,9 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   local quoted
   quoted, entered = ask_keys("V2j\\aa")
   local quote = { "> first `x`", ">", "> third", "" }
-  eq(quote, vim.list_slice(quoted, #expected), "transcript lines as a blockquote")
-  eq({ panel.input_win(), { #expected + #quote - 1, 0 } }, entered, "insert mode below the quote")
+  eq(quote, vim.list_slice(quoted, #expected + 1), "transcript lines as a blockquote, after an empty line")
+  eq("", quoted[#expected], "the empty line")
+  eq({ panel.input_win(), { #expected + #quote, 0 } }, entered, "insert mode below the quote")
 
   local scratch = vim.api.nvim_create_buf(true, true)
   vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "plain", "text" })
@@ -2511,12 +2551,98 @@ test("a permission prompt another picker replaced is asked again", function()
   end
   permission.push({ root = root, id = "py", title = "Typing", options = { { id = "allow", name = "Allow once" } } })
   eq(4, #asked, "no prompt while typing")
+  ok(permission.unprompted(root), "held back while typing: the key is shown")
   vim.api.nvim_get_mode = get_mode
   vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
   wait(function()
     return #asked == 5
   end, "asked once back in normal mode")
+  ok(not permission.unprompted(root), "no key once asked")
   asked[5].cb(asked[5].items[1])
+  vim.ui.select = real
+end)
+
+test("a dismissed permission prompt waits until :DevPermission asks it again", function()
+  local permission = require("dev.permission")
+  local real, asked = vim.ui.select, {}
+  vim.ui.select = function(items, opts, cb)
+    asked[#asked + 1] = { items = items, opts = opts, cb = cb }
+  end
+  local options = {
+    { id = "allow", name = "Allow once", kind = "allow_once" },
+    { id = "reject", name = "Reject", kind = "reject_once" },
+  }
+  local function hint(title)
+    local row = vim.fn.index(lines(), "? permission: " .. title)
+    for _, m in
+      ipairs(vim.api.nvim_buf_get_extmarks(activity.buf(root), -1, { row, 0 }, { row, -1 }, { details = true }))
+    do
+      if m[4].virt_text then
+        return m[4].virt_text[1][1]
+      end
+    end
+  end
+  local st = dev_client.states[root]
+  local streamed = st.streamed
+  st.session.state, st.streamed = "working", 0
+  local replies = #received("dev/permissionReply")
+  permission.push({ root = root, id = "pa", title = "First", options = options })
+  permission.push({ root = root, id = "pb", title = "Second", options = options })
+  eq(1, #asked, "one prompt at a time")
+  eq("OpenCode is waiting for permission", input.status(root), "bar while a prompt is open")
+  eq(nil, hint("First"), "no hint while its prompt is open")
+  asked[1].cb(nil)
+  wait(function()
+    return #asked == 2
+  end, "the next request asked after a dismiss")
+  eq("dev: Second", asked[2].opts.prompt, "next request")
+  eq("· <leader>ap to answer", hint("First"), "hint on the dismissed request")
+  eq(nil, hint("Second"), "none on the one being asked")
+  eq("OpenCode is waiting for permission · <leader>ap to answer", input.status(root), "bar: one is dismissed")
+  asked[2].cb(nil)
+  wait(function()
+    return hint("Second") ~= nil
+  end, "hint on the second")
+  eq("OpenCode is waiting for permission · <leader>ap to answer", input.status(root), "bar with the key")
+  vim.wait(100)
+  eq(2, #asked, "dismissed prompts do not come back by themselves")
+  eq(replies, #received("dev/permissionReply"), "a dismiss answers nothing")
+  ok(has_line("? permission: First")() and has_line("? permission: Second")(), "the transcript says they wait")
+  eq(2, permission.pending(root), "both wait")
+  eq("OpenCode waiting for permission", dev.status(), "status")
+
+  vim.cmd("DevPermission")
+  eq("dev: First", asked[3].opts.prompt, ":DevPermission asks the oldest")
+  asked[3].cb(nil)
+  vim.cmd("DevPermission")
+  eq("dev: Second", asked[4].opts.prompt, "then the next one")
+  local allowed = count("✓ permission: Allow once")
+  asked[4].cb(options[1])
+  eq(allowed + 1, count("✓ permission: Allow once"), "answered")
+  ok(not has_line("? permission: Second")(), "no longer waiting")
+  vim.wait(100)
+  eq(4, #asked, "answering does not bring back a dismissed prompt")
+  vim.cmd("DevPermission")
+  eq("dev: First", asked[5].opts.prompt, "the one left")
+  asked[5].cb(options[2])
+  wait(function()
+    return #received("dev/permissionReply") == replies + 2
+  end, "replies")
+  eq(
+    { { root = root, id = "pb", option_id = "allow" }, { root = root, id = "pa", option_id = "reject" } },
+    vim.tbl_map(function(m)
+      return m.params
+    end, vim.list_slice(received("dev/permissionReply"), replies + 1)),
+    "replies"
+  )
+  ok(not has_line("? permission: First")(), "refused only when picked")
+  eq("OpenCode is working", input.status(root), "bar once answered")
+
+  permission.push({ root = root, id = "pc", title = "Third", options = options })
+  asked[6].cb(nil)
+  permission.drop(root)
+  eq(0, permission.pending(root), "the end of the turn drops a dismissed request")
+  st.session.state, st.streamed = "idle", streamed
   vim.ui.select = real
 end)
 

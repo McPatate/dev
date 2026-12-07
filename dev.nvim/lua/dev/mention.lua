@@ -143,6 +143,8 @@ local function complete(root, params, callback)
     return callback(nil, empty)
   end
   local range = { start = { line = row, character = at - 1 }, ["end"] = { line = row, character = col } }
+  -- The word typed next must not stick to the mention.
+  local space = line:sub(col + 1, col + 1):match("^%s$") and "" or " "
   -- Matching is done here, on every keystroke: the same filter text on every item keeps the
   -- client from filtering them again by prefix.
   local filter = "@" .. query
@@ -156,7 +158,7 @@ local function complete(root, params, callback)
           kind = FILE_KIND,
           filterText = filter,
           sortText = ("%04d"):format(#items),
-          textEdit = { range = range, newText = "@" .. paths[i] },
+          textEdit = { range = range, newText = "@" .. paths[i] .. space },
         }
       end
       for i = 1, math.min(#symbols, M.MAX_ITEMS) do
@@ -168,7 +170,7 @@ local function complete(root, params, callback)
           kind = REFERENCE_KIND,
           filterText = filter,
           sortText = ("%04d"):format(#items),
-          textEdit = { range = range, newText = ("@%s (%s)"):format(s.name, where) },
+          textEdit = { range = range, newText = ("@%s (%s)%s"):format(s.name, where, space) },
         }
       end
       callback(nil, { isIncomplete = true, items = items })

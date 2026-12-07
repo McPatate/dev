@@ -1,16 +1,71 @@
 local M = {}
 
--- Requests are prompted one at a time: `vim.ui.select` UIs do not stack well.
+-- Requests are prompted one at a time: `vim.ui.select` UIs do not stack well. `queue` holds the
+-- waiting requests in the order they are asked; a dismissed one goes to its end and is asked
+-- again only by `M.ask`, so that `:DevPermission` reaches each waiting request in turn.
 local queue = {}
 local active
+-- Whether the prompt of `active` is open: it waits for normal mode otherwise.
+local shown = false
 
 local function same(a, b)
   return a and a.root == b.root and a.id == b.id
 end
 
+--- The requests waiting for an answer, the one being asked first.
+local function waiting()
+  return active and { active, unpack(queue) } or queue
+end
+
+--- Whether request `p` waits for the user to ask for it: dismissed, or no prompt is open.
+local function unprompted(p)
+  return p.dismissed or not shown
+end
+
+local key
+
+--- The keys that ask a waiting request again, as the user would write them; looked up again
+--- whenever the waiting requests change.
+function M.key()
+  if key then
+    return key
+  end
+  key = ":DevPermission"
+  local leader = vim.g.mapleader or "\\"
+  for _, m in ipairs(vim.api.nvim_get_keymap("n")) do
+    if m.rhs and m.rhs:find("DevPermission", 1, true) then
+      local lhs = m.lhs
+      if leader ~= "" and vim.startswith(lhs, leader) then
+        key = "<leader>" .. vim.fn.keytrans(lhs:sub(#leader + 1))
+      else
+        key = vim.fn.keytrans(lhs)
+      end
+      break
+    end
+  end
+  return key
+end
+
+--- Shows on the line of every waiting request whether it waits for the user to ask for it.
+local function sync()
+  key = nil
+  for _, p in ipairs(waiting()) do
+    local hint = unprompted(p)
+    if p.hinted ~= hint then
+      p.hinted = hint
+      require("dev.activity").permission_hint(p.root, p.id, hint and M.key())
+    end
+  end
+  require("dev.input").refresh()
+  vim.cmd.redrawstatus()
+end
+
+local ask
+
 local function prompt(p)
   p.asked = (p.asked or 0) + 1
   local asked = p.asked
+  shown = true
   vim.ui.select(p.options or {}, {
     prompt = "dev: " .. (p.title or "permission"),
     kind = "dev.permission",
@@ -22,75 +77,98 @@ local function prompt(p)
     if active ~= p or p.asked ~= asked then
       return
     end
-    active = nil
-    require("dev.client").request(p.root, "dev/permissionReply", {
-      root = p.root,
-      id = p.id,
-      option_id = choice and choice.id or vim.NIL,
-    })
-    require("dev.activity").permission_done(p.root, p.id, choice)
-    vim.cmd.redrawstatus()
-    vim.schedule(M.ask)
+    active, shown = nil, false
+    if choice then
+      require("dev.client").request(p.root, "dev/permissionReply", { root = p.root, id = p.id, option_id = choice.id })
+      require("dev.activity").permission_done(p.root, p.id, choice)
+    else
+      p.dismissed = true
+      queue[#queue + 1] = p
+    end
+    vim.schedule(function()
+      ask(false)
+    end)
   end)
 end
 
 local deferred = false
 
---- Prompts for the request being asked again (another picker may have replaced its prompt),
---- else for the next waiting one; false when none waits. Outside normal mode the prompt waits
---- for it: a picker opening while the user types would take the keys.
-function M.ask()
-  active = active or table.remove(queue, 1)
+--- Prompts for the active request, else for the first waiting one that was not dismissed, or
+--- any waiting one when `explicit`; false when there is none. Outside normal mode the prompt
+--- waits for it: a picker opening while the user types would take the keys.
+function ask(explicit)
   if not active then
-    return false
+    for i, p in ipairs(queue) do
+      if explicit or not p.dismissed then
+        active = table.remove(queue, i)
+        active.dismissed = nil
+        break
+      end
+    end
   end
-  if vim.api.nvim_get_mode().mode:sub(1, 1) == "n" then
+  if active and vim.api.nvim_get_mode().mode:sub(1, 1) == "n" then
     prompt(active)
-  elseif not deferred then
+  elseif active and not deferred then
     deferred = true
     vim.api.nvim_create_autocmd("ModeChanged", {
       pattern = "*:n",
       once = true,
       callback = function()
         deferred = false
-        vim.schedule(M.ask)
+        vim.schedule(function()
+          ask(false)
+        end)
       end,
     })
   end
-  return true
+  sync()
+  return active ~= nil
+end
+
+--- Prompts for the request being asked (another picker may have replaced its prompt), else for
+--- the oldest waiting one, dismissed or not; false when none waits.
+function M.ask()
+  return ask(true)
 end
 
 --- `vim.ui.select` for dev's own questions: a permission prompt it replaced comes back once
 --- it is answered.
 function M.select(items, opts, on_choice)
-  local waiting = active
+  local replaced = active
+  if replaced then
+    -- The replaced picker may answer nil when closed: that is not the user dismissing it.
+    replaced.asked = (replaced.asked or 0) + 1
+  end
   vim.ui.select(items, opts, function(...)
     on_choice(...)
-    if waiting and active == waiting then
+    if replaced and active == replaced then
       vim.schedule(M.ask)
     end
   end)
 end
 
---- Queues a `dev/permission` request; one already pending is ignored (resubscribe replays them).
+--- Queues a `dev/permission` request; one already waiting is ignored (resubscribe replays them).
 function M.push(p)
-  require("dev.activity").permission(p.root, p)
-  if same(active, p) then
-    return
-  end
-  for _, q in ipairs(queue) do
+  local fresh = require("dev.activity").permission(p.root, p)
+  for _, q in ipairs(waiting()) do
     if same(q, p) then
+      if fresh then
+        -- A rebuilt view lost the hint.
+        q.hinted = nil
+        sync()
+      end
       return
     end
   end
   queue[#queue + 1] = p
-  vim.cmd.redrawstatus()
-  if not active then
-    M.ask()
+  if active then
+    sync()
+  else
+    ask(false)
   end
 end
 
---- Drops the not yet prompted requests of `root` (its turn is over).
+--- Drops the requests of `root` not being asked (its turn is over).
 function M.drop(root)
   queue = vim.tbl_filter(function(p)
     return p.root ~= root
@@ -106,6 +184,16 @@ function M.pending(root)
     end
   end
   return n
+end
+
+--- Whether a request of `root` waits for the user to ask for it (see `M.key`).
+function M.unprompted(root)
+  for _, p in ipairs(waiting()) do
+    if p.root == root and unprompted(p) then
+      return true
+    end
+  end
+  return false
 end
 
 return M

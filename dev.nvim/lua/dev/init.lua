@@ -316,7 +316,8 @@ function input.status(root)
   if not (working or st and st.compacting) then
     return nil
   end
-  local doing = permission.pending(root) > 0 and " is waiting for permission"
+  local doing = permission.unprompted(root) and (" is waiting for permission · %s to answer"):format(permission.key())
+    or permission.pending(root) > 0 and " is waiting for permission"
     or st.compacting and " is compacting"
     or " is working"
   local text = input.agent_name(root) .. doing
