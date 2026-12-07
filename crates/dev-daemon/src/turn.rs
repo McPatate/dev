@@ -66,8 +66,10 @@ pub async fn send(
     }
 
     let gate = root.gate.lock().await;
+    // A slash command waits for its own turn: steered, it would cut the running one.
     if params.raw
         && let Some(note) = &note
+        && !note.trim_start().starts_with('/')
         && let Some((cx, session_id)) = root.steerable()
         && steer(root, &cx, session_id, note, params.client_id.as_deref()).await
     {

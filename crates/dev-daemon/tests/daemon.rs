@@ -674,6 +674,14 @@ fn raw_sends_steer_a_running_turn() {
     let echoed_at = client.position(|m| m["params"]["update"]["text"] == "\nSTEERED:also this");
     assert!(steered_at < echoed_at);
 
+    let command = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "/usage" }),
+    );
+    let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "/usage");
+    client.call("dev/unqueue", json!({ "root": root, "id": queued["id"] }));
+    assert!(client.response(command)["error"].is_object());
+
     // The agent says no turn runs: the prompt falls back to the queue.
     let idle = client.send(
         "dev/send",
