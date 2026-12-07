@@ -6,6 +6,7 @@ local history = require("dev.history")
 local input = require("dev.input")
 local panel = require("dev.panel")
 local statusline = require("dev.statusline")
+local tour = require("dev.tour")
 
 local M = {}
 
@@ -252,8 +253,44 @@ function input.others(root)
   end, conn.roots)
 end
 
+--- `lines` in a fenced block longer than any run of backticks they contain.
+local function fenced(lines, info)
+  local longest = 2
+  for _, l in ipairs(lines) do
+    for run in l:gmatch("`+") do
+      longest = math.max(longest, #run)
+    end
+  end
+  local fence = ("`"):rep(longest + 1)
+  local out = { fence .. (info or "") }
+  vim.list_extend(out, lines)
+  out[#out + 1] = fence
+  return out
+end
+
+--- The visual selection of the current buffer: a fenced block with its place for a file under
+--- `root`, else a blockquote; ends visual mode.
+local function selection(root)
+  local mode = vim.fn.mode()
+  local from, to = vim.fn.getpos("v"), vim.fn.getpos(".")
+  local lines = vim.fn.getregion(from, to, { type = mode })
+  vim.cmd("normal! \27")
+  local buf = api.nvim_get_current_buf()
+  local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
+  if not (conn.is_file_buf(buf) and conn.under(root, path)) then
+    return vim.tbl_map(function(l)
+      return l == "" and ">" or "> " .. l
+    end, lines)
+  end
+  local block = fenced(lines, vim.bo[buf].filetype)
+  local first, last = math.min(from[2], to[2]), math.max(from[2], to[2])
+  table.insert(block, 1, ("%s:%d-%d"):format(path:sub(#root + 2), first, last))
+  return block
+end
+
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
---- insert mode at the end of its input box.
+--- insert mode at the end of its input box, after appending the visual selection or, in
+--- normal mode, the change tour hunk under the cursor.
 function M.ask(text)
   local root = conn.root()
   if text and text ~= "" then
@@ -261,13 +298,21 @@ function M.ask(text)
     send(root, { root = root, note = text, raw = true })
     return
   end
+  local block
+  if vim.fn.mode():find("^[vV\22]") then
+    block = selection(root)
+  else
+    local hunk = tour.hunk_at_cursor()
+    block = hunk and fenced(tour.patch(hunk), "diff")
+  end
   -- Without a file buffer nothing started the client yet, and the panel would stay empty.
   conn.ensure(root)
   panel.open(root)
   local win = panel.input_win()
   api.nvim_set_current_win(win)
   local buf = api.nvim_win_get_buf(win)
-  api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(buf), 0 })
+  local line = block and input.append(root, block) or api.nvim_buf_line_count(buf)
+  api.nvim_win_set_cursor(win, { line, 0 })
   vim.cmd.startinsert({ bang = true })
 end
 
@@ -422,6 +467,13 @@ local function commands()
   cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
   cmd("DevRestart", M.restart, { desc = "dev: restart the daemon and the client" })
+  cmd("DevTourNext", function()
+    tour.go(1)
+  end, { desc = "dev: next hunk of the change tour" })
+  cmd("DevTourPrev", function()
+    tour.go(-1)
+  end, { desc = "dev: previous hunk of the change tour" })
+  cmd("DevTourDiff", tour.toggle_diff, { desc = "dev: toggle the inline diff of the tour hunk" })
 end
 
 local function keymaps()
@@ -438,11 +490,18 @@ local function keymaps()
       end
     end)
   end, "dev: send sketch with a note")
-  map("<leader>aa", function()
+  vim.keymap.set({ "n", "x" }, "<leader>aa", function()
     M.ask()
-  end, "dev: ask in the panel")
+  end, { desc = "dev: ask in the panel, about the selection or tour hunk" })
   map("<leader>ac", M.cancel, "dev: cancel")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
+  map("<leader>n", function()
+    tour.go(1)
+  end, "dev: next hunk of the change tour")
+  map("<leader>N", function()
+    tour.go(-1)
+  end, "dev: previous hunk of the change tour")
+  map("<leader>ad", tour.toggle_diff, "dev: toggle the inline diff of the tour hunk")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -487,11 +546,13 @@ function M.setup(opts)
   local function highlights()
     activity.highlights()
     input.highlights()
+    tour.highlights()
   end
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
+  tour.setup(group)
   conn.setup(M.opts.cmd)
   commands()
   if M.opts.keys then

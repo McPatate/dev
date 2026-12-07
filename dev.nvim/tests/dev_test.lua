@@ -1108,6 +1108,263 @@ test("opening the panel starts the client, which subscribes to the conversation"
   panel.close()
 end)
 
+local tour_ns = vim.api.nvim_get_namespaces()["dev.tour"]
+
+--- `{ row, above, text, group }` of the tour's virtual lines in the current buffer, in display
+--- order; only those starting with highlight `group` when given.
+local function virt_lines(group)
+  local out = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, tour_ns, 0, -1, { details = true })) do
+    for _, chunks in ipairs(m[4].virt_lines or {}) do
+      local text = table.concat(vim.tbl_map(function(c)
+        return c[1]
+      end, chunks))
+      if not group or chunks[1][2] == group then
+        out[#out + 1] = { m[2], m[4].virt_lines_above or false, vim.trim(text), chunks[1][2] }
+      end
+    end
+  end
+  return out
+end
+
+local function tour_header()
+  local l = virt_lines("DevTourHeader")[1]
+  return l and l[3]
+end
+
+local function messages()
+  return vim.tbl_map(function(n)
+    return n.msg
+  end, notifications)
+end
+
+local tour_file = root .. "/src/a.lua"
+local a2 = { "top1", "top2", "l1", "TWO", "l3", "l4", "l6", "l7", "l8", "NEW", "l9", "l10" }
+local main_win
+
+--- Runs `cmd` and waits for the header `expected`; returns the cursor line.
+local function tour_step(cmd, expected)
+  vim.cmd(cmd)
+  wait(function()
+    return tour_header() == expected
+  end, "header " .. expected)
+  return vim.api.nvim_win_get_cursor(0)[1]
+end
+
+test("the change tour walks hunks by segment, file and line, mapped onto the buffer as it is now", function()
+  vim.fn.writefile(a2, tour_file)
+  vim.fn.writefile({ "c1", "c2" }, root .. "/src/c.lua")
+  vim.cmd.edit(tour_file)
+  main_win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_get_current_buf()
+  -- Unsaved edits since: three lines above everything, and the third hunk rewritten.
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "x1", "x2", "x3" })
+  vim.api.nvim_buf_set_lines(buf, 12, 13, false, { "NEWER" })
+  panel.open(root)
+  vim.api.nvim_set_current_win(panel.input_win())
+  notifications = {}
+  local turn = "Claude Code · turn 4 · fix the flaky test · "
+  eq(7, tour_step("DevTourNext", turn .. "1/6"), "changed line, shifted by the unsaved lines")
+  eq(main_win, vim.api.nvim_get_current_win(), "opened in the editor window, not the panel")
+  eq({ { 6, true, turn .. "1/6", "DevTourHeader" } }, virt_lines("DevTourHeader"), "header above the hunk")
+  eq({ root = root }, received("dev/changes")[1].params, "changes params")
+  eq(10, tour_step("DevTourNext", turn .. "2/6"), "deletion: where the text was")
+  eq(13, tour_step("DevTourNext", turn .. "3/6 · edited since"), "rewritten hunk: closest position")
+  eq({}, messages(), "no message yet")
+  eq(4, tour_step("DevTourNext", "you · 5/6"), "second segment")
+  eq({ "dev: skipped src/img.png (binary)", "dev: skipped src/gone.lua: the file no longer exists" }, messages(), "skipped files")
+  eq(13, tour_step("DevTourPrev", turn .. "3/6 · edited since"), "back over the skipped files")
+  tour_step("DevTourNext", "you · 5/6")
+  eq(1, tour_step("DevTourNext", "you · 6/6"), "added file")
+  eq(root .. "/src/c.lua", vim.api.nvim_buf_get_name(0), "c.lua")
+  eq("lua", vim.bo.filetype, "file type detected")
+  eq(main_win, vim.api.nvim_get_current_win(), "same editor window")
+  eq({ 0, true }, vim.list_slice(virt_lines("DevTourHeader")[1], 1, 2), "header above the first line")
+  vim.api.nvim_win_set_buf(main_win, buf)
+  eq(nil, tour_header(), "header gone when the buffer is left")
+  ok(#vim.fn.readfile(root .. "/src/c.lua") == 2, "nothing written")
+
+  for _ = 1, 6 do
+    vim.cmd("DevTourPrev")
+  end
+  eq(7, tour_step("DevTourPrev", turn .. "1/6"), "stays on the first hunk")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
+  eq(nil, tour_header(), "header gone when the cursor leaves the hunk")
+end)
+
+test("the inline diff of the tour hunk under the cursor toggles", function()
+  local buf = vim.api.nvim_get_current_buf()
+  local function diff()
+    local lines, added = virt_lines("DevTourDelete"), {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, tour_ns, 0, -1, { details = true })) do
+      if m[4].line_hl_group then
+        added[#added + 1] = { m[2], m[4].line_hl_group }
+      end
+    end
+    return { lines, added }
+  end
+  vim.api.nvim_win_set_cursor(0, { 7, 0 })
+  vim.cmd("DevTourDiff")
+  eq({ { { 6, true, "l2", "DevTourDelete" } }, { { 6, "DevTourAdd" } } }, diff(), "removed line above, added line highlighted")
+  vim.cmd("DevTourDiff")
+  eq({ {}, {} }, diff(), "toggled off")
+  vim.api.nvim_win_set_cursor(0, { 10, 0 })
+  vim.cmd("DevTourDiff")
+  eq({ { { 9, true, "l5", "DevTourDelete" } }, {} }, diff(), "deletion")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd("DevTourDiff")
+  eq({ { { 6, true, "l2", "DevTourDelete" } }, { { 6, "DevTourAdd" } } }, diff(), "the current hunk when on none")
+  tour_step("DevTourNext", "Claude Code · turn 4 · fix the flaky test · 2/6")
+  eq({ {}, {} }, diff(), "jumping away removes it")
+  eq(buf, vim.api.nvim_get_current_buf(), "same buffer")
+  vim.cmd("DevTourDiff")
+  eq({
+    { 9, true, "Claude Code · turn 4 · fix the flaky test · 2/6", "DevTourHeader" },
+    { 9, true, "l5", "DevTourDelete" },
+  }, virt_lines(), "header above the removed lines")
+  vim.cmd("DevTourDiff")
+  eq({ { 9, true, "Claude Code · turn 4 · fix the flaky test · 2/6", "DevTourHeader" } }, virt_lines(), "header kept")
+end)
+
+--- Runs `keys` (with `\` as the leader) and returns the input lines, and the window and cursor
+--- where insert mode started.
+local function ask_keys(keys)
+  local entered
+  local au = vim.api.nvim_create_autocmd("InsertEnter", {
+    callback = function()
+      entered = { vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0) }
+    end,
+  })
+  vim.api.nvim_feedkeys(vim.keycode(keys), "x", false)
+  vim.api.nvim_del_autocmd(au)
+  return input_lines(), entered
+end
+
+test("<leader>aa appends the tour hunk, then a selection, to the input", function()
+  local draft = vim.fn.stdpath("state") .. "/dev/drafts/" .. root:gsub("/", "%%")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+  vim.api.nvim_set_current_win(main_win)
+  vim.api.nvim_win_set_cursor(0, { 7, 0 })
+  local patch = {
+    "```diff",
+    "--- a/src/a.lua",
+    "+++ b/src/a.lua",
+    "@@ -1,4 +1,4 @@",
+    " l1",
+    "-l2",
+    "+TWO",
+    " l3",
+    " l4",
+    "```",
+    "",
+  }
+  local lines, entered = ask_keys("\\aa")
+  eq(patch, lines, "hunk as a patch at the top of the empty input")
+  eq({ panel.input_win(), { #patch, 0 } }, entered, "insert mode on the empty line after it")
+  ok(vim.fn.winheight(panel.input_win()) > 3, "input grew")
+  eq(vim.list_slice(patch, 1, #patch - 1), vim.fn.readfile(draft), "draft persisted")
+
+  vim.api.nvim_set_current_win(main_win)
+  vim.api.nvim_win_set_cursor(0, { 10, 0 })
+  lines = ask_keys("\\aa")
+  eq({ "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" }, vim.list_slice(lines, #patch, #patch + 3), "deletion appended")
+  eq({ " l3", " l4", "-l5", " l6", " l7", " l8", "```", "" }, vim.list_slice(lines, #patch + 4), "deletion with context")
+
+  local q = root .. "/src/q.lua"
+  vim.fn.writefile({ "local s = [[", "```x```", "]]" }, q)
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(q)
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "about this:", "" })
+  vim.api.nvim_win_set_cursor(0, { 1, 6 })
+  lines, entered = ask_keys("vj$\\aa")
+  local expected = { "about this:", "src/q.lua:1-2", "````lua", "s = [[", "```x```", "````", "" }
+  eq(expected, lines, "charwise selection with its place, after the text, in a longer fence")
+  eq({ panel.input_win(), { #expected, 0 } }, entered, "insert mode below")
+  eq(vim.list_slice(expected, 1, #expected - 1), vim.fn.readfile(draft), "draft persisted")
+
+  activity.apply(root, { kind = "turn_started", mode = "raw", note = "quote me" }, false)
+  activity.apply(root, { kind = "message", text = "first `x`\n\nthird\n" }, false)
+  local first = vim.fn.index(vim.api.nvim_buf_get_lines(activity.buf(root), 0, -1, false), "first `x`") + 1
+  vim.api.nvim_set_current_win(conv_win())
+  vim.api.nvim_win_set_cursor(0, { first, 0 })
+  local quoted
+  quoted, entered = ask_keys("V2j\\aa")
+  local quote = { "> first `x`", ">", "> third", "" }
+  eq(quote, vim.list_slice(quoted, #expected), "transcript lines as a blockquote")
+  eq({ panel.input_win(), { #expected + #quote - 1, 0 } }, entered, "insert mode below the quote")
+
+  local scratch = vim.api.nvim_create_buf(true, true)
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "plain", "text" })
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+  vim.api.nvim_set_current_win(main_win)
+  vim.api.nvim_win_set_buf(0, scratch)
+  eq({ "> lain", "> te", "" }, (ask_keys("lvj\\aa")), "charwise scratch selection at the top of the empty input")
+
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(q)
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "kept" })
+  lines, entered = ask_keys("\\aa")
+  eq({ "kept" }, lines, "elsewhere: input unchanged")
+  eq({ panel.input_win(), { 1, 4 } }, entered, "insert at the end")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+  input.save_draft(root)
+  vim.api.nvim_set_current_win(main_win)
+end)
+
+test("going past the last hunk ends the tour and marks it toured", function()
+  vim.cmd.edit(tour_file)
+  tour_step("DevTourNext", "Claude Code · turn 4 · fix the flaky test · 3/6 · edited since")
+  tour_step("DevTourNext", "you · 5/6")
+  tour_step("DevTourNext", "you · 6/6")
+  notifications = {}
+  vim.cmd("DevTourNext")
+  wait(function()
+    return #received("dev/toured") == 1
+  end, "dev/toured")
+  eq({ root = root, id = "s2" }, received("dev/toured")[1].params, "toured up to the last segment")
+  eq({ "dev: tour done: 6 hunks" }, messages(), "done")
+  eq(nil, tour_header(), "header cleared")
+  notifications = {}
+  vim.cmd("DevTourNext")
+  wait(function()
+    return #notifications > 0
+  end, "message")
+  eq({ { msg = "dev: nothing to tour" } }, notifications, "nothing to tour, not an error")
+end)
+
+test("saves during a turn are reported with the content from before the write", function()
+  local q = root .. "/src/q.lua"
+  local fresh = root .. "/src/fresh.lua"
+  vim.cmd.edit(q)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "idle" })
+  vim.cmd("silent write")
+  dev.ask("hold")
+  wait(function()
+    local st = dev_client.states[root]
+    return st.session and st.session.state == "working"
+  end, "turn running")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "during" })
+  vim.cmd("silent write")
+  vim.cmd.edit(fresh)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "new" })
+  vim.cmd("silent write")
+  wait(function()
+    return #received("dev/saved") == 2
+  end, "dev/saved")
+  local saved = received("dev/saved")
+  eq({ root = root, path = q, before = "idle\n" }, saved[1].params, "existing file")
+  eq({ root = root, path = fresh, before = vim.NIL }, saved[2].params, "new file")
+  assert(client():request_sync("test/release", {}, 2000))
+  wait(function()
+    return dev_client.states[root].session.state == "idle"
+  end, "turn end")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "after" })
+  vim.cmd("silent write")
+  vim.wait(50)
+  eq(2, #received("dev/saved"), "not reported when idle")
+end)
+
 test("no deprecated API was called", function()
   eq({}, deprecations, "vim.deprecate calls")
 end)

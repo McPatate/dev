@@ -164,6 +164,20 @@ function M.restore(root, text)
   return true
 end
 
+--- Appends `lines` to the input of `root` on a new line after its text, followed by an empty
+--- line; returns the number of that empty line.
+function M.append(root, lines)
+  local buf = M.buf(root)
+  local text = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
+  while #text > 0 and vim.trim(text[#text]) == "" do
+    text[#text] = nil
+  end
+  vim.list_extend(text, lines)
+  text[#text + 1] = ""
+  set_text(root, text)
+  return #text
+end
+
 local function submit(root)
   local buf = bufs[root]
   local text = text_of(buf)

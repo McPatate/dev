@@ -221,7 +221,62 @@ local function raw_turn(root, params, reply)
   }, reply)
 end
 
+-- Change sets for the tour: an agent turn, then an edit of the user. `toured` is the number of
+-- segments reviewed so far.
+local a0 = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+local a1 = "l1\nTWO\nl3\nl4\nl6\nl7\nl8\nNEW\nl9\nl10\n"
+local segments = {
+  {
+    id = "s1",
+    author = "agent",
+    agent = "claude",
+    turn = 4,
+    title = "fix the flaky test",
+    time = 1700000000,
+    files = {
+      { path = "src/a.lua", status = "M" },
+      { path = "src/img.png", status = "M" },
+      { path = "src/gone.lua", status = "M" },
+    },
+  },
+  {
+    id = "s2",
+    author = "user",
+    time = 1700000100,
+    files = { { path = "src/a.lua", status = "M" }, { path = "src/c.lua", status = "A" } },
+  },
+}
+local contents = {
+  ["s1 src/a.lua"] = { before = a0, after = a1 },
+  ["s1 src/img.png"] = { before = vim.NIL, after = vim.NIL, skipped = "binary" },
+  ["s1 src/gone.lua"] = { before = "x\n", after = "y\n" },
+  ["s2 src/a.lua"] = { before = a1, after = "top1\ntop2\n" .. a1 },
+  ["s2 src/c.lua"] = { before = vim.NIL, after = "c1\nc2\n" },
+}
+local toured = 0
+
 local requests = {
+  ["dev/changes"] = function()
+    return { segments = vim.list_slice(segments, toured + 1) }
+  end,
+  ["dev/changeFile"] = function(params)
+    return contents[params.id .. " " .. params.path]
+  end,
+  ["dev/toured"] = function(params)
+    for i, s in ipairs(segments) do
+      if s.id == params.id then
+        toured = i
+      end
+    end
+    return vim.empty_dict()
+  end,
+  ["test/untour"] = function()
+    toured = 0
+    return vim.empty_dict()
+  end,
+  ["dev/saved"] = function()
+    return vim.empty_dict()
+  end,
   initialize = function()
     return { capabilities = vim.empty_dict(), serverInfo = { name = "fake-dev-ls" } }
   end,

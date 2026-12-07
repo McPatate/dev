@@ -103,6 +103,7 @@ local function on_update(_, params)
       st.session.turns = (st.session.turns or 0) + 1
     end
     require("dev.permission").drop(root)
+    require("dev.tour").stale(root)
   end
   require("dev.activity").apply(root, u, true)
   if
