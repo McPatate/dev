@@ -367,6 +367,16 @@ test("only a stop reason other than end_turn gets a footer", function()
   end, "turn end")
 end)
 
+--- Overlay text of the input buffer's first line, nil without one.
+local function input_hint()
+  local buf = vim.api.nvim_win_get_buf(panel.input_win())
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+    if m[4].virt_text_pos == "overlay" then
+      return m[4].virt_text[1][1]
+    end
+  end
+end
+
 test("the conversation scrolls with a paragraph that grows past the window", function()
   local r = base .. "/scroll"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
@@ -406,9 +416,8 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(screen_row(conv) + vim.api.nvim_win_get_height(conv) + 1, screen_row(inp), "input under the conversation")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
   ok(vim.wo[inp].winfixheight, "input winfixheight")
-  ok(vim.wo[inp].winbar ~= "", "input winbar")
-  local bar = vim.api.nvim_eval_statusline(vim.wo[inp].winbar, { winid = inp, use_winbar = true }).str
-  ok(bar:find("ask OpenCode", 1, true) and bar:find("⏎ send", 1, true), "winbar text: " .. bar)
+  eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
+  eq("ask OpenCode · ⏎ send · q close", input_hint(), "hint in the empty input")
   eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
   eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")

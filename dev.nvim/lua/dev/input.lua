@@ -18,10 +18,10 @@ end
 ---@type table<string, integer>
 local bufs = {}
 
+local ns = api.nvim_create_namespace("dev.input")
+
 function M.highlights()
   local links = {
-    DevInputTitle = "Comment",
-    DevInputBorder = "WinSeparator",
     DevInputHint = "Comment",
     DevInputPrompt = "DevPrompt",
   }
@@ -58,6 +58,21 @@ local function resize_all(buf)
   end
 end
 
+--- Shows who the input goes to and the keys while the input of `root` is empty.
+function M.hint(root)
+  local buf = bufs[root]
+  if not (buf and api.nvim_buf_is_valid(buf)) then
+    return
+  end
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  if api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
+    api.nvim_buf_set_extmark(buf, ns, 0, 0, {
+      virt_text = { { ("ask %s · ⏎ send · q close"):format(M.agent_name(root)), "DevInputHint" } },
+      virt_text_pos = "overlay",
+    })
+  end
+end
+
 local function submit(root)
   local buf = bufs[root]
   local text = vim.trim(table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
@@ -69,6 +84,7 @@ local function submit(root)
   vim.bo[buf].modified = false
   vim.cmd.stopinsert()
   resize_all(buf)
+  M.hint(root)
   M.on_send(root, text)
 end
 
@@ -98,6 +114,14 @@ function M.buf(root)
       -- A draft must not make `:qa` fail with "No write since last change".
       vim.bo[buf].modified = false
       resize_all(buf)
+      M.hint(root)
+    end,
+  })
+  -- The agent can change while the input is empty.
+  api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
+    buf = buf,
+    callback = function()
+      M.hint(root)
     end,
   })
   vim.keymap.set("n", "<CR>", send, { buf = buf, desc = "dev: send" })
@@ -106,16 +130,6 @@ function M.buf(root)
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel, keeping the draft" })
   return buf
-end
-
---- Winbar of an input window: the box's top edge, with the agent's name and the keys.
-function M.winbar()
-  local win = vim.g.statusline_winid
-  local root = api.nvim_win_is_valid(win) and vim.b[api.nvim_win_get_buf(win)].dev_root
-  local name = root and M.agent_name(root) or "agent"
-  return ("%%#DevInputBorder#─%%#DevInputTitle# ask %s %%#DevInputBorder#%%=%%#DevInputHint# ⏎ send · q close %%#DevInputBorder#─"):format(
-    (name:gsub("%%", "%%%%"))
-  )
 end
 
 function M.setup_win(win)
@@ -128,8 +142,7 @@ function M.setup_win(win)
     cursorline = false,
     wrap = true,
     linebreak = true,
-    fillchars = "wbr:─",
-    winbar = "%!v:lua.require'dev.input'.winbar()",
+    winbar = "",
     statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
