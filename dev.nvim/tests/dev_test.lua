@@ -367,6 +367,29 @@ test("only a stop reason other than end_turn gets a footer", function()
   end, "turn end")
 end)
 
+test("the conversation scrolls with a paragraph that grows past the window", function()
+  local r = base .. "/scroll"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  panel.open(r)
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  ok(conv ~= vim.api.nvim_get_current_win(), "focus is elsewhere")
+  local chunk = ("word "):rep(vim.o.columns)
+  for _ = 1, vim.api.nvim_win_get_height(conv) + 5 do
+    activity.apply(r, { kind = "message", text = chunk }, false)
+  end
+  vim.cmd.redraw()
+  local last = vim.api.nvim_buf_line_count(activity.buf(r))
+  local len = #vim.api.nvim_buf_get_lines(activity.buf(r), last - 1, last, false)[1]
+  ok(vim.fn.screenpos(conv, last, len).row > 0, "end of the paragraph is on screen")
+  -- Scrolled back by the user: the view is left where it is.
+  vim.api.nvim_win_set_cursor(conv, { 1, 0 })
+  vim.cmd.redraw()
+  activity.apply(r, { kind = "message", text = chunk }, false)
+  vim.cmd.redraw()
+  eq(1, vim.api.nvim_win_get_cursor(conv)[1], "cursor not moved")
+  panel.close()
+end)
+
 test("panel: conversation, input and no status pane at the bottom", function()
   panel.close()
   vim.cmd("DevActivity")

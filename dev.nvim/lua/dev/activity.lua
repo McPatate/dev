@@ -139,13 +139,15 @@ function M.buf(root)
   return view(root).buf
 end
 
---- Runs `fn` with the buffer modifiable, keeping windows that were at the bottom at the bottom.
+--- Runs `fn` with the buffer modifiable. Windows that showed the end keep showing it: those with
+--- the cursor on the last line, and those the user is not in whose last line was on screen.
 local function edit(v, fn)
   local buf = v.buf
   local last = api.nvim_buf_line_count(buf)
+  local current = api.nvim_get_current_win()
   local follow = {}
   for _, w in ipairs(vim.fn.win_findbuf(buf)) do
-    if api.nvim_win_get_cursor(w)[1] >= last then
+    if api.nvim_win_get_cursor(w)[1] >= last or (w ~= current and vim.fn.line("w$", w) >= last) then
       follow[#follow + 1] = w
     end
   end
@@ -153,8 +155,10 @@ local function edit(v, fn)
   fn()
   vim.bo[buf].modifiable = false
   local n = api.nvim_buf_line_count(buf)
+  -- The end of the last line, for a wrapped paragraph to scroll as it grows.
+  local col = #api.nvim_buf_get_lines(buf, n - 1, n, false)[1]
   for _, w in ipairs(follow) do
-    api.nvim_win_set_cursor(w, { n, 0 })
+    api.nvim_win_set_cursor(w, { n, col })
   end
 end
 
