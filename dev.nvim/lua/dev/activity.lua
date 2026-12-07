@@ -202,27 +202,6 @@ function M.foldtext()
   return chunks
 end
 
-local function editor_win(win)
-  return win ~= 0
-    and api.nvim_win_is_valid(win)
-    and api.nvim_win_get_config(win).relative == ""
-    and not require("dev.panel").owns(win)
-end
-
---- The window to open a location in: the previous window unless it is part of the panel,
---- else the first other window of the tabpage; nil when there is none.
-local function target_win()
-  local prev = vim.fn.win_getid(vim.fn.winnr("#"))
-  if editor_win(prev) then
-    return prev
-  end
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if editor_win(w) then
-      return w
-    end
-  end
-end
-
 local expand
 
 --- The tool call on the cursor line of the current window, if any.
@@ -246,7 +225,7 @@ local function open_location(root)
   if path:sub(1, 1) ~= "/" then
     path = root .. "/" .. path
   end
-  local target = target_win()
+  local target = require("dev.panel").editor_win(vim.fn.win_getid(vim.fn.winnr("#")))
   if target then
     api.nvim_set_current_win(target)
   else
@@ -670,7 +649,7 @@ local function show(v, u, live)
       close_stream(v)
       block_end(v)
     else
-      footer(v, "── " .. tostring(reason or "ended"), "DevFooter")
+      footer(v, "■ turn stopped: " .. tostring(reason or "ended"), "DevFooter")
     end
   elseif kind == "error" then
     footer(v, "✗ error: " .. oneline(u.message or ""), "DevError")

@@ -366,14 +366,14 @@ end)
 
 test("only a stop reason other than end_turn gets a footer", function()
   for _, l in ipairs(lines()) do
-    ok(not vim.startswith(l, "── "), "unexpected footer " .. l)
+    ok(not vim.startswith(l, "■ "), "unexpected footer " .. l)
   end
   local before = #lines()
   dev.ask("stop:max_tokens")
   wait(function()
-    return lines()[#lines()] == "── max_tokens"
+    return lines()[#lines()] == "■ turn stopped: max_tokens"
   end, "footer")
-  eq({ "", "❯ stop:max_tokens", "", "partial", "── max_tokens" }, vim.list_slice(lines(), before + 1), "turn")
+  eq({ "", "❯ stop:max_tokens", "", "partial", "■ turn stopped: max_tokens" }, vim.list_slice(lines(), before + 1), "turn")
   wait(function()
     return dev.status() == "OpenCode idle"
   end, "turn end")
@@ -791,6 +791,27 @@ test("closing any panel window closes the others", function()
     wait(closed, "panel closed by closer " .. i)
     eq(main_win, vim.api.nvim_get_current_win(), "back in the file " .. i)
   end
+end)
+
+test("a file opened from a panel window goes to an editor window", function()
+  panel.open(root)
+  local main_win = vim.fn.bufwinid(main_buf)
+  for _, from in ipairs({ conv_win, panel.input_win }) do
+    vim.api.nvim_set_current_win(main_win)
+    vim.api.nvim_set_current_win(from())
+    vim.cmd.edit(vim.fn.fnameescape(base .. "/other.lua"))
+    local other = vim.fn.bufnr(base .. "/other.lua")
+    wait(function()
+      return vim.api.nvim_win_get_buf(main_win) == other
+    end, "file shown in the editor window")
+    eq(main_win, vim.api.nvim_get_current_win(), "cursor in the editor window")
+    ok(panel.is_open(root), "panel still open")
+    eq(activity.buf(root), vim.api.nvim_win_get_buf(conv_win()), "conversation back in its window")
+    eq(input.buf(root), vim.api.nvim_win_get_buf(panel.input_win()), "input back in its window")
+    eq(3, #vim.api.nvim_tabpage_list_wins(0), "no extra window")
+    vim.api.nvim_win_set_buf(main_win, main_buf)
+  end
+  panel.close()
 end)
 
 test("the input draft survives closing and reopening the panel", function()

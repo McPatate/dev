@@ -6,7 +6,7 @@ M.opts = { height = 0.4 }
 
 local MIN_HEIGHT = 10
 
---- Open panels by tabpage: `{ root, conv, input, status?, autocmd, closing? }`.
+--- Open panels by tabpage: `{ root, conv, input, status?, autocmds, closing? }`.
 ---@type table<integer, table>
 local panels = {}
 
@@ -27,7 +27,9 @@ local function teardown(tab)
   end
   p.closing = true
   panels[tab] = nil
-  pcall(api.nvim_del_autocmd, p.autocmd)
+  for _, id in ipairs(p.autocmds or {}) do
+    pcall(api.nvim_del_autocmd, id)
+  end
   if p.status then
     p.status.stop()
   end
@@ -73,6 +75,38 @@ function M.owns(win)
     end
   end
   return false
+end
+
+--- The window of the current tabpage to open a file in: `prefer` unless it is part of a panel
+--- or floating, else the first window that is neither; nil when there is none.
+function M.editor_win(prefer)
+  local function usable(win)
+    return win
+      and win ~= 0
+      and api.nvim_win_is_valid(win)
+      and api.nvim_win_get_config(win).relative == ""
+      and not M.owns(win)
+  end
+  if usable(prefer) then
+    return prefer
+  end
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if usable(w) then
+      return w
+    end
+  end
+end
+
+--- Shows `buf` in an editor window of the current tabpage (a new one above the panel when
+--- there is none) and moves the cursor there.
+function M.show_in_editor(buf)
+  local target = M.editor_win(vim.fn.win_getid(vim.fn.winnr("#")))
+  if target then
+    api.nvim_set_current_win(target)
+  else
+    vim.cmd("topleft split")
+  end
+  api.nvim_win_set_buf(0, buf)
 end
 
 --- The conversation window of the panel whose input window is `win`, if any.
@@ -147,7 +181,7 @@ function M.open(root)
   -- Splitting the conversation window took its lines: give them back from the editor windows.
   api.nvim_win_set_height(conv, height)
   local pattern = vim.tbl_map(tostring, panel_wins(p))
-  p.autocmd = api.nvim_create_autocmd("WinClosed", {
+  local closed = api.nvim_create_autocmd("WinClosed", {
     pattern = pattern,
     callback = function()
       -- Closing windows is not allowed while one is being closed.
@@ -158,6 +192,31 @@ function M.open(root)
       end)
     end,
   })
+  local bufs = { [conv] = api.nvim_win_get_buf(conv), [input_win] = api.nvim_win_get_buf(input_win) }
+  if status then
+    bufs[status.win] = api.nvim_win_get_buf(status.win)
+  end
+  -- A picker or `:edit` run from a panel window puts its buffer there: the panel is rebuilt
+  -- and the buffer goes to an editor window instead.
+  local entered = api.nvim_create_autocmd("BufWinEnter", {
+    callback = function()
+      vim.schedule(function()
+        if panels[tab] ~= p or tab ~= api.nvim_get_current_tabpage() then
+          return
+        end
+        for win, buf in pairs(bufs) do
+          local got = api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win)
+          if got and got ~= buf then
+            teardown(tab)
+            M.open(root)
+            M.show_in_editor(got)
+            return
+          end
+        end
+      end)
+    end,
+  })
+  p.autocmds = { closed, entered }
 end
 
 --- Closes the panel of the current tabpage if it shows `root`, else opens it for `root`.
