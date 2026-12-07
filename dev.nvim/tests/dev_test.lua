@@ -482,9 +482,8 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
   eq("ask OpenCode · s send · ↑ history · q close", input_hint(), "hint in the empty input")
   eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
-  eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
+  eq("markdown.dev-input", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
-  eq(false, vim.b[vim.api.nvim_win_get_buf(inp)].completion, "completion off in the input")
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
 end)
 
@@ -672,6 +671,7 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
     return vim.wo[panel.input_win()].winbar == ""
   end, "bar gone when idle")
 end)
+
 test("a prompt steered into the running turn is shown as a prompt and the turn goes on", function()
   local function type_and_send(text)
     vim.api.nvim_set_current_win(panel.input_win())
@@ -708,7 +708,6 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
   ok(vim.tbl_contains(steered, "❯ and test"), "steered prompt: " .. vim.inspect(steered))
   vim.api.nvim_set_current_win(vim.fn.bufwinid(main_buf))
 end)
-
 
 test("the bar lists the agents of the other roots while one of them works", function()
   local function roots(list)
@@ -784,7 +783,8 @@ test("@ in the input completes files, then symbols from the language servers", f
   local buf = input.buf(root)
   local provider = vim.lsp.get_clients({ bufnr = buf, name = "dev-mention" })[1]
   ok(provider ~= nil, "mention provider attached to the input")
-  eq({ "@" }, provider.server_capabilities.completionProvider.triggerCharacters, "triggered by @")
+  local triggers = provider.server_capabilities.completionProvider.triggerCharacters
+  eq({ "@", "/", ".", "-" }, triggers, "triggered by @ and path punctuation")
   --- The completion items for the cursor at the end of `text`, as `{ label, inserted line }`.
   local function complete(text)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
@@ -808,11 +808,38 @@ test("@ in the input completes files, then symbols from the language servers", f
   eq("main", asked, "language servers asked for what was typed")
   eq({ "src/main.lua", "see @src/main.lua" }, items[1], "files first")
   eq({ "app::main_loop", "see @app::main_loop (src/main.lua:2)" }, items[#items], "then symbols, with their place")
+  eq({ "src/main.lua", "see @src/main.lua" }, (complete("see @src/ma"))[1], "a path with its punctuation")
   eq({}, (complete("mail me@x")), "nothing for an @ inside a word")
   eq({}, (complete("no mention here")), "nothing without an @")
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
   vim.lsp.get_client_by_id(symbols):stop()
   eq(50, mention.MAX_ITEMS, "item limit")
+end)
+
+test("the @ menu is blink.cmp's when it is installed, else Neovim's own", function()
+  --- The input buffer of a new root, after its first insert.
+  local function inserted(r)
+    vim.fn.mkdir(r, "p")
+    local buf = input.buf(r)
+    vim.api.nvim_exec_autocmds("InsertEnter", { buffer = buf })
+    return buf
+  end
+  local native = inserted(base .. "/native-menu")
+  eq(false, vim.b[native].completion, "blink.cmp told to stay away")
+  eq("menu,menuone,noselect", vim.bo[native].completeopt, "nothing inserted before a pick")
+  ok(#vim.api.nvim_get_autocmds({ group = "nvim.lsp.completion_" .. native }) > 0, "Neovim's menu")
+
+  local blink = { sources = { per_filetype = {} } }
+  package.loaded["blink.cmp.config"] = blink
+  local buf = inserted(base .. "/blink-menu")
+  package.loaded["blink.cmp.config"] = nil
+  eq({ "lsp" }, blink.sources.per_filetype["dev-input"], "blink.cmp limited to the language servers there")
+  eq("markdown.dev-input", vim.bo[buf].filetype, "which the filetype selects")
+  eq(nil, vim.b[buf].completion, "blink.cmp on")
+  ok(not pcall(vim.api.nvim_get_autocmds, { group = "nvim.lsp.completion_" .. buf }), "no second menu")
+  for _, b in ipairs({ native, buf }) do
+    vim.api.nvim_buf_delete(b, { force = true })
+  end
 end)
 
 test("a prompt that fails to send goes back to the empty input", function()

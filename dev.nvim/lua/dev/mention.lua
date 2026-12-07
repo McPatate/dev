@@ -8,6 +8,8 @@ M.MAX_ITEMS = 50
 M.SYMBOL_TIMEOUT = 300
 --- Milliseconds the file list of a root is reused.
 M.FILES_TTL = 5000
+--- The second part of the input buffers' filetype (`markdown.dev-input`).
+M.FILETYPE = "dev-input"
 
 local NAME = "dev-mention"
 local FILE_KIND = vim.lsp.protocol.CompletionItemKind.File
@@ -130,7 +132,9 @@ local function server(root)
           callback(nil, {
             capabilities = {
               positionEncoding = "utf-8",
-              completionProvider = { triggerCharacters = { "@" } },
+              -- The others keep the menu open on the punctuation of a path, which both
+              -- menus take for the end of the word.
+              completionProvider = { triggerCharacters = { "@", "/", ".", "-" } },
             },
             serverInfo = { name = NAME },
           })
@@ -157,14 +161,34 @@ local function server(root)
   end
 end
 
---- Turns on `@` mentions in input buffer `buf` of `root`: Neovim's own completion menu,
---- opened by typing `@`.
+--- Shows the items of client `id` in `buf` through blink.cmp when it is installed, else
+--- through Neovim's own menu; no other completion either way, the prompt is prose.
+local function use_menu(buf, id)
+  local ok, blink = pcall(require, "blink.cmp.config")
+  if ok then
+    -- An entry for one part of a compound filetype replaces blink's default sources, and this
+    -- server is the only language server of the buffer.
+    blink.sources.per_filetype[M.FILETYPE] = { "lsp" }
+    return
+  end
+  vim.b[buf].completion = false
+  -- Nothing is inserted until an item is picked, whatever the user's global setting.
+  vim.bo[buf].completeopt = "menu,menuone,noselect"
+  vim.lsp.completion.enable(true, id, buf, { autotrigger = true })
+end
+
+--- Turns on `@` mentions in input buffer `buf` of `root`: a completion menu opened by typing
+--- `@`. The menu is chosen on the first insert, when a lazy-loaded blink.cmp is there.
 function M.attach(buf, root)
   local id = vim.lsp.start({ name = NAME, cmd = server(root), root_dir = root }, { bufnr = buf, silent = true })
   if id then
-    -- Nothing is inserted until an item is picked, whatever the user's global setting.
-    vim.bo[buf].completeopt = "menu,menuone,noselect"
-    vim.lsp.completion.enable(true, id, buf, { autotrigger = true })
+    api.nvim_create_autocmd("InsertEnter", {
+      buf = buf,
+      once = true,
+      callback = function()
+        use_menu(buf, id)
+      end,
+    })
   end
 end
 
