@@ -19,6 +19,9 @@ local views = {}
 -- Wider than any window: overlay text is cut at the window's edge instead of wrapping.
 local SEPARATOR = string.rep("─", 1000)
 
+-- Item of a work block that stands for a run of thought lines.
+local THOUGHT = {}
+
 local tool_icons = { pending = "○", in_progress = "●", completed = "✓", failed = "✗" }
 local tool_hl = {
   pending = "DevPending",
@@ -40,6 +43,7 @@ function M.highlights()
     DevFailed = "DiagnosticError",
     DevError = "DiagnosticError",
     DevPermission = "DiagnosticInfo",
+    DevFold = "Comment",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -60,6 +64,115 @@ end
 local function reset(v)
   v.tools, v.marks, v.perms = {}, {}, {}
   v.plan, v.stream, v.empty = nil, nil, true
+  v.blocks, v.block, v.folds, v.fold_sig = {}, nil, nil, nil
+end
+
+local function done(t)
+  return t.status == "completed" or t.status == "failed"
+end
+
+--- Adds `item` (a tool call or THOUGHT) at `row` to the open work block, opening one if needed.
+--- A work block is a run of consecutive thought and tool-call lines; its lines above the first
+--- unfinished tool call are one fold, so that only what is still running stays on screen.
+local function block_add(v, row, item)
+  local b = v.block
+  if not b then
+    b = { mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, { right_gravity = false }), items = {} }
+    v.block = b
+    v.blocks[#v.blocks + 1] = b
+  end
+  b.items[#b.items + 1] = item
+end
+
+--- Closes the open work block at the last line; call before appending anything else.
+local function block_end(v)
+  local b = v.block
+  if b then
+    b.last = api.nvim_buf_set_extmark(v.buf, ns, api.nvim_buf_line_count(v.buf) - 1, 0, {})
+    v.block = nil
+  end
+end
+
+local function mark_row(v, mark)
+  return api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
+end
+
+--- The folds of the view as `{ first, last, block, count }`, with 1-based lines and `count`
+--- the number of the block's items inside the fold; also `v.fold_levels`, their 'foldexpr' values.
+local function folds(v)
+  if v.folds then
+    return v.folds
+  end
+  local list, levels = {}, {}
+  for _, b in ipairs(v.blocks) do
+    local first = mark_row(v, b.mark) + 1
+    local last = b.last and mark_row(v, b.last) + 1 or api.nvim_buf_line_count(v.buf)
+    local count = 0
+    for _, item in ipairs(b.items) do
+      if item ~= THOUGHT and not done(item) then
+        last = mark_row(v, item.mark)
+        break
+      end
+      count = count + 1
+    end
+    if last >= first then
+      list[#list + 1] = { first, last, b, count }
+      levels[first] = ">1"
+      for l = first + 1, last do
+        levels[l] = "1"
+      end
+    end
+  end
+  v.folds, v.fold_levels = list, levels
+  return list
+end
+
+--- 'foldexpr' of a conversation window.
+function M.foldexpr()
+  local v = views[vim.b.dev_root]
+  if not v then
+    return "0"
+  end
+  folds(v)
+  return v.fold_levels[vim.v.lnum] or "0"
+end
+
+--- 'foldtext' of a conversation window: what the folded part of a work block did.
+function M.foldtext()
+  local v = views[vim.b.dev_root]
+  local fold
+  for _, f in ipairs(v and folds(v) or {}) do
+    fold = fold or (f[1] == vim.v.foldstart and f)
+  end
+  if not fold then
+    return vim.fn.foldtext()
+  end
+  local b = fold[3]
+  local order, counts, failed = {}, {}, 0
+  for i = 1, fold[4] do
+    local item = b.items[i]
+    local label = item == THOUGHT and "thought" or item.tool_kind or "tool"
+    if not counts[label] then
+      order[#order + 1] = label
+    end
+    counts[label] = (counts[label] or 0) + 1
+    if item ~= THOUGHT and item.status == "failed" then
+      failed = failed + 1
+    end
+  end
+  local parts = {}
+  for i, label in ipairs(order) do
+    parts[i] = ("%s %d"):format(label, counts[label])
+  end
+  local text = "▸ " .. table.concat(parts, " · ")
+  if v.block == b and v.stream == "thought" and b.items[#b.items] == THOUGHT and fold[4] == #b.items then
+    text = text .. "  thinking…"
+  end
+  local chunks = { { text, "DevFold" } }
+  if failed > 0 then
+    chunks[2] = { ("  ✗ %d failed"):format(failed), "DevFailed" }
+  end
+  return chunks
 end
 
 local function editor_win(win)
@@ -127,8 +240,15 @@ local function view(root)
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_root = root
   vim.keymap.set("n", "<CR>", function()
-    open_location(root)
-  end, { buf = buf, desc = "dev: open tool call location" })
+    if vim.fn.foldclosed(".") ~= -1 then
+      vim.cmd("normal! zo")
+    else
+      open_location(root)
+    end
+  end, { buf = buf, desc = "dev: open the fold or the tool call location" })
+  vim.keymap.set("n", "<Tab>", function()
+    pcall(vim.cmd, "normal! za")
+  end, { buf = buf, desc = "dev: toggle the fold" })
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel" })
@@ -145,8 +265,9 @@ local function edit(v, fn)
   local buf = v.buf
   local last = api.nvim_buf_line_count(buf)
   local current = api.nvim_get_current_win()
+  local wins = vim.fn.win_findbuf(buf)
   local follow = {}
-  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+  for _, w in ipairs(wins) do
     if api.nvim_win_get_cursor(w)[1] >= last or (w ~= current and vim.fn.line("w$", w) >= last) then
       follow[#follow + 1] = w
     end
@@ -154,6 +275,32 @@ local function edit(v, fn)
   vim.bo[buf].modifiable = true
   fn()
   vim.bo[buf].modifiable = false
+  v.folds = nil
+  local sig, new = {}, {}
+  for i, f in ipairs(folds(v)) do
+    sig[i] = f[1] .. "-" .. f[2]
+    if not f[3].folded then
+      f[3].folded = true
+      new[#new + 1] = f[1]
+    end
+  end
+  sig = table.concat(sig, " ")
+  if sig ~= v.fold_sig then
+    v.fold_sig = sig
+    for _, w in ipairs(wins) do
+      if vim.wo[w].foldmethod == "expr" then
+        -- A fold can grow over lines that did not change, which 'foldexpr' is not asked about
+        -- again: setting the option computes all folds anew.
+        vim.wo[w].foldmethod = "expr"
+        -- A new fold is created open when the user opened the one before it.
+        api.nvim_win_call(w, function()
+          for _, lnum in ipairs(new) do
+            pcall(vim.cmd, lnum .. "foldclose")
+          end
+        end)
+      end
+    end
+  end
   local n = api.nvim_buf_line_count(buf)
   -- The end of the last line, for a wrapped paragraph to scroll as it grows.
   local col = #api.nvim_buf_get_lines(buf, n - 1, n, false)[1]
@@ -206,7 +353,13 @@ local function stream(v, kind, text)
     first = row + 1
   else
     close_stream(v)
+    if kind ~= "thought" then
+      block_end(v)
+    end
     first = append(v, parts)
+    if kind == "thought" then
+      block_add(v, first, THOUGHT)
+    end
   end
   v.stream = kind
   if kind == "thought" then
@@ -250,6 +403,7 @@ local function put_tool(v, t)
     row = append(v, { line })
     t.mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
     v.marks[t.mark] = t
+    block_add(v, row, t)
   end
   range_hl(v, row, icon_len, group)
 end
@@ -284,6 +438,7 @@ local function plan(v, entries)
     v.plan.count = #lines
   elseif #lines > 0 then
     close_stream(v)
+    block_end(v)
     row = append(v, lines)
     -- Left gravity so that replacing the plan's own lines does not push the mark past them.
     v.plan = {
@@ -325,6 +480,7 @@ local function prompt(v, u)
     lines = prompt_lines(note == "" and "sketch" or "sketch " .. note)
   end
   close_stream(v)
+  block_end(v)
   if not v.empty then
     separator(v)
   end
@@ -343,6 +499,7 @@ end
 
 local function footer(v, text, group)
   close_stream(v)
+  block_end(v)
   line_hl(v, append(v, { text }), group)
 end
 
@@ -361,6 +518,7 @@ local function show(v, u, live)
     local reason = val(u.stop_reason)
     if reason == "end_turn" then
       close_stream(v)
+      block_end(v)
     else
       footer(v, "── " .. tostring(reason or "ended"), "DevFooter")
     end
@@ -402,6 +560,7 @@ function M.permission(root, p)
   end
   edit(v, function()
     close_stream(v)
+    block_end(v)
     local row = append(v, { "? permission: " .. oneline(p.title or "") })
     v.perms[p.id] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
     range_hl(v, row, 1, "DevPermission")

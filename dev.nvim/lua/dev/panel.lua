@@ -120,6 +120,15 @@ function M.open(root)
     wrap = true,
     linebreak = true,
     conceallevel = 2,
+    foldmethod = "expr",
+    foldexpr = "v:lua.require'dev.activity'.foldexpr()",
+    foldtext = "v:lua.require'dev.activity'.foldtext()",
+    foldenable = true,
+    foldlevel = 0,
+    foldminlines = 1,
+    foldcolumn = "0",
+    fillchars = "fold: ",
+    winhighlight = "Folded:DevFold",
   })
   api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
   local input_win = api.nvim_open_win(input.buf(root), false, {

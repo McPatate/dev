@@ -297,10 +297,16 @@ test("buffers edited by the agent are reloaded", function()
   end, "reload")
 end)
 
-test("<CR> on a tool call opens its location in the previous window", function()
+test("<CR> opens a closed fold, then the location of a tool call in the previous window", function()
   local main_win = vim.api.nvim_get_current_win()
   local win = conv_win()
   local row = vim.fn.index(lines(), "✓ edit  src/main.lua:2") + 1
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { row, 0 })
+  ok(vim.fn.foldclosed(row) ~= -1, "tool calls start folded")
+  vim.fn.maparg("<CR>", "n", false, true).callback()
+  eq(win, vim.api.nvim_get_current_win(), "first <CR> stays in the conversation")
+  eq(-1, vim.fn.foldclosed(row), "fold opened")
   local function open_from(prev)
     vim.api.nvim_set_current_win(prev)
     vim.api.nvim_set_current_win(win)
@@ -312,6 +318,9 @@ test("<CR> on a tool call opens its location in the previous window", function()
   end
   open_from(main_win)
   open_from(panel.input_win())
+  vim.api.nvim_win_call(win, function()
+    vim.cmd(row .. "foldclose")
+  end)
 end)
 
 test("resubscribing rebuilds the view from the replayed events", function()
@@ -376,6 +385,57 @@ local function input_hint()
     end
   end
 end
+
+--- `{ first, last, text }` of the closed fold at `lnum` in the conversation window of `r`, nil
+--- when the line is not in a closed fold.
+local function fold_at(r, lnum)
+  local win = vim.fn.win_findbuf(activity.buf(r))[1]
+  return vim.api.nvim_win_call(win, function()
+    local first = vim.fn.foldclosed(lnum)
+    if first == -1 then
+      return nil
+    end
+    return { first, vim.fn.foldclosedend(lnum), vim.fn.foldtextresult(first) }
+  end)
+end
+
+test("thoughts and finished tool calls are folded into a summary", function()
+  eq({ 4, 5, "▸ thought 1" }, fold_at(root, 4), "thought lines")
+  eq(nil, fold_at(root, 6), "message is not folded")
+  eq({ 8, 9, "▸ edit 1 · execute 1  ✗ 1 failed" }, fold_at(root, 9), "tool calls")
+  eq(nil, fold_at(root, 10), "plan is not folded")
+end)
+
+test("a running tool call stays under the fold, which grows as calls finish", function()
+  local r = base .. "/folds"
+  local function tool(id, status, kind)
+    activity.apply(r, { kind = kind and "tool_call" or "tool_call_update", id = id, tool_kind = kind, title = id, status = status }, false)
+  end
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  panel.open(r)
+  activity.apply(r, { kind = "thought", text = "hm\nmore" }, false)
+  eq({ 3, 4, "▸ thought 1  thinking…" }, fold_at(r, 3), "live thought")
+  tool("a", "completed", "read")
+  tool("b", "in_progress", "execute")
+  tool("c", "in_progress", "read")
+  tool("c", "completed")
+  eq({ 3, 5, "▸ thought 1 · read 1" }, fold_at(r, 3), "fold stops above the running call")
+  eq(nil, fold_at(r, 6), "running call is visible")
+  eq(nil, fold_at(r, 7), "call finished after it is visible too")
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  tool("b", "completed")
+  eq({ 3, 7, "▸ thought 1 · read 2 · execute 1" }, fold_at(r, 7), "fold covers the block")
+  vim.api.nvim_win_call(conv, function()
+    vim.cmd("3foldopen")
+  end)
+  tool("d", "completed", "edit")
+  eq(nil, fold_at(r, 3), "a fold the user opened stays open when it grows")
+  activity.apply(r, { kind = "message", text = "done" }, false)
+  activity.apply(r, { kind = "tool_call", id = "e", tool_kind = "read", title = "e", status = "completed" }, false)
+  activity.apply(r, { kind = "tool_call", id = "f", tool_kind = "read", title = "f", status = "completed" }, false)
+  eq({ 10, 11, "▸ read 2" }, fold_at(r, 10), "a message starts a new block")
+  panel.close()
+end)
 
 test("the conversation scrolls with a paragraph that grows past the window", function()
   local r = base .. "/scroll"
