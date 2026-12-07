@@ -157,6 +157,8 @@ pub struct RootState {
     pub running: Option<Running>,
     /// The latest `usage` update, without its `kind`.
     usage: Option<Value>,
+    /// The session's options as the latest `config` update lists them.
+    config: Option<Vec<Value>>,
     /// The session's subagents, finished ones too, in the order they started.
     subagents: Vec<Subagent>,
     /// The last log entry is a run of chunks not stored yet: it is stored once
@@ -237,18 +239,31 @@ impl Root {
         lock(&self.state)
     }
 
+    /// Signals that [`Root::summary`] may have changed.
+    pub fn changed(&self) {
+        self.changed.notify_one();
+    }
+
     pub fn push(&self, update: Value) {
         self.state().push(&self.path, update);
         self.changed.notify_one();
     }
 
     /// Takes in an update of the agent; `background` when it is about a tool
-    /// call whose input asks to run in the background. A `usage` update is
-    /// broadcast and kept as the latest, not logged.
-    pub fn agent_update(&self, update: Value, background: bool) {
+    /// call whose input asks to run in the background. A `usage` or `config`
+    /// update is broadcast and kept as the latest, not logged.
+    pub fn agent_update(&self, mut update: Value, background: bool) {
         let mut state = self.state();
         if update["kind"] == "usage" {
             state.usage(&self.path, update);
+            return;
+        }
+        if update["kind"] == "config" {
+            if let Value::Array(options) = update["options"].take()
+                && state.config(&self.path, options)
+            {
+                self.changed.notify_one();
+            }
             return;
         }
         let changed = state.track(&update, background);
@@ -360,6 +375,9 @@ impl Root {
             if let Some(usage) = &state.usage {
                 session["usage"] = usage.clone();
             }
+            if let Some(config) = &state.config {
+                session["config"] = config.clone().into();
+            }
             session
         });
         let result = json!({
@@ -378,14 +396,60 @@ impl Root {
         {
             return None;
         }
-        Some(json!({
+        let mut summary = json!({
             "root": self.path,
             "agent": state.agent(),
             "state": if state.busy { "working" } else { "idle" },
             "turns": state.saved.turns,
             "queued": state.queue.len(),
             "subagents": state.subagents(tools),
-        }))
+        });
+        for (key, category) in [("model", "model"), ("effort", "thought_level")] {
+            if let Some(name) = state.picked(category) {
+                summary[key] = name.into();
+            }
+        }
+        Some(summary)
+    }
+
+    /// Records `value` as the root's preference for option `id`, with `options`
+    /// the live session's options once it took it. Without them, the value is
+    /// checked against the options last known, if any.
+    pub fn prefer(
+        &self,
+        id: String,
+        value: String,
+        options: Option<Vec<Value>>,
+    ) -> Result<(), RpcError> {
+        let mut state = self.state();
+        let options = match (options, &state.config) {
+            (Some(options), _) => Some(options),
+            (None, Some(known)) => {
+                let mut known = known.clone();
+                let option = known
+                    .iter_mut()
+                    .find(|option| option["id"] == *id)
+                    .ok_or_else(|| RpcError::new(format!("unknown option {id}")))?;
+                let listed = option["options"]
+                    .as_array()
+                    .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == *value));
+                if !listed {
+                    return Err(RpcError::new(format!(
+                        "unknown value {value} for option {id}"
+                    )));
+                }
+                option["value"] = value.as_str().into();
+                Some(known)
+            }
+            (None, None) => None,
+        };
+        if let Some(options) = options {
+            state.config(&self.path, options);
+        }
+        state.saved.preferences.insert(id, value);
+        state.save();
+        self.changed.notify_one();
+        Ok(())
     }
 
     pub fn subscribe_quietly(&self, conn: u64, outbox: &Outbox) {
@@ -478,13 +542,17 @@ impl Root {
                 state.drop_waiter(&self.path, waiter, "the session was reset");
             }
             let state = &mut *state;
-            state.saved = Saved::default();
+            state.saved = Saved {
+                preferences: std::mem::take(&mut state.saved.preferences),
+                ..Saved::default()
+            };
             state.usage = None;
+            state.config = None;
             state.subagents.clear();
             state.log.clear();
             state.unstored = false;
             if let Some(store) = &mut state.store {
-                store.clear(state.seq);
+                store.clear(state.seq, &state.saved);
             }
             state.session.take()
         };
@@ -581,6 +649,34 @@ impl RootState {
             self.broadcast_update(root, update);
             self.usage = Some(usage);
         }
+    }
+
+    /// Broadcasts a `config` update and keeps its options as the latest, unless
+    /// they repeat them; true if they changed.
+    pub fn config(&mut self, root: &Path, options: Vec<Value>) -> bool {
+        if self.config.as_ref() == Some(&options) {
+            return false;
+        }
+        self.broadcast_update(
+            root,
+            json!({ "kind": "config", "options": options.clone() }),
+        );
+        self.config = Some(options);
+        true
+    }
+
+    /// The name of the current choice of the first option in `category`.
+    fn picked(&self, category: &str) -> Option<&str> {
+        let option = self
+            .config
+            .as_ref()?
+            .iter()
+            .find(|option| option["category"] == category)?;
+        option["options"]
+            .as_array()?
+            .iter()
+            .find(|choice| choice["value"] == option["value"])?["name"]
+            .as_str()
     }
 
     /// Stores the run of chunks the log ends with, if it is not yet.

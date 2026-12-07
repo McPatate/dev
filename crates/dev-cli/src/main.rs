@@ -20,7 +20,7 @@ usage: dev ps
 
 commands:
   ps     list the workspace roots dev-daemon has sessions for, with their
-         running subagents
+         model, effort and running subagents
   logs   print the conversation of a workspace: the main agent's (NAME
          main, the default), where each subagent is one line, or only what
          the subagent NAME did (its name, or the start of it). The
@@ -130,16 +130,19 @@ fn ps() -> Result<()> {
         writeln!(out, "no sessions")?;
         return Ok(());
     }
-    let mut rows = vec![["ROOT", "AGENT", "STATE", "TURNS", "QUEUED"].map(String::from)];
+    const COLUMNS: [&str; 7] = [
+        "root", "agent", "model", "effort", "state", "turns", "queued",
+    ];
+    let mut rows = vec![COLUMNS.map(str::to_uppercase)];
     rows.extend(roots.iter().map(|root| {
         let field = |key: &str| match &root[key] {
             Value::String(s) => s.clone(),
             Value::Null => "-".into(),
             other => other.to_string(),
         };
-        ["root", "agent", "state", "turns", "queued"].map(field)
+        COLUMNS.map(field)
     }));
-    let mut widths = [0; 5];
+    let mut widths = [0; COLUMNS.len()];
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());

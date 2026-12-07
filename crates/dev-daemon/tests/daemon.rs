@@ -1737,3 +1737,227 @@ fn snapshots_keep_a_private_index_and_rebuild_a_broken_one() {
     assert_eq!(untouched(&repo), before);
     assert!(!fixture.dir.join("hook-ran").exists());
 }
+
+/// What the fake agent's `CONFIG:` chunk says: its model and effort, and how many options it was set.
+fn agent_config(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .filter(|u| u["kind"] == "message")
+        .find_map(|u| u["text"].as_str().unwrap().strip_prefix("CONFIG:"))
+        .expect("no config chunk")
+        .to_owned()
+}
+
+/// The fake agent's options as `dev/update` `config` lists them.
+fn options(model: &str, effort: Option<&str>) -> Value {
+    let mut options = vec![json!({
+        "id": "model", "name": "Model", "category": "model", "value": model,
+        "options": [
+            { "value": "haiku", "name": "Haiku" },
+            { "value": "sonnet", "name": "Sonnet", "description": "Balanced" },
+            { "value": "opus", "name": "Opus" },
+        ],
+    })];
+    if let Some(effort) = effort {
+        let mut levels = vec![
+            json!({ "value": "low", "name": "Low" }),
+            json!({ "value": "medium", "name": "Medium" }),
+            json!({ "value": "high", "name": "High" }),
+        ];
+        if model == "opus" {
+            levels.push(json!({ "value": "max", "name": "Max" }));
+        }
+        options.push(json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "value": effort,
+            "options": levels,
+        }));
+    }
+    options.into()
+}
+
+fn config_updates(messages: &[Value]) -> Vec<Value> {
+    updates(messages)
+        .into_iter()
+        .filter(|u| u["kind"] == "config")
+        .map(|u| u["options"].clone())
+        .collect()
+}
+
+/// The fixture's root's stored `meta.json`.
+fn meta(fixture: &Fixture) -> Value {
+    let mut entries = std::fs::read_dir(fixture.dir.join("sessions")).unwrap();
+    let dir = entries.next().unwrap().unwrap().path();
+    serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap()
+}
+
+fn set_config(client: &mut Client, root: &str, id: &str, value: &str) -> Value {
+    let request = client.send(
+        "dev/setConfig",
+        json!({ "root": root, "id": id, "value": value }),
+    );
+    client.wait(request)
+}
+
+#[test]
+fn config_options_are_live_and_set_from_the_editor() {
+    let fixture = Fixture::with_agent("config", " --config");
+    let root = fixture.root().to_owned();
+    let mut watcher = fixture.client();
+    watcher.call("dev/subscribe", json!({ "root": root }));
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    let live = updates(&notifications);
+    assert_eq!(agent_config(&live), "model=sonnet effort=medium sets=0");
+    assert_eq!(
+        config_updates(&notifications),
+        [options("sonnet", Some("medium"))]
+    );
+    let subscribed = subscribe(&fixture);
+    assert_eq!(
+        subscribed["session"]["config"],
+        options("sonnet", Some("medium"))
+    );
+    let entry = listed(&mut client);
+    assert_eq!(
+        (&entry["model"], &entry["effort"]),
+        (&json!("Sonnet"), &json!("Medium"))
+    );
+
+    watcher.call("dev/roots", json!({}));
+    watcher.notifications.clear();
+    let response = set_config(&mut client, &root, "model", "opus");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let response = set_config(&mut client, &root, "effort", "max");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let roots = watcher.call("dev/roots", json!({}));
+    assert_eq!(
+        config_updates(&watcher.notifications),
+        [
+            options("opus", Some("medium")),
+            options("opus", Some("max"))
+        ]
+    );
+    assert_eq!(
+        (&roots["roots"][0]["model"], &roots["roots"][0]["effort"]),
+        (&json!("Opus"), &json!("Max"))
+    );
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "model": "opus", "effort": "max" })
+    );
+
+    let refused = set_config(&mut client, &root, "effort", "ultra");
+    assert_eq!(
+        error_message(&refused),
+        "Invalid value for config option effort: ultra"
+    );
+    let unknown = set_config(&mut client, &root, "nope", "x");
+    assert_eq!(error_message(&unknown), "Unknown config option: nope");
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "model": "opus", "effort": "max" })
+    );
+
+    // The agent's own change is live, but not the user's preference.
+    let (_, notifications) =
+        client.turn(json!({ "root": root, "raw": true, "note": "[switch] go" }));
+    assert_eq!(
+        agent_config(&updates(&notifications)),
+        "model=opus effort=max sets=2"
+    );
+    assert_eq!(
+        config_updates(&notifications),
+        [options("opus", Some("high"))]
+    );
+
+    // A model without effort levels drops the option, and the next one gets it back.
+    watcher.call("dev/roots", json!({}));
+    watcher.notifications.clear();
+    for model in ["haiku", "sonnet"] {
+        let response = set_config(&mut client, &root, "model", model);
+        assert_eq!(response["result"], json!({}), "{response}");
+        if model == "haiku" {
+            assert!(listed(&mut client).get("effort").is_none());
+        }
+    }
+    watcher.call("dev/roots", json!({}));
+    assert_eq!(
+        config_updates(&watcher.notifications),
+        [options("haiku", None), options("sonnet", Some("medium"))]
+    );
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "model": "sonnet", "effort": "max" })
+    );
+
+    let subscribed = subscribe(&fixture);
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["kind"] != "config"), "{subscribed}");
+    let transcript = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .map(|entry| {
+            std::fs::read_to_string(entry.unwrap().path().join("transcript.jsonl")).unwrap()
+        })
+        .collect::<String>();
+    assert!(!transcript.contains("\"config\""), "{transcript}");
+}
+
+#[test]
+fn preferences_apply_to_new_and_resumed_sessions() {
+    let mut fixture = Fixture::with_agent("prefer", " --config --resume");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    for (id, value) in [("effort", "max"), ("model", "opus")] {
+        let response = set_config(&mut client, &root, id, value);
+        assert_eq!(response["result"], json!({}), "{response}");
+    }
+    assert!(subscribe(&fixture)["session"].is_null());
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "model": "opus", "effort": "max" })
+    );
+
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "first" }));
+    let live = updates(&notifications);
+    assert!(thought(&live).ends_with(" (new)"));
+    assert_eq!(agent_config(&live), "model=opus effort=max sets=2");
+    assert_eq!(
+        config_updates(&notifications),
+        [options("opus", Some("max"))]
+    );
+
+    fixture.restart(false);
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "second" }));
+    let live = updates(&notifications);
+    assert!(thought(&live).ends_with(" (resumed)"), "{live:?}");
+    assert_eq!(agent_config(&live), "model=opus effort=max sets=2");
+
+    client.call("dev/reset", json!({ "root": root }));
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "model": "opus", "effort": "max" })
+    );
+    assert!(meta(&fixture).get("session_id").is_none_or(Value::is_null));
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "third" }));
+    let live = updates(&notifications);
+    assert!(thought(&live).ends_with(" (new)"));
+    assert_eq!(agent_config(&live), "model=opus effort=max sets=2");
+}
+
+#[test]
+fn a_refused_preference_is_dropped() {
+    let fixture = Fixture::with_agent("refused", " --config");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    for (id, value) in [("effort", "ultra"), ("model", "opus")] {
+        let response = set_config(&mut client, &root, id, value);
+        assert_eq!(response["result"], json!({}), "{response}");
+    }
+    let (response, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    let live = updates(&notifications);
+    assert_eq!(agent_config(&live), "model=opus effort=medium sets=1");
+    assert!(live.iter().all(|u| u["kind"] != "error"), "{live:?}");
+    assert_eq!(meta(&fixture)["preferences"], json!({ "model": "opus" }));
+}

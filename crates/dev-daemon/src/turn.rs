@@ -359,6 +359,16 @@ async fn ensure_session(
                     ) }),
                 );
             }
+            for (option, value) in started.refused {
+                if state.saved.preferences.get(&option) == Some(&value) {
+                    state.saved.preferences.remove(&option);
+                }
+            }
+            if let Some(options) = started.config
+                && state.config(&root.path, options)
+            {
+                root.changed();
+            }
             state.saved.agent = Some(spec.id.clone());
             state.saved.session_id = Some(id.0.to_string());
             state.save();

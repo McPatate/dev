@@ -20,6 +20,14 @@
 //! permission, one after, and its call completes at the end. With `[background]` the call completes at once and
 //! the subagent keeps working until the turn ends. Each turn ends with a usage update.
 //!
+//! `--config` reports session options in its session responses: a `model`
+//! (grouped choices haiku, sonnet, opus), an `effort` whose levels depend on
+//! the model (none for haiku, `max` only for opus) and a boolean `fast`. It
+//! takes `session/set_config_option` for listed values and refuses others;
+//! each turn then starts with a `CONFIG:model=<m> effort=<e> sets=<n>` chunk,
+//! `n` counting the options set so far, and a prompt containing `[switch]`
+//! sets the effort to `high` itself, sending `config_option_update`.
+//!
 //! It exits once its stdin closes or its parent goes away.
 
 use std::path::PathBuf;
@@ -27,15 +35,20 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Cost, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
-    PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
+    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionId, SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason, ToolCall,
-    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UsageUpdate,
 };
-use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Result, Stdio};
+use agent_client_protocol::{
+    Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -47,6 +60,92 @@ struct State {
     turns: u32,
     prompting: u32,
     draft: bool,
+    /// Whether it reports session options (`--config`).
+    config: bool,
+    model: String,
+    effort: String,
+    /// The `session/set_config_option` requests it took.
+    sets: u32,
+}
+
+const EFFORTS: [(&str, &str); 4] = [
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("max", "Max"),
+];
+
+/// The effort levels of `model`.
+fn efforts(model: &str) -> &'static [(&'static str, &'static str)] {
+    match model {
+        "opus" => &EFFORTS,
+        "sonnet" => &EFFORTS[..3],
+        _ => &[],
+    }
+}
+
+impl State {
+    fn options(&self) -> Option<Vec<SessionConfigOption>> {
+        if !self.config {
+            return None;
+        }
+        let models = vec![
+            SessionConfigSelectGroup::new(
+                "fast",
+                "Fast",
+                vec![SessionConfigSelectOption::new("haiku", "Haiku")],
+            ),
+            SessionConfigSelectGroup::new(
+                "smart",
+                "Smart",
+                vec![
+                    SessionConfigSelectOption::new("sonnet", "Sonnet").description("Balanced"),
+                    SessionConfigSelectOption::new("opus", "Opus"),
+                ],
+            ),
+        ];
+        let mut options = vec![
+            SessionConfigOption::select("model", "Model", self.model.clone(), models)
+                .category(SessionConfigOptionCategory::Model),
+        ];
+        let efforts = efforts(&self.model);
+        if !efforts.is_empty() {
+            let levels: Vec<_> = efforts
+                .iter()
+                .map(|(value, name)| SessionConfigSelectOption::new(*value, *name))
+                .collect();
+            options.push(
+                SessionConfigOption::select("effort", "Effort", self.effort.clone(), levels)
+                    .category(SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
+        options.push(SessionConfigOption::boolean("fast", "Fast mode", false));
+        Some(options)
+    }
+
+    /// Sets option `id` to `value`, as the adapter does: a model switch keeps
+    /// the effort if the new model has it, else falls back to `medium`.
+    fn set(&mut self, id: &str, value: &str) -> std::result::Result<(), String> {
+        let listed = |levels: &[(&str, &str)]| levels.iter().any(|(level, _)| *level == value);
+        match id {
+            "model" if ["haiku", "sonnet", "opus"].contains(&value) => {
+                self.model = value.to_owned();
+                if !efforts(value)
+                    .iter()
+                    .any(|(level, _)| *level == self.effort)
+                {
+                    self.effort = "medium".into();
+                }
+            }
+            "effort" if listed(efforts(&self.model)) => self.effort = value.to_owned(),
+            "model" | "effort" => {
+                return Err(format!("Invalid value for config option {id}: {value}"));
+            }
+            _ => return Err(format!("Unknown config option: {id}")),
+        }
+        self.sets += 1;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
@@ -171,7 +270,7 @@ async fn run_turn(
     let session = request.session_id.clone();
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let prompt = text(&request.prompt);
-    let (cwd, turn, thought, draft) = {
+    let (cwd, turn, thought, draft, config) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
         let thought = match &state.session {
@@ -179,15 +278,34 @@ async fn run_turn(
             None => "thinking".to_owned(),
         };
         let cwd = state.cwd.clone().unwrap_or_default();
-        (cwd, state.turns, thought, state.draft)
+        let config = state.config.then(|| {
+            format!(
+                "CONFIG:model={} effort={} sets={}",
+                state.model, state.effort, state.sets
+            )
+        });
+        (cwd, state.turns, thought, state.draft, config)
     };
     let file = cwd.join("agent_output.txt");
 
     send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
         thought.into(),
     )))?;
+    if let Some(config) = config {
+        send(chunk(config))?;
+    }
     send(chunk(format!("ECHO:{prompt}")))?;
     send(chunk("\nworking on it"))?;
+    if prompt.contains("[switch]") {
+        let options = {
+            let mut state = state.lock().unwrap();
+            state.effort = "high".into();
+            state.options().unwrap_or_default()
+        };
+        send(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+            options,
+        )))?;
+    }
     let background = prompt.contains("[background]");
     let subagent = background || prompt.contains("[subagent]");
     if subagent {
@@ -271,6 +389,9 @@ async fn main() {
     let flag = |name: &str| std::env::args().any(|arg| arg == name);
     let state = Arc::new(Mutex::new(State {
         draft: flag("--draft"),
+        config: flag("--config"),
+        model: "sonnet".into(),
+        effort: "medium".into(),
         ..State::default()
     }));
     let steering = !flag("--no-steering");
@@ -310,7 +431,7 @@ async fn main() {
                     if resume || load {
                         state.session = Some((id.clone(), "new"));
                     }
-                    responder.respond(NewSessionResponse::new(id))
+                    responder.respond(NewSessionResponse::new(id).config_options(state.options()))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -325,7 +446,7 @@ async fn main() {
                     let mut state = state.lock().unwrap();
                     state.cwd = Some(request.cwd);
                     state.session = Some((request.session_id, "resumed"));
-                    responder.respond(ResumeSessionResponse::new())
+                    responder.respond(ResumeSessionResponse::new().config_options(state.options()))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -345,7 +466,7 @@ async fn main() {
                     let mut state = state.lock().unwrap();
                     state.cwd = Some(request.cwd);
                     state.session = Some((id, "loaded"));
-                    responder.respond(LoadSessionResponse::new())
+                    responder.respond(LoadSessionResponse::new().config_options(state.options()))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -382,6 +503,28 @@ async fn main() {
                         request.session_id,
                         chunk(format!("\nSTEERED:{steered}")),
                     ))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: SetSessionConfigOptionRequest, responder, _cx| {
+                    let mut state = state.lock().unwrap();
+                    let value = request.value.as_value_id().map(|value| value.0.to_string());
+                    let set = match &value {
+                        Some(value) => state.set(&request.config_id.0, value),
+                        None => Err(format!("{} takes a string value", request.config_id.0)),
+                    };
+                    match set {
+                        Ok(()) => responder.respond(SetSessionConfigOptionResponse::new(
+                            state.options().unwrap_or_default(),
+                        )),
+                        Err(message) => responder.respond_with_error(
+                            agent_client_protocol::Error::new(ErrorCode::INVALID_PARAMS, message),
+                        ),
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),

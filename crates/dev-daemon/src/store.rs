@@ -1,6 +1,7 @@
 //! A root's conversation on disk, so a new daemon can show it and continue it:
 //! `<state dir>/sessions/<escaped root>/` holds `meta.json` and `transcript.jsonl`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -23,6 +24,9 @@ pub struct Saved {
     /// The tree the next sketch is diffed against.
     pub baseline: Option<String>,
     pub turns: u64,
+    /// The values the user picked for the agent's session options, by option id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preferences: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -145,13 +149,13 @@ impl Store {
         self.check("rewrite", result);
     }
 
-    /// Forgets the transcript, agent session and baseline, keeping only `seq`.
-    pub fn clear(&mut self, seq: u64) {
+    /// Forgets the transcript, leaving `seq` and `saved`.
+    pub fn clear(&mut self, seq: u64, saved: &Saved) {
         self.transcript = None;
         self.lines = 0;
         let result = match fs::remove_file(self.dir.join(TRANSCRIPT)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ if self.dir.exists() => self.write_meta(seq, &Saved::default()),
+            _ if self.dir.exists() => self.write_meta(seq, saved),
             _ => Ok(()),
         };
         self.check("clear", result);

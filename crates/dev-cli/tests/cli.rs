@@ -168,6 +168,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
+        Self::with_agent(tag, "")
+    }
+
+    fn with_agent(tag: &str, args: &str) -> Self {
         let dir = temp_dir(tag);
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join("sub")).unwrap();
@@ -176,7 +180,7 @@ impl Fixture {
         let (daemon, agent) = daemon_and_agent();
         let daemon = Command::new(daemon)
             .env("DEV_SOCKET", &socket)
-            .env("DEV_AGENT_CMD", agent)
+            .env("DEV_AGENT_CMD", format!("{}{args}", agent.display()))
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -296,8 +300,10 @@ fn ps_and_logs() {
     assert_eq!(
         lines,
         [
-            vec!["ROOT", "AGENT", "STATE", "TURNS", "QUEUED"],
-            vec![root, "custom", "idle", "1", "0"],
+            vec![
+                "ROOT", "AGENT", "MODEL", "EFFORT", "STATE", "TURNS", "QUEUED"
+            ],
+            vec![root, "custom", "-", "-", "idle", "1", "0"],
         ],
         "{stdout}"
     );
@@ -396,6 +402,31 @@ fn ps_lists_running_subagents() {
     }
     let (_, stdout, _) = run(fixture.dev(&["ps"]));
     assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+#[test]
+fn ps_shows_the_model_and_effort() {
+    let fixture = Fixture::with_agent("ps-config", " --config");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "hi");
+    let ps = || {
+        let (output, stdout, stderr) = run(fixture.dev(&["ps"]));
+        assert!(output.status.success(), "{stderr}");
+        stdout
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ps(), [root, "custom", "Sonnet", "Medium", "idle", "1", "0"]);
+    client.call(
+        "dev/setConfig",
+        json!({ "root": root, "id": "model", "value": "haiku" }),
+    );
+    assert_eq!(ps(), [root, "custom", "Haiku", "-", "idle", "1", "0"]);
 }
 
 /// Collects a child's stdout lines on a thread, so a test can wait for one with a timeout.

@@ -11,6 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes;
+use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::turn;
@@ -110,6 +111,12 @@ struct Changes {
 struct ChangeFile {
     id: String,
     path: String,
+}
+
+#[derive(Deserialize)]
+struct SetConfig {
+    id: String,
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +229,12 @@ async fn handle(
         }
         "dev/reset" => {
             daemon.root(&root_path(params)?).reset();
+            json!({})
+        }
+        "dev/setConfig" => {
+            let root = daemon.root(&root_path(params)?);
+            let SetConfig { id, value } = parse(params)?;
+            session::set_config(&root, id, value).await?;
             json!({})
         }
         "dev/unqueue" => {

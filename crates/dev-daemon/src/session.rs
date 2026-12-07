@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, LoadSessionRequest, Meta,
-    NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest, SessionId,
-    SessionNotification, SessionUpdate, ToolCallLocation,
+    NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -22,6 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::registry::AgentSpec;
 use crate::state::Root;
+use crate::wire::RpcError;
 
 const STDERR_TAIL: usize = 20;
 
@@ -63,6 +65,10 @@ pub struct Started {
     pub steering: bool,
     /// Why the session to restore could not be continued; this one is then new.
     pub lost: Option<String>,
+    /// The session's options as [`config`] lists them, once the root's preferences are applied.
+    pub config: Option<Vec<Value>>,
+    /// The root's preferences (option id, value) the agent refused.
+    pub refused: Vec<(String, String)>,
 }
 
 pub type Ready = oneshot::Receiver<Result<Started, String>>;
@@ -221,6 +227,7 @@ async fn drive(
         )
         .connect_with(transport, {
             let ready = ready.clone();
+            let root = root.clone();
             async move |cx: ConnectionTo<Agent>| {
                 let initialize = InitializeRequest::new(ProtocolVersion::V1)
                     .client_info(Implementation::new("dev", env!("CARGO_PKG_VERSION")));
@@ -234,30 +241,36 @@ async fn drive(
                 let (restored, lost) = match restore {
                     Some(id) => {
                         match continue_session(&cx, capabilities, &id, &cwd, &replaying).await {
-                            Ok(method) => {
+                            Ok((method, options)) => {
                                 tracing::info!(root = %cwd.display(), session = %id, "{method} succeeded");
-                                (Some(id), None)
+                                (Some((id, options)), None)
                             }
                             Err(error) => (None, Some(error)),
                         }
                     }
                     None => (None, None),
                 };
-                let session_id = match restored {
-                    Some(id) => id,
+                let (session_id, options) = match restored {
+                    Some(restored) => restored,
                     None => {
-                        cx.send_request(NewSessionRequest::new(cwd))
+                        let created = cx
+                            .send_request(NewSessionRequest::new(cwd))
                             .block_task()
-                            .await?
-                            .session_id
+                            .await?;
+                        (created.session_id, created.config_options)
                     }
                 };
+                let preferences = root.state().saved.preferences.clone();
+                let (options, refused) =
+                    apply_preferences(&cx, &session_id, options, preferences).await;
                 if let Some(ready) = take(&ready) {
                     let _ = ready.send(Ok(Started {
                         cx: cx.clone(),
                         session_id,
                         steering,
                         lost,
+                        config: options.as_deref().map(config),
+                        refused,
                     }));
                 }
                 cx.incoming_closed().await;
@@ -301,21 +314,23 @@ async fn drive(
     root.session_died(generation, &message);
 }
 
+type Options = Option<Vec<SessionConfigOption>>;
+
 /// Resumes session `id`, or loads it while dropping the history the agent replays
-/// (the root's transcript already has it).
+/// (the root's transcript already has it). Returns the method and the session's options.
 async fn continue_session(
     cx: &ConnectionTo<Agent>,
     capabilities: &AgentCapabilities,
     id: &SessionId,
     cwd: &Path,
     replaying: &AtomicBool,
-) -> Result<&'static str, String> {
+) -> Result<(&'static str, Options), String> {
     if capabilities.session_capabilities.resume.is_some() {
         return cx
             .send_request(ResumeSessionRequest::new(id.clone(), cwd))
             .block_task()
             .await
-            .map(|_| "session/resume")
+            .map(|resumed| ("session/resume", resumed.config_options))
             .map_err(|error| format!("session/resume failed: {error}"));
     }
     if !capabilities.load_session {
@@ -328,8 +343,113 @@ async fn continue_session(
         .await;
     replaying.store(false, Ordering::Relaxed);
     loaded
-        .map(|_| "session/load")
+        .map(|loaded| ("session/load", loaded.config_options))
         .map_err(|error| format!("session/load failed: {error}"))
+}
+
+fn find<'a>(
+    options: Option<&'a [SessionConfigOption]>,
+    id: &str,
+) -> Option<&'a SessionConfigOption> {
+    options?.iter().find(|option| *option.id.0 == *id)
+}
+
+/// Sets each of the root's `preferences` the session has another value for,
+/// the model first since it decides which efforts are valid. A preference for
+/// an option the session lacks is left alone. Returns the session's options
+/// then, and the preferences the agent refused.
+async fn apply_preferences(
+    cx: &ConnectionTo<Agent>,
+    session_id: &SessionId,
+    mut options: Options,
+    preferences: BTreeMap<String, String>,
+) -> (Options, Vec<(String, String)>) {
+    let mut preferences: Vec<_> = preferences.into_iter().collect();
+    preferences.sort_by_key(|(id, _)| {
+        find(options.as_deref(), id).and_then(|option| option.category.as_ref())
+            != Some(&SessionConfigOptionCategory::Model)
+    });
+    let mut refused = Vec::new();
+    for (id, value) in preferences {
+        match find(options.as_deref(), &id).map(|option| &option.kind) {
+            Some(SessionConfigKind::Select(select)) if *select.current_value.0 != *value => {}
+            _ => continue,
+        }
+        let request =
+            SetSessionConfigOptionRequest::new(session_id.clone(), id.clone(), value.as_str());
+        match cx.send_request(request).block_task().await {
+            Ok(response) => options = Some(response.config_options),
+            Err(error) => {
+                tracing::warn!(
+                    option = id,
+                    value,
+                    "the agent refused the preference: {error}"
+                );
+                refused.push((id, value));
+            }
+        }
+    }
+    (options, refused)
+}
+
+/// Sets option `id` of the root's live session to `value` and records it as the
+/// root's preference; without a live session it only records it.
+pub async fn set_config(root: &Root, id: String, value: String) -> Result<(), RpcError> {
+    let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
+    let options = match conn {
+        Some((cx, session_id)) => {
+            let request =
+                SetSessionConfigOptionRequest::new(session_id, id.clone(), value.as_str());
+            let response = cx
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(|error| RpcError::new(error.to_string()))?;
+            Some(config(&response.config_options))
+        }
+        None => None,
+    };
+    root.prefer(id, value, options)
+}
+
+/// The select options of a session as `dev/update` `config` lists them, the
+/// choices of grouped ones in one list.
+fn config(options: &[SessionConfigOption]) -> Vec<Value> {
+    options
+        .iter()
+        .filter_map(|option| {
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return None;
+            };
+            let choices: Vec<_> = match &select.options {
+                SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    groups.iter().flat_map(|group| &group.options).collect()
+                }
+                _ => return None,
+            };
+            let choices: Vec<Value> = choices
+                .into_iter()
+                .map(|choice| {
+                    let mut value = json!({ "value": choice.value.0, "name": choice.name });
+                    if let Some(description) = &choice.description {
+                        value["description"] = description.as_str().into();
+                    }
+                    value
+                })
+                .collect();
+            let mut value = json!({
+                "id": option.id.0,
+                "name": option.name,
+                "value": select.current_value.0,
+                "options": choices,
+            });
+            if let Some(category) = &option.category {
+                value["category"] = snake(category);
+            }
+            Some(value)
+        })
+        .collect()
 }
 
 fn take(ready: &Mutex<Option<ReadySender>>) -> Option<ReadySender> {
@@ -428,6 +548,9 @@ pub fn map_update(update: SessionUpdate) -> Option<Value> {
                 value["cost"] = json!({ "amount": cost.amount, "currency": cost.currency });
             }
             value
+        }
+        SessionUpdate::ConfigOptionUpdate(update) => {
+            json!({ "kind": "config", "options": config(&update.config_options) })
         }
         SessionUpdate::Plan(plan) => json!({
             "kind": "plan",
