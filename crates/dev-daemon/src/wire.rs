@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -48,16 +49,22 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Value,
 ) -> io::Result<()> {
-    let body = serde_json::to_vec(message)?;
-    writer
-        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-        .await?;
-    writer.write_all(&body).await?;
+    writer.write_all(&frame(message)).await?;
     writer.flush().await
 }
 
+/// `message` with its `Content-Length` header, as it goes on the wire.
+pub fn frame(message: &Value) -> Arc<[u8]> {
+    let body = serde_json::to_vec(message).expect("a JSON value serializes");
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(&body);
+    frame.into()
+}
+
 pub fn response(id: &Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    let mut response = json!({ "jsonrpc": "2.0", "id": id });
+    response["result"] = result;
+    response
 }
 
 pub fn error_response(id: &Value, error: &RpcError) -> Value {
@@ -69,7 +76,9 @@ pub fn error_response(id: &Value, error: &RpcError) -> Value {
 }
 
 pub fn notification(method: &str, params: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+    let mut notification = json!({ "jsonrpc": "2.0", "method": method });
+    notification["params"] = params;
+    notification
 }
 
 #[derive(Debug)]

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    RequestPermissionRequest, ResumeSessionRequest, SessionId, SessionNotification, SessionUpdate,
-    ToolCallLocation,
+    AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, LoadSessionRequest, Meta,
+    NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest, SessionId,
+    SessionNotification, SessionUpdate, ToolCallLocation,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -183,8 +183,9 @@ async fn drive(
                     if replaying.load(Ordering::Relaxed) {
                         return Ok(());
                     }
+                    let background = launches_in_background(&notification.update);
                     if let Some(update) = map_update(notification.update) {
-                        root.push(update);
+                        root.agent_update(update, background);
                     }
                     Ok(())
                 }
@@ -359,23 +360,53 @@ fn locations(locations: &[ToolCallLocation]) -> Value {
         .collect()
 }
 
+/// Whether `update` is about a tool call whose input asks to run in the background.
+fn launches_in_background(update: &SessionUpdate) -> bool {
+    let input = match update {
+        SessionUpdate::ToolCall(call) => call.raw_input.as_ref(),
+        SessionUpdate::ToolCallUpdate(update) => update.fields.raw_input.as_ref(),
+        _ => None,
+    };
+    input.is_some_and(|input| input["run_in_background"] == true)
+}
+
+/// Adds what Claude Code's adapter tells in `_meta.claudeCode`: the tool's name
+/// and the subagent call the update belongs to.
+fn claude_code(value: &mut Value, meta: Option<&Meta>) {
+    let Some(claude_code) = meta.and_then(|meta| meta.get("claudeCode")) else {
+        return;
+    };
+    if let Some(name) = claude_code["toolName"].as_str() {
+        value["tool_name"] = name.into();
+    }
+    if let Some(parent) = claude_code["parentToolUseId"].as_str() {
+        value["parent"] = parent.into();
+    }
+}
+
+fn chunk(kind: &str, chunk: &ContentChunk) -> Option<Value> {
+    let mut value = json!({ "kind": kind, "text": text(&chunk.content)? });
+    claude_code(&mut value, chunk.meta.as_ref());
+    Some(value)
+}
+
 /// Maps an ACP `session/update` onto a `dev/update` payload; `None` for variants dev does not show.
 pub fn map_update(update: SessionUpdate) -> Option<Value> {
     Some(match update {
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            json!({ "kind": "message", "text": text(&chunk.content)? })
+        SessionUpdate::AgentMessageChunk(content) => chunk("message", &content)?,
+        SessionUpdate::AgentThoughtChunk(content) => chunk("thought", &content)?,
+        SessionUpdate::ToolCall(call) => {
+            let mut value = json!({
+                "kind": "tool_call",
+                "id": call.tool_call_id.0,
+                "title": call.title,
+                "tool_kind": snake(&call.kind),
+                "status": snake(&call.status),
+                "locations": locations(&call.locations),
+            });
+            claude_code(&mut value, call.meta.as_ref());
+            value
         }
-        SessionUpdate::AgentThoughtChunk(chunk) => {
-            json!({ "kind": "thought", "text": text(&chunk.content)? })
-        }
-        SessionUpdate::ToolCall(call) => json!({
-            "kind": "tool_call",
-            "id": call.tool_call_id.0,
-            "title": call.title,
-            "tool_kind": snake(&call.kind),
-            "status": snake(&call.status),
-            "locations": locations(&call.locations),
-        }),
         SessionUpdate::ToolCallUpdate(update) => {
             let mut value = json!({ "kind": "tool_call_update", "id": update.tool_call_id.0 });
             let fields = update.fields;
@@ -387,6 +418,14 @@ pub fn map_update(update: SessionUpdate) -> Option<Value> {
             }
             if let Some(found) = fields.locations {
                 value["locations"] = locations(&found);
+            }
+            claude_code(&mut value, update.meta.as_ref());
+            value
+        }
+        SessionUpdate::UsageUpdate(usage) => {
+            let mut value = json!({ "kind": "usage", "used": usage.used, "size": usage.size });
+            if let Some(cost) = usage.cost {
+                value["cost"] = json!({ "amount": cost.amount, "currency": cost.currency });
             }
             value
         }

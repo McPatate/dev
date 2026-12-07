@@ -12,7 +12,7 @@ use crate::changes::{self, Running};
 use crate::registry::AgentSpec;
 use crate::session;
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Entry, Root, RootState};
+use crate::state::{Daemon, Entry, Root, RootState, with_client_id};
 use crate::wire::RpcError;
 
 const DIFF_LIMIT: usize = 200_000;
@@ -29,6 +29,8 @@ pub struct SendParams {
     agent: Option<String>,
     #[serde(default)]
     raw: bool,
+    /// The editor's name for this send, echoed on the updates about it.
+    client_id: Option<String>,
 }
 
 struct Prepared {
@@ -38,6 +40,8 @@ struct Prepared {
     generation: u64,
     prompt: String,
     started: Value,
+    /// The work tree the prompt was built from, for the change sets.
+    snapshot: Option<String>,
 }
 
 /// Runs one `dev/send` turn and returns `{stop_reason}` once the agent's turn ends.
@@ -65,11 +69,12 @@ pub async fn send(
     if params.raw
         && let Some(note) = &note
         && let Some((cx, session_id)) = root.steerable()
-        && steer(root, &cx, session_id, note).await
+        && steer(root, &cx, session_id, note, params.client_id.as_deref()).await
     {
         return Ok(json!({ "steered": true }));
     }
-    let (epoch, entry) = root.enter(|id| {
+    let client_id = params.client_id.clone();
+    let (epoch, entry) = root.enter(client_id.clone(), |id| {
         let mut queued = json!({
             "kind": "queued",
             "id": id,
@@ -78,7 +83,7 @@ pub async fn send(
         if let Some(note) = &note {
             queued["note"] = note.as_str().into();
         }
-        queued
+        with_client_id(queued, client_id.as_deref())
     });
     drop(gate);
     let (_turn, queue_id) = match entry {
@@ -96,7 +101,8 @@ pub async fn send(
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(id) = queue_id {
-                root.push(json!({ "kind": "unqueued", "id": id, "error": error.message }));
+                let unqueued = json!({ "kind": "unqueued", "id": id, "error": error.message });
+                root.push(with_client_id(unqueued, client_id.as_deref()));
             }
             return Err(error);
         }
@@ -108,11 +114,12 @@ pub async fn send(
         generation,
         prompt,
         started,
+        snapshot,
     } = prepared;
     if let Ok(repo) = &repo {
         let turn = root.state().saved.turns + 1;
         let running = Running { agent, turn, title };
-        changes::turn_started(root, repo, running).await;
+        changes::turn_started(root, repo, running, snapshot).await;
     }
     root.push(started);
     let result = cx
@@ -177,6 +184,7 @@ async fn steer(
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
     note: &str,
+    client_id: Option<&str>,
 ) -> bool {
     let request = UntypedMessage::new(
         "_session/steering",
@@ -191,7 +199,7 @@ async fn steer(
     };
     let (injected, receiver) = oneshot::channel();
     let root = root.clone();
-    let note = note.to_owned();
+    let update = with_client_id(json!({ "kind": "steered", "note": note }), client_id);
     let sent = cx
         .prepare_request(request)
         .on_receiving_result(move |result| async move {
@@ -203,7 +211,7 @@ async fn steer(
                 }
             };
             if steered {
-                root.push(json!({ "kind": "steered", "note": note }));
+                root.push(update);
             }
             let _ = injected.send(steered);
             Ok(())
@@ -255,10 +263,10 @@ async fn prepare(
         agent(daemon, &state, params.agent.as_deref())?
     };
     let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
-    let (prompt, mut started) = match note {
+    let (prompt, mut started, snapshot) = match note {
         Some(note) if params.raw => {
             let started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
-            (note, started)
+            (note, started, None)
         }
         note => {
             let repo = repo.as_ref().map_err(|e| RpcError::new(format!("{e:#}")))?;
@@ -284,12 +292,14 @@ async fn prepare(
             (
                 sketch_prompt(&diff, diagnostics.as_deref(), note.as_deref()),
                 started,
+                Some(current),
             )
         }
     };
     if let Some(id) = queue_id {
         started["queue_id"] = id.into();
     }
+    let started = with_client_id(started, params.client_id.as_deref());
     let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
     Ok(Prepared {
         agent: spec.id.clone(),
@@ -298,6 +308,7 @@ async fn prepare(
         generation,
         prompt,
         started,
+        snapshot,
     })
 }
 

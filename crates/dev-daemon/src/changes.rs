@@ -72,11 +72,19 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-/// Records the user's edits since the chain's tip, then attributes the work tree's
-/// changes to `running` until [`turn_ended`].
-pub async fn turn_started(root: &Root, repo: &Repo, running: Running) {
+/// Records the user's edits since the chain's tip, up to `snapshot` when the turn
+/// already took one, then attributes the work tree's changes to `running` until
+/// [`turn_ended`].
+pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: Option<String>) {
     let _lock = lock(repo).await;
-    let recorded = async { record(repo, &repo.snapshot().await?, None).await }.await;
+    let recorded = async {
+        let tree = match snapshot {
+            Some(tree) => tree,
+            None => repo.snapshot().await?,
+        };
+        record(repo, &tree, None).await
+    }
+    .await;
     if let Err(error) = recorded {
         tracing::warn!("cannot record the user's changes: {error:#}");
     }

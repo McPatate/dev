@@ -2,6 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -37,8 +38,14 @@ fn git_out(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// Builds the fake agent example (a no-op when fresh) and returns its path.
-fn fake_agent() -> PathBuf {
+/// Builds the fake agent example once per test run and returns its path: cargo
+/// replaces the executable even when it is fresh, under an agent being spawned.
+fn fake_agent() -> &'static Path {
+    static AGENT: OnceLock<PathBuf> = OnceLock::new();
+    AGENT.get_or_init(build_fake_agent)
+}
+
+fn build_fake_agent() -> PathBuf {
     let output = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -489,7 +496,10 @@ fn daemon_end_to_end() {
     let subscribed = second.call("dev/subscribe", json!({ "root": root }));
     assert_eq!(
         subscribed["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 2 })
+        json!({
+            "agent": "custom", "state": "idle", "turns": 2, "subagents": [],
+            "usage": { "used": 2000, "size": 200_000, "cost": { "amount": 0.5, "currency": "USD" } },
+        })
     );
     assert_eq!(subscribed["permissions"], json!([]));
     let events = subscribed["events"].as_array().unwrap();
@@ -832,7 +842,10 @@ fn roots_lists_active_roots() {
     assert_eq!(
         watcher.call("dev/roots", json!({})),
         json!({ "roots": [
-            { "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1 },
+            {
+                "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1,
+                "subagents": [],
+            },
         ] })
     );
 
@@ -842,7 +855,10 @@ fn roots_lists_active_roots() {
     client.allow(&permission);
     assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
     let idle = json!({ "roots": [
-        { "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0 },
+        {
+            "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
+            "subagents": [],
+        },
     ] });
     assert_eq!(watcher.call("dev/roots", json!({})), idle);
 
@@ -900,10 +916,8 @@ fn turn_survives_its_client_disconnecting() {
         "written by the agent on turn 2\n"
     );
     let subscribed = client.call("dev/subscribe", json!({ "root": root }));
-    assert_eq!(
-        subscribed["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 2 })
-    );
+    assert_eq!(subscribed["session"]["turns"], 2);
+    assert_eq!(subscribed["session"]["state"], "idle");
 }
 
 /// The fake agent's thought: the session it runs in and how it got it.
@@ -965,7 +979,7 @@ fn conversation_survives_a_restart() {
     let after = subscribe(&fixture);
     assert_eq!(
         after["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 1 })
+        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [] })
     );
     assert_eq!(after["events"], before["events"]);
     assert_eq!(
@@ -1387,4 +1401,339 @@ fn changes_need_a_git_work_tree() {
     }
     let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
     assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+}
+
+#[test]
+fn usage_is_kept_live_but_not_logged() {
+    let mut fixture = Fixture::new("usage");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    let usage =
+        json!({ "used": 1000, "size": 200_000, "cost": { "amount": 0.25, "currency": "USD" } });
+    let live: Vec<Value> = updates(&notifications)
+        .into_iter()
+        .filter(|u| u["kind"] == "usage")
+        .collect();
+    let mut expected = usage.clone();
+    expected["kind"] = "usage".into();
+    assert_eq!(live, [expected]);
+
+    let subscribed = subscribe(&fixture);
+    assert_eq!(subscribed["session"]["usage"], usage);
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["kind"] != "usage"), "{subscribed}");
+
+    fixture.restart(false);
+    let restarted = subscribe(&fixture);
+    assert!(restarted["session"].get("usage").is_none(), "{restarted}");
+    let sessions = fixture.dir.join("sessions");
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let transcript = std::fs::read_to_string(entry.unwrap().path().join("transcript.jsonl"));
+        let kinds: Vec<Value> = transcript
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["kind"].clone())
+            .collect();
+        assert!(!kinds.contains(&json!("usage")), "{kinds:?}");
+    }
+}
+
+/// The live subagents `dev/roots` lists for the fixture's root.
+fn listed_subagents(client: &mut Client) -> Value {
+    client.call("dev/roots", json!({}))["roots"][0]["subagents"].clone()
+}
+
+#[test]
+fn subagents_are_tagged_and_tracked() {
+    let fixture = Fixture::new("subagent");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] go" }),
+    );
+    let permission = client.permission();
+    let launch = client.update(|u| u["kind"] == "tool_call" && u["id"] == "task-1");
+    assert_eq!(launch["tool_name"], "Agent");
+    assert!(launch.get("parent").is_none(), "{launch}");
+    let inner = client.update(|u| u["kind"] == "tool_call" && u["id"] == "sub-1-1");
+    assert_eq!(inner["tool_name"], "Read");
+    assert_eq!(inner["parent"], "task-1");
+    let inner_done = client.update(|u| u["kind"] == "tool_call_update" && u["id"] == "sub-1-1");
+    assert_eq!(inner_done["parent"], "task-1");
+    let text = client.update(|u| u["text"] == "SUB:looking");
+    assert_eq!(text["parent"], "task-1");
+    let thought = client.update(|u| u["text"] == "sub thinking");
+    assert_eq!(thought["parent"], "task-1");
+    let main = client.update(|u| u["kind"] == "message" && u["text"] == "ECHO:[subagent] go");
+    assert!(main.get("parent").is_none());
+
+    let live = json!([{ "id": "task-1", "name": "Explore the code", "tools": 1 }]);
+    assert_eq!(listed_subagents(&mut fixture.client()), live);
+    assert_eq!(subscribe(&fixture)["session"]["subagents"], live);
+    let watched = watcher.find(|m| {
+        m["method"] == "dev/roots"
+            && m["params"]["roots"][0]["subagents"][0]["name"] == "Explore the code"
+    });
+    assert_eq!(
+        watched["params"]["roots"][0]["subagents"][0]["id"],
+        "task-1"
+    );
+
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
+    watcher.find(|m| {
+        m["method"] == "dev/roots"
+            && m["params"]["roots"][0]["state"] == "idle"
+            && m["params"]["roots"][0]["subagents"] == json!([])
+    });
+
+    // The main agent's text and the subagent's are kept apart.
+    let events = subscribe(&fixture)["events"].clone();
+    let texts: Vec<(Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "message")
+        .map(|e| (e["text"].clone(), e["parent"].clone()))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            (json!("ECHO:[subagent] go\nworking on it"), Value::Null),
+            (json!("SUB:looking"), json!("task-1")),
+            (json!("\nPERMISSION:allow"), Value::Null),
+            (json!("SUB:done"), json!("task-1")),
+            (json!("\nsubagent reported"), Value::Null),
+        ]
+    );
+}
+
+#[test]
+fn a_background_subagent_lives_until_its_turn_ends() {
+    let fixture = Fixture::new("background");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[background] go" }),
+    );
+    let permission = client.permission();
+    let launched = client.update(|u| {
+        u["kind"] == "tool_call_update" && u["id"] == "task-1" && u["status"] == "completed"
+    });
+    assert_eq!(launched["tool_name"], "Agent");
+    client.update(|u| u["kind"] == "tool_call_update" && u["id"] == "sub-1-1");
+    assert_eq!(
+        listed_subagents(&mut fixture.client()),
+        json!([{ "id": "task-1", "name": "Explore the code", "tools": 1 }])
+    );
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
+}
+
+#[test]
+fn subagents_do_not_outlive_their_session() {
+    let mut fixture = Fixture::with_agent("subreset", " --resume");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] go" }),
+    );
+    client.permission();
+    client.update(|u| u["kind"] == "tool_call" && u["id"] == "sub-1-1");
+    assert_eq!(
+        listed_subagents(&mut fixture.client())
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.restart(true);
+    assert_eq!(subscribe(&fixture)["session"]["subagents"], json!([]));
+    assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
+
+    let mut client = fixture.client();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] again" }),
+    );
+    client.permission();
+    client.update(|u| u["kind"] == "tool_call" && u["id"] == "sub-1-1");
+    assert_eq!(
+        listed_subagents(&mut fixture.client())
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.client().call("dev/reset", json!({ "root": root }));
+    let mut watcher = fixture.client();
+    watcher.call("dev/subscribe", json!({ "root": root }));
+    let roots = watcher.call("dev/roots", json!({}));
+    for entry in roots["roots"].as_array().unwrap() {
+        assert_eq!(entry["subagents"], json!([]), "{roots}");
+    }
+}
+
+#[test]
+fn cancel_empties_the_queue() {
+    let fixture = Fixture::without_steering("cancel");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let mut waiting = Vec::new();
+    for (note, client_id) in [("second", "c-2"), ("third", "c-3")] {
+        let send = client.send(
+            "dev/send",
+            json!({ "root": root, "raw": true, "note": note, "client_id": client_id }),
+        );
+        let queued = client.update(|u| u["kind"] == "queued" && u["note"] == note);
+        assert_eq!(queued["client_id"], client_id);
+        waiting.push((send, queued["id"].clone(), client_id));
+    }
+
+    let cancel = client.send("dev/cancel", json!({ "root": root }));
+    assert_eq!(client.response(cancel)["result"], json!({}));
+    for (send, _, _) in &waiting {
+        assert_eq!(
+            error_message(&client.response(*send)),
+            "removed from the queue"
+        );
+    }
+    let unqueued: Vec<Value> = updates(&client.seen)
+        .into_iter()
+        .filter(|u| u["kind"] == "unqueued")
+        .collect();
+    let expected: Vec<Value> = waiting
+        .iter()
+        .map(|(_, id, client_id)| json!({ "kind": "unqueued", "id": id, "client_id": client_id }))
+        .collect();
+    assert_eq!(unqueued, expected);
+    assert_eq!(listed(&mut fixture.client())["queued"], 0);
+
+    // The fake agent ignores the cancel: its turn ends and nothing starts after it.
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    assert_eq!(listed(&mut fixture.client())["state"], "idle");
+    assert_eq!(client.started_notes(), [json!("first")]);
+}
+
+fn listed(client: &mut Client) -> Value {
+    client.call("dev/roots", json!({}))["roots"][0].clone()
+}
+
+#[test]
+fn client_ids_are_echoed() {
+    let fixture = Fixture::new("clientid");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first", "client_id": "c-1" }),
+    );
+    let permission = client.permission();
+    let started = client.update(|u| u["kind"] == "turn_started");
+    assert_eq!(started["client_id"], "c-1");
+    let steer = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "steer", "client_id": "c-2" }),
+    );
+    assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
+    assert_eq!(
+        client.update(|u| u["kind"] == "steered")["client_id"],
+        "c-2"
+    );
+
+    // Sketch sends queue behind the turn.
+    let queued_send = client.send(
+        "dev/send",
+        json!({ "root": root, "note": "later", "client_id": "c-3" }),
+    );
+    let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "later");
+    assert_eq!(queued["client_id"], "c-3");
+    let removed_send = client.send(
+        "dev/send",
+        json!({ "root": root, "note": "never", "client_id": "c-4" }),
+    );
+    let removed = client.update(|u| u["kind"] == "queued" && u["note"] == "never")["id"].clone();
+    fixture
+        .client()
+        .call("dev/unqueue", json!({ "root": root, "id": removed }));
+    assert_eq!(
+        client.update(|u| u["kind"] == "unqueued"),
+        json!({ "kind": "unqueued", "id": removed, "client_id": "c-4" })
+    );
+    assert!(client.response(removed_send).get("error").is_some());
+
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let started = client.update(|u| u["kind"] == "turn_started" && u["note"] == "later");
+    assert_eq!(started["client_id"], "c-3");
+    assert_eq!(started["queue_id"], queued["id"]);
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(
+        client.response(queued_send)["result"]["stop_reason"],
+        "end_turn"
+    );
+
+    // Without a client_id, none is echoed.
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "plain" }));
+    let started = updates(&notifications)
+        .into_iter()
+        .find(|u| u["kind"] == "turn_started")
+        .unwrap();
+    assert!(started.get("client_id").is_none(), "{started}");
+}
+
+#[test]
+fn snapshots_keep_a_private_index_and_rebuild_a_broken_one() {
+    let fixture = Fixture::new("index");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let before = untouched(&repo);
+    let mut client = fixture.client();
+    changes(&mut client, &root, false);
+    let index = repo.join(".git/dev/index");
+    assert!(index.exists());
+
+    std::fs::write(&index, "not an index").unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn lib() {}\n").unwrap();
+    let segments = changes(&mut client, &root, false);
+    assert_eq!(
+        segments.iter().map(summary).collect::<Vec<_>>(),
+        [user(&["A lib.rs"])]
+    );
+    assert_ne!(std::fs::read(&index).unwrap(), b"not an index");
+
+    // An ignored file the index holds from before is dropped, as from a fresh index.
+    std::fs::write(repo.join(".gitignore"), "lib.rs\n").unwrap();
+    let segments = changes(&mut client, &root, false);
+    assert_eq!(
+        segments.iter().map(summary).collect::<Vec<_>>(),
+        [user(&["A lib.rs"]), user(&["A .gitignore", "D lib.rs"])]
+    );
+
+    let leftovers: Vec<_> = std::fs::read_dir(repo.join(".git"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("dev-snapshot"))
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+    assert_eq!(untouched(&repo), before);
+    assert!(!fixture.dir.join("hook-ran").exists());
 }

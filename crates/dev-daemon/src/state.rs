@@ -20,8 +20,15 @@ const LOG_LIMIT: usize = 2000;
 
 const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not finish";
 
+const UNQUEUED: &str = "removed from the queue";
+
+/// The tools whose calls run a subagent (Claude Code's).
+const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
+
 pub enum Outgoing {
     Message(Value),
+    /// A message framed once for all the connections it goes to.
+    Frame(Arc<[u8]>),
     /// Acknowledged once every message queued before it has been written.
     Flush(oneshot::Sender<()>),
 }
@@ -72,9 +79,17 @@ impl Daemon {
 
     /// The `dev/roots` result: every root with something going on, sorted by path.
     pub fn summary(&self) -> Value {
+        self.summary_with(true)
+    }
+
+    /// [`Daemon::summary`], without the subagents' tool counts unless `tools`.
+    fn summary_with(&self, tools: bool) -> Value {
         let mut roots = self.roots();
         roots.sort_by(|a, b| a.path.cmp(&b.path));
-        let roots: Vec<Value> = roots.iter().filter_map(|root| root.summary()).collect();
+        let roots: Vec<Value> = roots
+            .iter()
+            .filter_map(|root| root.summary(tools))
+            .collect();
         json!({ "roots": roots })
     }
 
@@ -86,18 +101,19 @@ impl Daemon {
         let _ = outbox.send(Outgoing::Message(wire::response(id, self.summary())));
     }
 
-    /// Sends [`Daemon::summary`] to the watchers each time it changes; never returns.
+    /// Sends [`Daemon::summary`] to the watchers each time it changes, a change of
+    /// the subagents' tool counts alone aside; never returns.
     pub async fn broadcast_summary(&self) {
-        let mut last = self.summary();
+        let mut last = self.summary_with(false);
         loop {
             self.changed.notified().await;
             let mut watchers = lock(&self.watchers);
-            let summary = self.summary();
+            let summary = self.summary_with(false);
             if summary == last {
                 continue;
             }
-            let message = wire::notification("dev/roots", summary.clone());
-            watchers.retain(|_, outbox| outbox.send(Outgoing::Message(message.clone())).is_ok());
+            let frame = wire::frame(&wire::notification("dev/roots", self.summary()));
+            watchers.retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
             last = summary;
         }
     }
@@ -139,11 +155,30 @@ pub struct RootState {
     next_permission: u64,
     /// The agent turn the work tree's changes are attributed to, once it has started.
     pub running: Option<Running>,
+    /// The latest `usage` update, without its `kind`.
+    usage: Option<Value>,
+    /// The session's subagents, finished ones too, in the order they started.
+    subagents: Vec<Subagent>,
+    /// The last log entry is a run of chunks not stored yet: it is stored once
+    /// the run ends, so a kill loses at most that run.
+    unstored: bool,
 }
 
 struct Waiter {
     id: u64,
+    client_id: Option<String>,
     start: oneshot::Sender<Result<Turn, RpcError>>,
+}
+
+/// A subagent call: a tool call of one of [`SUBAGENT_TOOLS`].
+struct Subagent {
+    id: String,
+    name: String,
+    /// The tool calls it made.
+    tools: u64,
+    /// Its call returned at once while it goes on: it ends with the turn.
+    background: bool,
+    live: bool,
 }
 
 /// The right to run a turn on a root; at most one exists per root. Dropping it
@@ -203,16 +238,33 @@ impl Root {
     }
 
     pub fn push(&self, update: Value) {
-        let streamed = update["kind"] == "message" || update["kind"] == "thought";
         self.state().push(&self.path, update);
-        if !streamed {
+        self.changed.notify_one();
+    }
+
+    /// Takes in an update of the agent; `background` when it is about a tool
+    /// call whose input asks to run in the background. A `usage` update is
+    /// broadcast and kept as the latest, not logged.
+    pub fn agent_update(&self, update: Value, background: bool) {
+        let mut state = self.state();
+        if update["kind"] == "usage" {
+            state.usage(&self.path, update);
+            return;
+        }
+        let changed = state.track(&update, background);
+        state.push(&self.path, update);
+        if changed {
             self.changed.notify_one();
         }
     }
 
     /// Takes the root's [`Turn`] if it is free, or else joins the FIFO queue and pushes
     /// the update `queued(id)` under the same lock. Also returns the current epoch.
-    pub fn enter(self: &Arc<Self>, queued: impl FnOnce(u64) -> Value) -> (u64, Entry) {
+    pub fn enter(
+        self: &Arc<Self>,
+        client_id: Option<String>,
+        queued: impl FnOnce(u64) -> Value,
+    ) -> (u64, Entry) {
         let mut state = self.state();
         let epoch = state.epoch;
         if !state.busy {
@@ -226,7 +278,11 @@ impl Root {
         state.next_queued += 1;
         let id = state.next_queued;
         let (start, receiver) = oneshot::channel();
-        state.queue.push_back(Waiter { id, start });
+        state.queue.push_back(Waiter {
+            id,
+            client_id,
+            start,
+        });
         state.push(&self.path, queued(id));
         let entry = Entry::Queued {
             id,
@@ -275,12 +331,18 @@ impl Root {
             return false;
         };
         let waiter = state.queue.remove(index).expect("index from position");
-        let _ = waiter
-            .start
-            .send(Err(RpcError::new("removed from the queue")));
-        state.push(&self.path, json!({ "kind": "unqueued", "id": id }));
+        state.drop_waiter(&self.path, waiter, UNQUEUED);
         self.changed.notify_one();
         true
+    }
+
+    /// Removes every waiting send, in queue order, as [`Root::unqueue`] does.
+    pub fn unqueue_all(&self) {
+        let mut state = self.state();
+        for waiter in std::mem::take(&mut state.queue) {
+            state.drop_waiter(&self.path, waiter, UNQUEUED);
+        }
+        self.changed.notify_one();
     }
 
     /// Registers `conn` and enqueues the subscribe response under the same lock,
@@ -289,11 +351,16 @@ impl Root {
         let mut state = self.state();
         state.subscribers.insert(conn, outbox.clone());
         let session = state.agent().map(|agent| {
-            json!({
+            let mut session = json!({
                 "agent": agent,
                 "state": if state.busy { "working" } else { "idle" },
                 "turns": state.saved.turns,
-            })
+                "subagents": state.subagents(true),
+            });
+            if let Some(usage) = &state.usage {
+                session["usage"] = usage.clone();
+            }
+            session
         });
         let result = json!({
             "session": session,
@@ -303,9 +370,9 @@ impl Root {
         let _ = outbox.send(Outgoing::Message(wire::response(id, result)));
     }
 
-    /// The root's `dev/roots` entry; `None` while it has no agent, turn,
-    /// waiting send nor retained event.
-    pub fn summary(&self) -> Option<Value> {
+    /// The root's `dev/roots` entry, with its subagents' tool counts when `tools`;
+    /// `None` while it has no agent, turn, waiting send nor retained event.
+    pub fn summary(&self, tools: bool) -> Option<Value> {
         let state = self.state();
         if state.agent().is_none() && !state.busy && state.queue.is_empty() && state.log.is_empty()
         {
@@ -317,6 +384,7 @@ impl Root {
             "state": if state.busy { "working" } else { "idle" },
             "turns": state.saved.turns,
             "queued": state.queue.len(),
+            "subagents": state.subagents(tools),
         }))
     }
 
@@ -394,6 +462,7 @@ impl Root {
             return;
         }
         state.session = None;
+        state.subagents.clear();
         state.permissions.retain(|_, p| p.generation != generation);
         state.push(&self.path, json!({ "kind": "error", "message": message }));
         self.changed.notify_one();
@@ -406,14 +475,14 @@ impl Root {
             let mut state = self.state();
             state.epoch += 1;
             for waiter in std::mem::take(&mut state.queue) {
-                let _ = waiter
-                    .start
-                    .send(Err(RpcError::new("the session was reset")));
-                state.push(&self.path, json!({ "kind": "unqueued", "id": waiter.id }));
+                state.drop_waiter(&self.path, waiter, "the session was reset");
             }
             let state = &mut *state;
             state.saved = Saved::default();
+            state.usage = None;
+            state.subagents.clear();
             state.log.clear();
+            state.unstored = false;
             if let Some(store) = &mut state.store {
                 store.clear(state.seq);
             }
@@ -429,11 +498,24 @@ impl Root {
     pub fn shutdown(&self) {
         let session = {
             let mut state = self.state();
+            state.store_unstored();
             state.store = None;
             state.session.take()
         };
         drop(session);
     }
+}
+
+/// `update` with the `client_id` of the send it is about, when it has one.
+pub fn with_client_id(mut update: Value, client_id: Option<&str>) -> Value {
+    if let Some(client_id) = client_id {
+        update["client_id"] = client_id.into();
+    }
+    update
+}
+
+fn streamed(update: &Value) -> bool {
+    update["kind"] == "message" || update["kind"] == "thought"
 }
 
 impl RootState {
@@ -452,40 +534,164 @@ impl RootState {
     }
 
     /// Broadcasts `update`, stores it and retains it for replay, with its `seq` added.
-    pub fn push(&mut self, root: &Path, mut update: Value) {
-        self.seq += 1;
-        let params = json!({ "root": root, "seq": self.seq, "update": update });
-        self.broadcast(&wire::notification("dev/update", params));
+    pub fn push(&mut self, root: &Path, update: Value) {
+        let mut message = self.broadcast_update(root, update);
+        let mut update = message["params"]["update"].take();
         update["seq"] = self.seq.into();
-        if let Some(store) = &mut self.store {
-            store.append(self.seq, &self.saved, &update);
+        if update["kind"] == "turn_ended" {
+            for subagent in &mut self.subagents {
+                subagent.live = false;
+            }
         }
-        self.retain(update);
-        if let Some(store) = &mut self.store
-            && store.bloated(self.log.len())
-        {
-            store.rewrite(self.seq, &self.saved, self.log.iter());
+        let chunk = streamed(&update);
+        let merged = self.retain(update);
+        if let Some(store) = &mut self.store {
+            let last = self.log.len() - 1;
+            if self.unstored && !merged {
+                store.append(self.seq, &self.saved, &self.log[last - 1]);
+            }
+            if !chunk {
+                store.append(self.seq, &self.saved, &self.log[last]);
+            }
+            self.unstored = chunk;
+            if store.bloated(self.log.len()) {
+                let stored = self.log.len() - usize::from(self.unstored);
+                store.rewrite(self.seq, &self.saved, self.log.iter().take(stored));
+            }
         }
     }
 
-    /// Keeps `update`, which carries its `seq`, for replay. A `message` or `thought`
-    /// chunk is appended to the last retained entry when that entry has the same
-    /// kind, which then takes the chunk's `seq`.
-    fn retain(&mut self, update: Value) {
-        if (update["kind"] == "message" || update["kind"] == "thought")
+    /// Broadcasts `update` under the next `seq`; returns the notification.
+    fn broadcast_update(&mut self, root: &Path, update: Value) -> Value {
+        self.seq += 1;
+        let mut params = json!({ "root": root, "seq": self.seq });
+        params["update"] = update;
+        let message = wire::notification("dev/update", params);
+        self.broadcast(&message);
+        message
+    }
+
+    /// Broadcasts a `usage` update and keeps it as the latest, unless it repeats it.
+    fn usage(&mut self, root: &Path, update: Value) {
+        let mut usage = update.clone();
+        if let Some(fields) = usage.as_object_mut() {
+            fields.remove("kind");
+        }
+        if self.usage.as_ref() != Some(&usage) {
+            self.broadcast_update(root, update);
+            self.usage = Some(usage);
+        }
+    }
+
+    /// Stores the run of chunks the log ends with, if it is not yet.
+    fn store_unstored(&mut self) {
+        if self.unstored
+            && let Some(store) = &mut self.store
+            && let Some(last) = self.log.back()
+        {
+            store.append(self.seq, &self.saved, last);
+        }
+        self.unstored = false;
+    }
+
+    /// Fails a waiting send with `error` and pushes its `unqueued` update.
+    fn drop_waiter(&mut self, root: &Path, waiter: Waiter, error: &str) {
+        let _ = waiter.start.send(Err(RpcError::new(error)));
+        let unqueued = json!({ "kind": "unqueued", "id": waiter.id });
+        self.push(root, with_client_id(unqueued, waiter.client_id.as_deref()));
+    }
+
+    /// Follows the subagents through an agent update; true if the live ones or
+    /// their names changed. A subagent ends when its call does, or with the turn
+    /// for one in the background (the agent holds the turn until those end). A
+    /// tool call made under a finished one revives it, as one in the background.
+    fn track(&mut self, update: &Value, background: bool) -> bool {
+        let text = |key: &str| update[key].as_str();
+        let mut changed = false;
+        if let Some(parent) = text("parent")
+            && text("kind") == Some("tool_call")
+            && let Some(subagent) = self.subagents.iter_mut().find(|s| s.id == parent)
+        {
+            subagent.tools += 1;
+            if !subagent.live {
+                subagent.live = true;
+                subagent.background = true;
+                changed = true;
+            }
+        }
+        let (Some(id), Some(kind)) = (text("id"), text("kind")) else {
+            return changed;
+        };
+        let index = match self.subagents.iter().position(|s| s.id == id) {
+            Some(index) => index,
+            None if kind == "tool_call"
+                && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name)) =>
+            {
+                self.subagents.push(Subagent {
+                    id: id.to_owned(),
+                    name: String::new(),
+                    tools: 0,
+                    background: false,
+                    live: true,
+                });
+                changed = true;
+                self.subagents.len() - 1
+            }
+            None => return changed,
+        };
+        let subagent = &mut self.subagents[index];
+        subagent.background |= background;
+        if let Some(title) = text("title")
+            && title != subagent.name
+        {
+            subagent.name = title.to_owned();
+            changed |= subagent.live;
+        }
+        if matches!(text("status"), Some("completed" | "failed"))
+            && !subagent.background
+            && subagent.live
+        {
+            subagent.live = false;
+            changed = true;
+        }
+        changed
+    }
+
+    /// The live subagents, as `dev/roots` and `dev/subscribe` show them.
+    fn subagents(&self, tools: bool) -> Vec<Value> {
+        self.subagents
+            .iter()
+            .filter(|s| s.live)
+            .map(|s| {
+                let mut subagent = json!({ "id": s.id, "name": s.name });
+                if tools {
+                    subagent["tools"] = s.tools.into();
+                }
+                subagent
+            })
+            .collect()
+    }
+
+    /// Keeps `update`, which carries its `seq`, for replay; true if it was merged.
+    /// A `message` or `thought` chunk is appended to the last retained entry when
+    /// that entry has the same kind and `parent`, which then takes the chunk's `seq`.
+    fn retain(&mut self, update: Value) -> bool {
+        if streamed(&update)
             && let Some(last) = self.log.back_mut()
             && last["kind"] == update["kind"]
+            && last.get("parent") == update.get("parent")
             && let (Some(Value::String(retained)), Some(text)) =
                 (last.get_mut("text"), update["text"].as_str())
         {
             retained.push_str(text);
             last["seq"] = update["seq"].clone();
-            return;
+            return true;
         }
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();
         }
         self.log.push_back(update);
+        false
     }
 
     /// Rebuilds the log from a stored transcript and settles what the daemon that
@@ -533,8 +739,12 @@ impl RootState {
     }
 
     fn broadcast(&mut self, message: &Value) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let frame = wire::frame(message);
         self.subscribers
-            .retain(|_, outbox| outbox.send(Outgoing::Message(message.clone())).is_ok());
+            .retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
     }
 }
 

@@ -6,7 +6,7 @@ use agent_client_protocol::v1::schema::CancelNotification;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,6 +41,11 @@ async fn connection(daemon: Arc<Daemon>, stream: UnixStream, conn: u64) {
             match item {
                 Outgoing::Message(message) => {
                     if wire::write_message(&mut writer, &message).await.is_err() {
+                        break;
+                    }
+                }
+                Outgoing::Frame(frame) => {
+                    if writer.write_all(&frame).await.is_err() {
                         break;
                     }
                 }
@@ -206,6 +211,7 @@ async fn handle(
         }
         "dev/cancel" => {
             let root = daemon.root(&root_path(params)?);
+            root.unqueue_all();
             let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
             if let Some((cx, session_id)) = conn {
                 cx.send_notification(CancelNotification::new(session_id))

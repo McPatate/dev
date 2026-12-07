@@ -13,19 +13,27 @@
 //!
 //! `--draft` also writes `agent_draft.txt` before asking for permission, so the
 //! turn has edited the root while it waits.
+//!
+//! A prompt containing `[subagent]` runs a subagent as Claude Code's adapter
+//! reports one (an `Agent` call `task-<turn>`, its inner calls `sub-<turn>-<n>`
+//! and its text stamped with `parentToolUseId`): one inner call before the
+//! permission, one after, and its call completes at the end. With `[background]` the call completes at once and
+//! the subagent keeps working until the turn ends. Each turn ends with a usage update.
+//!
+//! It exits once its stdin closes or its parent goes away.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Cost, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
     NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
     PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
     SessionId, SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason, ToolCall,
-    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Result, Stdio};
 use serde::{Deserialize, Serialize};
@@ -68,6 +76,93 @@ fn chunk(text: impl Into<String>) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(text.into())))
 }
 
+/// `_meta.claudeCode` as Claude Code's adapter sets it.
+fn claude_code(tool: Option<&str>, parent: Option<&str>) -> Option<Meta> {
+    let mut fields = serde_json::Map::new();
+    if let Some(tool) = tool {
+        fields.insert("toolName".into(), tool.into());
+    }
+    if let Some(parent) = parent {
+        fields.insert("parentToolUseId".into(), parent.into());
+    }
+    json!({ "claudeCode": fields }).as_object().cloned()
+}
+
+/// The `n`th tool call of the subagent of turn `turn`, started and completed.
+fn inner_call(turn: u32, n: u32) -> [SessionUpdate; 2] {
+    let id = format!("sub-{turn}-{n}");
+    let meta = claude_code(Some("Read"), Some(&format!("task-{turn}")));
+    [
+        SessionUpdate::ToolCall(
+            ToolCall::new(id.clone(), format!("Read {id}.rs"))
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::InProgress)
+                .meta(meta.clone()),
+        ),
+        SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(
+                id,
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )
+            .meta(meta),
+        ),
+    ]
+}
+
+/// A chunk of the subagent of turn `turn`.
+fn sub_chunk(turn: u32, text: &str) -> ContentChunk {
+    ContentChunk::new(text.into()).meta(claude_code(None, Some(&format!("task-{turn}"))))
+}
+
+/// The updates that start the subagent of turn `turn`, up to its first inner call.
+fn subagent_started(turn: u32, background: bool) -> Vec<SessionUpdate> {
+    let id = format!("task-{turn}");
+    let mut input = json!({ "description": "Explore the code", "prompt": "look around" });
+    if background {
+        input["run_in_background"] = true.into();
+    }
+    let mut updates = vec![
+        SessionUpdate::ToolCall(
+            ToolCall::new(id.clone(), "Agent")
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::Pending)
+                .meta(claude_code(Some("Agent"), None)),
+        ),
+        SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(
+                id,
+                ToolCallUpdateFields::new()
+                    .title("Explore the code")
+                    .raw_input(input),
+            )
+            .meta(claude_code(Some("Agent"), None)),
+        ),
+    ];
+    if background {
+        updates.push(subagent_done(turn));
+    }
+    updates.push(SessionUpdate::AgentThoughtChunk(sub_chunk(
+        turn,
+        "sub thinking",
+    )));
+    updates.push(SessionUpdate::AgentMessageChunk(sub_chunk(
+        turn,
+        "SUB:looking",
+    )));
+    updates.extend(inner_call(turn, 1));
+    updates
+}
+
+fn subagent_done(turn: u32) -> SessionUpdate {
+    SessionUpdate::ToolCallUpdate(
+        ToolCallUpdate::new(
+            format!("task-{turn}"),
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )
+        .meta(claude_code(Some("Agent"), None)),
+    )
+}
+
 async fn run_turn(
     cx: ConnectionTo<Client>,
     state: Arc<Mutex<State>>,
@@ -93,6 +188,13 @@ async fn run_turn(
     )))?;
     send(chunk(format!("ECHO:{prompt}")))?;
     send(chunk("\nworking on it"))?;
+    let background = prompt.contains("[background]");
+    let subagent = background || prompt.contains("[subagent]");
+    if subagent {
+        for update in subagent_started(turn, background) {
+            send(update)?;
+        }
+    }
     send(SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
         "write the file",
         PlanEntryPriority::High,
@@ -131,6 +233,18 @@ async fn run_turn(
         _ => "cancelled".to_owned(),
     };
     send(chunk(format!("\nPERMISSION:{outcome}")))?;
+    if subagent {
+        for update in inner_call(turn, 2) {
+            send(update)?;
+        }
+        send(SessionUpdate::AgentMessageChunk(sub_chunk(
+            turn, "SUB:done",
+        )))?;
+        if !background {
+            send(subagent_done(turn))?;
+        }
+        send(chunk("\nsubagent reported"))?;
+    }
 
     std::fs::write(&file, format!("written by the agent on turn {turn}\n"))
         .map_err(agent_client_protocol::Error::into_internal_error)?;
@@ -138,11 +252,22 @@ async fn run_turn(
         "call-1",
         ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
     )))?;
+    send(SessionUpdate::UsageUpdate(
+        UsageUpdate::new(1000 * u64::from(turn), 200_000)
+            .cost(Cost::new(0.25 * f64::from(turn), "USD")),
+    ))?;
     Ok(StopReason::EndTurn)
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == parent {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        std::process::exit(0);
+    });
     let flag = |name: &str| std::env::args().any(|arg| arg == name);
     let state = Arc::new(Mutex::new(State {
         draft: flag("--draft"),
@@ -150,7 +275,7 @@ async fn main() -> Result<()> {
     }));
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
-    Agent
+    let connected = Agent
         .v1()
         .name("fake-agent")
         .on_receive_request(
@@ -266,5 +391,6 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_to(Stdio::new())
-        .await
+        .await;
+    std::process::exit(i32::from(connected.is_err()))
 }

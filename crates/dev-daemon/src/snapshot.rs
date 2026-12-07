@@ -105,25 +105,46 @@ impl Repo {
         }
     }
 
-    /// Writes the whole working tree (respecting ignores) as a tree object,
-    /// through a temporary index so the user's index is untouched.
+    /// Writes the whole working tree (respecting ignores) as HEAD's tree plus the
+    /// work tree's changes, leaving the user's index untouched. It works on a copy
+    /// of a private index kept at `<git dir>/dev/index`, whose stat cache spares
+    /// `add -A` from hashing unchanged files, and replaces that index with the
+    /// copy once done. A kept index git cannot use is dropped and rebuilt.
     pub async fn snapshot(&self) -> Result<String> {
+        let dir = self.git_dir.join("dev");
+        let kept = dir.join("index");
         let index = self.temp_index();
+        let reused = std::fs::copy(&kept, &index).is_ok();
+        let mut result = self.write_snapshot(&index).await;
+        if result.is_err() && reused {
+            let _ = std::fs::remove_file(&index);
+            result = self.write_snapshot(&index).await;
+        }
+        let kept_now = result.is_ok()
+            && std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::rename(&index, &kept).is_ok();
+        if !kept_now {
+            let _ = std::fs::remove_file(&index);
+        }
+        result
+    }
+
+    /// Resets `index` to HEAD (keeping the stat data of the entries HEAD has),
+    /// adds the work tree and writes the tree.
+    async fn write_snapshot(&self, index: &Path) -> Result<String> {
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let result = async {
+        if let Err(error) = self.git(&["read-tree", "-m", "HEAD"], &env).await {
             if self
                 .git(&["rev-parse", "--verify", "-q", "HEAD"], &[])
                 .await
                 .is_ok()
             {
-                self.git(&["read-tree", "HEAD"], &env).await?;
+                return Err(error);
             }
-            self.git(&["add", "-A"], &env).await?;
-            Ok(self.git(&["write-tree"], &env).await?.trim().to_owned())
+            self.git(&["read-tree", "--empty"], &env).await?;
         }
-        .await;
-        let _ = std::fs::remove_file(&index);
-        result
+        self.git(&["add", "-A"], &env).await?;
+        Ok(self.git(&["write-tree"], &env).await?.trim().to_owned())
     }
 
     pub async fn diff(&self, from: &str, to: &str) -> Result<String> {
