@@ -259,6 +259,12 @@ fn usage() {
         assert_eq!(stdout, "");
         assert!(stderr.contains("usage: dev ps"), "{args:?}: {stderr}");
     }
+    let (output, _, stderr) = run(dev(socket, &["logs", "/nonexistent/ROOT"]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.starts_with("dev: ROOT is a directory: /nonexistent/ROOT: "),
+        "{stderr}"
+    );
 }
 
 #[test]

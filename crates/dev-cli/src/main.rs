@@ -20,9 +20,9 @@ usage: dev ps
 
 commands:
   ps     list the workspace roots dev-daemon has sessions for
-  logs   print the conversation on ROOT, by default the workspace of the
-         current directory (its nearest ancestor holding .git); with -f,
-         keep printing updates as they arrive
+  logs   print the conversation of the workspace holding the directory ROOT
+         (its nearest ancestor holding .git), by default the current
+         directory; with -f, keep printing updates as they arrive
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
@@ -141,10 +141,9 @@ fn ps() -> Result<()> {
 
 fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
     let root = match root {
-        Some(path) => path
-            .canonicalize()
-            .or_else(|_| std::path::absolute(&path))?,
-        None => workspace_root()?,
+        Some(path) => workspace_root(&path)
+            .map_err(|error| anyhow!("ROOT is a directory: {}: {error}", path.display()))?,
+        None => workspace_root(Path::new("."))?,
     };
     let Some(root_str) = root.to_str() else {
         bail!("{} is not valid UTF-8", root.display());
@@ -191,14 +190,14 @@ fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
     }
 }
 
-/// The root the editor plugin would pick here: the nearest ancestor of the
-/// current directory holding `.git`, else the current directory.
-fn workspace_root() -> Result<PathBuf> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
-    let root = cwd
+/// The root the editor plugin would pick in `dir`: its nearest ancestor holding
+/// `.git`, else `dir` itself.
+fn workspace_root(dir: &Path) -> io::Result<PathBuf> {
+    let dir = dir.canonicalize()?;
+    let root = dir
         .ancestors()
         .find(|dir| dir.join(".git").exists())
-        .unwrap_or(&cwd);
+        .unwrap_or(&dir);
     Ok(root.to_path_buf())
 }
 
