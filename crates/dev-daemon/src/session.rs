@@ -1,12 +1,15 @@
 use std::collections::VecDeque;
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, RequestPermissionRequest, SessionId,
-    SessionNotification, SessionUpdate, ToolCallLocation,
+    AgentCapabilities, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    RequestPermissionRequest, ResumeSessionRequest, SessionId, SessionNotification, SessionUpdate,
+    ToolCallLocation,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -26,8 +29,7 @@ const STDERR_TAIL: usize = 20;
 pub struct Session {
     pub agent: String,
     pub generation: u64,
-    pub turns: u64,
-    /// Set once `initialize` and `session/new` succeeded.
+    /// Set once `initialize` and the session setup succeeded.
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
     /// The agent accepts `_session/steering` into a running turn.
     pub steering: bool,
@@ -54,11 +56,26 @@ fn kill_group(pid: u32) {
         .status();
 }
 
-pub type Ready = oneshot::Receiver<Result<(ConnectionTo<Agent>, SessionId, bool), String>>;
+/// An agent whose ACP session is set up.
+pub struct Started {
+    pub cx: ConnectionTo<Agent>,
+    pub session_id: SessionId,
+    pub steering: bool,
+    /// Why the session to restore could not be continued; this one is then new.
+    pub lost: Option<String>,
+}
+
+pub type Ready = oneshot::Receiver<Result<Started, String>>;
 
 /// Spawns `spec` in its own process group with cwd = root and drives the ACP
-/// connection in the background. `Ready` resolves once the ACP session exists.
-pub fn spawn(root: &Arc<Root>, spec: &AgentSpec, generation: u64) -> Result<(Session, Ready)> {
+/// connection in the background. `Ready` resolves once the ACP session exists:
+/// `restore` continued if the agent can, else a new one.
+pub fn spawn(
+    root: &Arc<Root>,
+    spec: &AgentSpec,
+    generation: u64,
+    restore: Option<SessionId>,
+) -> Result<(Session, Ready)> {
     let mut child = Command::new(&spec.command[0])
         .args(&spec.command[1..])
         .current_dir(&root.path)
@@ -99,6 +116,7 @@ pub fn spawn(root: &Arc<Root>, spec: &AgentSpec, generation: u64) -> Result<(Ses
     tokio::spawn(drive(
         root.clone(),
         generation,
+        restore,
         transport,
         child,
         ready_tx,
@@ -109,7 +127,6 @@ pub fn spawn(root: &Arc<Root>, spec: &AgentSpec, generation: u64) -> Result<(Ses
     let session = Session {
         agent: spec.id.clone(),
         generation,
-        turns: 0,
         conn: None,
         steering: false,
         pid,
@@ -136,11 +153,13 @@ async fn log_stderr(
     }
 }
 
-type ReadySender = oneshot::Sender<Result<(ConnectionTo<Agent>, SessionId, bool), String>>;
+type ReadySender = oneshot::Sender<Result<Started, String>>;
 
+#[expect(clippy::too_many_arguments)]
 async fn drive(
     root: Arc<Root>,
     generation: u64,
+    restore: Option<SessionId>,
     transport: Lines<
         impl futures::Sink<String, Error = io::Error> + Send + 'static,
         impl futures::Stream<Item = io::Result<String>> + Send + 'static,
@@ -152,13 +171,18 @@ async fn drive(
 ) {
     let ready = Arc::new(Mutex::new(Some(ready)));
     let cwd = root.path.clone();
+    let replaying = Arc::new(AtomicBool::new(false));
     let connection = Client
         .v1()
         .name("dev")
         .on_receive_notification(
             {
                 let root = root.clone();
+                let replaying = replaying.clone();
                 async move |notification: SessionNotification, _cx| {
+                    if replaying.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     if let Some(update) = map_update(notification.update) {
                         root.push(update);
                     }
@@ -205,12 +229,35 @@ async fn drive(
                     .as_ref()
                     .and_then(|meta| meta.get("steering")?.get("supported"))
                     == Some(&Value::Bool(true));
-                let session = cx
-                    .send_request(NewSessionRequest::new(cwd))
-                    .block_task()
-                    .await?;
+                let capabilities = &initialized.agent_capabilities;
+                let (restored, lost) = match restore {
+                    Some(id) => {
+                        match continue_session(&cx, capabilities, &id, &cwd, &replaying).await {
+                            Ok(method) => {
+                                tracing::info!(root = %cwd.display(), session = %id, "{method} succeeded");
+                                (Some(id), None)
+                            }
+                            Err(error) => (None, Some(error)),
+                        }
+                    }
+                    None => (None, None),
+                };
+                let session_id = match restored {
+                    Some(id) => id,
+                    None => {
+                        cx.send_request(NewSessionRequest::new(cwd))
+                            .block_task()
+                            .await?
+                            .session_id
+                    }
+                };
                 if let Some(ready) = take(&ready) {
-                    let _ = ready.send(Ok((cx.clone(), session.session_id, steering)));
+                    let _ = ready.send(Ok(Started {
+                        cx: cx.clone(),
+                        session_id,
+                        steering,
+                        lost,
+                    }));
                 }
                 cx.incoming_closed().await;
                 Ok(())
@@ -251,6 +298,37 @@ async fn drive(
         let _ = ready.send(Err(message.clone()));
     }
     root.session_died(generation, &message);
+}
+
+/// Resumes session `id`, or loads it while dropping the history the agent replays
+/// (the root's transcript already has it).
+async fn continue_session(
+    cx: &ConnectionTo<Agent>,
+    capabilities: &AgentCapabilities,
+    id: &SessionId,
+    cwd: &Path,
+    replaying: &AtomicBool,
+) -> Result<&'static str, String> {
+    if capabilities.session_capabilities.resume.is_some() {
+        return cx
+            .send_request(ResumeSessionRequest::new(id.clone(), cwd))
+            .block_task()
+            .await
+            .map(|_| "session/resume")
+            .map_err(|error| format!("session/resume failed: {error}"));
+    }
+    if !capabilities.load_session {
+        return Err("the agent cannot resume sessions".into());
+    }
+    replaying.store(true, Ordering::Relaxed);
+    let loaded = cx
+        .send_request(LoadSessionRequest::new(id.clone(), cwd))
+        .block_task()
+        .await;
+    replaying.store(false, Ordering::Relaxed);
+    loaded
+        .map(|_| "session/load")
+        .map_err(|error| format!("session/load failed: {error}"))
 }
 
 fn take(ready: &Mutex<Option<ReadySender>>) -> Option<ReadySender> {

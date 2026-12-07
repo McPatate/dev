@@ -3,6 +3,7 @@ mod server;
 mod session;
 mod snapshot;
 mod state;
+mod store;
 mod turn;
 mod wire;
 
@@ -67,7 +68,8 @@ async fn run(socket: &Path) -> Result<()> {
         .with_context(|| format!("cannot listen on {}", socket.display()))?;
     tracing::info!(socket = %socket.display(), pid = std::process::id(), "dev-daemon listening");
 
-    let daemon = Arc::new(Daemon::new(Registry::from_env()));
+    let sessions = socket.with_file_name("sessions");
+    let daemon = Arc::new(Daemon::new(Registry::from_env(), sessions));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
@@ -78,7 +80,7 @@ async fn run(socket: &Path) -> Result<()> {
     }
     tracing::info!("shutting down");
     for root in daemon.roots() {
-        root.reset();
+        root.shutdown();
     }
     Ok(())
 }

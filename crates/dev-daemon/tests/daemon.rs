@@ -249,11 +249,23 @@ impl Drop for Daemon {
     }
 }
 
+fn spawn_daemon(socket: &Path, args: &str) -> Daemon {
+    Daemon(
+        Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
+            .env("DEV_SOCKET", socket)
+            .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
 /// A daemon on a fresh git repo whose `main.rs` has an uncommitted edit.
 struct Fixture {
     dir: PathBuf,
     repo: PathBuf,
     socket: PathBuf,
+    args: String,
     daemon: Daemon,
 }
 
@@ -287,20 +299,26 @@ impl Fixture {
         .unwrap();
 
         let socket = dir.join("d.sock");
-        let daemon = Daemon(
-            Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
-                .env("DEV_SOCKET", &socket)
-                .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let daemon = spawn_daemon(&socket, args);
         Self {
             dir,
             repo,
             socket,
+            args: args.to_owned(),
             daemon,
         }
+    }
+
+    /// Stops the daemon, with `dev/shutdown` or else SIGKILL, and starts a new one
+    /// on the same state directory.
+    fn restart(&mut self, kill: bool) {
+        if kill {
+            self.daemon.0.kill().unwrap();
+        } else {
+            self.client().call("dev/shutdown", json!({}));
+        }
+        self.daemon.0.wait().unwrap();
+        self.daemon = spawn_daemon(&self.socket, &self.args);
     }
 
     fn root(&self) -> &str {
@@ -855,4 +873,218 @@ fn turn_survives_its_client_disconnecting() {
         subscribed["session"],
         json!({ "agent": "custom", "state": "idle", "turns": 2 })
     );
+}
+
+/// The fake agent's thought: the session it runs in and how it got it.
+fn thought(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .find(|u| u["kind"] == "thought")
+        .and_then(|u| u["text"].as_str())
+        .expect("no thought")
+        .to_owned()
+}
+
+fn subscribe(fixture: &Fixture) -> Value {
+    fixture
+        .client()
+        .call("dev/subscribe", json!({ "root": fixture.root() }))
+}
+
+fn max_seq(events: &Value) -> u64 {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .max()
+        .unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn conversation_survives_a_restart() {
+    let mut fixture = Fixture::with_agent("survive", " --resume");
+    let root = fixture.root().to_owned();
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let session = thought(&updates(&notifications));
+    assert!(session.ends_with(" (new)"), "{session}");
+    let session = session.trim_end_matches(" (new)").to_owned();
+    let before = subscribe(&fixture);
+
+    let sessions = fixture.dir.join("sessions");
+    let stored: Vec<PathBuf> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(mode(&sessions), 0o700);
+    assert_eq!(mode(&stored[0]), 0o700);
+    assert_eq!(mode(&stored[0].join("meta.json")), 0o600);
+    assert_eq!(mode(&stored[0].join("transcript.jsonl")), 0o600);
+
+    fixture.restart(false);
+    let after = subscribe(&fixture);
+    assert_eq!(
+        after["session"],
+        json!({ "agent": "custom", "state": "idle", "turns": 1 })
+    );
+    assert_eq!(after["events"], before["events"]);
+    assert_eq!(
+        fixture.client().call("dev/roots", json!({}))["roots"][0]["turns"],
+        1
+    );
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    assert_eq!(
+        thought(&updates(&notifications)),
+        format!("{session} (resumed)")
+    );
+    assert!(updates(&notifications).iter().all(|u| u["kind"] != "error"));
+    let first_seq = notifications
+        .iter()
+        .find_map(|n| n["params"]["seq"].as_u64())
+        .unwrap();
+    assert_eq!(first_seq, max_seq(&after["events"]) + 1);
+    assert_eq!(subscribe(&fixture)["session"]["turns"], 2);
+
+    fixture.client().call("dev/reset", json!({ "root": root }));
+    assert!(!stored[0].join("transcript.jsonl").exists());
+    fixture.restart(false);
+    let reset = subscribe(&fixture);
+    assert_eq!(reset["session"], Value::Null);
+    assert_eq!(reset["events"], json!([]));
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "third" }));
+    let updates = updates(&notifications);
+    assert!(thought(&updates).ends_with(" (new)"));
+    assert!(updates.iter().all(|u| u["kind"] != "error"));
+}
+
+/// A daemon stopped during a turn, with a send waiting behind it.
+fn stopped_mid_turn(tag: &str, kill: bool) {
+    let mut fixture = Fixture::with_agent(tag, " --no-steering --resume");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    client.permission();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "waiting" }),
+    );
+    client.update(|u| u["kind"] == "queued");
+    fixture.restart(kill);
+
+    let subscribed = subscribe(&fixture);
+    assert_eq!(subscribed["session"]["state"], "idle", "{subscribed}");
+    assert_eq!(subscribed["permissions"], json!([]));
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["kind"] != "queued"), "{subscribed}");
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds[0], "turn_started");
+    assert_eq!(kinds[kinds.len() - 2..], ["error", "turn_ended"]);
+    assert_eq!(
+        events[events.len() - 2]["message"],
+        "dev-daemon stopped during this turn, which did not finish"
+    );
+    assert_eq!(events[events.len() - 1]["stop_reason"], "error");
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "again" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    assert!(thought(&updates(&notifications)).ends_with(" (resumed)"));
+    assert_eq!(
+        notifications[0]["params"]["seq"],
+        max_seq(&subscribed["events"]) + 1
+    );
+}
+
+#[test]
+fn a_killed_daemon_closes_its_turn_and_drops_waiting_sends() {
+    stopped_mid_turn("killed", true);
+}
+
+#[test]
+fn a_daemon_shut_down_mid_turn_closes_it() {
+    stopped_mid_turn("shutdown", false);
+}
+
+#[test]
+fn loaded_history_is_not_shown_twice() {
+    let mut fixture = Fixture::with_agent("load", " --load");
+    let root = fixture.root().to_owned();
+    fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    fixture.restart(false);
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let live = updates(&notifications);
+    assert!(thought(&live).ends_with(" (loaded)"), "{live:?}");
+    let replayed = |u: &Value| u["text"].as_str().is_some_and(|t| t.contains("REPLAYED"));
+    assert!(!live.iter().any(replayed), "{live:?}");
+    let events = subscribe(&fixture)["events"].clone();
+    assert!(!events.as_array().unwrap().iter().any(replayed), "{events}");
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "turn_started")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_session_that_cannot_resume_is_replaced_with_a_notice() {
+    let mut fixture = Fixture::with_agent("noresume", " --resume --fail-restore");
+    let root = fixture.root().to_owned();
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    let first = thought(&updates(&notifications));
+    fixture.restart(false);
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let live = updates(&notifications);
+    let second = thought(&live);
+    assert!(second.ends_with(" (new)"), "{second}");
+    assert_ne!(first, second);
+    let notice = live[0]["message"].as_str().unwrap();
+    assert_eq!(live[0]["kind"], "error");
+    assert!(notice.contains("could not resume"), "{notice}");
+    assert!(notice.contains("no such session"), "{notice}");
+    assert_eq!(live[1]["kind"], "turn_started");
+    let events = subscribe(&fixture)["events"].clone();
+    assert_eq!(events[0]["note"], "first");
+
+    // The new session is the one stored: no notice after another restart.
+    fixture.restart(false);
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "third" }));
+    let live = updates(&notifications);
+    assert_eq!(live.iter().filter(|u| u["kind"] == "error").count(), 1);
 }

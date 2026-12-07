@@ -122,22 +122,27 @@ pub async fn send(
                 .as_ref()
                 .is_some_and(|s| s.generation == generation)
     };
+    let mut baseline = None;
     if alive && let Ok(repo) = &repo {
         match repo.snapshot().await {
             Ok(tree) => {
                 if let Err(error) = repo.keep(&tree).await {
                     tracing::warn!("cannot keep baseline: {error:#}");
                 }
-                let mut state = root.state();
-                if state.epoch == epoch {
-                    state.baseline = Some(tree);
-                }
+                baseline = Some(tree);
             }
             Err(error) => tracing::warn!("cannot snapshot after turn: {error:#}"),
         }
     }
-    if alive && let Some(session) = root.state().session.as_mut() {
-        session.turns += 1;
+    if alive {
+        let mut state = root.state();
+        if state.epoch == epoch {
+            if baseline.is_some() {
+                state.saved.baseline = baseline;
+            }
+            state.saved.turns += 1;
+            state.save();
+        }
     }
 
     match result {
@@ -205,15 +210,14 @@ fn agent<'a>(
     state: &RootState,
     wanted: Option<&str>,
 ) -> Result<&'a AgentSpec, RpcError> {
-    let id = match (wanted, &state.session) {
-        (Some(wanted), Some(session)) if wanted != session.agent => {
+    let id = match (wanted, state.agent()) {
+        (Some(wanted), Some(current)) if wanted != current => {
             return Err(RpcError::new(format!(
-                "this root has a session with {}; reset it to switch to {wanted}",
-                session.agent
+                "this root has a session with {current}; reset it to switch to {wanted}"
             )));
         }
         (Some(wanted), _) => wanted,
-        (None, Some(session)) => &session.agent,
+        (None, Some(current)) => current,
         (None, None) => daemon
             .registry
             .default_id()
@@ -251,7 +255,7 @@ async fn prepare(
         }
         note => {
             let repo = repo.as_ref().map_err(|e| RpcError::new(format!("{e:#}")))?;
-            let baseline = root.state().baseline.clone();
+            let baseline = root.state().saved.baseline.clone();
             let baseline = match baseline {
                 Some(tree) => tree,
                 None => repo.head_tree().await?,
@@ -303,7 +307,8 @@ async fn ensure_session(
             return Ok((cx.clone(), id.clone(), session.generation));
         }
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
-        let (session, ready) = session::spawn(root, spec, generation)?;
+        let restore = state.saved.session_id.clone().map(SessionId::new);
+        let (session, ready) = session::spawn(root, spec, generation, restore)?;
         state.session = Some(session);
         (ready, generation)
     };
@@ -318,11 +323,26 @@ async fn ensure_session(
             .as_ref()
             .is_some_and(|s| s.generation == generation);
     match started {
-        Ok((cx, id, steering)) if current => {
+        Ok(started) if current => {
+            let (cx, id) = (started.cx, started.session_id);
             if let Some(session) = state.session.as_mut() {
                 session.conn = Some((cx.clone(), id.clone()));
-                session.steering = steering;
+                session.steering = started.steering;
             }
+            if let Some(reason) = started.lost {
+                tracing::warn!(root = %root.path.display(), "{reason}");
+                state.saved.baseline = None;
+                state.push(
+                    &root.path,
+                    json!({ "kind": "error", "message": format!(
+                        "the agent could not resume this conversation ({reason}): it starts \
+                         a new one without memory of what is above"
+                    ) }),
+                );
+            }
+            state.saved.agent = Some(spec.id.clone());
+            state.saved.session_id = Some(id.0.to_string());
+            state.save();
             Ok((cx, id, generation))
         }
         Ok(_) => Err(RpcError::new(

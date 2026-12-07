@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,9 +12,12 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::registry::Registry;
 use crate::session::Session;
+use crate::store::{Saved, Store};
 use crate::wire::{self, RpcError};
 
 const LOG_LIMIT: usize = 2000;
+
+const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not finish";
 
 pub enum Outgoing {
     Message(Value),
@@ -26,6 +29,8 @@ pub type Outbox = mpsc::UnboundedSender<Outgoing>;
 
 pub struct Daemon {
     pub registry: Registry,
+    /// Where each root's conversation is stored.
+    sessions: PathBuf,
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     pub shutdown: Notify,
     /// Signalled by a [`Root`] when its [`Root::summary`] may have changed.
@@ -34,9 +39,10 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(registry: Registry) -> Self {
+    pub fn new(registry: Registry, sessions: PathBuf) -> Self {
         Self {
             registry,
+            sessions,
             roots: Mutex::default(),
             shutdown: Notify::new(),
             changed: Arc::default(),
@@ -44,11 +50,18 @@ impl Daemon {
         }
     }
 
+    /// The root at `path`, loaded from its stored conversation on first use.
     pub fn root(&self, path: &Path) -> Arc<Root> {
         let mut roots = lock(&self.roots);
         roots
             .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::new(Root::new(path.to_path_buf(), self.changed.clone())))
+            .or_insert_with(|| {
+                Arc::new(Root::load(
+                    path.to_path_buf(),
+                    self.changed.clone(),
+                    &self.sessions,
+                ))
+            })
             .clone()
     }
 
@@ -111,7 +124,10 @@ pub struct RootState {
     log: VecDeque<Value>,
     subscribers: HashMap<u64, Outbox>,
     pub session: Option<Session>,
-    pub baseline: Option<String>,
+    /// Persisted with [`RootState::save`].
+    pub saved: Saved,
+    /// `None` while loading and once the daemon is exiting.
+    store: Option<Store>,
     /// Set while a [`Turn`] exists for this root, including while it is handed to a waiter.
     busy: bool,
     queue: VecDeque<Waiter>,
@@ -158,11 +174,23 @@ struct Pending {
 }
 
 impl Root {
-    fn new(path: PathBuf, changed: Arc<Notify>) -> Self {
+    fn load(path: PathBuf, changed: Arc<Notify>, sessions: &Path) -> Self {
+        let mut store = Store::new(sessions, &path);
+        let loaded = store.load();
+        let mut state = RootState {
+            seq: loaded.seq,
+            saved: loaded.saved,
+            ..RootState::default()
+        };
+        state.restore(&path, loaded.transcript);
+        if !state.log.is_empty() || state.saved.agent.is_some() {
+            store.rewrite(state.seq, &state.saved, state.log.iter());
+        }
+        state.store = Some(store);
         Self {
             path,
             gate: tokio::sync::Mutex::default(),
-            state: Mutex::default(),
+            state: Mutex::new(state),
             changed,
         }
     }
@@ -257,11 +285,11 @@ impl Root {
     pub fn subscribe(&self, conn: u64, outbox: &Outbox, id: &Value) {
         let mut state = self.state();
         state.subscribers.insert(conn, outbox.clone());
-        let session = state.session.as_ref().map(|session| {
+        let session = state.agent().map(|agent| {
             json!({
-                "agent": session.agent,
+                "agent": agent,
                 "state": if state.busy { "working" } else { "idle" },
-                "turns": session.turns,
+                "turns": state.saved.turns,
             })
         });
         let result = json!({
@@ -272,20 +300,19 @@ impl Root {
         let _ = outbox.send(Outgoing::Message(wire::response(id, result)));
     }
 
-    /// The root's `dev/roots` entry; `None` while it has no session, turn,
+    /// The root's `dev/roots` entry; `None` while it has no agent, turn,
     /// waiting send nor retained event.
     pub fn summary(&self) -> Option<Value> {
         let state = self.state();
-        if state.session.is_none() && !state.busy && state.queue.is_empty() && state.log.is_empty()
+        if state.agent().is_none() && !state.busy && state.queue.is_empty() && state.log.is_empty()
         {
             return None;
         }
-        let session = state.session.as_ref();
         Some(json!({
             "root": self.path,
-            "agent": session.map(|s| &s.agent),
+            "agent": state.agent(),
             "state": if state.busy { "working" } else { "idle" },
-            "turns": session.map_or(0, |s| s.turns),
+            "turns": state.saved.turns,
             "queued": state.queue.len(),
         }))
     }
@@ -357,20 +384,20 @@ impl Root {
     }
 
     /// Drops the session if it is still `generation`, reporting `message` to subscribers.
+    /// The stored agent session is kept, so the next send resumes it.
     pub fn session_died(&self, generation: u64, message: &str) {
         let mut state = self.state();
         if state.session.as_ref().map(|s| s.generation) != Some(generation) {
             return;
         }
         state.session = None;
-        state.baseline = None;
         state.permissions.retain(|_, p| p.generation != generation);
         state.push(&self.path, json!({ "kind": "error", "message": message }));
         self.changed.notify_one();
     }
 
     /// Kills the agent, fails every waiting send and forgets the session, baseline,
-    /// pending permissions and event log. A running turn ends on its own.
+    /// pending permissions and event log, on disk too. A running turn ends on its own.
     pub fn reset(&self) {
         let session = {
             let mut state = self.state();
@@ -381,24 +408,67 @@ impl Root {
                     .send(Err(RpcError::new("the session was reset")));
                 state.push(&self.path, json!({ "kind": "unqueued", "id": waiter.id }));
             }
-            state.baseline = None;
+            let state = &mut *state;
+            state.saved = Saved::default();
             state.log.clear();
+            if let Some(store) = &mut state.store {
+                store.clear(state.seq);
+            }
             state.session.take()
         };
         drop(session);
         self.cancel_permissions();
         self.changed.notify_one();
     }
+
+    /// Stops storing the conversation and kills the agent, for a daemon that is
+    /// exiting: what is on disk stays as it is for the next daemon to continue.
+    pub fn shutdown(&self) {
+        let session = {
+            let mut state = self.state();
+            state.store = None;
+            state.session.take()
+        };
+        drop(session);
+    }
 }
 
 impl RootState {
-    /// Broadcasts `update` and retains it for replay, with its `seq` added. A
-    /// `message` or `thought` chunk is appended to the last retained entry when
-    /// that entry has the same kind, which then takes the chunk's `seq`.
-    fn push(&mut self, root: &Path, mut update: Value) {
+    /// The agent of the running or stored conversation.
+    pub fn agent(&self) -> Option<&str> {
+        match &self.session {
+            Some(session) => Some(&session.agent),
+            None => self.saved.agent.as_deref(),
+        }
+    }
+
+    pub fn save(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.save(self.seq, &self.saved);
+        }
+    }
+
+    /// Broadcasts `update`, stores it and retains it for replay, with its `seq` added.
+    pub fn push(&mut self, root: &Path, mut update: Value) {
         self.seq += 1;
         let params = json!({ "root": root, "seq": self.seq, "update": update });
         self.broadcast(&wire::notification("dev/update", params));
+        update["seq"] = self.seq.into();
+        if let Some(store) = &mut self.store {
+            store.append(self.seq, &self.saved, &update);
+        }
+        self.retain(update);
+        if let Some(store) = &mut self.store
+            && store.bloated(self.log.len())
+        {
+            store.rewrite(self.seq, &self.saved, self.log.iter());
+        }
+    }
+
+    /// Keeps `update`, which carries its `seq`, for replay. A `message` or `thought`
+    /// chunk is appended to the last retained entry when that entry has the same
+    /// kind, which then takes the chunk's `seq`.
+    fn retain(&mut self, update: Value) {
         if (update["kind"] == "message" || update["kind"] == "thought")
             && let Some(last) = self.log.back_mut()
             && last["kind"] == update["kind"]
@@ -406,14 +476,57 @@ impl RootState {
                 (last.get_mut("text"), update["text"].as_str())
         {
             retained.push_str(text);
-            last["seq"] = self.seq.into();
+            last["seq"] = update["seq"].clone();
             return;
         }
-        update["seq"] = self.seq.into();
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();
         }
         self.log.push_back(update);
+    }
+
+    /// Rebuilds the log from a stored transcript and settles what the daemon that
+    /// wrote it left in flight: a send still waiting is dropped (the editor keeps
+    /// its text in the prompt history), and a turn that never ended is closed.
+    fn restore(&mut self, root: &Path, transcript: Vec<Value>) {
+        let resolved: HashSet<u64> = transcript
+            .iter()
+            .filter_map(|update| match update["kind"].as_str()? {
+                "unqueued" => update["id"].as_u64(),
+                "turn_started" => update["queue_id"].as_u64(),
+                _ => None,
+            })
+            .collect();
+        for update in transcript {
+            let Some(seq) = update["seq"].as_u64() else {
+                continue;
+            };
+            self.seq = self.seq.max(seq);
+            if update["kind"] == "queued" {
+                let id = update["id"].as_u64().unwrap_or_default();
+                self.next_queued = self.next_queued.max(id);
+                if !resolved.contains(&id) {
+                    continue;
+                }
+            }
+            self.retain(update);
+        }
+        let running = self
+            .log
+            .iter()
+            .rev()
+            .find_map(|update| match update["kind"].as_str() {
+                Some("turn_started") => Some(true),
+                Some("turn_ended") => Some(false),
+                _ => None,
+            });
+        if running == Some(true) {
+            self.push(root, json!({ "kind": "error", "message": INTERRUPTED }));
+            self.push(
+                root,
+                json!({ "kind": "turn_ended", "stop_reason": "error" }),
+            );
+        }
     }
 
     fn broadcast(&mut self, message: &Value) {

@@ -5,6 +5,11 @@
 //! session cwd, and ends the turn. It advertises `_session/steering` unless run with
 //! `--no-steering`; a steer during a prompt is echoed as a `STEERED:` chunk, other
 //! steers (and those containing `[idle]`) are answered `promptRequired`.
+//!
+//! `--resume` advertises `session/resume`, `--load` advertises `session/load`
+//! (which replays a `REPLAYED:` chunk), and `--fail-restore` refuses both. With
+//! either, its thought chunk names its session and how it got it (`new`,
+//! `resumed` or `loaded`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,11 +17,12 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
-    SessionNotification, SessionUpdate, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
+    PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionId, SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason, ToolCall,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Result, Stdio};
 use serde::{Deserialize, Serialize};
@@ -25,6 +31,8 @@ use serde_json::json;
 #[derive(Default)]
 struct State {
     cwd: Option<PathBuf>,
+    /// The session and how it was set up, when it can be restored.
+    session: Option<(SessionId, &'static str)>,
     turns: u32,
     prompting: u32,
 }
@@ -64,15 +72,19 @@ async fn run_turn(
     let session = request.session_id.clone();
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let prompt = text(&request.prompt);
-    let (cwd, turn) = {
+    let (cwd, turn, thought) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
-        (state.cwd.clone().unwrap_or_default(), state.turns)
+        let thought = match &state.session {
+            Some((id, how)) => format!("thinking in {id} ({how})"),
+            None => "thinking".to_owned(),
+        };
+        (state.cwd.clone().unwrap_or_default(), state.turns, thought)
     };
     let file = cwd.join("agent_output.txt");
 
     send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-        "thinking".into(),
+        thought.into(),
     )))?;
     send(chunk(format!("ECHO:{prompt}")))?;
     send(chunk("\nworking on it"))?;
@@ -120,14 +132,23 @@ async fn run_turn(
 #[tokio::main]
 async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(State::default()));
-    let steering = !std::env::args().any(|arg| arg == "--no-steering");
+    let flag = |name: &str| std::env::args().any(|arg| arg == name);
+    let steering = !flag("--no-steering");
+    let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
     Agent
         .v1()
         .name("fake-agent")
         .on_receive_request(
             async move |request: InitializeRequest, responder, _cx| {
+                let mut sessions = SessionCapabilities::new();
+                if resume {
+                    sessions = sessions.resume(SessionResumeCapabilities::new());
+                }
+                let capabilities = AgentCapabilities::new()
+                    .load_session(load)
+                    .session_capabilities(sessions);
                 let mut response = InitializeResponse::new(request.protocol_version)
-                    .agent_capabilities(AgentCapabilities::new());
+                    .agent_capabilities(capabilities);
                 if steering {
                     response = response.meta(
                         json!({ "steering": { "supported": true } })
@@ -143,8 +164,48 @@ async fn main() -> Result<()> {
             {
                 let state = state.clone();
                 async move |request: NewSessionRequest, responder, _cx| {
-                    state.lock().unwrap().cwd = Some(request.cwd);
-                    responder.respond(NewSessionResponse::new(SessionId::new("fake-session")))
+                    let id = SessionId::new(format!("fake-session-{}", std::process::id()));
+                    let mut state = state.lock().unwrap();
+                    state.cwd = Some(request.cwd);
+                    if resume || load {
+                        state.session = Some((id.clone(), "new"));
+                    }
+                    responder.respond(NewSessionResponse::new(id))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: ResumeSessionRequest, responder, _cx| {
+                    if fail_restore {
+                        return responder.respond_with_internal_error("no such session");
+                    }
+                    let mut state = state.lock().unwrap();
+                    state.cwd = Some(request.cwd);
+                    state.session = Some((request.session_id, "resumed"));
+                    responder.respond(ResumeSessionResponse::new())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
+                    if fail_restore {
+                        return responder.respond_with_internal_error("no such session");
+                    }
+                    let id = request.session_id;
+                    cx.send_notification(SessionNotification::new(
+                        id.clone(),
+                        chunk(format!("REPLAYED:{id}")),
+                    ))?;
+                    let mut state = state.lock().unwrap();
+                    state.cwd = Some(request.cwd);
+                    state.session = Some((id, "loaded"));
+                    responder.respond(LoadSessionResponse::new())
                 }
             },
             agent_client_protocol::on_receive_request!(),

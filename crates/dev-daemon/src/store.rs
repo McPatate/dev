@@ -1,0 +1,239 @@
+//! A root's conversation on disk, so a new daemon can show it and continue it:
+//! `<state dir>/sessions/<escaped root>/` holds `meta.json` and `transcript.jsonl`.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const META: &str = "meta.json";
+const TRANSCRIPT: &str = "transcript.jsonl";
+
+/// What a root keeps besides its transcript to continue the conversation.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Saved {
+    pub agent: Option<String>,
+    /// The agent's ACP session id.
+    pub session_id: Option<String>,
+    /// The tree the next sketch is diffed against.
+    pub baseline: Option<String>,
+    pub turns: u64,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    root: PathBuf,
+    /// The last `seq` given out when this was written, kept across a reset.
+    seq: u64,
+    #[serde(flatten)]
+    saved: Saved,
+}
+
+/// Where a root's conversation is written. Write errors are logged once and
+/// otherwise ignored: the daemon keeps working from memory.
+pub struct Store {
+    dir: PathBuf,
+    root: PathBuf,
+    transcript: Option<File>,
+    lines: usize,
+    warned: bool,
+}
+
+/// What [`Store::load`] found.
+#[derive(Default)]
+pub struct Loaded {
+    pub seq: u64,
+    pub saved: Saved,
+    /// The updates in the order they were pushed, each with its `seq`.
+    pub transcript: Vec<Value>,
+}
+
+impl Store {
+    pub fn new(sessions: &Path, root: &Path) -> Self {
+        Self {
+            dir: sessions.join(escape(root)),
+            root: root.to_path_buf(),
+            transcript: None,
+            lines: 0,
+            warned: false,
+        }
+    }
+
+    /// Reads what was stored for the root; nothing if it was stored for another
+    /// path or cannot be read. A torn last line is skipped.
+    pub fn load(&mut self) -> Loaded {
+        let meta = fs::read(self.dir.join(META))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok());
+        let Some(meta) = meta.filter(|meta| meta.root == self.root) else {
+            return Loaded::default();
+        };
+        let transcript = match File::open(self.dir.join(TRANSCRIPT)) {
+            Ok(file) => BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str(&line).ok())
+                .collect(),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    self.warn("read", &error);
+                }
+                Vec::new()
+            }
+        };
+        Loaded {
+            seq: meta.seq,
+            saved: meta.saved,
+            transcript,
+        }
+    }
+
+    pub fn save(&mut self, seq: u64, saved: &Saved) {
+        let result = self.write_meta(seq, saved);
+        self.check("save", result);
+    }
+
+    /// Appends one update (with its `seq`) to the transcript.
+    pub fn append(&mut self, seq: u64, saved: &Saved, update: &Value) {
+        let result = (|| {
+            if self.transcript.is_none() {
+                self.write_meta(seq, saved)?;
+                self.transcript = Some(open_append(&self.dir.join(TRANSCRIPT))?);
+            }
+            let file = self.transcript.as_mut().expect("opened above");
+            let mut line = serde_json::to_vec(update)?;
+            line.push(b'\n');
+            file.write_all(&line)?;
+            self.lines += 1;
+            Ok(())
+        })();
+        self.check("append", result);
+    }
+
+    /// Whether the transcript has grown well past the `retained` entries it replays to.
+    pub fn bloated(&self, retained: usize) -> bool {
+        self.lines > 4 * retained.max(500)
+    }
+
+    /// Replaces the stored conversation with `saved` and the `log` entries.
+    pub fn rewrite<'a>(&mut self, seq: u64, saved: &Saved, log: impl Iterator<Item = &'a Value>) {
+        let result = (|| {
+            self.transcript = None;
+            self.write_meta(seq, saved)?;
+            let path = self.dir.join(TRANSCRIPT);
+            let temporary = path.with_extension("jsonl.tmp");
+            let mut writer = BufWriter::new(create(&temporary)?);
+            let mut lines = 0;
+            for update in log {
+                serde_json::to_writer(&mut writer, update)?;
+                writer.write_all(b"\n")?;
+                lines += 1;
+            }
+            writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
+            fs::rename(&temporary, &path)?;
+            self.transcript = Some(open_append(&path)?);
+            self.lines = lines;
+            Ok(())
+        })();
+        self.check("rewrite", result);
+    }
+
+    /// Forgets the transcript, agent session and baseline, keeping only `seq`.
+    pub fn clear(&mut self, seq: u64) {
+        self.transcript = None;
+        self.lines = 0;
+        let result = match fs::remove_file(self.dir.join(TRANSCRIPT)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ if self.dir.exists() => self.write_meta(seq, &Saved::default()),
+            _ => Ok(()),
+        };
+        self.check("clear", result);
+    }
+
+    fn write_meta(&self, seq: u64, saved: &Saved) -> io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        let meta = serde_json::to_vec_pretty(&MetaRef {
+            root: &self.root,
+            seq,
+            saved,
+        })?;
+        let path = self.dir.join(META);
+        let temporary = path.with_extension("json.tmp");
+        let mut file = create(&temporary)?;
+        file.write_all(&meta)?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    }
+
+    fn check(&mut self, what: &str, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.warn(what, &error);
+        }
+    }
+
+    fn warn(&mut self, what: &str, error: &io::Error) {
+        if !self.warned {
+            self.warned = true;
+            tracing::warn!(dir = %self.dir.display(), "cannot {what} the stored conversation: {error}");
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct MetaRef<'a> {
+    root: &'a Path,
+    seq: u64,
+    #[serde(flatten)]
+    saved: &'a Saved,
+}
+
+fn create(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// `root` as one file name: `%` and `/` percent-encoded, so distinct roots never collide.
+fn escape(root: &Path) -> OsString {
+    let mut name = Vec::new();
+    for &byte in root.as_os_str().as_bytes() {
+        match byte {
+            b'/' => name.extend_from_slice(b"%2F"),
+            b'%' => name.extend_from_slice(b"%25"),
+            _ => name.push(byte),
+        }
+    }
+    OsString::from_vec(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_reversibly() {
+        assert_eq!(escape(Path::new("/a/b%2F")), "%2Fa%2Fb%252F");
+        assert_ne!(escape(Path::new("/a%2Fb")), escape(Path::new("/a/b")));
+    }
+}
