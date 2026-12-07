@@ -12,6 +12,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UnixListener;
@@ -63,6 +64,20 @@ fn main() -> Result<()> {
     result
 }
 
+/// How long an agent may sit idle with nobody subscribed before it is stopped:
+/// `$DEV_IDLE_STOP_SECS` (`0` never stops it), else 10 minutes.
+fn idle_stop() -> Option<Duration> {
+    const DEFAULT: u64 = 600;
+    let seconds = match std::env::var("DEV_IDLE_STOP_SECS") {
+        Ok(value) => value.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!("ignoring DEV_IDLE_STOP_SECS={value}: not a number of seconds");
+            DEFAULT
+        }),
+        Err(_) => DEFAULT,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 async fn run(socket: &Path) -> Result<()> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)
@@ -70,7 +85,7 @@ async fn run(socket: &Path) -> Result<()> {
     tracing::info!(socket = %socket.display(), pid = std::process::id(), "dev-daemon listening");
 
     let sessions = socket.with_file_name("sessions");
-    let daemon = Arc::new(Daemon::new(Registry::from_env(), sessions));
+    let daemon = Arc::new(Daemon::new(Registry::from_env(), sessions, idle_stop()));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {

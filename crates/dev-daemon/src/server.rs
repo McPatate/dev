@@ -202,6 +202,7 @@ async fn handle(
     let result = match method {
         "dev/agents" => daemon.registry.to_json(),
         "dev/roots" => daemon.summary(),
+        "dev/top" => daemon.top().await,
         "dev/watch" => {
             daemon.watch(conn, outbox, id);
             return Ok(None);

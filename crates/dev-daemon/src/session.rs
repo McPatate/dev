@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -48,6 +48,44 @@ impl Drop for Session {
             kill_group(pid);
         }
     }
+}
+
+impl Session {
+    /// The agent's process id, which is also its process group's.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+}
+
+/// The CPU percent and resident bytes of each process group of `groups`, summed
+/// over its processes, from one `ps` run; `None` if `ps` fails.
+pub async fn group_usage(groups: &[u32]) -> Option<HashMap<u32, (f64, u64)>> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pgid=,pcpu=,rss="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())?;
+    let mut usage = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(Ok(group)), Some(Ok(cpu)), Some(Ok(rss))) = (
+            fields.next().map(str::parse::<u32>),
+            fields.next().map(str::parse::<f64>),
+            fields.next().map(str::parse::<u64>),
+        ) else {
+            continue;
+        };
+        if groups.contains(&group) {
+            let (total_cpu, total_rss) = usage.entry(group).or_insert((0.0, 0));
+            *total_cpu += cpu;
+            *total_rss += rss * 1024;
+        }
+    }
+    Some(usage)
 }
 
 fn kill_group(pid: u32) {

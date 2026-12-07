@@ -148,6 +148,12 @@ impl Client {
         }
     }
 
+    /// Calls `method` and returns its whole response, an error one too.
+    fn call_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.wait(id)
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params);
         let response = self.wait(id);
@@ -268,15 +274,17 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn_daemon(socket: &Path, args: &str) -> Daemon {
-    Daemon(
-        Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
-            .env("DEV_SOCKET", socket)
-            .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap(),
-    )
+fn spawn_daemon(socket: &Path, args: &str, idle_stop: Option<&str>) -> Daemon {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dev-daemon"));
+    command
+        .env("DEV_SOCKET", socket)
+        .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
+        .env_remove("DEV_IDLE_STOP_SECS")
+        .stdin(Stdio::null());
+    if let Some(seconds) = idle_stop {
+        command.env("DEV_IDLE_STOP_SECS", seconds);
+    }
+    Daemon(command.spawn().unwrap())
 }
 
 /// A daemon on a fresh git repo whose `main.rs` has an uncommitted edit. The repo
@@ -287,6 +295,7 @@ struct Fixture {
     repo: PathBuf,
     socket: PathBuf,
     args: String,
+    idle_stop: Option<&'static str>,
     daemon: Daemon,
 }
 
@@ -301,6 +310,11 @@ impl Fixture {
     }
 
     fn with_agent(tag: &str, args: &str) -> Self {
+        Self::stopping_idle(tag, args, None)
+    }
+
+    /// A fixture whose daemon has `DEV_IDLE_STOP_SECS` set to `idle_stop`.
+    fn stopping_idle(tag: &str, args: &str, idle_stop: Option<&'static str>) -> Self {
         let dir = temp_dir(tag);
         let repo = dir.join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -337,12 +351,13 @@ impl Fixture {
         }
 
         let socket = dir.join("d.sock");
-        let daemon = spawn_daemon(&socket, args);
+        let daemon = spawn_daemon(&socket, args, idle_stop);
         Self {
             dir,
             repo,
             socket,
             args: args.to_owned(),
+            idle_stop,
             daemon,
         }
     }
@@ -356,7 +371,7 @@ impl Fixture {
             self.client().call("dev/shutdown", json!({}));
         }
         self.daemon.0.wait().unwrap();
-        self.daemon = spawn_daemon(&self.socket, &self.args);
+        self.daemon = spawn_daemon(&self.socket, &self.args, self.idle_stop);
     }
 
     fn root(&self) -> &str {
@@ -1533,6 +1548,8 @@ fn a_background_subagent_lives_until_its_turn_ends() {
         listed_subagents(&mut fixture.client()),
         json!([{ "id": "task-1", "name": "Explore the code", "tools": 1 }])
     );
+    let top = top(&mut fixture.client());
+    assert_eq!(top["subagents"][0]["background"], true, "{top}");
     client.allow(&permission);
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
     assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
@@ -1960,4 +1977,248 @@ fn a_refused_preference_is_dropped() {
     assert_eq!(agent_config(&live), "model=opus effort=medium sets=1");
     assert!(live.iter().all(|u| u["kind"] != "error"), "{live:?}");
     assert_eq!(meta(&fixture)["preferences"], json!({ "model": "opus" }));
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The fixture's root in `dev/top`.
+fn top(client: &mut Client) -> Value {
+    let roots = client.call("dev/top", json!({}))["roots"].clone();
+    assert_eq!(roots.as_array().unwrap().len(), 1, "{roots}");
+    roots[0].clone()
+}
+
+/// Asserts that `top` has none of `keys`.
+fn lacks(top: &Value, keys: &[&str]) {
+    for key in keys {
+        assert!(top.get(key).is_none(), "{key} in {top}");
+    }
+}
+
+#[test]
+fn top_shows_what_runs_now() {
+    let mut fixture = Fixture::new("top");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    assert_eq!(client.call("dev/top", json!({})), json!({ "roots": [] }));
+
+    let before = unix_now();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] [pending] go" }),
+    );
+    let permission = client.permission();
+    client.update(|u| u["id"] == "call-0" && u["status"] == "completed");
+    let mut top = top(&mut client);
+    let after = unix_now();
+    for since in [&top["since"], &top["subagents"][0]["since"]] {
+        assert!((before..=after).contains(&since.as_u64().unwrap()), "{top}");
+    }
+    assert!(top["pid"].as_u64().is_some(), "{top}");
+    assert!(top["cpu"].as_f64().is_some(), "{top}");
+    assert!(top["rss"].as_u64().unwrap() > 0, "{top}");
+    for key in ["since", "pid", "cpu", "rss"] {
+        top.as_object_mut().unwrap().remove(key);
+    }
+    top["subagents"][0].as_object_mut().unwrap().remove("since");
+    assert_eq!(
+        top,
+        json!({
+            "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 0,
+            // The completed call-0 came after call-1, and the subagent's call is not the main agent's.
+            "activity": "Write agent_output.txt",
+            "permission": true,
+            "tools": 3,
+            "subagents": [{
+                "id": "task-1", "name": "Explore the code", "tools": 1,
+                "activity": "Read sub-1-1.rs",
+            }],
+        })
+    );
+
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    let top = self::top(&mut client);
+    assert!(top["pid"].as_u64().is_some(), "{top}");
+    lacks(&top, &["since", "activity", "permission"]);
+    assert_eq!(top["state"], "idle");
+    assert_eq!(top["tools"], 3);
+    assert_eq!(top["subagents"], json!([]));
+    assert_eq!(top["usage"], json!({ "used": 1000, "size": 200_000 }));
+    assert_eq!(top["cost"], json!({ "amount": 0.25, "currency": "USD" }));
+
+    // Without an agent process, there is nothing to measure.
+    fixture.restart(false);
+    let mut client = fixture.client();
+    client.call("dev/subscribe", json!({ "root": root }));
+    let top = self::top(&mut client);
+    assert_eq!(top["turns"], 1);
+    lacks(&top, &["pid", "cpu", "rss", "usage", "cost"]);
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] [pending] again" }),
+    );
+    client.permission();
+    client.update(|u| u["id"] == "call-0" && u["status"] == "completed");
+    assert_eq!(self::top(&mut client)["activity"], "Write agent_output.txt");
+    fixture.client().call("dev/reset", json!({ "root": root }));
+    client.response(send);
+    let top = self::top(&mut client);
+    lacks(
+        &top,
+        &[
+            "since",
+            "activity",
+            "permission",
+            "usage",
+            "cost",
+            "pid",
+            "cpu",
+            "rss",
+        ],
+    );
+    assert_eq!(top["tools"], 0);
+    assert_eq!(top["subagents"], json!([]));
+}
+
+/// The pid `dev/top` shows for the fixture's root's agent.
+fn agent_pid(fixture: &Fixture) -> Option<u64> {
+    top(&mut fixture.client())["pid"].as_u64()
+}
+
+fn alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Waits up to ten seconds for the fixture's root to have no agent process.
+fn wait_for_stop(fixture: &Fixture, pid: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent_pid(fixture).is_some() || alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the idle agent {pid} was not stopped"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Longer than the one second the idle fixtures stop their agents after.
+const PAST_IDLE: Duration = Duration::from_millis(2500);
+
+#[test]
+fn an_idle_agent_is_stopped_and_its_session_resumed() {
+    let fixture = Fixture::stopping_idle("idle", " --resume", Some("1"));
+    let root = fixture.root().to_owned();
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    let session = thought(&updates(&notifications))
+        .strip_suffix(" (new)")
+        .expect("a new session")
+        .to_owned();
+    let pid = agent_pid(&fixture).expect("a live agent");
+    wait_for_stop(&fixture, pid);
+
+    let top = top(&mut fixture.client());
+    assert_eq!(
+        (&top["agent"], &top["state"]),
+        (&json!("custom"), &json!("idle"))
+    );
+    lacks(&top, &["pid", "cpu", "rss"]);
+    let events = subscribe(&fixture)["events"].clone();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "error"),
+        "{events}"
+    );
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let live = updates(&notifications);
+    assert_eq!(thought(&live), format!("{session} (resumed)"));
+    assert!(live.iter().all(|u| u["kind"] != "error"), "{live:?}");
+}
+
+#[test]
+fn a_subscribed_root_keeps_its_agent() {
+    let fixture = Fixture::stopping_idle("idle-watched", " --resume", Some("1"));
+    let root = fixture.root().to_owned();
+    let mut editor = fixture.client();
+    editor.call("dev/subscribe", json!({ "root": root }));
+    fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    let pid = agent_pid(&fixture).expect("a live agent");
+    std::thread::sleep(PAST_IDLE);
+    assert!(alive(pid) && agent_pid(&fixture) == Some(pid));
+    drop(editor);
+    wait_for_stop(&fixture, pid);
+}
+
+#[test]
+fn a_running_turn_and_a_queued_send_keep_the_agent() {
+    let fixture = Fixture::stopping_idle("idle-busy", " --resume --no-steering", Some("1"));
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let first = client.permission();
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    client.update(|u| u["kind"] == "queued");
+    let pid = agent_pid(&fixture).expect("a live agent");
+    // The sends go on without the connection that made them.
+    drop(client);
+    std::thread::sleep(PAST_IDLE);
+    assert!(alive(pid) && agent_pid(&fixture) == Some(pid));
+
+    let mut other = fixture.client();
+    let id = first["id"].as_u64().unwrap();
+    for id in [id, id + 1] {
+        let reply = json!({ "root": root, "id": id, "option_id": "allow" });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while other
+            .call_raw("dev/permissionReply", reply.clone())
+            .get("error")
+            .is_some()
+        {
+            assert!(Instant::now() < deadline, "permission {id} never came");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(alive(pid), "stopped while a send was queued or running");
+    }
+    wait_for_stop(&fixture, pid);
+    assert_eq!(top(&mut fixture.client())["turns"], 2);
+}
+
+#[test]
+fn an_idle_stop_of_zero_keeps_agents() {
+    let fixture = Fixture::stopping_idle("idle-never", "", Some("0"));
+    let root = fixture.root().to_owned();
+    fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    let pid = agent_pid(&fixture).expect("a live agent");
+    std::thread::sleep(PAST_IDLE);
+    assert!(alive(pid) && agent_pid(&fixture) == Some(pid));
 }

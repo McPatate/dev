@@ -7,6 +7,7 @@ use std::io::{self, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use lsp_server::{Message, Notification, Request, RequestId};
@@ -16,11 +17,16 @@ use crate::render::{Renderer, Subagents, View};
 
 const USAGE: &str = "\
 usage: dev ps
+       dev top
        dev logs [NAME] [-p PATH] [-f|--follow]
 
 commands:
   ps     list the workspace roots dev-daemon has sessions for, with their
          model, effort and running subagents
+  top    show what each root's agent and its subagents are doing now: for
+         how long, their tool calls, context use, cost, the agent's CPU and
+         memory, and the tool call running. Refreshed every second until
+         interrupted; printed once when stdout is not a terminal
   logs   print the conversation of a workspace: the main agent's (NAME
          main, the default), where each subagent is one line, or only what
          the subagent NAME did (its name, or the start of it). The
@@ -34,6 +40,7 @@ $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
 enum Command {
     Help,
     Ps,
+    Top,
     Logs {
         name: Option<String>,
         project: Option<PathBuf>,
@@ -52,6 +59,7 @@ fn main() -> ExitCode {
     let result = match command {
         Command::Help => writeln!(io::stdout(), "{USAGE}").map_err(Into::into),
         Command::Ps => ps(),
+        Command::Top => top(),
         Command::Logs {
             name,
             project,
@@ -91,9 +99,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     match command.to_str() {
         Some("help") => Ok(Command::Help),
-        Some("ps") => match rest.first() {
+        Some(name @ ("ps" | "top")) => match rest.first() {
             Some(extra) => Err(format!("unexpected argument {}", extra.display())),
-            None => Ok(Command::Ps),
+            None if name == "ps" => Ok(Command::Ps),
+            None => Ok(Command::Top),
         },
         Some("logs") => {
             let (mut name, mut project, mut follow) = (None, None, false);
@@ -134,30 +143,13 @@ fn ps() -> Result<()> {
         "root", "agent", "model", "effort", "state", "turns", "queued",
     ];
     let mut rows = vec![COLUMNS.map(str::to_uppercase)];
-    rows.extend(roots.iter().map(|root| {
-        let field = |key: &str| match &root[key] {
-            Value::String(s) => s.clone(),
-            Value::Null => "-".into(),
-            other => other.to_string(),
-        };
-        COLUMNS.map(field)
-    }));
-    let mut widths = [0; COLUMNS.len()];
-    for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
+    rows.extend(
+        roots
+            .iter()
+            .map(|root| COLUMNS.map(|key| field(&root[key]))),
+    );
     let subagents = [&Value::Null].into_iter().chain(&roots);
-    for (row, root) in rows.iter().zip(subagents) {
-        let mut line = String::new();
-        for (i, (cell, width)) in row.iter().zip(widths).enumerate() {
-            if i + 1 == row.len() {
-                line.push_str(cell);
-            } else {
-                line.push_str(&format!("{cell:width$}  "));
-            }
-        }
+    for (line, root) in aligned(&rows).iter().zip(subagents) {
         writeln!(out, "{line}")?;
         for subagent in root["subagents"].as_array().into_iter().flatten() {
             let name = subagent["name"].as_str().unwrap_or_default();
@@ -170,6 +162,188 @@ fn ps() -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// `value` as a table cell: a string as it is, nothing as `-`.
+fn field(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "-".into(),
+        other => other.to_string(),
+    }
+}
+
+/// `rows` as lines whose columns line up, without trailing blanks.
+fn aligned<const N: usize>(rows: &[[String; N]]) -> Vec<String> {
+    let mut widths = [0; N];
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (i, (cell, width)) in row.iter().zip(widths).enumerate() {
+                if i + 1 == N {
+                    line.push_str(cell);
+                } else {
+                    line.push_str(&format!("{cell:width$}  "));
+                }
+            }
+            line.truncate(line.trim_end().len());
+            line
+        })
+        .collect()
+}
+
+fn top() -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let mut out = io::stdout().lock();
+    let live = out.is_terminal();
+    loop {
+        let result = daemon.request("dev/top", json!({}))?;
+        let roots = result["roots"].as_array().map_or(&[][..], Vec::as_slice);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let lines = top_lines(roots, now);
+        if !live {
+            for line in lines {
+                writeln!(out, "{line}")?;
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        let mut frame = String::from("\x1b[H");
+        for line in lines {
+            frame.push_str(&line);
+            frame.push_str("\x1b[K\n");
+        }
+        frame.push_str("\x1b[J");
+        out.write_all(frame.as_bytes())?;
+        out.flush()?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+const DOING_WIDTH: usize = 60;
+
+/// The `dev top` table of the `dev/top` `roots` at `now`, in unix seconds:
+/// each root, then its subagents indented under it.
+fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
+    if roots.is_empty() {
+        return vec!["no sessions".into()];
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let header = [
+        "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "DOING",
+    ];
+    let mut rows = vec![header.map(String::from)];
+    for root in roots {
+        let path = root["root"].as_str().unwrap_or_default();
+        let path = match path.strip_prefix(home.as_str()) {
+            Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+                format!("~{rest}")
+            }
+            _ => path.to_owned(),
+        };
+        let mut state = field(&root["state"]);
+        if let Some(queued) = root["queued"].as_u64().filter(|&n| n > 0) {
+            state.push_str(&format!(" +{queued}"));
+        }
+        let usage = &root["usage"];
+        let context = match (usage["used"].as_u64(), usage["size"].as_u64()) {
+            (Some(used), Some(size)) if size > 0 => format!("{}%", used * 100 / size),
+            _ => "-".into(),
+        };
+        let cost = match (
+            root["cost"]["amount"].as_f64(),
+            root["cost"]["currency"].as_str(),
+        ) {
+            (Some(amount), Some("USD")) => format!("${amount:.2}"),
+            (Some(amount), Some(currency)) => format!("{amount:.2} {currency}"),
+            _ => "-".into(),
+        };
+        let cpu = root["cpu"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |cpu| format!("{cpu:.1}%"));
+        let memory = root["rss"].as_u64().map_or_else(|| "-".into(), bytes);
+        let activity = if root["permission"] == true {
+            "waiting for permission".into()
+        } else {
+            doing(&root["activity"])
+        };
+        rows.push([
+            path,
+            field(&root["agent"]),
+            field(&root["model"]),
+            state,
+            elapsed(&root["since"], now),
+            field(&root["tools"]),
+            context,
+            cost,
+            cpu,
+            memory,
+            activity,
+        ]);
+        for subagent in root["subagents"].as_array().into_iter().flatten() {
+            let mut row: [String; 11] = Default::default();
+            row[0] = format!("  {}", subagent["name"].as_str().unwrap_or_default());
+            row[4] = elapsed(&subagent["since"], now);
+            row[5] = field(&subagent["tools"]);
+            row[10] = doing(&subagent["activity"]);
+            if subagent["background"] == true {
+                row[3] = "background".into();
+            }
+            rows.push(row);
+        }
+    }
+    aligned(&rows)
+}
+
+/// The time since `since`, in unix seconds, as `m:ss` or `h:mm:ss`.
+fn elapsed(since: &Value, now: u64) -> String {
+    let Some(since) = since.as_u64() else {
+        return "-".into();
+    };
+    let seconds = now.saturating_sub(since);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// A tool call's title on one line, cut to [`DOING_WIDTH`] characters.
+fn doing(activity: &Value) -> String {
+    let title = activity.as_str().unwrap_or_default();
+    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= DOING_WIDTH {
+        return line;
+    }
+    let mut cut: String = line.chars().take(DOING_WIDTH - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// `bytes` in B, K, M or G, with one decimal under 10.
+fn bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for larger in ["K", "M", "G"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = larger;
+    }
+    if value < 10.0 && unit != "B" {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("{value:.0}{unit}")
+    }
 }
 
 fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<()> {

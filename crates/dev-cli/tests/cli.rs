@@ -237,6 +237,7 @@ fn without_a_daemon_it_fails_and_starts_none() {
     let root = dir.to_str().unwrap();
     for args in [
         &["ps"][..],
+        &["top"],
         &["logs", "-p", root],
         &["logs", "-p", root, "-f"],
     ] {
@@ -264,6 +265,7 @@ fn usage() {
         &[][..],
         &["bogus"],
         &["ps", "x"],
+        &["top", "x"],
         &["logs", "a", "b"],
         &["logs", "-x"],
         &["logs", "-p"],
@@ -522,4 +524,70 @@ fn logs_follow() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(stderr.contains("closed the connection"), "{stderr}");
+}
+
+#[test]
+fn top_prints_once_when_not_a_terminal() {
+    let fixture = Fixture::new("top");
+    let root = fixture.root();
+    let (output, stdout, _) = run(fixture.dev(&["top"]));
+    assert!(output.status.success());
+    assert_eq!(stdout, "no sessions\n");
+
+    let mut client = fixture.client();
+    client.turn(root, "hi");
+    let (output, stdout, stderr) = run(fixture.dev(&["top"]));
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stdout.contains('\x1b'), "{stdout:?}");
+    let lines: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(
+        lines[0],
+        [
+            "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM",
+            "DOING"
+        ]
+    );
+    assert_eq!(
+        lines[1][..8],
+        [root, "custom", "-", "idle", "-", "1", "0%", "$0.25"],
+        "{stdout}"
+    );
+    assert!(lines[1][8].ends_with('%'), "{stdout}");
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] go" }),
+    );
+    let permission = loop {
+        let message = client.read();
+        if message["method"] == "dev/permission" {
+            break message["params"].clone();
+        }
+    };
+    let (_, stdout, _) = run(fixture.dev(&["top"]));
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(lines[1].starts_with(root), "{stdout}");
+    assert!(lines[1].contains(" working "), "{stdout}");
+    assert!(lines[1].ends_with("waiting for permission"), "{stdout}");
+    let subagent: Vec<&str> = lines[2].split_whitespace().collect();
+    assert!(lines[2].starts_with("  Explore the code "), "{stdout}");
+    assert_eq!(subagent.len(), 5, "{stdout}");
+    assert!(subagent[3].starts_with("0:"), "{stdout}");
+    assert_eq!(subagent[4], "1", "{stdout}");
+
+    client.send(
+        "dev/permissionReply",
+        json!({ "root": root, "id": permission["id"], "option_id": "allow" }),
+    );
+    loop {
+        let message = client.read();
+        if message["id"] == send && message.get("method").is_none() {
+            break;
+        }
+    }
 }

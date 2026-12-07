@@ -18,7 +18,10 @@
 //! reports one (an `Agent` call `task-<turn>`, its inner calls `sub-<turn>-<n>`
 //! and its text stamped with `parentToolUseId`): one inner call before the
 //! permission, one after, and its call completes at the end. With `[background]` the call completes at once and
-//! the subagent keeps working until the turn ends. Each turn ends with a usage update.
+//! the subagent keeps working until the turn ends. With `[pending]` the subagent's
+//! first inner call stays in progress until the permission is answered, and the
+//! main agent runs a `call-0` that completes while `call-1` waits for it. Each
+//! turn ends with a usage update.
 //!
 //! `--config` reports session options in its session responses: a `model`
 //! (grouped choices haiku, sonnet, opus), an `effort` whose levels depend on
@@ -213,8 +216,9 @@ fn sub_chunk(turn: u32, text: &str) -> ContentChunk {
     ContentChunk::new(text.into()).meta(claude_code(None, Some(&format!("task-{turn}"))))
 }
 
-/// The updates that start the subagent of turn `turn`, up to its first inner call.
-fn subagent_started(turn: u32, background: bool) -> Vec<SessionUpdate> {
+/// The updates that start the subagent of turn `turn`, up to its first inner
+/// call, which is left in progress if `pending`.
+fn subagent_started(turn: u32, background: bool, pending: bool) -> Vec<SessionUpdate> {
     let id = format!("task-{turn}");
     let mut input = json!({ "description": "Explore the code", "prompt": "look around" });
     if background {
@@ -248,7 +252,11 @@ fn subagent_started(turn: u32, background: bool) -> Vec<SessionUpdate> {
         turn,
         "SUB:looking",
     )));
-    updates.extend(inner_call(turn, 1));
+    let [start, done] = inner_call(turn, 1);
+    updates.push(start);
+    if !pending {
+        updates.push(done);
+    }
     updates
 }
 
@@ -307,9 +315,10 @@ async fn run_turn(
         )))?;
     }
     let background = prompt.contains("[background]");
+    let pending = prompt.contains("[pending]");
     let subagent = background || prompt.contains("[subagent]");
     if subagent {
-        for update in subagent_started(turn, background) {
+        for update in subagent_started(turn, background, pending) {
             send(update)?;
         }
     }
@@ -324,6 +333,17 @@ async fn run_turn(
             .status(ToolCallStatus::Pending)
             .locations(vec![ToolCallLocation::new(file.clone()).line(1)]),
     ))?;
+    if pending {
+        send(SessionUpdate::ToolCall(
+            ToolCall::new("call-0", "Check the build")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ))?;
+        send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "call-0",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )))?;
+    }
 
     if draft {
         std::fs::write(
@@ -352,6 +372,10 @@ async fn run_turn(
     };
     send(chunk(format!("\nPERMISSION:{outcome}")))?;
     if subagent {
+        if pending {
+            let [_, done] = inner_call(turn, 1);
+            send(done)?;
+        }
         for update in inner_call(turn, 2) {
             send(update)?;
         }

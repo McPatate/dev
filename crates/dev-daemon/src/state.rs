@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
@@ -9,10 +10,11 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use crate::changes::Running;
 use crate::registry::Registry;
-use crate::session::Session;
+use crate::session::{self, Session};
 use crate::store::{Saved, Store};
 use crate::wire::{self, RpcError};
 
@@ -44,10 +46,12 @@ pub struct Daemon {
     /// Signalled by a [`Root`] when its [`Root::summary`] may have changed.
     changed: Arc<Notify>,
     watchers: Mutex<HashMap<u64, Outbox>>,
+    /// See [`Root::idle_stop`].
+    idle_stop: Option<Duration>,
 }
 
 impl Daemon {
-    pub fn new(registry: Registry, sessions: PathBuf) -> Self {
+    pub fn new(registry: Registry, sessions: PathBuf, idle_stop: Option<Duration>) -> Self {
         Self {
             registry,
             sessions,
@@ -55,6 +59,7 @@ impl Daemon {
             shutdown: Notify::new(),
             changed: Arc::default(),
             watchers: Mutex::default(),
+            idle_stop,
         }
     }
 
@@ -68,6 +73,7 @@ impl Daemon {
                     path.to_path_buf(),
                     self.changed.clone(),
                     &self.sessions,
+                    self.idle_stop,
                 ))
             })
             .clone()
@@ -118,10 +124,36 @@ impl Daemon {
         }
     }
 
+    /// The `dev/top` result: the roots of [`Daemon::summary`] with what each is doing
+    /// now, and the CPU and memory of their agents' process groups from one `ps` run.
+    pub async fn top(&self) -> Value {
+        let mut roots = self.roots();
+        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut roots: Vec<Value> = roots.iter().filter_map(|root| root.top()).collect();
+        let groups: Vec<u32> = roots
+            .iter()
+            .filter_map(|root| root["pid"].as_u64()?.try_into().ok())
+            .collect();
+        if !groups.is_empty()
+            && let Some(usage) = session::group_usage(&groups).await
+        {
+            for root in &mut roots {
+                let pid = root["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+                if let Some(&(cpu, rss)) = pid.and_then(|pid| usage.get(&pid)) {
+                    root["cpu"] = ((cpu * 10.0).round() / 10.0).into();
+                    root["rss"] = rss.into();
+                }
+            }
+        }
+        json!({ "roots": roots })
+    }
+
     pub fn disconnect(&self, conn: u64) {
         lock(&self.watchers).remove(&conn);
         for root in self.roots() {
-            root.state().subscribers.remove(&conn);
+            let mut state = root.state();
+            state.subscribers.remove(&conn);
+            root.settle(&mut state);
         }
     }
 }
@@ -133,6 +165,9 @@ pub struct Root {
     pub gate: tokio::sync::Mutex<()>,
     state: Mutex<RootState>,
     changed: Arc<Notify>,
+    /// How long its agent may sit idle with nobody subscribed before it is
+    /// stopped; `None` keeps it running.
+    idle_stop: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -161,9 +196,17 @@ pub struct RootState {
     config: Option<Vec<Value>>,
     /// The session's subagents, finished ones too, in the order they started.
     subagents: Vec<Subagent>,
+    /// When the running turn started, in unix seconds.
+    since: Option<u64>,
+    /// The tool calls the main agent made in the current or last turn.
+    tools: u64,
+    /// The tool calls of the turn not completed or failed yet, in the order they started.
+    open: Vec<OpenCall>,
     /// The last log entry is a run of chunks not stored yet: it is stored once
     /// the run ends, so a kill loses at most that run.
     unstored: bool,
+    /// The task that stops the agent once it has been idle long enough.
+    idle_timer: Option<AbortHandle>,
 }
 
 struct Waiter {
@@ -181,6 +224,16 @@ struct Subagent {
     /// Its call returned at once while it goes on: it ends with the turn.
     background: bool,
     live: bool,
+    /// When it started, in unix seconds.
+    since: u64,
+}
+
+/// A tool call still pending or in progress.
+struct OpenCall {
+    id: String,
+    title: String,
+    /// The subagent call it belongs to; `None` for the main agent's.
+    parent: Option<String>,
 }
 
 /// The right to run a turn on a root; at most one exists per root. Dropping it
@@ -214,7 +267,12 @@ struct Pending {
 }
 
 impl Root {
-    fn load(path: PathBuf, changed: Arc<Notify>, sessions: &Path) -> Self {
+    fn load(
+        path: PathBuf,
+        changed: Arc<Notify>,
+        sessions: &Path,
+        idle_stop: Option<Duration>,
+    ) -> Self {
         let mut store = Store::new(sessions, &path);
         let loaded = store.load();
         let mut state = RootState {
@@ -232,7 +290,55 @@ impl Root {
             gate: tokio::sync::Mutex::default(),
             state: Mutex::new(state),
             changed,
+            idle_stop,
         }
+    }
+
+    /// Arms the timer that stops the agent once it sits idle with nobody
+    /// subscribed, unless armed already, and disarms it as soon as that no
+    /// longer holds; called on each change of those conditions.
+    fn settle(self: &Arc<Self>, state: &mut RootState) {
+        let Some(delay) = self.idle_stop else { return };
+        if !state.stoppable() {
+            if let Some(timer) = state.idle_timer.take() {
+                timer.abort();
+            }
+            return;
+        }
+        if state.idle_timer.is_some() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let root = self.clone();
+        let timer = runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            root.stop_idle(tokio::task::id());
+        });
+        state.idle_timer = Some(timer.abort_handle());
+    }
+
+    /// Stops the agent, if `timer` is still the armed idle timer and the agent
+    /// still idle and unwatched. The session stays stored, so the next send
+    /// resumes it; nothing is logged.
+    fn stop_idle(&self, timer: tokio::task::Id) {
+        let session = {
+            let mut state = self.state();
+            if state.idle_timer.as_ref().map(AbortHandle::id) != Some(timer) {
+                return;
+            }
+            state.idle_timer = None;
+            if !state.stoppable() {
+                return;
+            }
+            state.subagents.clear();
+            state.open.clear();
+            state.session.take()
+        };
+        tracing::info!(root = %self.path.display(), "stopping the idle agent");
+        drop(session);
+        self.changed.notify_one();
     }
 
     pub fn state(&self) -> MutexGuard<'_, RootState> {
@@ -252,7 +358,7 @@ impl Root {
     /// Takes in an update of the agent; `background` when it is about a tool
     /// call whose input asks to run in the background. A `usage` or `config`
     /// update is broadcast and kept as the latest, not logged.
-    pub fn agent_update(&self, mut update: Value, background: bool) {
+    pub fn agent_update(self: &Arc<Self>, mut update: Value, background: bool) {
         let mut state = self.state();
         if update["kind"] == "usage" {
             state.usage(&self.path, update);
@@ -267,8 +373,10 @@ impl Root {
             return;
         }
         let changed = state.track(&update, background);
+        state.follow_call(&update);
         state.push(&self.path, update);
         if changed {
+            self.settle(&mut state);
             self.changed.notify_one();
         }
     }
@@ -284,6 +392,7 @@ impl Root {
         let epoch = state.epoch;
         if !state.busy {
             state.busy = true;
+            self.settle(&mut state);
             let turn = Turn {
                 root: Some(self.clone()),
             };
@@ -337,6 +446,7 @@ impl Root {
             }
         }
         state.busy = false;
+        self.settle(&mut state);
     }
 
     /// Removes the waiting send `id`, failing its request; false if it is not waiting.
@@ -362,9 +472,10 @@ impl Root {
 
     /// Registers `conn` and enqueues the subscribe response under the same lock,
     /// so no live notification can overtake the replay.
-    pub fn subscribe(&self, conn: u64, outbox: &Outbox, id: &Value) {
+    pub fn subscribe(self: &Arc<Self>, conn: u64, outbox: &Outbox, id: &Value) {
         let mut state = self.state();
         state.subscribers.insert(conn, outbox.clone());
+        self.settle(&mut state);
         let session = state.agent().map(|agent| {
             let mut session = json!({
                 "agent": agent,
@@ -391,25 +502,50 @@ impl Root {
     /// The root's `dev/roots` entry, with its subagents' tool counts when `tools`;
     /// `None` while it has no agent, turn, waiting send nor retained event.
     pub fn summary(&self, tools: bool) -> Option<Value> {
+        self.state().summary(&self.path, tools)
+    }
+
+    /// The root's `dev/top` entry, but for its agent's CPU and memory; `None` when
+    /// [`Root::summary`] is.
+    pub fn top(&self) -> Option<Value> {
         let state = self.state();
-        if state.agent().is_none() && !state.busy && state.queue.is_empty() && state.log.is_empty()
-        {
-            return None;
+        let mut top = state.summary(&self.path, false)?;
+        if let Some(since) = state.since {
+            top["since"] = since.into();
         }
-        let mut summary = json!({
-            "root": self.path,
-            "agent": state.agent(),
-            "state": if state.busy { "working" } else { "idle" },
-            "turns": state.saved.turns,
-            "queued": state.queue.len(),
-            "subagents": state.subagents(tools),
-        });
-        for (key, category) in [("model", "model"), ("effort", "thought_level")] {
-            if let Some(name) = state.picked(category) {
-                summary[key] = name.into();
+        if let Some(activity) = state.activity(None) {
+            top["activity"] = activity.into();
+        }
+        if !state.permissions.is_empty() {
+            top["permission"] = true.into();
+        }
+        top["tools"] = state.tools.into();
+        if let Some(usage) = &state.usage {
+            top["usage"] = json!({ "used": usage["used"], "size": usage["size"] });
+            if let Some(cost) = usage.get("cost") {
+                top["cost"] = cost.clone();
             }
         }
-        Some(summary)
+        if let Some(pid) = state.session.as_ref().and_then(Session::pid) {
+            top["pid"] = pid.into();
+        }
+        top["subagents"] = state
+            .subagents
+            .iter()
+            .filter(|s| s.live)
+            .map(|s| {
+                let mut subagent =
+                    json!({ "id": s.id, "name": s.name, "tools": s.tools, "since": s.since });
+                if s.background {
+                    subagent["background"] = true.into();
+                }
+                if let Some(activity) = state.activity(Some(&s.id)) {
+                    subagent["activity"] = activity.into();
+                }
+                subagent
+            })
+            .collect();
+        Some(top)
     }
 
     /// Records `value` as the root's preference for option `id`, with `options`
@@ -452,12 +588,14 @@ impl Root {
         Ok(())
     }
 
-    pub fn subscribe_quietly(&self, conn: u64, outbox: &Outbox) {
-        self.state().subscribers.insert(conn, outbox.clone());
+    pub fn subscribe_quietly(self: &Arc<Self>, conn: u64, outbox: &Outbox) {
+        let mut state = self.state();
+        state.subscribers.insert(conn, outbox.clone());
+        self.settle(&mut state);
     }
 
     pub fn add_permission(
-        &self,
+        self: &Arc<Self>,
         generation: u64,
         title: String,
         tool_call_id: String,
@@ -490,11 +628,18 @@ impl Root {
                 responder,
             },
         );
+        self.settle(&mut state);
     }
 
     /// Answers a pending permission; `None` means cancelled.
-    pub fn answer_permission(&self, id: u64, option_id: Option<String>) -> bool {
-        let Some(pending) = self.state().permissions.remove(&id) else {
+    pub fn answer_permission(self: &Arc<Self>, id: u64, option_id: Option<String>) -> bool {
+        let pending = {
+            let mut state = self.state();
+            let pending = state.permissions.remove(&id);
+            self.settle(&mut state);
+            pending
+        };
+        let Some(pending) = pending else {
             return false;
         };
         let outcome = match option_id {
@@ -509,8 +654,13 @@ impl Root {
         true
     }
 
-    pub fn cancel_permissions(&self) {
-        let pending = std::mem::take(&mut self.state().permissions);
+    pub fn cancel_permissions(self: &Arc<Self>) {
+        let pending = {
+            let mut state = self.state();
+            let pending = std::mem::take(&mut state.permissions);
+            self.settle(&mut state);
+            pending
+        };
         for (_, pending) in pending {
             let _ = pending.responder.respond(RequestPermissionResponse::new(
                 RequestPermissionOutcome::Cancelled,
@@ -520,21 +670,23 @@ impl Root {
 
     /// Drops the session if it is still `generation`, reporting `message` to subscribers.
     /// The stored agent session is kept, so the next send resumes it.
-    pub fn session_died(&self, generation: u64, message: &str) {
+    pub fn session_died(self: &Arc<Self>, generation: u64, message: &str) {
         let mut state = self.state();
         if state.session.as_ref().map(|s| s.generation) != Some(generation) {
             return;
         }
         state.session = None;
         state.subagents.clear();
+        state.open.clear();
         state.permissions.retain(|_, p| p.generation != generation);
+        self.settle(&mut state);
         state.push(&self.path, json!({ "kind": "error", "message": message }));
         self.changed.notify_one();
     }
 
     /// Kills the agent, fails every waiting send and forgets the session, baseline,
     /// pending permissions and event log, on disk too. A running turn ends on its own.
-    pub fn reset(&self) {
+    pub fn reset(self: &Arc<Self>) {
         let session = {
             let mut state = self.state();
             state.epoch += 1;
@@ -549,6 +701,9 @@ impl Root {
             state.usage = None;
             state.config = None;
             state.subagents.clear();
+            state.since = None;
+            state.tools = 0;
+            state.open.clear();
             state.log.clear();
             state.unstored = false;
             if let Some(store) = &mut state.store {
@@ -595,6 +750,18 @@ impl RootState {
         }
     }
 
+    /// Whether the agent runs with no turn, waiting send, pending permission, live
+    /// subagent nor subscriber, and the daemon is not exiting.
+    fn stoppable(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.conn.is_some())
+            && !self.busy
+            && self.queue.is_empty()
+            && self.permissions.is_empty()
+            && self.subscribers.is_empty()
+            && !self.subagents.iter().any(|s| s.live)
+            && self.store.is_some()
+    }
+
     pub fn save(&mut self) {
         if let Some(store) = &mut self.store {
             store.save(self.seq, &self.saved);
@@ -606,10 +773,20 @@ impl RootState {
         let mut message = self.broadcast_update(root, update);
         let mut update = message["params"]["update"].take();
         update["seq"] = self.seq.into();
-        if update["kind"] == "turn_ended" {
-            for subagent in &mut self.subagents {
-                subagent.live = false;
+        match update["kind"].as_str() {
+            Some("turn_started") => {
+                self.since = Some(now());
+                self.tools = 0;
+                self.open.clear();
             }
+            Some("turn_ended") => {
+                for subagent in &mut self.subagents {
+                    subagent.live = false;
+                }
+                self.since = None;
+                self.open.clear();
+            }
+            _ => {}
         }
         let chunk = streamed(&update);
         let merged = self.retain(update);
@@ -663,6 +840,27 @@ impl RootState {
         );
         self.config = Some(options);
         true
+    }
+
+    /// [`Root::summary`] of the root at `root`.
+    fn summary(&self, root: &Path, tools: bool) -> Option<Value> {
+        if self.agent().is_none() && !self.busy && self.queue.is_empty() && self.log.is_empty() {
+            return None;
+        }
+        let mut summary = json!({
+            "root": root,
+            "agent": self.agent(),
+            "state": if self.busy { "working" } else { "idle" },
+            "turns": self.saved.turns,
+            "queued": self.queue.len(),
+            "subagents": self.subagents(tools),
+        });
+        for (key, category) in [("model", "model"), ("effort", "thought_level")] {
+            if let Some(name) = self.picked(category) {
+                summary[key] = name.into();
+            }
+        }
+        Some(summary)
     }
 
     /// The name of the current choice of the first option in `category`.
@@ -729,6 +927,7 @@ impl RootState {
                     tools: 0,
                     background: false,
                     live: true,
+                    since: now(),
                 });
                 changed = true;
                 self.subagents.len() - 1
@@ -751,6 +950,55 @@ impl RootState {
             changed = true;
         }
         changed
+    }
+
+    /// Follows the tool calls through an agent update: which are still open, and
+    /// how many the main agent made.
+    fn follow_call(&mut self, update: &Value) {
+        let text = |key: &str| update[key].as_str();
+        let (Some(kind @ ("tool_call" | "tool_call_update")), Some(id)) =
+            (text("kind"), text("id"))
+        else {
+            return;
+        };
+        let done = matches!(text("status"), Some("completed" | "failed"));
+        match self.open.iter().position(|call| call.id == id) {
+            Some(index) if done => {
+                self.open.remove(index);
+            }
+            Some(index) => {
+                let call = &mut self.open[index];
+                if let Some(title) = text("title")
+                    && title != call.title
+                {
+                    title.clone_into(&mut call.title);
+                }
+            }
+            None if kind == "tool_call" => {
+                let parent = text("parent");
+                if parent.is_none() {
+                    self.tools += 1;
+                }
+                if !done {
+                    self.open.push(OpenCall {
+                        id: id.to_owned(),
+                        title: text("title").unwrap_or_default().to_owned(),
+                        parent: parent.map(str::to_owned),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The title of the most recent open tool call of the subagent `parent`, or of
+    /// the main agent's for `None`.
+    fn activity(&self, parent: Option<&str>) -> Option<&str> {
+        self.open
+            .iter()
+            .rev()
+            .find(|call| call.parent.as_deref() == parent)
+            .map(|call| call.title.as_str())
     }
 
     /// The live subagents, as `dev/roots` and `dev/subscribe` show them.
@@ -842,6 +1090,12 @@ impl RootState {
         self.subscribers
             .retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
