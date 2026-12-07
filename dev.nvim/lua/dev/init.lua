@@ -1,5 +1,354 @@
+local api = vim.api
+local conn = require("dev.client")
+local activity = require("dev.activity")
+local permission = require("dev.permission")
+
 local M = {}
 
-function M.setup() end
+local defaults = {
+  ---@type string[]|function? server command; nil = `vim.lsp.config.dev.cmd` ({ "dev-ls" })
+  cmd = nil,
+  ---@type string? agent id; nil = saved choice, else the daemon's default
+  agent = nil,
+  keys = true,
+  height = 12,
+}
+
+M.opts = vim.deepcopy(defaults)
+
+local MAX_DIAGNOSTICS = 200
+
+local function agent_file()
+  return vim.fn.stdpath("state") .. "/dev/agent"
+end
+
+local function saved_agent()
+  local f = io.open(agent_file(), "r")
+  if not f then
+    return nil
+  end
+  local id = vim.trim(f:read("*a") or "")
+  f:close()
+  return id ~= "" and id or nil
+end
+
+local function save_agent(id)
+  local path = agent_file()
+  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  vim.fn.writefile({ id }, path)
+end
+
+local function available_agents(root, cb)
+  conn.request(root, "dev/agents", {}, function(err, result)
+    if err or not result then
+      return
+    end
+    local list = {}
+    for _, a in ipairs(result.agents or {}) do
+      conn.agents[a.id] = a
+      if a.available then
+        list[#list + 1] = a
+      end
+    end
+    cb(list)
+  end)
+end
+
+local function pick_agent(list, cb)
+  vim.ui.select(list, {
+    prompt = "dev agent",
+    kind = "dev.agent",
+    format_item = function(a)
+      return a.name
+    end,
+  }, function(choice)
+    if choice then
+      save_agent(choice.id)
+    end
+    cb(choice and choice.id)
+  end)
+end
+
+--- Calls `cb(agent_id_or_nil)` with the agent to send to; asks once if nothing was chosen yet
+--- and several agents are available. Not called if the user dismisses that question.
+local function resolve_agent(root, cb)
+  local id = M.opts.agent or saved_agent()
+  if id then
+    return cb(id)
+  end
+  available_agents(root, function(list)
+    if #list <= 1 then
+      return cb(nil)
+    end
+    pick_agent(list, function(choice)
+      if choice then
+        cb(choice)
+      end
+    end)
+  end)
+end
+
+local function write_buffers(root)
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if
+      conn.is_file_buf(buf)
+      and vim.bo[buf].modified
+      and conn.under(root, vim.fs.normalize(api.nvim_buf_get_name(buf)))
+    then
+      local ok, err = pcall(api.nvim_buf_call, buf, function()
+        vim.cmd("silent update")
+      end)
+      if not ok then
+        conn.notify_error(err)
+      end
+    end
+  end
+end
+
+--- Errors and warnings of files under `root`, one per line, excluding the `dev` client's own.
+local function collect_diagnostics(root)
+  local own = {}
+  for ns, info in pairs(vim.diagnostic.get_namespaces()) do
+    if info.name:match("^nvim%.lsp%.dev%.") then
+      own[ns] = true
+    end
+  end
+  local items = {}
+  for _, d in ipairs(vim.diagnostic.get(nil, { severity = { min = vim.diagnostic.severity.WARN } })) do
+    local path = api.nvim_buf_is_valid(d.bufnr) and vim.fs.normalize(api.nvim_buf_get_name(d.bufnr))
+    if path and not own[d.namespace] and conn.under(root, path) then
+      items[#items + 1] = { path = path:sub(#root + 2), d = d }
+    end
+  end
+  table.sort(items, function(a, b)
+    if a.path ~= b.path then
+      return a.path < b.path
+    end
+    if a.d.lnum ~= b.d.lnum then
+      return a.d.lnum < b.d.lnum
+    end
+    return a.d.col < b.d.col
+  end)
+  local lines = {}
+  for i = 1, math.min(#items, MAX_DIAGNOSTICS) do
+    local it = items[i]
+    local d = it.d
+    local line = ("%s:%d:%d: %s: %s"):format(
+      it.path,
+      d.lnum + 1,
+      d.col + 1,
+      d.severity == vim.diagnostic.severity.ERROR and "error" or "warning",
+      (d.message:gsub("\r?\n", " "))
+    )
+    if d.source then
+      line = line .. " [" .. d.source .. "]"
+    end
+    lines[i] = line
+  end
+  return table.concat(lines, "\n")
+end
+
+local function send(root, params)
+  resolve_agent(root, function(agent)
+    params.agent = agent
+    conn.state(root).agent = agent
+    conn.request(root, "dev/send", params, function(err)
+      local st = conn.state(root)
+      if not err and st.session then
+        st.session.state = "idle"
+        vim.cmd.redrawstatus()
+      end
+    end)
+  end)
+end
+
+--- Sends the working-tree edits since the agent's last turn, with an optional `note`.
+function M.send(note)
+  local root = conn.root()
+  write_buffers(root)
+  local diagnostics = collect_diagnostics(root)
+  send(root, {
+    root = root,
+    note = note ~= "" and note or nil,
+    diagnostics = diagnostics ~= "" and diagnostics or nil,
+  })
+end
+
+--- Sends `text` as a plain prose prompt (asks for it when nil or empty).
+function M.ask(text)
+  local root = conn.root()
+  if not text or text == "" then
+    vim.ui.input({ prompt = "dev ask: " }, function(input)
+      if input and input ~= "" then
+        send(root, { root = root, note = input, raw = true })
+      end
+    end)
+    return
+  end
+  send(root, { root = root, note = text, raw = true })
+end
+
+function M.cancel()
+  local root = conn.root()
+  conn.request(root, "dev/cancel", { root = root })
+end
+
+function M.reset()
+  local root = conn.root()
+  conn.request(root, "dev/reset", { root = root }, function(err)
+    if not err then
+      conn.state(root).session = nil
+      vim.cmd.redrawstatus()
+    end
+  end)
+end
+
+function M.toggle()
+  activity.toggle(conn.root())
+end
+
+--- Asks which agent to use for later sends and remembers the choice.
+function M.select_agent()
+  available_agents(conn.root(), function(list)
+    if #list == 0 then
+      conn.notify_error("no agent available")
+      return
+    end
+    pick_agent(list, function() end)
+  end)
+end
+
+--- Stops the daemon (to pick up a rebuilt binary) and restarts every `dev` client.
+function M.restart()
+  local clients = vim.lsp.get_clients({ name = "dev" })
+  if #clients == 0 then
+    conn.ensure(conn.root())
+    return
+  end
+  local done = false
+  local function restart_all()
+    if done then
+      return
+    end
+    done = true
+    local roots = {}
+    for _, c in ipairs(clients) do
+      roots[c.root_dir] = vim.tbl_keys(c.attached_buffers)
+      c:stop()
+    end
+    local deadline = vim.uv.now() + 3000
+    local function start_when_stopped()
+      local running = vim.tbl_filter(function(c)
+        return not c:is_stopped()
+      end, clients)
+      if #running > 0 and vim.uv.now() < deadline then
+        vim.defer_fn(start_when_stopped, 50)
+        return
+      end
+      for _, c in ipairs(running) do
+        c:stop(true)
+      end
+      for root, bufs in pairs(roots) do
+        conn.ensure(root)
+        for _, buf in ipairs(bufs) do
+          if api.nvim_buf_is_valid(buf) then
+            conn.ensure(root, buf)
+          end
+        end
+      end
+    end
+    start_when_stopped()
+  end
+  -- The daemon may take dev-ls down with it before the answer arrives.
+  clients[1]:request("dev/shutdown", {}, function()
+    vim.schedule(restart_all)
+  end)
+  vim.defer_fn(restart_all, 2000)
+end
+
+--- Short description of the session of the current root for a statusline; empty without one.
+function M.status()
+  local root = conn.root()
+  local st = conn.states[root]
+  local session = st and st.session
+  if not session then
+    return ""
+  end
+  local agent = conn.agents[session.agent or ""]
+  local name = agent and agent.name or session.agent or "agent"
+  local state = session.state or "idle"
+  if permission.pending(root) > 0 then
+    state = "waiting for permission"
+  end
+  return name .. " " .. state
+end
+
+function M.show_status()
+  local root = conn.root()
+  local st = conn.states[root]
+  local session = st and st.session
+  if not session then
+    vim.notify("dev: no session for " .. root)
+    return
+  end
+  vim.notify(("dev: %s (%d turns)%s"):format(
+    M.status(),
+    session.turns or 0,
+    conn.get(root) and "" or ", client not running"
+  ))
+end
+
+local function commands()
+  local cmd = api.nvim_create_user_command
+  cmd("DevSend", function(o)
+    M.send(o.args)
+  end, { nargs = "?", desc = "dev: send edits since the agent's last turn" })
+  cmd("DevAsk", function(o)
+    M.ask(o.args)
+  end, { nargs = "?", desc = "dev: send a prose prompt" })
+  cmd("DevCancel", M.cancel, { desc = "dev: cancel the agent's turn" })
+  cmd("DevReset", M.reset, { desc = "dev: drop the session" })
+  cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
+  cmd("DevActivity", M.toggle, { desc = "dev: toggle the activity window" })
+  cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
+  cmd("DevRestart", M.restart, { desc = "dev: restart the daemon and the client" })
+end
+
+local function keymaps()
+  local map = function(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { desc = desc })
+  end
+  map("<leader>as", function()
+    M.send()
+  end, "dev: send sketch")
+  map("<leader>aS", function()
+    vim.ui.input({ prompt = "dev note: " }, function(note)
+      if note then
+        M.send(note)
+      end
+    end)
+  end, "dev: send sketch with a note")
+  map("<leader>aa", function()
+    M.ask()
+  end, "dev: ask")
+  map("<leader>ac", M.cancel, "dev: cancel")
+  map("<leader>av", M.toggle, "dev: toggle activity")
+end
+
+function M.setup(opts)
+  M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  activity.opts.height = M.opts.height
+  vim.o.autoread = true
+  activity.highlights()
+  api.nvim_create_autocmd("ColorScheme", {
+    group = api.nvim_create_augroup("dev", { clear = true }),
+    callback = activity.highlights,
+  })
+  conn.setup(M.opts.cmd)
+  commands()
+  if M.opts.keys then
+    keymaps()
+  end
+end
 
 return M

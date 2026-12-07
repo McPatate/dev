@@ -1,0 +1,295 @@
+-- Fake dev-ls for the tests: speaks the `dev/*` protocol over stdio with canned behaviour.
+-- Run as `nvim --clean -l tests/fake_server.lua`. `test/received` returns the params of every
+-- request and notification received so far.
+
+local uv = vim.uv
+
+local stdin = uv.new_pipe(false)
+local stdout = uv.new_pipe(false)
+stdin:open(0)
+stdout:open(1)
+
+local received = {}
+local seq = 0
+local busy = false
+local retained = {}
+local permission_waiters = {}
+local exit = false
+
+local function write(msg)
+  local body = vim.json.encode(msg)
+  stdout:write(("Content-Length: %d\r\n\r\n%s"):format(#body, body))
+end
+
+local function respond(id, result)
+  write({ jsonrpc = "2.0", id = id, result = result == nil and vim.NIL or result })
+end
+
+local function respond_error(id, message)
+  write({ jsonrpc = "2.0", id = id, error = { code = -32000, message = message } })
+end
+
+local function notify(method, params)
+  write({ jsonrpc = "2.0", method = method, params = params })
+end
+
+local function update(root, u)
+  seq = seq + 1
+  local params = { root = root, seq = seq, update = u }
+  retained[#retained + 1] = params
+  notify("dev/update", params)
+end
+
+-- Runs `steps` one per event-loop tick, so that the editor sees separate messages.
+local function script(steps, done)
+  local i = 0
+  local function step()
+    i = i + 1
+    local s = steps[i]
+    if not s then
+      return done and done()
+    end
+    if type(s) == "table" then
+      s.wait(function()
+        vim.schedule(step)
+      end)
+    else
+      s()
+      if steps[i + 1] then
+        vim.defer_fn(step, 5)
+      elseif done then
+        done()
+      end
+    end
+  end
+  step()
+end
+
+local function wait_permission(id)
+  return {
+    wait = function(k)
+      permission_waiters[id] = k
+    end,
+  }
+end
+
+local function sketch_turn(root, params, reply)
+  local file = root .. "/src/main.lua"
+  local s = {
+    function()
+      update(root, { kind = "turn_started", mode = "sketch", note = params.note, diff_stat = "1 file, +2 -0" })
+    end,
+    function()
+      update(root, { kind = "thought", text = "Let me th" })
+    end,
+    function()
+      update(root, { kind = "thought", text = "ink.\nOk." })
+    end,
+    function()
+      update(root, { kind = "message", text = "Hel" })
+    end,
+    function()
+      update(root, { kind = "message", text = "lo wor" })
+    end,
+    function()
+      update(root, { kind = "message", text = "ld\nsecond li" })
+    end,
+    function()
+      update(root, { kind = "message", text = "ne\n" })
+    end,
+    function()
+      update(root, {
+        kind = "tool_call",
+        id = "t1",
+        title = "Edit main",
+        tool_kind = "edit",
+        status = "pending",
+        locations = { { path = file, line = 2 } },
+      })
+    end,
+    function()
+      update(root, {
+        kind = "tool_call",
+        id = "t2",
+        title = "cargo test\n--all",
+        tool_kind = "execute",
+        status = "pending",
+        locations = {},
+      })
+    end,
+    function()
+      update(root, { kind = "tool_call_update", id = "t1", status = "in_progress" })
+    end,
+    function()
+      update(root, {
+        kind = "plan",
+        entries = { { content = "read", status = "completed" }, { content = "edit", status = "pending" } },
+      })
+    end,
+    function()
+      update(root, { kind = "message", text = "after plan" })
+    end,
+    function()
+      vim.fn.writefile({ "edited by agent", "line 2" }, file)
+      update(root, { kind = "tool_call_update", id = "t1", status = "completed" })
+    end,
+    function()
+      update(root, {
+        kind = "plan",
+        entries = {
+          { content = "read", status = "completed" },
+          { content = "edit", status = "completed" },
+          { content = "test", status = "in_progress" },
+        },
+      })
+    end,
+    function()
+      update(root, { kind = "tool_call_update", id = "t2", status = "failed" })
+    end,
+    function()
+      local options = {
+        { id = "allow", name = "Allow once", kind = "allow_once" },
+        { id = "reject", name = "Reject", kind = "reject_once" },
+      }
+      notify("dev/permission", { root = root, id = "p1", title = "Run tests", tool_call_id = "t2", options = options })
+      notify("dev/permission", { root = root, id = "p2", title = "Write file", options = options })
+    end,
+    wait_permission("p1"),
+    wait_permission("p2"),
+    function()
+      update(root, { kind = "turn_ended", stop_reason = "end_turn" })
+    end,
+  }
+  script(s, reply)
+end
+
+local function raw_turn(root, params, reply)
+  script({
+    function()
+      update(root, { kind = "turn_started", mode = "raw", note = params.note })
+    end,
+    function()
+      update(root, { kind = "message", text = "answer" })
+    end,
+    function()
+      update(root, { kind = "error", message = "something\nwent wrong" })
+    end,
+    function()
+      update(root, { kind = "turn_ended", stop_reason = "end_turn" })
+    end,
+  }, reply)
+end
+
+local requests = {
+  initialize = function()
+    return { capabilities = vim.empty_dict(), serverInfo = { name = "fake-dev-ls" } }
+  end,
+  shutdown = function()
+    return vim.NIL
+  end,
+  ["test/received"] = function()
+    return received
+  end,
+  ["dev/agents"] = function()
+    return {
+      agents = {
+        { id = "claude", name = "Claude Code", command = { "claude" }, available = true },
+        { id = "opencode", name = "OpenCode", command = { "opencode" }, available = true },
+        { id = "gone", name = "Gone", command = { "gone" }, available = false },
+      },
+      default = "claude",
+    }
+  end,
+  ["dev/subscribe"] = function(params)
+    local session = vim.NIL
+    if #retained > 0 then
+      session = { agent = "opencode", state = busy and "working" or "idle", turns = 1 }
+    end
+    return { session = session, events = retained, permissions = {} }
+  end,
+  ["dev/cancel"] = function()
+    return vim.empty_dict()
+  end,
+  ["dev/reset"] = function()
+    retained = {}
+    return vim.empty_dict()
+  end,
+  ["dev/permissionReply"] = function(params)
+    local k = permission_waiters[params.id]
+    permission_waiters[params.id] = nil
+    if k then
+      vim.schedule(k)
+    end
+    return vim.empty_dict()
+  end,
+  ["dev/shutdown"] = function()
+    vim.defer_fn(function()
+      exit = true
+    end, 10)
+    return vim.empty_dict()
+  end,
+}
+
+local function handle(msg)
+  if msg.method then
+    received[#received + 1] = { method = msg.method, params = msg.params }
+  end
+  if msg.id == nil then
+    if msg.method == "exit" then
+      exit = true
+    end
+    return
+  end
+  if msg.method == "dev/send" then
+    local params = msg.params
+    if busy then
+      return respond_error(msg.id, "busy")
+    end
+    if params.note == "nothing" then
+      return respond_error(msg.id, "nothing to send")
+    end
+    busy = true
+    local turn = params.raw and raw_turn or sketch_turn
+    turn(params.root, params, function()
+      busy = false
+      respond(msg.id, { stop_reason = "end_turn" })
+    end)
+    return
+  end
+  local fn = requests[msg.method]
+  if fn then
+    respond(msg.id, fn(msg.params))
+  else
+    respond_error(msg.id, "unknown method " .. msg.method)
+  end
+end
+
+local buffer = ""
+stdin:read_start(function(err, chunk)
+  if err or not chunk then
+    exit = true
+    return
+  end
+  buffer = buffer .. chunk
+  while true do
+    local header_end = buffer:find("\r\n\r\n", 1, true)
+    if not header_end then
+      break
+    end
+    local len = tonumber(buffer:sub(1, header_end):match("Content%-Length: (%d+)"))
+    local body_start = header_end + 4
+    if #buffer < body_start + len - 1 then
+      break
+    end
+    local body = buffer:sub(body_start, body_start + len - 1)
+    buffer = buffer:sub(body_start + len)
+    local msg = vim.json.decode(body)
+    vim.schedule(function()
+      handle(msg)
+    end)
+  end
+end)
+
+vim.wait(10 * 60 * 1000, function()
+  return exit
+end, 10)

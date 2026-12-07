@@ -1,0 +1,245 @@
+local api = vim.api
+
+local M = {}
+
+--- Per-root state: session (as reported by the daemon), seq of the last update applied,
+--- agent id used for the last send, and requests queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, queue: function[]}>
+M.states = {}
+
+--- Agents from the last `dev/agents` answer, by id.
+---@type table<string, table>
+M.agents = {}
+
+local function val(x)
+  if x == vim.NIL then
+    return nil
+  end
+  return x
+end
+M.val = val
+
+function M.state(root)
+  local st = M.states[root]
+  if not st then
+    st = { queue = {} }
+    M.states[root] = st
+  end
+  return st
+end
+
+function M.notify_error(msg)
+  vim.notify("dev: " .. msg, vim.log.levels.ERROR)
+end
+
+--- Whether `buf` is a normal file buffer the client should attach to.
+function M.is_file_buf(buf)
+  return api.nvim_buf_is_valid(buf)
+    and vim.bo[buf].buftype == ""
+    and api.nvim_buf_get_name(buf) ~= ""
+end
+
+local root_cache = {}
+
+--- Workspace root of `buf` (default: current buffer): nearest `.git` ancestor, else cwd.
+function M.root(buf)
+  if buf == nil or buf == 0 then
+    buf = api.nvim_get_current_buf()
+  end
+  local fixed = vim.b[buf].dev_root
+  if fixed then
+    return fixed
+  end
+  local name = api.nvim_buf_get_name(buf)
+  local cached = root_cache[buf]
+  if cached and cached.name == name then
+    return cached.root
+  end
+  local ok, root = pcall(vim.fs.root, buf, ".git")
+  if not ok or not root then
+    return vim.fs.normalize(vim.fn.getcwd())
+  end
+  root = vim.fs.normalize(root)
+  -- Cached because status() calls this on every statusline redraw.
+  root_cache[buf] = { name = name, root = root }
+  return root
+end
+
+--- Whether `path` lies under `root`.
+function M.under(root, path)
+  return path:sub(1, #root + 1) == root .. "/"
+end
+
+function M.get(root)
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
+    if c.root_dir == root and not c:is_stopped() then
+      return c
+    end
+  end
+end
+
+local function on_update(_, params)
+  local root = params.root
+  local st = M.state(root)
+  if params.seq and st.seq and params.seq <= st.seq then
+    return
+  end
+  st.seq = params.seq or st.seq
+  local u = params.update
+  if u.kind == "turn_started" then
+    st.session = st.session or { agent = st.agent, turns = 0 }
+    st.session.state = "working"
+  elseif u.kind == "turn_ended" then
+    if st.session then
+      st.session.state = "idle"
+      st.session.turns = (st.session.turns or 0) + 1
+    end
+    require("dev.permission").drop(root)
+  end
+  require("dev.activity").apply(root, u, true)
+  if
+    u.kind == "turn_ended"
+    or ((u.kind == "tool_call" or u.kind == "tool_call_update") and u.status == "completed")
+  then
+    pcall(vim.cmd.checktime)
+  end
+  vim.cmd.redrawstatus()
+end
+
+local function on_permission(_, params)
+  require("dev.permission").push(params)
+end
+
+--- Subscribes to `root` and rebuilds the activity view from the replayed events.
+function M.subscribe(root)
+  M.request(root, "dev/subscribe", { root = root }, function(err, result)
+    if err or not result then
+      return
+    end
+    local st = M.state(root)
+    st.session = val(result.session)
+    local events = val(result.events) or {}
+    st.seq = nil
+    for _, ev in ipairs(events) do
+      if type(ev.seq) == "number" then
+        st.seq = math.max(st.seq or ev.seq, ev.seq)
+      end
+    end
+    require("dev.activity").rebuild(root, events)
+    for _, p in ipairs(val(result.permissions) or {}) do
+      p.root = p.root or root
+      require("dev.permission").push(p)
+    end
+    vim.cmd.redrawstatus()
+  end)
+end
+
+local function on_init(client)
+  local st = M.state(client.root_dir)
+  M.subscribe(client.root_dir)
+  client:request("dev/agents", {}, function(err, result)
+    if not err and result then
+      for _, a in ipairs(result.agents or {}) do
+        M.agents[a.id] = a
+      end
+    end
+  end)
+  local queue = st.queue
+  st.queue = {}
+  for _, fn in ipairs(queue) do
+    fn(client)
+  end
+end
+
+local warned = false
+
+local function runnable(cmd)
+  if type(cmd) == "table" and vim.fn.executable(cmd[1]) ~= 1 then
+    if not warned then
+      warned = true
+      M.notify_error(("%s not found in PATH"):format(cmd[1]))
+    end
+    return false
+  end
+  return true
+end
+
+--- Base `dev` server config, served by `lsp/dev.lua` so that `vim.lsp.config("dev", ...)`
+--- from the user takes precedence whatever the load order.
+function M.config()
+  return {
+    cmd = { "dev-ls" },
+    root_dir = function(buf, on_dir)
+      if M.is_file_buf(buf) and runnable(vim.lsp.config.dev.cmd) then
+        on_dir(M.root(buf))
+      end
+    end,
+    handlers = { ["dev/update"] = on_update, ["dev/permission"] = on_permission },
+    on_init = on_init,
+    on_exit = function(_, _, client_id)
+      local client = vim.lsp.get_client_by_id(client_id)
+      local root = client and client.root_dir
+      vim.schedule(function()
+        if root and not M.get(root) then
+          M.state(root).session = nil
+          vim.cmd.redrawstatus()
+        end
+      end)
+    end,
+  }
+end
+
+--- Enables the `dev` config, so every normal file buffer with a filetype gets the client of
+--- its root. `cmd` overrides the configured command when given.
+function M.setup(cmd)
+  if cmd then
+    vim.lsp.config("dev", { cmd = cmd })
+  end
+  vim.lsp.enable("dev")
+end
+
+--- Returns the running client for `root`, starting it if needed; attaches `buf` when given.
+--- Used where no file buffer triggered the start (commands, restart).
+function M.ensure(root, buf)
+  local client = M.get(root)
+  if client and not buf then
+    return client
+  end
+  local config = vim.deepcopy(vim.lsp.config.dev)
+  if not runnable(config.cmd) then
+    return nil
+  end
+  config.name = "dev"
+  config.root_dir = root
+  local id = vim.lsp.start(config, { bufnr = buf, attach = buf ~= nil })
+  return id and vim.lsp.get_client_by_id(id)
+end
+
+--- Sends `method` to the client of `root` (started on demand, deferred until initialized).
+--- Errors are notified; `cb(err, result)` is called either way.
+function M.request(root, method, params, cb)
+  local client = M.ensure(root)
+  if not client then
+    return
+  end
+  local function go(c)
+    local ok = c:request(method, params, function(err, result)
+      if err then
+        M.notify_error(err.message or vim.inspect(err))
+      end
+      if cb then
+        cb(err, result)
+      end
+    end)
+    if not ok then
+      M.notify_error(method .. ": client is not running")
+    end
+  end
+  if client.initialized then
+    go(client)
+  else
+    table.insert(M.state(root).queue, go)
+  end
+end
+
+return M
