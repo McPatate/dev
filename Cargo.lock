@@ -271,11 +271,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dev-cli"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "dev-socket",
+ "lsp-server",
+ "serde_json",
+]
+
+[[package]]
 name = "dev-daemon"
 version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "dev-socket",
  "futures",
  "serde",
  "serde_json",
@@ -288,10 +299,15 @@ dependencies = [
 name = "dev-ls"
 version = "0.0.0"
 dependencies = [
+ "dev-socket",
  "lsp-server",
  "lsp-types",
  "serde_json",
 ]
+
+[[package]]
+name = "dev-socket"
+version = "0.0.0"
 
 [[package]]
 name = "dyn-clone"

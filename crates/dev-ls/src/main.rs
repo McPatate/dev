@@ -21,20 +21,6 @@ type ToEditor = Arc<dyn Fn(Message) + Send + Sync>;
 
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn socket_path() -> io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("DEV_SOCKET").filter(|p| !p.is_empty()) {
-        return Ok(path.into());
-    }
-    let state = match std::env::var_os("XDG_STATE_HOME").filter(|p| !p.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?,
-        )
-        .join(".local/state"),
-    };
-    Ok(state.join("dev/daemon.sock"))
-}
-
 fn main() -> Result<(), Error> {
     let (connection, io_threads) = Connection::stdio();
     let (id, _params) = connection.initialize_start()?;
@@ -49,7 +35,7 @@ fn main() -> Result<(), Error> {
 
     let sender = connection.sender.clone();
     let relay = Relay {
-        socket: socket_path()?,
+        socket: dev_socket::socket_path()?,
         editor: Arc::new(move |message| {
             let _ = sender.send(message);
         }),

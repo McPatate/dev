@@ -1,0 +1,397 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let dir = std::env::temp_dir().join(format!("dev-cli-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// Builds dev-daemon and the fake agent (no-ops when fresh); returns their paths.
+fn daemon_and_agent() -> (PathBuf, PathBuf) {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "-p",
+            "dev-daemon",
+            "--bin",
+            "dev-daemon",
+            "--example",
+            "fake_agent",
+            "--message-format=json",
+            "--manifest-path",
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let executables: Vec<PathBuf> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .collect();
+    let find = |name: &str| {
+        executables
+            .iter()
+            .find(|e| e.file_name().is_some_and(|f| f == name))
+            .unwrap_or_else(|| panic!("cargo did not report {name}"))
+            .clone()
+    };
+    (find("dev-daemon"), find("fake_agent"))
+}
+
+struct Client {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next_id: u64,
+}
+
+impl Client {
+    fn connect(socket: &Path) -> Self {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match UnixStream::connect(socket) {
+                Ok(stream) => break stream,
+                Err(e) if std::time::Instant::now() > deadline => {
+                    panic!("daemon did not start: {e}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        Self {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        let body =
+            json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params })
+                .to_string();
+        write!(self.writer, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        self.writer.flush().unwrap();
+        self.next_id
+    }
+
+    fn read(&mut self) -> Value {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.reader.read_line(&mut line).unwrap() > 0,
+                "daemon closed the connection"
+            );
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        self.reader.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        loop {
+            let message = self.read();
+            if message["id"] == id && message.get("method").is_none() {
+                return message;
+            }
+        }
+    }
+
+    /// Runs a raw turn, allowing the permission the fake agent asks for.
+    fn turn(&mut self, root: &str, note: &str) {
+        let send = self.send(
+            "dev/send",
+            json!({ "root": root, "raw": true, "note": note }),
+        );
+        loop {
+            let message = self.read();
+            if message["id"] == send && message.get("method").is_none() {
+                assert_eq!(message["result"]["stop_reason"], "end_turn", "{message}");
+                return;
+            }
+            if message["method"] == "dev/permission" {
+                let permission = &message["params"];
+                self.send(
+                    "dev/permissionReply",
+                    json!({ "root": root, "id": permission["id"], "option_id": "allow" }),
+                );
+            }
+        }
+    }
+}
+
+/// A private daemon with the fake agent, on a fresh git repo.
+struct Fixture {
+    dir: PathBuf,
+    repo: PathBuf,
+    socket: PathBuf,
+    daemon: Child,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = temp_dir(tag);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git(&repo, &["init", "-q"]);
+        let socket = dir.join("d.sock");
+        let (daemon, agent) = daemon_and_agent();
+        let daemon = Command::new(daemon)
+            .env("DEV_SOCKET", &socket)
+            .env("DEV_AGENT_CMD", agent)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        Client::connect(&socket);
+        Self {
+            dir,
+            repo,
+            socket,
+            daemon,
+        }
+    }
+
+    fn root(&self) -> &str {
+        self.repo.to_str().unwrap()
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.socket)
+    }
+
+    fn dev(&self, args: &[&str]) -> Command {
+        dev(&self.socket, args)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn dev(socket: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dev"));
+    command
+        .args(args)
+        .env("DEV_SOCKET", socket)
+        .stdin(Stdio::null());
+    command
+}
+
+fn run(mut command: Command) -> (Output, String, String) {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    (output, stdout, stderr)
+}
+
+#[test]
+fn without_a_daemon_it_fails_and_starts_none() {
+    let dir = temp_dir("none");
+    let socket = dir.join("d.sock");
+    let root = dir.to_str().unwrap();
+    for args in [&["ps"][..], &["logs", root], &["logs", root, "-f"]] {
+        let (output, stdout, stderr) = run(dev(&socket, args));
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(
+            stderr.contains("dev-daemon is not running"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!socket.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage() {
+    let socket = Path::new("/nonexistent/d.sock");
+    let (output, stdout, _) = run(dev(socket, &["--help"]));
+    assert!(output.status.success());
+    assert!(stdout.starts_with("usage: dev ps\n"), "{stdout}");
+    let (output, _, _) = run(dev(socket, &["logs", "-h"]));
+    assert!(output.status.success());
+    for args in [
+        &[][..],
+        &["bogus"],
+        &["ps", "x"],
+        &["logs", "a", "b"],
+        &["logs", "-x"],
+    ] {
+        let (output, stdout, stderr) = run(dev(socket, args));
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout, "");
+        assert!(stderr.contains("usage: dev ps"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn ps_and_logs() {
+    let fixture = Fixture::new("logs");
+    let root = fixture.root();
+    let (output, stdout, _) = run(fixture.dev(&["ps"]));
+    assert!(output.status.success());
+    assert_eq!(stdout, "no sessions\n");
+
+    fixture.client().turn(root, "say hi\nbriefly");
+
+    let (output, stdout, stderr) = run(fixture.dev(&["ps"]));
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            vec!["ROOT", "AGENT", "STATE", "TURNS", "QUEUED"],
+            vec![root, "custom", "idle", "1", "0"],
+        ],
+        "{stdout}"
+    );
+    let header = stdout.lines().next().unwrap();
+    let row = stdout.lines().nth(1).unwrap();
+    assert_eq!(header.find("AGENT"), row.find("custom"), "{stdout}");
+
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", root]));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        "❯ say hi\n  briefly\n┊ thinking\nECHO:say hi\nbriefly\nworking on it\n\
+         PERMISSION:allow\n✓ edit  Write agent_output.txt\n"
+    );
+
+    let mut from_subdir = fixture.dev(&["logs"]);
+    from_subdir.current_dir(fixture.repo.join("sub"));
+    let (output, implicit, stderr) = run(from_subdir);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(implicit, stdout);
+}
+
+/// Collects a child's stdout lines on a thread, so a test can wait for one with a timeout.
+struct Lines {
+    lines: mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Lines {
+    fn new(stdout: impl Read + Send + 'static) -> Self {
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line.unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Waits until `wanted` has been printed `count` times.
+    fn wait_for(&mut self, wanted: &str, count: usize) {
+        while self.seen.iter().filter(|line| *line == wanted).count() < count {
+            match self.lines.recv_timeout(TIMEOUT) {
+                Ok(line) => self.seen.push(line),
+                Err(e) => panic!("{e} waiting for {wanted:?}; got {:#?}", self.seen),
+            }
+        }
+    }
+
+    fn wait_for_end(&mut self) {
+        loop {
+            match self.lines.recv_timeout(TIMEOUT) {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(e) => panic!("{e} waiting for the end; got {:#?}", self.seen),
+            }
+        }
+    }
+}
+
+#[test]
+fn logs_follow() {
+    let fixture = Fixture::new("follow");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "first");
+
+    let mut follow = fixture.dev(&["logs", "-f", root]);
+    let mut child = follow
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = Lines::new(child.stdout.take().unwrap());
+    let done = "✓ edit  Write agent_output.txt";
+    // The replay's last line: from here on the CLI is subscribed.
+    lines.wait_for(done, 1);
+    let replayed = lines.seen.len();
+
+    client.turn(root, "second");
+    lines.wait_for(done, 2);
+    assert_eq!(client.call("dev/shutdown", json!({}))["result"], json!({}));
+    lines.wait_for_end();
+    assert_eq!(
+        lines.seen[replayed..],
+        [
+            "",
+            "❯ second",
+            "┊ thinking",
+            "ECHO:second",
+            "working on it",
+            "▸ edit  Write agent_output.txt",
+            "? permission requested: Write agent_output.txt",
+            "PERMISSION:allow",
+            done,
+        ]
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("closed the connection"), "{stderr}");
+}

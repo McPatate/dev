@@ -8,7 +8,7 @@ mod wire;
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -19,26 +19,13 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use crate::registry::Registry;
 use crate::state::Daemon;
 
-fn socket_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("DEV_SOCKET").filter(|p| !p.is_empty()) {
-        return Ok(path.into());
-    }
-    let state = match std::env::var_os("XDG_STATE_HOME").filter(|p| !p.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state")
-        }
-    };
-    Ok(state.join("dev/daemon.sock"))
-}
-
 fn main() -> Result<()> {
     let foreground = match std::env::args().nth(1).as_deref() {
         None => false,
         Some("--foreground") => true,
         Some(other) => bail!("unknown argument {other}; usage: dev-daemon [--foreground]"),
     };
-    let socket = socket_path()?;
+    let socket = dev_socket::socket_path()?;
     let dir = socket.parent().context("socket path has no parent")?;
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
 

@@ -208,6 +208,24 @@ impl Root {
         let _ = outbox.send(Outgoing::Message(wire::response(id, result)));
     }
 
+    /// The root's `dev/roots` entry; `None` while it has no session, turn,
+    /// waiting send nor retained event.
+    pub fn summary(&self) -> Option<Value> {
+        let state = self.state();
+        if state.session.is_none() && !state.busy && state.queue.is_empty() && state.log.is_empty()
+        {
+            return None;
+        }
+        let session = state.session.as_ref();
+        Some(json!({
+            "root": self.path,
+            "agent": session.map(|s| &s.agent),
+            "state": if state.busy { "working" } else { "idle" },
+            "turns": session.map_or(0, |s| s.turns),
+            "queued": state.queue.len(),
+        }))
+    }
+
     pub fn subscribe_quietly(&self, conn: u64, outbox: &Outbox) {
         self.state().subscribers.insert(conn, outbox.clone());
     }

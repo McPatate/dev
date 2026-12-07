@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 agent-client-protocol = "5.6.1"
 anyhow = "1.0.105"
+dev-socket = { path = "crates/dev-socket" }
 futures = "0.3.34"
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"

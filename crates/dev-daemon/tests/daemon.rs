@@ -661,6 +661,48 @@ fn reset_drops_waiting_sends() {
 }
 
 #[test]
+fn roots_lists_active_roots() {
+    let fixture = Fixture::new("roots");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let mut watcher = fixture.client();
+    assert_eq!(watcher.call("dev/roots", json!({})), json!({ "roots": [] }));
+
+    let placeholder = fixture.dir.join("placeholder");
+    watcher.call("dev/subscribe", json!({ "root": placeholder }));
+    assert_eq!(watcher.call("dev/roots", json!({})), json!({ "roots": [] }));
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let second = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    client.update(|u| u["kind"] == "queued");
+    assert_eq!(
+        watcher.call("dev/roots", json!({})),
+        json!({ "roots": [
+            { "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1 },
+        ] })
+    );
+
+    client.allow(&permission);
+    client.response(first);
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
+    assert_eq!(
+        watcher.call("dev/roots", json!({})),
+        json!({ "roots": [
+            { "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0 },
+        ] })
+    );
+}
+
+#[test]
 fn turn_survives_its_client_disconnecting() {
     let fixture = Fixture::new("disconnect");
     let root = fixture.root();

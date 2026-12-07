@@ -157,6 +157,12 @@ async fn handle(
 ) -> Result<Option<Value>, RpcError> {
     let result = match method {
         "dev/agents" => daemon.registry.to_json(),
+        "dev/roots" => {
+            let mut roots = daemon.roots();
+            roots.sort_by(|a, b| a.path.cmp(&b.path));
+            let roots: Vec<Value> = roots.iter().filter_map(|root| root.summary()).collect();
+            json!({ "roots": roots })
+        }
         "dev/subscribe" => {
             daemon.root(&root_path(params)?).subscribe(conn, outbox, id);
             return Ok(None);
