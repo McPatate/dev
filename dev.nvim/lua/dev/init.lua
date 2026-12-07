@@ -230,6 +230,21 @@ function input.agent_name(root)
   return agent and agent.name or id or "agent"
 end
 
+--- What the agent of `root` is doing while a turn runs, with the seconds since it started
+--- when known; nil when idle.
+function input.status(root)
+  local st = conn.states[root]
+  if not (st and st.session and st.session.state == "working") then
+    return nil
+  end
+  local text = input.agent_name(root)
+    .. (permission.pending(root) > 0 and " is waiting for permission" or " is working")
+  if st.turn_started then
+    text = ("%s · %ds"):format(text, (vim.uv.now() - st.turn_started) / 1000)
+  end
+  return text
+end
+
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box.
 function M.ask(text)
@@ -239,6 +254,8 @@ function M.ask(text)
     send(root, { root = root, note = text, raw = true })
     return
   end
+  -- Without a file buffer nothing started the client yet, and the panel would stay empty.
+  conn.ensure(root)
   panel.open(root)
   local win = panel.input_win()
   api.nvim_set_current_win(win)
@@ -258,6 +275,7 @@ function M.reset()
     if not err then
       conn.state(root).session = nil
       activity.clear_queue(root)
+      input.refresh()
       vim.cmd.redrawstatus()
     end
   end)
@@ -286,7 +304,9 @@ end
 
 --- Opens or closes the panel of the current root, without moving the cursor into it.
 function M.toggle()
-  panel.toggle(conn.root())
+  local root = conn.root()
+  conn.ensure(root)
+  panel.toggle(root)
 end
 
 --- Asks which agent to use for later sends and remembers the choice.

@@ -9,6 +9,8 @@ M.MAX_HEIGHT = 10
 --- Milliseconds after the last keystroke before the draft is written to disk.
 M.DRAFT_DELAY = 300
 
+M.SPINNER_INTERVAL = 100
+
 --- Called with `(root, text)` when the input of `root` is sent, after `text` went to the
 --- prompt history; set by `dev`.
 ---@type fun(root: string, text: string)
@@ -20,8 +22,19 @@ M.agent_name = function()
   return "agent"
 end
 
+--- What the agent of `root` is doing while a turn runs, nil when idle; set by `dev`.
+---@type fun(root: string): string?
+M.status = function()
+  return nil
+end
+
 ---@type table<string, integer>
 local bufs = {}
+
+local FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local frame = 1
+---@type uv.uv_timer_t?
+local spinner
 
 local ns = api.nvim_create_namespace("dev.input")
 
@@ -40,6 +53,7 @@ function M.highlights()
   local links = {
     DevInputHint = "Comment",
     DevInputQueue = "DiagnosticInfo",
+    DevInputSpinner = "DiagnosticWarn",
     DevInputPrompt = "DevPrompt",
   }
   for group, link in pairs(links) do
@@ -250,28 +264,71 @@ function M.save_drafts()
   end
 end
 
---- Winbar of an input window: the sends waiting for the running turn, empty without any.
-local function queue_bar(root)
+local function escape(text)
+  return (text:gsub("%%", "%%%%"))
+end
+
+--- Winbar of an input window: a spinner with what the agent is doing while a turn runs, then
+--- the sends waiting for that turn; empty when idle.
+local function bar(root)
+  local parts = {}
+  local status = M.status(root)
+  if status then
+    parts[#parts + 1] = ("%%#DevInputSpinner# %s %%#DevInputHint#%s"):format(FRAMES[frame], escape(status))
+  end
   local queue = queues[root] or {}
   local last = queue[#queue]
-  if not last then
-    return ""
+  if last then
+    local note = last.note and vim.split(vim.trim(last.note), "\n", { plain = true })[1] or "sketch"
+    parts[#parts + 1] = ("%%#DevInputQueue# ⧗ %d queued%%#DevInputHint# · %s"):format(#queue, escape(note))
   end
-  local note = last.note and vim.split(vim.trim(last.note), "\n", { plain = true })[1] or "sketch"
-  return ("%%#DevInputQueue# ⧗ %d queued%%#DevInputHint# · %s"):format(#queue, (note:gsub("%%", "%%%%")))
+  return table.concat(parts, " ")
+end
+
+--- Updates the winbar of every input window; returns whether a turn is running somewhere.
+local function update_bars()
+  local running = false
+  for root, buf in pairs(bufs) do
+    if api.nvim_buf_is_valid(buf) then
+      running = running or M.status(root) ~= nil
+      local text = bar(root)
+      for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+        local old = vim.wo[w].winbar
+        if old ~= text then
+          api.nvim_set_option_value("winbar", text, { scope = "local", win = w })
+          if (old == "") ~= (text == "") then
+            M.resize(w)
+          end
+        end
+      end
+    end
+  end
+  return running
+end
+
+--- Brings the winbars up to date with the agents' state and animates them while a turn runs.
+function M.refresh()
+  if update_bars() and not spinner then
+    spinner = assert(vim.uv.new_timer())
+    spinner:start(
+      M.SPINNER_INTERVAL,
+      M.SPINNER_INTERVAL,
+      vim.schedule_wrap(function()
+        frame = frame % #FRAMES + 1
+        if spinner and not update_bars() then
+          spinner:stop()
+          spinner:close()
+          spinner = nil
+        end
+      end)
+    )
+  end
 end
 
 --- Sets the sends of `root` that wait for the running turn to end, in queue order.
 function M.set_queue(root, queue)
   queues[root] = queue
-  local buf = bufs[root]
-  if not (buf and api.nvim_buf_is_valid(buf)) then
-    return
-  end
-  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
-    api.nvim_set_option_value("winbar", queue_bar(root), { scope = "local", win = w })
-    M.resize(w)
-  end
+  M.refresh()
 end
 
 function M.setup_win(win)
@@ -284,7 +341,7 @@ function M.setup_win(win)
     cursorline = false,
     wrap = true,
     linebreak = true,
-    winbar = queue_bar(vim.b[api.nvim_win_get_buf(win)].dev_root),
+    winbar = bar(vim.b[api.nvim_win_get_buf(win)].dev_root),
     statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })

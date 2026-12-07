@@ -616,16 +616,23 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
     vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { text })
     vim.api.nvim_feedkeys("s", "x", false)
   end
-  eq("", vim.wo[panel.input_win()].winbar, "no queue bar")
+  eq("", vim.wo[panel.input_win()].winbar, "no bar when idle")
+  local height = vim.fn.winheight(panel.input_win())
   type_and_send("hold")
   wait(has_line("❯ hold"), "first turn")
+  local bar = input_bar()
+  ok(bar:match("^ [⠀-⣿]+ OpenCode is working · %d+s$"), "spinner bar: " .. bar)
+  eq(height, vim.fn.winheight(panel.input_win()), "the bar does not take lines from the input")
+  wait(function()
+    return input_bar() ~= bar
+  end, "spinner animates")
   notifications = {}
   type_and_send("second thing")
   wait(function()
     return #activity.queue(root) == 1
   end, "queued")
   eq({ "" }, input_lines(), "input cleared")
-  eq(" ⧗ 1 queued · second thing", input_bar(), "queue bar")
+  ok(input_bar():match(" is working · %d+s  ⧗ 1 queued · second thing$"), "queue in the bar: " .. input_bar())
   ok(not has_line("❯ second thing")(), "not started")
 
   vim.cmd("DevUnqueue")
@@ -635,7 +642,7 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   wait(function()
     return input_lines()[1] == "second thing"
   end, "prompt back in the input")
-  eq("", vim.wo[panel.input_win()].winbar, "queue bar gone")
+  ok(not input_bar():find("queued", 1, true), "queue gone from the bar")
   eq({}, notifications, "taking a prompt back is not an error")
 
   vim.api.nvim_feedkeys("s", "x", false)
@@ -646,8 +653,11 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   assert(client():request_sync("test/release", {}, 2000))
   wait(has_line("❯ second thing"), "queued prompt started")
   eq({}, activity.queue(root), "queue empty")
-  eq("", vim.wo[panel.input_win()].winbar, "queue bar gone after the start")
+  ok(not input_bar():find("queued", 1, true), "queue gone from the bar after the start")
   raw_turn_done(answers)
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "bar gone when idle")
 end)
 
 test("a prompt that fails to send goes back to the empty input", function()
@@ -876,6 +886,23 @@ test("restart stops the daemon and resubscribes with a new client", function()
   wait(function()
     return #lines() == 1 and lines()[1] == ""
   end, "activity rebuilt from the new daemon")
+end)
+
+test("opening the panel starts the client, which subscribes to the conversation", function()
+  panel.close()
+  local old = client()
+  old:stop()
+  wait(function()
+    return old:is_stopped() and not client()
+  end, "client stopped")
+  vim.cmd("DevActivity")
+  wait(function()
+    return client() ~= nil and client().initialized
+  end, "client started")
+  wait(function()
+    return #received("dev/subscribe") == 1
+  end, "subscribed")
+  panel.close()
 end)
 
 test("no deprecated API was called", function()

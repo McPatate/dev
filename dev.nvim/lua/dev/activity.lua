@@ -582,7 +582,8 @@ end
 local function prompt_lines(text)
   local lines = {}
   for i, l in ipairs(vim.split(text, "\n", { plain = true })) do
-    lines[i] = (i == 1 and "❯ " or "  ") .. l
+    -- An empty line stays empty: two trailing spaces are a markdown hard break.
+    lines[i] = i == 1 and "❯ " .. l or l == "" and "" or "  " .. l
   end
   return lines
 end

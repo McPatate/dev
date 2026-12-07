@@ -3,8 +3,9 @@ local api = vim.api
 local M = {}
 
 --- Per-root state: session (as reported by the daemon), seq of the last update applied,
---- agent id used for the last send, and requests queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, queue: function[]}>
+--- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
+--- was seen live, and requests queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, queue: function[]}>
 M.states = {}
 
 --- Agents from the last `dev/agents` answer, by id.
@@ -89,7 +90,9 @@ local function on_update(_, params)
   if u.kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
     st.session.state = "working"
+    st.turn_started = vim.uv.now()
   elseif u.kind == "turn_ended" then
+    st.turn_started = nil
     if st.session then
       st.session.state = "idle"
       st.session.turns = (st.session.turns or 0) + 1
@@ -103,6 +106,7 @@ local function on_update(_, params)
   then
     pcall(vim.cmd.checktime)
   end
+  require("dev.input").refresh()
   vim.cmd.redrawstatus()
 end
 
@@ -118,6 +122,7 @@ function M.subscribe(root)
     end
     local st = M.state(root)
     st.session = val(result.session)
+    st.turn_started = nil
     local events = val(result.events) or {}
     st.seq = nil
     for _, ev in ipairs(events) do
@@ -130,6 +135,7 @@ function M.subscribe(root)
       p.root = p.root or root
       require("dev.permission").push(p)
     end
+    require("dev.input").refresh()
     vim.cmd.redrawstatus()
   end)
 end
@@ -182,6 +188,7 @@ function M.config()
       vim.schedule(function()
         if root and not M.get(root) then
           M.state(root).session = nil
+          require("dev.input").refresh()
           vim.cmd.redrawstatus()
         end
       end)
