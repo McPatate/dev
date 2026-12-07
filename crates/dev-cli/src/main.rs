@@ -16,13 +16,14 @@ use crate::render::Renderer;
 
 const USAGE: &str = "\
 usage: dev ps
-       dev logs [ROOT] [-f|--follow]
+       dev logs [DIR] [-f|--follow]
 
 commands:
   ps     list the workspace roots dev-daemon has sessions for
-  logs   print the conversation of the workspace holding the directory ROOT
-         (its nearest ancestor holding .git), by default the current
-         directory; with -f, keep printing updates as they arrive
+  logs   print the conversation of the workspace holding DIR, a path to a
+         directory (the workspace is its nearest ancestor holding .git);
+         without DIR, the current directory. With -f, keep printing
+         updates as they arrive
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
@@ -142,7 +143,7 @@ fn ps() -> Result<()> {
 fn logs(root: Option<PathBuf>, follow: bool) -> Result<()> {
     let root = match root {
         Some(path) => workspace_root(&path)
-            .map_err(|error| anyhow!("ROOT is a directory: {}: {error}", path.display()))?,
+            .map_err(|error| anyhow!("cannot open the directory {}: {error}", path.display()))?,
         None => workspace_root(Path::new("."))?,
     };
     let Some(root_str) = root.to_str() else {
