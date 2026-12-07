@@ -127,18 +127,6 @@ local function screen_row(win)
   return vim.fn.win_screenpos(win)[1]
 end
 
---- 0-based rows of the activity buffer that carry a turn separator.
-local function separators()
-  local rows = {}
-  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(activity.buf(root), -1, 0, -1, { details = true })) do
-    local vt = m[4].virt_text
-    if vt and vt[1][2] == "DevSeparator" then
-      rows[#rows + 1] = m[2]
-    end
-  end
-  return rows
-end
-
 local function count(line)
   return #vim.tbl_filter(function(l)
     return l == line
@@ -250,7 +238,6 @@ test("activity view streams the turn and updates lines in place", function()
     return has_line("✗ permission: dismissed")() and dev.status() == "OpenCode idle"
   end, "turn end", 8000)
   eq(turn1, lines(), "activity buffer")
-  eq({}, separators(), "no separator before the first turn")
   ok(seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"], "tool call states were shown")
   ok(seen["Hel"] and seen["Hello wor"], "chunks were streamed")
   eq("OpenCode idle", dev.status(), "status after the turn")
@@ -348,17 +335,33 @@ test("ask sends a raw prompt with the saved agent", function()
   eq(1, selects.agent, "agent not asked again")
 end)
 
-test("turns are separated by a full-width rule", function()
-  local rows = separators()
-  eq({ #turn1 - 2 }, rows, "one separator, before the second turn (after the rebuild)")
-  eq("", lines()[rows[1] + 1], "separator line is empty")
-  local mark = vim.api.nvim_buf_get_extmarks(activity.buf(root), -1, { rows[1], 0 }, { rows[1], 0 }, { details = true })
-  local vt
-  for _, m in ipairs(mark) do
-    vt = vt or (m[4].virt_text_pos == "overlay" and m[4].virt_text[1][1])
+test("turns are separated by an empty line, prompts by their background", function()
+  local buf = activity.buf(root)
+  local row = vim.fn.index(lines(), "❯ what?")
+  eq("", lines()[row], "empty line before the second prompt")
+  local groups, overlays = {}, 0
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+    overlays = overlays + (m[4].virt_text and 1 or 0)
+    if m[2] == row then
+      groups[#groups + 1] = m[4].line_hl_group or m[4].hl_group
+    end
   end
-  ok(vt and vim.fn.strdisplaywidth(vt) >= 500 and vt:gsub("─", "") == "", "overlay rule")
-  eq("❯ what?", lines()[rows[1] + 2], "next prompt right after the separator")
+  eq(0, overlays, "no rule")
+  table.sort(groups)
+  eq({ "DevPrompt", "DevPromptMark" }, groups, "prompt line and marker highlights")
+
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "DevPrompt", {})
+  activity.highlights()
+  eq(0x121212, vim.api.nvim_get_hl(0, { name = "DevPrompt" }).bg, "dark scheme: a little lighter")
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0x000000, bg = 0xffffff })
+  vim.api.nvim_set_hl(0, "DevPrompt", {})
+  activity.highlights()
+  eq(0xededed, vim.api.nvim_get_hl(0, { name = "DevPrompt" }).bg, "light scheme: a little darker")
+  vim.api.nvim_set_hl(0, "DevPrompt", { bg = 0x123456 })
+  activity.highlights()
+  eq(0x123456, vim.api.nvim_get_hl(0, { name = "DevPrompt" }).bg, "a user's own DevPrompt wins")
+  vim.api.nvim_set_hl(0, "Normal", {})
 end)
 
 test("only a stop reason other than end_turn gets a footer", function()
@@ -477,7 +480,7 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
   ok(vim.wo[inp].winfixheight, "input winfixheight")
   eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
-  eq("ask OpenCode · s send · ^p history · q close", input_hint(), "hint in the empty input")
+  eq("ask OpenCode · s send · ↑ history · q close", input_hint(), "hint in the empty input")
   eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
   eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
@@ -563,7 +566,7 @@ local function input_lines()
   return vim.api.nvim_buf_get_lines(input.buf(root), 0, -1, false)
 end
 
-test("sent prompts are kept on disk and recalled with <C-p> and <C-n>", function()
+test("sent prompts are kept on disk and recalled with the arrows", function()
   local sent = history.list(root)
   eq({ "why?\n\n```rs\nfn f() {}\n```", "written", "hello\nworld" }, vim.list_slice(sent, #sent - 2), "history")
   local on_disk = {}
@@ -577,15 +580,23 @@ test("sent prompts are kept on disk and recalled with <C-p> and <C-n>", function
   local function key(k)
     vim.api.nvim_feedkeys(vim.keycode(k), "x", false)
   end
-  key("<C-p>")
+  key("<Up>")
   eq({ "hello", "world" }, input_lines(), "newest prompt")
-  key("<C-p>")
+  key("<Up>")
   eq({ "written" }, input_lines(), "older prompt")
-  key("<C-n>")
-  key("<C-n>")
+  key("<Down>")
+  key("<Down>")
   eq({ "half typed" }, input_lines(), "what was being typed comes back")
-  key("<C-n>")
+  key("<Down>")
   eq({ "half typed" }, input_lines(), "nothing newer")
+  key("A more<C-Up><C-Up> again<Esc>")
+  eq({ "written again" }, input_lines(), "<C-Up> in insert mode, typing goes on at the end")
+  key("<Down>")
+  eq({ "written again" }, input_lines(), "an edited recall is what is being typed now")
+  key("<Up>")
+  eq({ "hello", "world" }, input_lines(), "history starts from the newest again")
+  key("<Down>")
+  eq({ "written again" }, input_lines(), "and the edit comes back")
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
 end)
 

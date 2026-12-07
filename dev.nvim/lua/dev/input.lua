@@ -42,7 +42,7 @@ local ns = api.nvim_create_namespace("dev.input")
 ---@type table<string, table[]>
 local queues = {}
 
---- Position in the prompt history while browsing it, and the draft that was being typed.
+--- Position in the prompt history while browsing it, and the text that was being typed.
 ---@type table<string, { index: integer, draft: string[] }>
 local browsing = {}
 
@@ -54,7 +54,7 @@ function M.highlights()
     DevInputHint = "Comment",
     DevInputQueue = "DiagnosticInfo",
     DevInputSpinner = "DiagnosticWarn",
-    DevInputPrompt = "DevPrompt",
+    DevInputPrompt = "DevPromptMark",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -97,7 +97,7 @@ function M.hint(root)
   end
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   if api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
-    local text = ("ask %s · s send · ^p history · q close"):format(M.agent_name(root))
+    local text = ("ask %s · s send · ↑ history · q close"):format(M.agent_name(root))
     api.nvim_buf_set_extmark(buf, ns, 0, 0, {
       virt_text = { { text, "DevInputHint" } },
       virt_text_pos = "overlay",
@@ -176,15 +176,20 @@ local function submit(root)
 end
 
 --- Replaces the input with the prompt `step` entries away in the history of `root` (-1 =
---- older). Going past the newest one brings back what was being typed.
+--- older). Going past the newest one brings back what was being typed; a recalled prompt
+--- that was edited counts as being typed.
 local function browse(root, step)
   local list = history.list(root)
+  local lines = api.nvim_buf_get_lines(bufs[root], 0, -1, false)
   local b = browsing[root]
+  if b and table.concat(lines, "\n") ~= list[b.index] then
+    b = nil
+  end
   local index = (b and b.index or #list + 1) + step
   if index < 1 or index > #list + 1 then
     return
   end
-  b = b or { draft = api.nvim_buf_get_lines(bufs[root], 0, -1, false) }
+  b = b or { draft = lines }
   if index == #list + 1 then
     browsing[root] = nil
     set_text(root, b.draft)
@@ -245,12 +250,16 @@ function M.buf(root)
     end,
   })
   vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send" })
-  vim.keymap.set("n", "<C-p>", function()
-    browse(root, -1)
-  end, { buf = buf, desc = "dev: older prompt" })
-  vim.keymap.set("n", "<C-n>", function()
-    browse(root, 1)
-  end, { buf = buf, desc = "dev: newer prompt" })
+  for lhs, step in pairs({ ["<Up>"] = -1, ["<Down>"] = 1 }) do
+    vim.keymap.set("n", lhs, function()
+      browse(root, step)
+    end, { buf = buf, desc = "dev: prompt history" })
+    -- In insert mode the arrows move in the text being typed.
+    vim.keymap.set("i", "<C-" .. lhs:sub(2), function()
+      browse(root, step)
+      vim.cmd.startinsert({ bang = true })
+    end, { buf = buf, desc = "dev: prompt history" })
+  end
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel, keeping the draft" })

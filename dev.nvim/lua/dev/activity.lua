@@ -19,9 +19,6 @@ local views = {}
 -- Display cells of a tool call's description shown while the cursor is not on its line.
 local TOOL_WIDTH = 60
 
--- Wider than any window: overlay text is cut at the window's edge instead of wrapping.
-local SEPARATOR = string.rep("─", 1000)
-
 -- Item of a work block that stands for a run of thought lines.
 local THOUGHT = {}
 
@@ -33,11 +30,37 @@ local tool_hl = {
   failed = "DevFailed",
 }
 
+-- How far the background of the user's prompts goes from Normal's background to its
+-- foreground: enough to tell them from the agent's text in any colorscheme, light or dark.
+local PROMPT_TINT = 0.07
+
+--- `Normal`'s background tinted towards its foreground; nil when the colorscheme sets neither
+--- (a transparent background, for one).
+local function prompt_background()
+  local normal = api.nvim_get_hl(0, { name = "Normal", link = false })
+  if not (normal.bg and normal.fg) then
+    return nil
+  end
+  local out = 0
+  for shift = 16, 0, -8 do
+    local bg, fg = bit.band(bit.rshift(normal.bg, shift), 255), bit.band(bit.rshift(normal.fg, shift), 255)
+    out = out * 256 + math.floor(bg + (fg - bg) * PROMPT_TINT + 0.5)
+  end
+  return out
+end
+
 function M.highlights()
+  local band = prompt_background()
+  if band then
+    local comment = api.nvim_get_hl(0, { name = "Comment", link = false })
+    api.nvim_set_hl(0, "DevPrompt", { bg = band, default = true })
+    api.nvim_set_hl(0, "DevPromptStat", { bg = band, fg = comment.fg, default = true })
+  else
+    api.nvim_set_hl(0, "DevPrompt", { link = "CursorLine", default = true })
+    api.nvim_set_hl(0, "DevPromptStat", { link = "Comment", default = true })
+  end
   local links = {
-    DevPrompt = "Title",
-    DevPromptStat = "Comment",
-    DevSeparator = "WinSeparator",
+    DevPromptMark = "Title",
     DevFooter = "Comment",
     DevThought = "Comment",
     DevPending = "Comment",
@@ -588,14 +611,6 @@ local function prompt_lines(text)
   return lines
 end
 
-local function separator(v)
-  local row = append(v, { "" })
-  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, {
-    virt_text = { { SEPARATOR, "DevSeparator" } },
-    virt_text_pos = "overlay",
-  })
-end
-
 local function prompt(v, u)
   local note = val(u.note)
   note = note and vim.trim(note) or ""
@@ -608,13 +623,14 @@ local function prompt(v, u)
   close_stream(v)
   block_end(v)
   if not v.empty then
-    separator(v)
+    append(v, { "" })
   end
   local row = append(v, lines)
   v.prompts[#v.prompts + 1] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
   for r = row, row + #lines - 1 do
     line_hl(v, r, "DevPrompt")
   end
+  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #"❯", hl_group = "DevPromptMark" })
   local stat = val(u.diff_stat)
   if stat then
     stat = type(stat) == "string" and stat or vim.json.encode(stat)
