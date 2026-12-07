@@ -3,5 +3,9 @@
 version = 4
 
 [[package]]
-name = "devd"
+name = "dev-daemon"
+version = "0.0.0"
+
+[[package]]
+name = "dev-ls"
 version = "0.0.0"
