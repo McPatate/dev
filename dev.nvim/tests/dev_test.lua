@@ -389,6 +389,7 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq("❯ ", vim.api.nvim_eval_statusline(vim.wo[inp].statuscolumn, { winid = inp, use_statuscol_lnum = 1 }).str, "prompt marker")
   eq("markdown", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
+  eq(false, vim.b[vim.api.nvim_win_get_buf(inp)].completion, "completion off in the input")
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
 end)
 

@@ -86,6 +86,8 @@ function M.buf(root)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.b[buf].dev_root = root
+  -- blink.cmp's opt-out: the prompt is prose, word and snippet popups are noise there.
+  vim.b[buf].completion = false
   local function send()
     submit(root)
   end
