@@ -5,4 +5,17 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.100.0"
 publish = false
+
+[workspace.dependencies]
+agent-client-protocol = "5.6.1"
+anyhow = "1.0.105"
+futures = "0.3.34"
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = "1.54.1"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"

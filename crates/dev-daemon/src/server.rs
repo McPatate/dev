@@ -1,0 +1,189 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_client_protocol::v1::schema::CancelNotification;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::state::{Daemon, Outbox, Outgoing};
+use crate::turn;
+use crate::wire::{self, RpcError};
+
+/// Accepts connections until `dev/shutdown`.
+pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
+    static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let conn = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(connection(daemon.clone(), stream, conn));
+                }
+                Err(error) => tracing::warn!("accept failed: {error}"),
+            },
+            () = daemon.shutdown.notified() => return,
+        }
+    }
+}
+
+async fn connection(daemon: Arc<Daemon>, stream: UnixStream, conn: u64) {
+    let (reader, mut writer) = stream.into_split();
+    let (outbox, mut queue) = mpsc::unbounded_channel::<Outgoing>();
+    tokio::spawn(async move {
+        while let Some(item) = queue.recv().await {
+            match item {
+                Outgoing::Message(message) => {
+                    if wire::write_message(&mut writer, &message).await.is_err() {
+                        break;
+                    }
+                }
+                Outgoing::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+
+    let mut reader = BufReader::new(reader);
+    loop {
+        let message = match wire::read_message(&mut reader).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(conn, "dropping connection: {error}");
+                break;
+            }
+        };
+        let (Some(id), Some(method)) = (message.get("id"), message.get("method")) else {
+            continue;
+        };
+        let id = id.clone();
+        let method = method.as_str().unwrap_or_default().to_owned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        tokio::spawn(request(
+            daemon.clone(),
+            outbox.clone(),
+            conn,
+            id,
+            method,
+            params,
+        ));
+    }
+    daemon.disconnect(conn);
+}
+
+#[derive(Deserialize)]
+struct RootParams {
+    root: String,
+}
+
+#[derive(Deserialize)]
+struct PermissionReply {
+    id: Value,
+    option_id: Option<String>,
+}
+
+fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
+    let params = if params.is_null() {
+        json!({})
+    } else {
+        params.clone()
+    };
+    serde_json::from_value(params).map_err(RpcError::invalid_params)
+}
+
+fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
+    let RootParams { root } = parse(params)?;
+    let path = Path::new(&root);
+    if !path.is_absolute() {
+        return Err(RpcError::invalid_params("root must be an absolute path"));
+    }
+    Ok(path.components().collect())
+}
+
+async fn request(
+    daemon: Arc<Daemon>,
+    outbox: Outbox,
+    conn: u64,
+    id: Value,
+    method: String,
+    params: Value,
+) {
+    tracing::debug!(conn, method, "request");
+    let result = handle(&daemon, &outbox, conn, &id, &method, &params).await;
+    let message = match result {
+        Ok(None) => return,
+        Ok(Some(result)) => wire::response(&id, result),
+        Err(error) => {
+            tracing::info!(conn, method, "error: {}", error.message);
+            wire::error_response(&id, &error)
+        }
+    };
+    let _ = outbox.send(Outgoing::Message(message));
+    if method == "dev/shutdown" {
+        let (done, flushed) = oneshot::channel();
+        let _ = outbox.send(Outgoing::Flush(done));
+        let _ = flushed.await;
+        daemon.shutdown.notify_one();
+    }
+}
+
+/// Returns `Ok(None)` when the handler already queued its own response.
+async fn handle(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    conn: u64,
+    id: &Value,
+    method: &str,
+    params: &Value,
+) -> Result<Option<Value>, RpcError> {
+    let result = match method {
+        "dev/agents" => daemon.registry.to_json(),
+        "dev/subscribe" => {
+            daemon.root(&root_path(params)?).subscribe(conn, outbox, id);
+            return Ok(None);
+        }
+        "dev/send" => {
+            let root = daemon.root(&root_path(params)?);
+            let send = parse(params)?;
+            root.subscribe_quietly(conn, outbox);
+            turn::send(daemon, &root, send).await?
+        }
+        "dev/cancel" => {
+            let root = daemon.root(&root_path(params)?);
+            let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
+            if let Some((cx, session_id)) = conn {
+                cx.send_notification(CancelNotification::new(session_id))
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+            }
+            root.cancel_permissions();
+            json!({})
+        }
+        "dev/reset" => {
+            daemon.root(&root_path(params)?).reset();
+            json!({})
+        }
+        "dev/permissionReply" => {
+            let root = daemon.root(&root_path(params)?);
+            let reply: PermissionReply = parse(params)?;
+            let permission = match &reply.id {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.parse().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| RpcError::invalid_params("id must be a permission id"))?;
+            if !root.answer_permission(permission, reply.option_id) {
+                return Err(RpcError::new("no such pending permission"));
+            }
+            json!({})
+        }
+        "dev/shutdown" => json!({}),
+        _ => return Err(RpcError::method_not_found(method)),
+    };
+    Ok(Some(result))
+}
