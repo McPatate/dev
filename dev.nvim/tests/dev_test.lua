@@ -78,6 +78,12 @@ vim.ui.select = function(items, opts, cb)
     cb(items[2])
     return
   end
+  if opts.kind == "dev.restart" then
+    -- Answers `selects.restart`, the text of a choice.
+    selects.restart_shown = items
+    cb(selects.restart)
+    return
+  end
   if opts.kind == "dev.config" then
     -- Answers the choice at index `selects.config`.
     selects.shown = { opts.prompt, vim.tbl_map(opts.format_item, items) }
@@ -313,6 +319,30 @@ test("a long conversation is parsed in parts that a change re-parses one at a ti
   end
   ok(raw(2, 1), "first turn highlighted")
   ok(raw(vim.api.nvim_buf_line_count(buf) - 1, 6), "last turn highlighted")
+end)
+
+test("replaying over a shown conversation does not parse the old trees again", function()
+  local r = base .. "/replay"
+  local events = {}
+  for t = 1, 40 do
+    events[#events + 1] = { kind = "turn_started", mode = "raw", note = "turn " .. t }
+    events[#events + 1] = { kind = "thought", text = "Let me think.\nOk." }
+    events[#events + 1] = { kind = "message", text = "See `a.rs`, **it**.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n" }
+    for k = 1, 5 do
+      events[#events + 1] = { kind = "tool_call", id = t .. k, title = "x", tool_kind = "read", status = "completed" }
+    end
+    events[#events + 1] = { kind = "message", text = "Done:\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAll good, see `x`.\n" }
+    events[#events + 1] = { kind = "turn_ended", stop_reason = "end_turn" }
+  end
+  panel.open(r)
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  local start = vim.uv.hrtime()
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  local ms = (vim.uv.hrtime() - start) / 1e6
+  ok(ms < 60, ("second replay of %d lines took %d ms"):format(vim.api.nvim_buf_line_count(activity.buf(r)), ms))
+  panel.open(root)
 end)
 
 test("thoughts are dimmed", function()
@@ -1078,6 +1108,110 @@ test("subagents: their work is a count on their tool call line, their tasks are 
   end, "gone after a new subscribe")
 end)
 
+test("a compaction is one line updated in place, its summary folded under it", function()
+  local r = base .. "/compaction"
+  local function apply(u, live)
+    activity.apply(r, u, live or false)
+  end
+  local buf = activity.buf(r)
+  local function shown()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  apply({ kind = "turn_started", mode = "raw", note = "go" })
+  panel.open(r)
+  apply({ kind = "message", text = "some text\n" })
+  apply({ kind = "compaction", id = "k1", status = "started", trigger = "auto" })
+  eq({ "❯ go", "", "some text", "", "◇ compacting…" }, shown(), "started, after an empty line")
+  apply({ kind = "compaction_summary", id = "k1", text = "The user asked" })
+  apply({ kind = "compaction_summary", id = "k1", text = " for X.\nThen Y." })
+  apply({ kind = "tool_call", id = "t", tool_kind = "read", title = "f", status = "completed" })
+  apply({ kind = "tool_call", id = "u", tool_kind = "read", title = "g", status = "completed" })
+  eq({ 8, 9, "▸ read 2" }, fold_at(r, 8), "tool calls folded")
+  apply({ kind = "compaction_summary", id = "k1", text = "\nAnd Z." })
+  eq(
+    { "❯ go", "", "some text", "", "◇ compacting…", "The user asked for X.", "Then Y.", "And Z.", "✓ read  f", "✓ read  g" },
+    shown(),
+    "summary under its line"
+  )
+  eq({ 6, 8, "▸ summary · 3 lines" }, fold_at(r, 6), "summary folded")
+  eq({ 9, 10, "▸ read 2" }, fold_at(r, 9), "the fold below moved with its lines")
+  eq(nil, fold_at(r, 5), "the compaction line is not folded")
+  apply({ kind = "compaction", id = "k1", status = "completed", before = 412000, after = 38000 })
+  eq("◆ context compacted · 412k → 38k", shown()[5], "completed, in place")
+  local ns = vim.api.nvim_get_namespaces()["dev.activity.hl"]
+  local marks = vim.api.nvim_buf_get_extmarks(buf, ns, { 4, 0 }, { 4, -1 }, { details = true })
+  eq({ "DevCompaction" }, vim.tbl_map(function(m)
+    return m[4].hl_group
+  end, marks), "highlighted")
+  apply({ kind = "turn_ended", stop_reason = "end_turn" })
+
+  -- Outside any turn, live, its summary in one chunk.
+  local n = #shown()
+  apply({ kind = "compaction", id = "k2", status = "started" }, true)
+  apply({ kind = "compaction_summary", id = "k2", text = "one" }, true)
+  apply({ kind = "compaction_summary", id = "k2", text = " line" }, true)
+  eq({ "◇ compacting…" }, vim.list_slice(shown(), n + 1), "the line at once")
+  wait(function()
+    return shown()[n + 2] == "one line"
+  end, "summary written with its frame")
+  apply({ kind = "compaction", id = "k2", status = "completed" }, true)
+  eq({ "◆ context compacted", "one line" }, vim.list_slice(shown(), n + 1), "without sizes")
+  apply({ kind = "compaction", id = "k3", status = "started" })
+  apply({ kind = "compaction", id = "k3", status = "failed", error = "too\nlong" })
+  apply({ kind = "compaction", id = "k4", status = "started" })
+  apply({ kind = "compaction", id = "k4", status = "cancelled" })
+  eq({ "✗ compaction failed: too long", "■ compaction cancelled" }, vim.list_slice(shown(), n + 3), "failed and cancelled")
+
+  local before = shown()
+  activity.rebuild(r, {
+    { kind = "turn_started", mode = "raw", note = "go" },
+    { kind = "message", text = "some text\n" },
+    { kind = "compaction", id = "k1", status = "started", trigger = "auto" },
+    { kind = "compaction_summary", id = "k1", text = "The user asked for X.\nThen Y." },
+    { kind = "tool_call", id = "t", tool_kind = "read", title = "f", status = "completed" },
+    { kind = "tool_call", id = "u", tool_kind = "read", title = "g", status = "completed" },
+    { kind = "compaction_summary", id = "k1", text = "\nAnd Z." },
+    { kind = "compaction", id = "k1", status = "completed", before = 412000, after = 38000 },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+    { kind = "compaction", id = "k2", status = "started" },
+    { kind = "compaction_summary", id = "k2", text = "one line" },
+    { kind = "compaction", id = "k2", status = "completed" },
+    { kind = "compaction", id = "k3", status = "failed", error = "too\nlong" },
+    { kind = "compaction", id = "k4", status = "cancelled" },
+  })
+  eq(before, shown(), "replayed")
+  eq({ 6, 8, "▸ summary · 3 lines" }, fold_at(r, 6), "summary folded after a replay")
+  panel.open(root)
+
+  local function bar_has(text)
+    return function()
+      return input_bar():find(text, 1, true) ~= nil
+    end
+  end
+  push({ kind = "compaction", id = "c9", status = "started" }, true)
+  wait(bar_has("OpenCode is compacting"), "bar while compacting, idle")
+  push({ kind = "compaction", id = "c9", status = "completed" }, true)
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "bar gone")
+  assert(client():request_sync("test/session", { compacting = true }, 2000))
+  dev_client.subscribe(root)
+  wait(bar_has("OpenCode is compacting"), "from the subscribed session")
+  assert(client():request_sync("test/session", vim.empty_dict(), 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "gone after a new subscribe")
+  local other = { root = "/w/other", agent = "claude", state = "idle", turns = 1, queued = 0, compacting = true }
+  assert(client():request_sync("test/roots", { roots = { other } }, 2000))
+  wait(bar_has("other"), "another root compacting is busy")
+  ok(input_bar():match("[⠀-⣿]+ other $"), "with a spinner: " .. input_bar())
+  assert(client():request_sync("test/roots", { roots = {} }, 2000))
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "bar gone again")
+end)
+
 test("the model and effort pickers set the session's config options", function()
   local function options()
     return {
@@ -1248,7 +1382,7 @@ test("@ in the input completes files, then symbols from the language servers", f
   local provider = vim.lsp.get_clients({ bufnr = buf, name = "dev-mention" })[1]
   ok(provider ~= nil, "mention provider attached to the input")
   local triggers = provider.server_capabilities.completionProvider.triggerCharacters
-  eq({ "@", "/", ".", "-" }, triggers, "triggered by @ and path punctuation")
+  eq({ "@", "/", ".", "-", ":" }, triggers, "triggered by @, / and the punctuation of paths and command names")
   --- The completion items for the cursor at the end of `text`, as `{ label, inserted line }`.
   local function complete(text)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
@@ -1278,6 +1412,87 @@ test("@ in the input completes files, then symbols from the language servers", f
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
   vim.lsp.get_client_by_id(symbols):stop()
   eq(50, mention.MAX_ITEMS, "item limit")
+end)
+
+test("/ at the start of the prompt completes the agent's slash commands", function()
+  local buf = input.buf(root)
+  local provider = vim.lsp.get_clients({ bufnr = buf, name = "dev-mention" })[1]
+  --- `{ label, detail, description, inserted text }` of the items for `text` with the cursor
+  --- at the end of line `row` (0-based, default 0).
+  local function complete(text, row)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
+    row = row or 0
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
+    local res = assert(provider:request_sync("textDocument/completion", {
+      textDocument = { uri = vim.uri_from_bufnr(buf) },
+      position = { line = row, character = #line },
+    }, 2000, buf))
+    return vim.tbl_map(function(item)
+      local d = item.labelDetails or {}
+      local range = item.textEdit.range
+      return {
+        item.label,
+        d.detail,
+        d.description,
+        line:sub(1, range.start.character) .. item.textEdit.newText .. line:sub(range["end"].character + 1),
+        item.filterText,
+      }
+    end, res.result.items)
+  end
+  eq({}, complete("/"), "no command before the agent lists them")
+  local long = "Review the current diff, or a PR number/branch/path target, for correctness bugs at the effort level given"
+  local commands = {
+    { name = "compact", description = "Clear the conversation history but keep a summary", hint = "<optional instructions>" },
+    { name = "context", description = "Show the context usage" },
+    { name = "frontend-design:frontend-design", description = "Distinctive UI" },
+    { name = "code-review", description = long, hint = "[low|medium|high|xhigh|max|ultra] [--fix] [--comment] target" },
+  }
+  push({ kind = "commands", commands = commands }, true)
+  wait(function()
+    return #complete("/") == 4
+  end, "commands")
+  local items = complete("/")
+  eq({
+    "/compact",
+    " <optional instructions>",
+    "Clear the conversation history but keep a summary",
+    "/compact ",
+    "/",
+  }, items[1], "with its hint, inserted with a space for the arguments")
+  eq({ "/context", nil, "Show the context usage", "/context", "/" }, items[2], "no space without arguments")
+  eq(" [low|medium|high|xhigh|…", items[4][2], "long hint cut")
+  ok(vim.api.nvim_strwidth(items[4][3]) <= 50 and vim.endswith(items[4][3], "…"), "long description cut")
+  local res = provider:request_sync("textDocument/completion", {
+    textDocument = { uri = vim.uri_from_bufnr(buf) },
+    position = { line = 0, character = 1 },
+  }, 2000, buf)
+  eq(
+    "`/code-review [low|medium|high|xhigh|max|ultra] [--fix] [--comment] target`\n\n" .. long,
+    res.result.items[4].documentation.value,
+    "whole in the documentation"
+  )
+  eq({ "/compact", "/context", "/code-review" }, vim.tbl_map(function(i)
+    return i[1]
+  end, complete("/co")), "narrowed as you type")
+  eq("/co", complete("/co")[1][5], "filter text is what was typed")
+  eq({ { "/frontend-design:frontend-design", nil, "Distinctive UI", "/frontend-design:frontend-design", "/frontend-design:f" } }, complete("/frontend-design:f"), "a name with : and -")
+  eq({}, complete("/compact now"), "nothing once the name is typed")
+  eq({}, complete("ask /co"), "nothing after the start")
+  eq({}, complete(" /co"), "nothing after a space")
+  eq({}, complete("first\n/co", 1), "nothing on a later line")
+  ok(#complete("@src/") > 0, "a / in a mention still completes paths")
+  ok(#complete("/x @src/") > 0, "and after a command")
+  assert(client():request_sync("test/session", { commands = { commands[2] } }, 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return #complete("/") == 1
+  end, "commands from the subscribed session")
+  assert(client():request_sync("test/session", vim.empty_dict(), 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return #complete("/") == 0
+  end, "none in a session without them")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
 end)
 
 test("the @ menu is blink.cmp's when it is installed, else Neovim's own", function()
@@ -1559,6 +1774,244 @@ test("restart stops the daemon and resubscribes with a new client", function()
   end, "activity rebuilt from the new daemon")
 end)
 
+local function messages()
+  return vim.tbl_map(function(n)
+    return n.msg
+  end, notifications)
+end
+
+local function set_top(roots)
+  assert(client():request_sync("test/top", { roots = roots }, 2000))
+end
+
+test(":DevTop lists what every agent does, refreshed in place while open, and only then", function()
+  local top = require("dev.top")
+  top.INTERVAL = 200
+  local now = os.time()
+  local here = {
+    root = root,
+    agent = "opencode",
+    model = "opus",
+    state = "working",
+    turns = 2,
+    queued = 1,
+    since = now - 65,
+    activity = "cargo test\n  --all",
+    tools = 4,
+    usage = { used = 41000, size = 100000 },
+    cost = { amount = 1.234, currency = "USD" },
+    pid = 10,
+    cpu = 12.34,
+    rss = 300 * 1024 * 1024,
+    subagents = { { id = "a1", name = "Explore the tour", tools = 2, since = now - 5, activity = "Read x.lua" } },
+  }
+  local other = { root = "/w/hippo", agent = "claude", state = "working", turns = 1, queued = 0, tools = 0, permission = true }
+  set_top({ here, other })
+  local main_win = vim.api.nvim_get_current_win()
+  vim.cmd("DevTop")
+  ok(top.is_open(), "open")
+  local win = vim.api.nvim_get_current_win()
+  ok(win ~= main_win and vim.api.nvim_win_get_config(win).relative ~= "", "focused float")
+  local buf = vim.api.nvim_win_get_buf(win)
+  local function shown()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  wait(function()
+    return #shown() == 4
+  end, "rows")
+  local got = shown()
+  ok(got[1]:match("^ROOT +AGENT +MODEL +STATE +TIME +TOOLS +CTX +COST +CPU +MEM +DOING$"), "header: " .. got[1])
+  local col = got[1]:find("DOING", 1, true)
+  eq("cargo test --all", got[2]:sub(col), "doing, on one line")
+  eq("Read x.lua", got[3]:sub(col), "the subagent's")
+  eq("waiting for permission", got[4]:sub(col), "waiting for permission")
+  ok(got[2]:find("OpenCode +opus +working %+1 +1:0[56] +4 +41%% +%$1%.23 +12%.3%% +300M"), "root row: " .. got[2])
+  ok(got[3]:find("^  Explore the tour +0:0[56] +2 +Read x%.lua$"), "subagent row: " .. got[3])
+  ok(got[4]:find("^/w/hippo +Claude Code +%- +working +%- +0 +%- +%- +%- +%-"), "other row: " .. got[4])
+  local ns = vim.api.nvim_get_namespaces()["dev.top"]
+  local function groups(row)
+    local out = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, { row, 0 }, { row, -1 }, { details = true })) do
+      out[#out + 1] = m[4].line_hl_group or m[4].hl_group
+    end
+    table.sort(out)
+    return out
+  end
+  eq({ "DevTopHeader" }, groups(0), "header")
+  eq({ "DevTopCurrent", "DevTopWorking" }, groups(1), "this root's row stands out")
+  eq({ "DevTopPermission", "DevTopWorking" }, groups(3), "another root")
+
+  vim.api.nvim_win_set_cursor(win, { 3, 0 })
+  local changed = {}
+  vim.api.nvim_buf_attach(buf, false, {
+    on_lines = function(_, _, _, first, last_old, last_new)
+      changed[#changed + 1] = { first, last_old, last_new }
+    end,
+  })
+  here.since, here.subagents[1].since = now, now
+  other.permission, other.state, other.compacting = nil, "idle", true
+  set_top({ here, other })
+  wait(function()
+    return shown()[4]:find("compacting…", 1, true) ~= nil
+  end, "refresh")
+  ok(shown()[4]:find("idle", 1, true), "state: " .. shown()[4])
+  ok(#changed >= 1 and vim.iter(changed):all(function(c)
+    return c[3] - c[1] == 1 and c[2] == c[3]
+  end), "lines replaced one by one: " .. vim.inspect(changed))
+  eq({ 3, 0 }, vim.api.nvim_win_get_cursor(win), "cursor row kept")
+
+  set_top({})
+  wait(function()
+    return #shown() == 1
+  end, "rows gone")
+  eq({ "ROOT  AGENT  MODEL  STATE  TIME  TOOLS  CTX  COST  CPU  MEM  DOING" }, shown(), "no agent")
+
+  local function asked()
+    return #received("dev/top")
+  end
+  local start, n = vim.uv.now(), asked()
+  vim.wait(650)
+  local rate = (asked() - n) / (vim.uv.now() - start) * top.INTERVAL
+  ok(rate <= 1.01, "at most one request per interval: " .. rate)
+  vim.api.nvim_feedkeys("q", "x", false)
+  ok(not top.is_open(), "q closes it")
+  ok(not vim.api.nvim_win_is_valid(win), "window closed")
+  eq(main_win, vim.api.nvim_get_current_win(), "back where it was opened from")
+  vim.wait(50)
+  n = asked()
+  vim.wait(500)
+  eq(n, asked(), "no request once closed")
+
+  vim.cmd("DevTop")
+  win = vim.api.nvim_get_current_win()
+  wait(function()
+    return asked() > n
+  end, "asks again when reopened")
+  vim.cmd("tabnew")
+  vim.wait(50)
+  n = asked()
+  vim.wait(500)
+  eq(n, asked(), "no request while its tabpage is not shown")
+  vim.cmd("tabclose")
+  wait(function()
+    return asked() > n
+  end, "asks again when shown")
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("DevTop")
+  ok(not top.is_open(), "the command toggles it")
+  ok(vim.fn.maparg("<leader>at", "n") ~= "", "<leader>at")
+  top.INTERVAL = 1000
+end)
+
+--- `{ restarted, shutdown requests }` after `fn`, waiting `ms` for a restart.
+local function restarting(fn, ms)
+  local old = client().id
+  fn()
+  local restarted = vim.wait(ms or 1000, function()
+    local c = client()
+    return c ~= nil and c.id ~= old and c.initialized
+  end, 10)
+  return restarted
+end
+
+local busy_top = {
+  {
+    root = root,
+    agent = "opencode",
+    state = "working",
+    turns = 1,
+    queued = 1,
+    tools = 1,
+    activity = "cargo build",
+    subagents = { { id = "a1", name = "Explore", tools = 1, activity = "Read y" } },
+  },
+}
+
+test(":DevRestart asks while an agent is busy; restart now gives the waiting prompts back first", function()
+  notifications = {}
+  set_top(busy_top)
+  selects.restart = "cancel"
+  ok(not restarting(function()
+    vim.cmd("DevRestart")
+  end, 300), "cancel keeps the daemon")
+  eq({ "restart now", "restart when idle", "cancel" }, selects.restart_shown, "choices")
+  eq({ "dev: busy agents\n" .. root .. ": cargo build · 1 queued\n  ↳ Explore · Read y" }, messages(), "what is busy")
+  eq(0, #received("dev/shutdown"), "no shutdown")
+
+  type_and_send("hold")
+  wait(working, "turn")
+  type_and_send("waiting one")
+  type_and_send("waiting two")
+  wait(function()
+    return #activity.queue(root) == 2
+  end, "queued")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "typed" })
+  set_top(busy_top)
+  notifications = {}
+  selects.restart = "restart now"
+  ok(restarting(function()
+    vim.cmd("DevRestart")
+  end, 4000), "restarted")
+  eq({ "waiting one", "", "waiting two", "", "typed" }, input_lines(), "prompts back in the input, in send order")
+  eq("dev: 2 prompts are back in the input box", messages()[2], "said so")
+  eq(2, #messages(), "no error")
+  eq(nil, pending(), "nothing pending")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+end)
+
+test(":DevRestart can wait for every agent to be idle, told by dev/roots", function()
+  local busy = { root = root, agent = "opencode", state = "working", turns = 1, queued = 0 }
+  local function roots(list)
+    assert(client():request_sync("test/roots", { roots = list }, 2000))
+  end
+  roots({ busy })
+  wait(function()
+    return #dev_client.roots == 1
+  end, "roots")
+  set_top(busy_top)
+  selects.restart = "restart when idle"
+  notifications = {}
+  ok(not restarting(function()
+    vim.cmd("DevRestart")
+  end, 300), "waits")
+  wait(function()
+    return input_bar():find("↻ restart pending", 1, true) ~= nil
+  end, "marker in the bar")
+  eq("dev: the daemon restarts once every agent is idle", messages()[#messages()], "said so")
+  selects.restart = "cancel the wait"
+  vim.cmd("DevRestart")
+  eq({ "restart now", "cancel the wait" }, selects.restart_shown, "second :DevRestart")
+  ok(not input_bar():find("restart pending", 1, true), "marker gone")
+  roots({ vim.tbl_extend("force", busy, { state = "idle" }) })
+  vim.wait(100)
+  eq(0, #received("dev/shutdown"), "no restart once the wait is cancelled")
+
+  roots({ busy, { root = "/w/other", state = "idle", turns = 0, queued = 2 } })
+  selects.restart = "restart when idle"
+  vim.cmd("DevRestart")
+  wait(function()
+    return input_bar():find("↻ restart pending", 1, true) ~= nil
+  end, "waiting again")
+  roots({ vim.tbl_extend("force", busy, { state = "idle" }), { root = "/w/other", state = "idle", turns = 0, queued = 2 } })
+  vim.wait(100)
+  eq(0, #received("dev/shutdown"), "still a queued send")
+  notifications = {}
+  ok(restarting(function()
+    roots({})
+  end, 4000), "restarted once idle")
+  ok(vim.tbl_contains(messages(), "dev: every agent is idle, restarting the daemon"), "said so: " .. vim.inspect(messages()))
+  ok(not input_bar():find("restart pending", 1, true), "marker gone after the restart")
+end)
+
+test(":DevRestart! restarts without asking", function()
+  set_top(busy_top)
+  selects.restart, selects.restart_shown = nil, nil
+  ok(restarting(function()
+    vim.cmd("DevRestart!")
+  end, 4000), "restarted")
+  eq(nil, selects.restart_shown, "not asked")
+end)
+
 test("opening the panel starts the client, which subscribes to the conversation", function()
   panel.close()
   local old = client()
@@ -1598,12 +2051,6 @@ end
 local function tour_header()
   local l = virt_lines("DevTourHeader")[1]
   return l and l[3]
-end
-
-local function messages()
-  return vim.tbl_map(function(n)
-    return n.msg
-  end, notifications)
 end
 
 local tour_file = root .. "/src/a.lua"

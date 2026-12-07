@@ -53,6 +53,9 @@ M.others = function()
   return {}
 end
 
+--- Whether a restart of the daemon waits for the agents to be idle; set by `dev`.
+M.restart_pending = false
+
 ---@type table<string, integer>
 local bufs = {}
 
@@ -399,7 +402,7 @@ local function bar(root, width)
   local queued = queues[root] or 0
   local right, working = {}, false
   for _, r in ipairs(M.others(root)) do
-    local busy = r.state == "working"
+    local busy = r.state == "working" or r.compacting == true
     working = working or busy
     local name = vim.fs.basename(r.root)
     if (r.queued or 0) > 0 then
@@ -414,13 +417,16 @@ local function bar(root, width)
     end
   end
   local subagents = M.subagents(root)
-  if not (status or queued > 0 or working or #subagents > 0) then
+  if not (status or queued > 0 or working or #subagents > 0 or M.restart_pending) then
     return "", false
   end
   if not status and usage then
     left[1] = { "DevInputHint", " " .. usage }
   end
   local tail = queued > 0 and { "DevInputQueue", ("  ⧗ %d"):format(queued) }
+  if M.restart_pending then
+    tail = { "DevInputQueue", (tail and tail[2] or "") .. "  ↻ restart pending" }
+  end
   local text, used = render(left)
   local others, others_width = render(right)
   if #right > 0 then

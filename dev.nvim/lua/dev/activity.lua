@@ -103,10 +103,21 @@ function M.highlights()
     DevPermission = "DiagnosticInfo",
     DevFold = "Comment",
     DevPendingPrompt = "Comment",
+    DevCompaction = "DiagnosticHint",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
+end
+
+--- `n` tokens in a few characters: 850, 1.3k, 12k.
+function M.compact(n)
+  if n < 1000 then
+    return tostring(n)
+  elseif n < 10000 then
+    return ("%.1fk"):format(math.floor(n / 100) / 10)
+  end
+  return ("%dk"):format(math.floor(n / 1000))
 end
 
 local function oneline(s)
@@ -126,6 +137,7 @@ local function reset(v)
   v.blocks, v.block, v.folds = {}, nil, nil
   v.prompts, v.pending, v.expanded = {}, {}, nil
   v.regions = {}
+  v.compactions = {}
 end
 
 local function done(t)
@@ -165,6 +177,11 @@ end
 --- the number of the block's items inside the fold; false when it has none. Kept once the
 --- block is closed and all its items are done.
 local function block_fold(v, b)
+  local c = b.summary
+  if c then
+    local first = mark_row(v, b.mark) + 2
+    return c.count > 0 and { first, first + c.count - 1, b, c.count }
+  end
   if b.fold ~= nil then
     return b.fold
   end
@@ -251,6 +268,9 @@ function M.foldtext()
     return vim.fn.foldtext()
   end
   local b = fold[3]
+  if b.summary then
+    return { { ("▸ summary · %d line%s"):format(fold[4], fold[4] == 1 and "" or "s"), "DevFold" } }
+  end
   local order, counts, failed = {}, {}, 0
   for i = 1, fold[4] do
     local item = b.items[i]
@@ -753,6 +773,82 @@ local function subagent_call(v, parent, id)
   end
 end
 
+--- The line of compaction `c` and its highlight group.
+local function compaction_text(c)
+  local status = c.status
+  if status == "completed" then
+    local before, after = tonumber(val(c.before)), tonumber(val(c.after))
+    local sizes = before and after and (" · %s → %s"):format(M.compact(before), M.compact(after)) or ""
+    return "◆ context compacted" .. sizes, "DevCompaction"
+  elseif status == "failed" then
+    local err = val(c.error)
+    return "✗ compaction failed" .. (err and ": " .. oneline(err) or ""), "DevFailed"
+  elseif status == "cancelled" then
+    return "■ compaction cancelled", "DevFooter"
+  end
+  return "◇ compacting…", "DevCompaction"
+end
+
+--- The compaction `id`, its line written at the end when new; its summary is folded under it.
+local function compaction(v, id)
+  local c = v.compactions[id]
+  if c then
+    return c
+  end
+  c = { id = id, status = "started", count = 0 }
+  v.compactions[id] = c
+  local gap = v.stream == "message"
+  close_stream(v)
+  block_end(v)
+  if gap then
+    append(v, { "" })
+  end
+  local line, group = compaction_text(c)
+  local row = append(v, { line })
+  c.mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
+  v.blocks[#v.blocks + 1] = { summary = c, mark = c.mark }
+  range_hl(v, row, #line, group)
+  return c
+end
+
+--- Appends `text` to the summary of compaction `id`, under its line.
+local function summary(v, id, text)
+  local c = compaction(v, id)
+  local parts = vim.split(text, "\n", { plain = true })
+  local row, count = mark_row(v, c.mark) + c.count, c.count
+  local below = row + 1 < api.nvim_buf_line_count(v.buf)
+  if count == 0 then
+    api.nvim_buf_set_lines(v.buf, row + 1, row + 1, false, parts)
+    c.count = #parts
+  else
+    local len = #api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
+    api.nvim_buf_set_text(v.buf, row, len, row, len, parts)
+    c.count = c.count + #parts - 1
+  end
+  if below and c.count ~= count then
+    -- The lines below moved.
+    for _, b in ipairs(v.blocks) do
+      b.fold = nil
+    end
+  end
+end
+
+local function compaction_update(v, u)
+  local c = compaction(v, u.id)
+  for _, k in ipairs({ "status", "before", "after", "error" }) do
+    if val(u[k]) ~= nil then
+      c[k] = u[k]
+    end
+  end
+  local row = mark_row(v, c.mark)
+  local line, group = compaction_text(c)
+  local old = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
+  if old ~= line then
+    api.nvim_buf_set_text(v.buf, row, 0, row, #old, { line })
+  end
+  range_hl(v, row, #line, group)
+end
+
 local function plan(v, entries)
   local lines, hls = {}, {}
   for i, e in ipairs(entries) do
@@ -903,6 +999,10 @@ local function show(v, u, live)
     draw_pending(v)
   elseif kind == "unqueued" then
     take(v, val(u.client_id), u.id)
+  elseif kind == "compaction" then
+    compaction_update(v, u)
+  elseif kind == "compaction_summary" then
+    summary(v, u.id, u.text or "")
   elseif val(u.parent) then
     -- The work of a subagent shows as a count on its own tool call line.
     if kind == "tool_call" or kind == "tool_call_update" then
@@ -939,7 +1039,11 @@ local function flush(v)
   v.chunks = nil
   edit(v, function()
     for _, c in ipairs(chunks) do
-      stream(v, c[1], c[2])
+      if c[1] == "compaction_summary" then
+        summary(v, c[3], c[2])
+      else
+        stream(v, c[1], c[2])
+      end
     end
   end)
 end
@@ -949,7 +1053,7 @@ end
 function M.apply(root, u, live)
   local v = view(root)
   local kind = u.kind
-  if kind == "message" or kind == "thought" then
+  if kind == "message" or kind == "thought" or kind == "compaction_summary" then
     if val(u.parent) then
       return
     end
@@ -968,10 +1072,10 @@ function M.apply(root, u, live)
         )
       end
       local last = chunks[#chunks]
-      if last and last[1] == kind then
+      if last and last[1] == kind and last[3] == u.id then
         last[2] = last[2] .. (u.text or "")
       else
-        chunks[#chunks + 1] = { kind, u.text or "" }
+        chunks[#chunks + 1] = { kind, u.text or "", u.id }
       end
       return
     end
@@ -991,6 +1095,11 @@ function M.rebuild(root, events)
   end, v.pending)
   -- The events hold them.
   v.chunks = nil
+  -- Trees edited by every line of the replay take seconds to parse again: drop them.
+  local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
+  if parser then
+    parser:invalidate(true)
+  end
   edit(v, function()
     api.nvim_buf_clear_namespace(v.buf, ns, 0, -1)
     api.nvim_buf_clear_namespace(v.buf, hl_ns, 0, -1)

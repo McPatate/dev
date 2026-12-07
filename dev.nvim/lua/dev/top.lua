@@ -1,0 +1,347 @@
+local api = vim.api
+local conn = require("dev.client")
+
+local M = {}
+
+--- Milliseconds between the starts of two `dev/top` requests: each one costs the daemon a `ps`.
+M.INTERVAL = 1000
+
+local DOING_WIDTH = 60
+
+local HEADER = { "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "DOING" }
+local STATE, DOING = 4, 11
+
+local ns = api.nvim_create_namespace("dev.top")
+
+--- The open view: `{ buf, win, root, timer, group, asking?, paused? }`.
+local view
+
+function M.highlights()
+  local links = {
+    DevTopHeader = "Title",
+    DevTopCurrent = "CursorLine",
+    DevTopWorking = "DiagnosticWarn",
+    DevTopIdle = "Comment",
+    DevTopPermission = "DiagnosticInfo",
+  }
+  for group, link in pairs(links) do
+    api.nvim_set_hl(0, group, { link = link, default = true })
+  end
+end
+
+local function field(x)
+  x = conn.val(x)
+  return x == nil and "-" or tostring(x)
+end
+
+--- The time since `since` (unix seconds) as `m:ss` or `h:mm:ss`.
+local function elapsed(since, now)
+  since = tonumber(conn.val(since))
+  if not since then
+    return "-"
+  end
+  local s = math.max(0, now - since)
+  local h, m = math.floor(s / 3600), math.floor(s / 60) % 60
+  return h > 0 and ("%d:%02d:%02d"):format(h, m, s % 60) or ("%d:%02d"):format(m, s % 60)
+end
+
+local function bytes(n)
+  n = tonumber(conn.val(n))
+  if not n then
+    return "-"
+  end
+  local unit = "B"
+  for _, larger in ipairs({ "K", "M", "G" }) do
+    if n < 1024 then
+      break
+    end
+    n, unit = n / 1024, larger
+  end
+  return (n < 10 and unit ~= "B") and ("%.1f%s"):format(n, unit) or ("%.0f%s"):format(n, unit)
+end
+
+local function doing(text)
+  local line = vim.trim((tostring(conn.val(text) or "")):gsub("%s+", " "))
+  if vim.fn.strchars(line) > DOING_WIDTH then
+    line = vim.fn.strcharpart(line, 0, DOING_WIDTH - 1) .. "…"
+  end
+  return line
+end
+
+--- The table rows of the `dev/top` `roots`: `{ cells, root?, current?, group? }[]`, a root's
+--- subagents under it.
+local function rows(roots, current)
+  local now = os.time()
+  local out = { { cells = HEADER, header = true } }
+  for _, r in ipairs(roots) do
+    local id = conn.val(r.agent)
+    local agent = id and conn.agents[id] and conn.agents[id].name or id
+    local state = field(r.state)
+    if (tonumber(conn.val(r.queued)) or 0) > 0 then
+      state = ("%s +%d"):format(state, r.queued)
+    end
+    local usage = conn.val(r.usage)
+    local used, size = usage and tonumber(conn.val(usage.used)), usage and tonumber(conn.val(usage.size))
+    local cost = conn.val(r.cost)
+    local amount = cost and tonumber(conn.val(cost.amount))
+    local cpu = tonumber(conn.val(r.cpu))
+    local permission = conn.val(r.permission) == true
+    local compacting = conn.val(r.compacting) == true
+    out[#out + 1] = {
+      cells = {
+        vim.fn.fnamemodify(r.root, ":~"),
+        agent or "-",
+        field(r.model),
+        state,
+        elapsed(r.since, now),
+        field(r.tools),
+        (used and size and size > 0) and ("%d%%"):format(math.floor(used * 100 / size)) or "-",
+        amount
+            and (cost.currency == "USD" and ("$%.2f"):format(amount) or ("%.2f %s"):format(amount, field(cost.currency)))
+          or "-",
+        cpu and ("%.1f%%"):format(cpu) or "-",
+        bytes(r.rss),
+        permission and "waiting for permission" or compacting and "compacting…" or doing(r.activity),
+      },
+      current = r.root == current,
+      working = r.state == "working" or compacting,
+      permission = permission,
+    }
+    for _, a in ipairs(conn.val(r.subagents) or {}) do
+      local cells =
+        { "  " .. doing(a.name), "", "", "", elapsed(a.since, now), field(a.tools), "", "", "", "", doing(a.activity) }
+      if conn.val(a.background) == true then
+        cells[STATE] = "background"
+      end
+      out[#out + 1] = { cells = cells }
+    end
+  end
+  return out
+end
+
+--- The lines of `list` in aligned columns, and the highlights `{ row, col, end_col?, group }`.
+local function layout(list)
+  local widths = {}
+  for _, row in ipairs(list) do
+    for i, cell in ipairs(row.cells) do
+      widths[i] = math.max(widths[i] or 0, api.nvim_strwidth(cell))
+    end
+  end
+  local lines, hls = {}, {}
+  for n, row in ipairs(list) do
+    local parts, col = {}, 0
+    for i, cell in ipairs(row.cells) do
+      local text = i < #row.cells and cell .. (" "):rep(widths[i] - api.nvim_strwidth(cell) + 2) or cell
+      local group = i == STATE and not row.header and cell ~= "" and (row.working and "DevTopWorking" or "DevTopIdle")
+        or i == DOING and row.permission and "DevTopPermission"
+      if group then
+        hls[#hls + 1] = { n - 1, col, col + #cell, group }
+      end
+      parts[i] = text
+      col = col + #text
+    end
+    lines[n] = (table.concat(parts):gsub("%s+$", ""))
+    if row.header then
+      hls[#hls + 1] = { n - 1, 0, nil, "DevTopHeader" }
+    elseif row.current then
+      hls[#hls + 1] = { n - 1, 0, nil, "DevTopCurrent" }
+    end
+  end
+  return lines, hls
+end
+
+--- Writes `lines` over the buffer's, changing only the lines that differ; the cursor keeps its row.
+local function put(v, lines, hls)
+  local buf = v.buf
+  local old = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local cursor = api.nvim_win_get_cursor(v.win)
+  vim.bo[buf].modifiable = true
+  for i = 1, math.min(#old, #lines) do
+    if old[i] ~= lines[i] then
+      api.nvim_buf_set_lines(buf, i - 1, i, false, { lines[i] })
+    end
+  end
+  if #old > #lines then
+    api.nvim_buf_set_lines(buf, #lines, -1, false, {})
+  elseif #lines > #old then
+    api.nvim_buf_set_lines(buf, #old, -1, false, vim.list_slice(lines, #old + 1))
+  end
+  vim.bo[buf].modifiable = false
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  for _, h in ipairs(hls) do
+    if h[3] then
+      api.nvim_buf_set_extmark(buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
+    else
+      api.nvim_buf_set_extmark(buf, ns, h[1], 0, { line_hl_group = h[4] })
+    end
+  end
+  local width = 40
+  for _, l in ipairs(lines) do
+    width = math.max(width, api.nvim_strwidth(l))
+  end
+  local config = api.nvim_win_get_config(v.win)
+  width = math.min(width, vim.o.columns - 4)
+  local height = math.max(1, math.min(#lines, math.floor(vim.o.lines / 2)))
+  if config.width ~= width or config.height ~= height then
+    api.nvim_win_set_config(v.win, { width = width, height = height })
+  end
+  pcall(api.nvim_win_set_cursor, v.win, { math.min(cursor[1], #lines), cursor[2] })
+end
+
+local function visible(v)
+  return api.nvim_win_is_valid(v.win)
+    and api.nvim_win_get_buf(v.win) == v.buf
+    and api.nvim_win_get_tabpage(v.win) == api.nvim_get_current_tabpage()
+end
+
+--- The root to ask through: the view's when its client runs, else any running client's.
+local function via(v)
+  if conn.get(v.root) then
+    return v.root
+  end
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
+    if not c:is_stopped() and c.root_dir then
+      return c.root_dir
+    end
+  end
+  return v.root
+end
+
+local poll
+
+--- Asks `dev/top` and shows the answer, then asks again INTERVAL after this request started;
+--- stops asking while the view is not on screen.
+function poll(v)
+  if view ~= v or v.asking then
+    return
+  end
+  if not visible(v) then
+    v.paused = true
+    return
+  end
+  v.paused = false
+  v.asking = vim.uv.now()
+  conn.request(via(v), "dev/top", {}, function(err, result)
+    local started = v.asking
+    v.asking = nil
+    if view ~= v or not api.nvim_win_is_valid(v.win) then
+      return
+    end
+    local title = " dev top "
+    if err then
+      title = (" dev top · %s "):format(err.message or "no answer")
+    else
+      put(v, layout(rows(conn.val(result.roots) or {}, v.root)))
+    end
+    if api.nvim_win_get_config(v.win).title then
+      pcall(api.nvim_win_set_config, v.win, { title = title })
+    end
+    v.timer:start(
+      math.max(0, M.INTERVAL - (vim.uv.now() - started)),
+      0,
+      vim.schedule_wrap(function()
+        poll(v)
+      end)
+    )
+  end, true)
+end
+
+local function stop(v)
+  if view == v then
+    view = nil
+  end
+  v.timer:stop()
+  if not v.timer:is_closing() then
+    v.timer:close()
+  end
+  pcall(api.nvim_del_augroup_by_id, v.group)
+end
+
+function M.close()
+  local v = view
+  if not v then
+    return
+  end
+  stop(v)
+  if api.nvim_win_is_valid(v.win) then
+    pcall(api.nvim_win_close, v.win, true)
+  end
+end
+
+--- Whether the view is open in the current tabpage.
+function M.is_open()
+  return view ~= nil and visible(view)
+end
+
+--- Opens a float listing what every agent of the daemon is doing, refreshed once a second while
+--- it is on screen; `q` closes it.
+function M.open()
+  if view then
+    if visible(view) then
+      api.nvim_set_current_win(view.win)
+      return
+    end
+    M.close()
+  end
+  local root = conn.root()
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].modifiable = false
+  api.nvim_buf_set_name(buf, "dev://top")
+  local width = math.min(100, vim.o.columns - 4)
+  local win = api.nvim_open_win(buf, true, {
+    relative = "editor",
+    row = 1,
+    col = math.floor((vim.o.columns - width) / 2),
+    width = width,
+    height = 1,
+    border = vim.o.winborder == "" and "rounded" or nil,
+    title = " dev top ",
+    title_pos = "center",
+  })
+  for name, value in pairs({
+    wrap = false,
+    number = false,
+    relativenumber = false,
+    signcolumn = "no",
+    foldcolumn = "0",
+    statuscolumn = "",
+    cursorline = false,
+    list = false,
+    spell = false,
+  }) do
+    api.nvim_set_option_value(name, value, { scope = "local", win = win })
+  end
+  local v = { buf = buf, win = win, root = root, timer = assert(vim.uv.new_timer()) }
+  v.group = api.nvim_create_augroup("dev.top", { clear = true })
+  view = v
+  api.nvim_create_autocmd("BufWipeout", {
+    group = v.group,
+    buf = buf,
+    callback = function()
+      stop(v)
+    end,
+  })
+  api.nvim_create_autocmd("TabEnter", {
+    group = v.group,
+    callback = function()
+      if v.paused then
+        poll(v)
+      end
+    end,
+  })
+  for _, lhs in ipairs({ "q", "<Esc>" }) do
+    vim.keymap.set("n", lhs, M.close, { buf = buf, desc = "dev: close top" })
+  end
+  poll(v)
+end
+
+function M.toggle()
+  if M.is_open() then
+    M.close()
+  else
+    M.open()
+  end
+end
+
+return M

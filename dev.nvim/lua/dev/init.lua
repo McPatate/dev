@@ -6,6 +6,7 @@ local history = require("dev.history")
 local input = require("dev.input")
 local panel = require("dev.panel")
 local statusline = require("dev.statusline")
+local top = require("dev.top")
 local tour = require("dev.tour")
 
 local M = {}
@@ -229,6 +230,26 @@ local function send(root, params)
   end, failed)
 end
 
+--- Puts the prompts of the sends of `root` (of every root when nil) that the agent did not take
+--- yet back in the input box; returns how many came back.
+local function reclaim(root)
+  local n = 0
+  for client_id, s in pairs(unsent) do
+    if root == nil or s.root == root then
+      activity.unpend(s.root, client_id)
+      if give_back(client_id) then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+-- The answers to sends of a client that exited never come.
+conn.on_exit = function(root)
+  reclaim(root)
+end
+
 conn.on_update = function(root, u)
   local client_id = conn.val(u.client_id)
   if u.kind == "turn_started" or u.kind == "steered" then
@@ -285,26 +306,21 @@ function input.agent_name(root)
   return agent and agent.name or id or "agent"
 end
 
---- What the agent of `root` is doing while a turn runs, with the seconds since it started
---- when known; nil when idle.
---- `n` in a few characters: 850, 1.3k, 12k.
-local function compact(n)
-  if n < 1000 then
-    return tostring(n)
-  elseif n < 10000 then
-    return ("%.1fk"):format(math.floor(n / 100) / 10)
-  end
-  return ("%dk"):format(math.floor(n / 1000))
-end
+local compact = activity.compact
 
+--- What the agent of `root` is doing while a turn or a compaction runs, with the seconds since
+--- the turn started when known; nil when idle.
 function input.status(root)
   local st = conn.states[root]
-  if not (st and st.session and st.session.state == "working") then
+  local working = st and st.session and st.session.state == "working"
+  if not (working or st and st.compacting) then
     return nil
   end
-  local text = input.agent_name(root)
-    .. (permission.pending(root) > 0 and " is waiting for permission" or " is working")
-  if st.turn_started then
+  local doing = permission.pending(root) > 0 and " is waiting for permission"
+    or st.compacting and " is compacting"
+    or " is working"
+  local text = input.agent_name(root) .. doing
+  if working and st.turn_started then
     text = ("%s · %ds"):format(text, (vim.uv.now() - st.turn_started) / 1000)
   end
   if st.streamed > 0 then
@@ -562,13 +578,8 @@ function M.select_agent()
   end)
 end
 
---- Stops the daemon (to pick up a rebuilt binary) and restarts every `dev` client.
-function M.restart()
-  local clients = vim.lsp.get_clients({ name = "dev" })
-  if #clients == 0 then
-    conn.ensure(conn.root())
-    return
-  end
+--- Stops the daemon (to pick up a rebuilt binary) and restarts the `dev` clients `clients`.
+local function restart_daemon(clients)
   local done = false
   local function restart_all()
     if done then
@@ -608,6 +619,111 @@ function M.restart()
     vim.schedule(restart_all)
   end)
   vim.defer_fn(restart_all, 2000)
+end
+
+--- Whether a `:DevRestart` waits for every agent to be idle.
+local restart_waiting = false
+
+local function wait_restart(on)
+  restart_waiting = on
+  input.restart_pending = on
+  input.refresh()
+end
+
+--- Gives this editor's waiting prompts back to the input and restarts the daemon.
+local function restart_now()
+  local clients = vim.lsp.get_clients({ name = "dev" })
+  wait_restart(false)
+  local n = reclaim()
+  if n > 0 then
+    vim.notify(("dev: %d prompt%s back in the input box"):format(n, n == 1 and " is" or "s are"))
+  end
+  if #clients == 0 then
+    conn.ensure(conn.root())
+    return
+  end
+  restart_daemon(clients)
+end
+
+--- The `dev/roots` or `dev/top` entries of `roots` that run a turn or a compaction, or have
+--- sends waiting.
+local function active(roots)
+  return vim.tbl_filter(function(r)
+    return r.state == "working" or conn.val(r.compacting) == true or (tonumber(conn.val(r.queued)) or 0) > 0
+  end, roots)
+end
+
+conn.on_roots_changed = function(roots)
+  if restart_waiting and #active(roots) == 0 then
+    vim.notify("dev: every agent is idle, restarting the daemon")
+    restart_now()
+  end
+end
+
+--- What the `dev/top` entries `roots` are doing, one line each, their subagents under them.
+local function describe(roots)
+  local lines = {}
+  for _, r in ipairs(roots) do
+    local doing = conn.val(r.permission) and "waiting for permission"
+      or conn.val(r.compacting) and "compacting"
+      or conn.val(r.activity)
+      or r.state
+    local line = ("%s: %s"):format(vim.fn.fnamemodify(r.root, ":~"), (tostring(doing):gsub("%s+", " ")))
+    local queued = tonumber(conn.val(r.queued)) or 0
+    if queued > 0 then
+      line = ("%s · %d queued"):format(line, queued)
+    end
+    lines[#lines + 1] = line
+    for _, a in ipairs(conn.val(r.subagents) or {}) do
+      local what = conn.val(a.activity)
+      lines[#lines + 1] = ("  ↳ %s%s"):format(a.name, what and " · " .. what:gsub("%s+", " ") or "")
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+--- Restarts the daemon (to pick up a rebuilt binary), which cuts the running turns and drops
+--- the waiting sends: asks first while any agent is busy, unless `force`.
+function M.restart(force)
+  local clients = vim.lsp.get_clients({ name = "dev" })
+  if force or #clients == 0 then
+    return restart_now()
+  end
+  if restart_waiting then
+    vim.ui.select({ "restart now", "cancel the wait" }, {
+      prompt = "dev: the restart waits for the agents to be idle",
+      kind = "dev.restart",
+    }, function(choice)
+      if choice == "restart now" then
+        restart_now()
+      elseif choice == "cancel the wait" then
+        wait_restart(false)
+        vim.notify("dev: restart cancelled")
+      end
+    end)
+    return
+  end
+  clients[1]:request("dev/top", {}, function(err, result)
+    local busy = active(not err and result and conn.val(result.roots) or conn.roots)
+    if #busy == 0 then
+      return restart_now()
+    end
+    vim.notify("dev: busy agents\n" .. describe(busy))
+    vim.ui.select({ "restart now", "restart when idle", "cancel" }, {
+      prompt = "dev: restarting cuts their turns",
+      kind = "dev.restart",
+    }, function(choice)
+      if choice == "restart now" then
+        restart_now()
+      elseif choice == "restart when idle" then
+        if #active(conn.roots) == 0 then
+          return restart_now()
+        end
+        wait_restart(true)
+        vim.notify("dev: the daemon restarts once every agent is idle")
+      end
+    end)
+  end)
 end
 
 --- Short description of the session of the current root for a statusline; empty without one.
@@ -658,7 +774,10 @@ local function commands()
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
   cmd("DevModel", M.model, { desc = "dev: choose the agent's model" })
   cmd("DevEffort", M.effort, { desc = "dev: choose the agent's effort" })
-  cmd("DevRestart", M.restart, { desc = "dev: restart the daemon and the client" })
+  cmd("DevRestart", function(o)
+    M.restart(o.bang)
+  end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
+  cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
   cmd("DevTourNext", function()
     tour.go(1)
   end, { desc = "dev: next hunk of the change tour" })
@@ -695,6 +814,7 @@ local function keymaps()
   map("<leader>N", function()
     tour.go(-1)
   end, "dev: previous hunk of the change tour")
+  map("<leader>at", top.toggle, "dev: what every agent is doing")
   map("<leader>ad", tour.toggle_diff, "dev: toggle the inline diff of the tour hunk")
 end
 
@@ -745,6 +865,7 @@ function M.setup(opts)
     activity.highlights()
     input.highlights()
     tour.highlights()
+    top.highlights()
   end
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })

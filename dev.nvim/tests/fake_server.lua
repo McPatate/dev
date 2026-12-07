@@ -26,6 +26,8 @@ local cancelled = false
 local cancel_order = "updates"
 -- Merged into the session `dev/subscribe` returns.
 local session_extra = {}
+-- What `dev/top` answers; set by `test/top`.
+local top = { roots = {} }
 local exit = false
 
 local function write(msg)
@@ -312,6 +314,13 @@ local requests = {
   end,
   ["dev/watch"] = function()
     return { roots = {} }
+  end,
+  ["dev/top"] = function()
+    return top
+  end,
+  ["test/top"] = function(params)
+    top = params
+    return vim.empty_dict()
   end,
   ["test/roots"] = function(params)
     notify("dev/roots", params)

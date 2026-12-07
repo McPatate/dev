@@ -14,6 +14,11 @@ M.FILETYPE = "dev-input"
 local NAME = "dev-mention"
 local FILE_KIND = vim.lsp.protocol.CompletionItemKind.File
 local REFERENCE_KIND = vim.lsp.protocol.CompletionItemKind.Reference
+-- Not a function: blink.cmp would add brackets after one.
+local COMMAND_KIND = vim.lsp.protocol.CompletionItemKind.Keyword
+-- Display cells of a command's hint and description in the menu; the documentation has them whole.
+local HINT_WIDTH = 24
+local DESCRIPTION_WIDTH = 50
 
 ---@type table<string, { list: string[], at: integer }>
 local files = {}
@@ -77,8 +82,52 @@ local function list_symbols(root, query, cb)
   vim.defer_fn(finish, M.SYMBOL_TIMEOUT)
 end
 
+local function cut(text, width)
+  text = vim.trim((tostring(text):gsub("%s+", " ")))
+  return api.nvim_strwidth(text) > width and vim.fn.strcharpart(text, 0, width - 1) .. "…" or text
+end
+
+--- The slash commands of the agent of `root` matching `query`, typed after the `/` that starts
+--- the prompt, as completion items replacing `range`.
+local function commands(root, query, range)
+  local list = conn.states[root] and conn.states[root].commands or {}
+  local names = vim.tbl_map(function(c)
+    return c.name
+  end, list)
+  local by_name = {}
+  for _, c in ipairs(list) do
+    by_name[c.name] = c
+  end
+  local items = {}
+  for _, name in ipairs(query == "" and names or vim.fn.matchfuzzy(names, query)) do
+    local c = by_name[name]
+    local hint, description = conn.val(c.hint), conn.val(c.description)
+    local doc = { ("`/%s%s`"):format(name, hint and " " .. hint or "") }
+    if description then
+      doc[2] = description
+    end
+    items[#items + 1] = {
+      label = "/" .. name,
+      labelDetails = {
+        detail = hint and " " .. cut(hint, HINT_WIDTH) or nil,
+        description = description and cut(description, DESCRIPTION_WIDTH) or nil,
+      },
+      kind = COMMAND_KIND,
+      documentation = { kind = "markdown", value = table.concat(doc, "\n\n") },
+      filterText = "/" .. query,
+      sortText = ("%04d"):format(#items),
+      textEdit = { range = range, newText = "/" .. name .. (hint and " " or "") },
+    }
+    if #items >= M.MAX_ITEMS then
+      break
+    end
+  end
+  return { isIncomplete = true, items = items }
+end
+
 --- Answers `textDocument/completion` in an input buffer: after an `@` that starts a word, the
---- files of the root matching what follows it, then the symbols language servers find for it.
+--- files of the root matching what follows it, then the symbols language servers find for it;
+--- after a `/` that starts the prompt, the agent's slash commands.
 local function complete(root, params, callback)
   local empty = { isIncomplete = false, items = {} }
   local buf = vim.uri_to_bufnr(params.textDocument.uri)
@@ -86,6 +135,11 @@ local function complete(root, params, callback)
   local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
   local at, query = line:sub(1, col):match("()@([^%s@]*)$")
   if not at or (at > 1 and not line:sub(at - 1, at - 1):match("[%s%p]")) then
+    local command = row == 0 and line:sub(1, col):match("^/([^%s@/]*)$")
+    if command then
+      local range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = col } }
+      return callback(nil, commands(root, command, range))
+    end
     return callback(nil, empty)
   end
   local range = { start = { line = row, character = at - 1 }, ["end"] = { line = row, character = col } }
@@ -122,7 +176,8 @@ local function complete(root, params, callback)
   end)
 end
 
---- An in-process language server for the input buffer of `root`, offering completion on `@`.
+--- An in-process language server for the input buffer of `root`, offering completion on `@`
+--- and on a `/` that starts the prompt.
 local function server(root)
   return function()
     local closing = false
@@ -132,9 +187,9 @@ local function server(root)
           callback(nil, {
             capabilities = {
               positionEncoding = "utf-8",
-              -- The others keep the menu open on the punctuation of a path, which both
-              -- menus take for the end of the word.
-              completionProvider = { triggerCharacters = { "@", "/", ".", "-" } },
+              -- The others keep the menu open on the punctuation of a path or a command name,
+              -- which both menus take for the end of the word.
+              completionProvider = { triggerCharacters = { "@", "/", ".", "-", ":" } },
             },
             serverInfo = { name = NAME },
           })

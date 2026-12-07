@@ -6,9 +6,10 @@ local M = {}
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
---- value, options }[]`), the live subagents (`{ id, name, tools, model?, effort? }[]`), and
---- requests queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], queue: function[]}>
+--- value, options }[]`), the live subagents (`{ id, name, tools, model?, effort? }[]`), the
+--- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, and requests
+--- queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, queue: function[]}>
 M.states = {}
 
 --- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
@@ -18,6 +19,14 @@ M.on_update = function() end
 --- Called with each entry of a `dev/roots` notification; set by `dev`.
 ---@type fun(entry: table)
 M.on_roots = function() end
+
+--- Called with the whole list of each `dev/roots` notification, after `on_roots`; set by `dev`.
+---@type fun(roots: table[])
+M.on_roots_changed = function() end
+
+--- Called with the root of a client that exited, once no other client runs for it; set by `dev`.
+---@type fun(root: string)
+M.on_exit = function() end
 
 --- Every root the daemon has something going on for, as `dev/roots` reports them:
 --- `{ root, agent?, state, turns, queued, model?, effort?, subagents? }[]`.
@@ -96,7 +105,14 @@ function M.get(root)
 end
 
 -- Updates that leave the state shown in the bar and the statusline as it is.
-local STREAMED = { message = true, thought = true, tool_call = true, tool_call_update = true, plan = true }
+local STREAMED = {
+  message = true,
+  thought = true,
+  tool_call = true,
+  tool_call_update = true,
+  plan = true,
+  compaction_summary = true,
+}
 
 local function on_update(_, params)
   local root = params.root
@@ -117,6 +133,11 @@ local function on_update(_, params)
     st.config = val(u.options)
     require("dev.input").hint(root)
     return
+  elseif kind == "commands" then
+    st.commands = val(u.commands)
+    return
+  elseif kind == "compaction" then
+    st.compacting = u.status == "started"
   elseif kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
     st.session.state = "working"
@@ -148,9 +169,12 @@ end
 local function on_roots(_, params)
   M.roots = val(params.roots) or {}
   for _, r in ipairs(M.roots) do
-    M.state(r.root).subagents = val(r.subagents) or {}
+    local st = M.state(r.root)
+    st.subagents = val(r.subagents) or {}
+    st.compacting = val(r.compacting) == true
     M.on_roots(r)
   end
+  M.on_roots_changed(M.roots)
   require("dev.input").refresh()
 end
 
@@ -170,6 +194,8 @@ function M.subscribe(root)
     st.usage = st.session and val(st.session.usage)
     st.config = st.session and val(st.session.config)
     st.subagents = st.session and val(st.session.subagents) or {}
+    st.commands = st.session and val(st.session.commands)
+    st.compacting = st.session and val(st.session.compacting) == true
     local events = val(result.events) or {}
     st.seq = nil
     st.streamed = 0
@@ -249,6 +275,8 @@ function M.config()
       vim.schedule(function()
         if root and not M.get(root) then
           M.state(root).session = nil
+          M.state(root).compacting = nil
+          M.on_exit(root)
           require("dev.input").refresh()
           vim.cmd.redrawstatus()
         end
