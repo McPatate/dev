@@ -14,12 +14,18 @@ local seq = 0
 local busy = false
 local retained = {}
 local permission_waiters = {}
--- Sends waiting for the running turn: `{ id, msg }` in order; `queue_id` is that of the turn
--- being started.
+-- Sends waiting for the running turn: `{ id, msg }` in order; `queue_id` and `client_id` are
+-- those of the turn being started.
 local queued = {}
 local next_queue_id = 0
-local queue_id
+local queue_id, client_id
 local release
+local cancelled = false
+-- How `dev/cancel` reports the sends it drops: "updates" before the failed `dev/send`s,
+-- "errors" after them, or "mixed".
+local cancel_order = "updates"
+-- Merged into the session `dev/subscribe` returns.
+local session_extra = {}
 local exit = false
 
 local function write(msg)
@@ -41,8 +47,8 @@ end
 
 local function update(root, u)
   if u.kind == "turn_started" then
-    u.queue_id = queue_id
-    queue_id = nil
+    u.queue_id, u.client_id = queue_id, client_id
+    queue_id, client_id = nil, nil
   end
   seq = seq + 1
   local params = { root = root, seq = seq, update = u }
@@ -187,7 +193,8 @@ local function raw_turn(root, params, reply)
         end,
       },
       function()
-        update(root, { kind = "turn_ended", stop_reason = "end_turn" })
+        update(root, { kind = "turn_ended", stop_reason = cancelled and "cancelled" or "end_turn" })
+        cancelled = false
       end,
     }, reply)
   end
@@ -299,7 +306,7 @@ local requests = {
   ["dev/subscribe"] = function(params)
     local session = vim.NIL
     if #retained > 0 then
-      session = { agent = "opencode", state = busy and "working" or "idle", turns = 1 }
+      session = vim.tbl_extend("force", { agent = "opencode", state = busy and "working" or "idle", turns = 1 }, session_extra)
     end
     return { session = session, events = retained, permissions = {} }
   end,
@@ -318,7 +325,45 @@ local requests = {
     end
     return vim.empty_dict()
   end,
-  ["dev/cancel"] = function()
+  ["dev/cancel"] = function(params)
+    local dropped = queued
+    queued = {}
+    for i, q in ipairs(dropped) do
+      local function fail()
+        respond_error(q.msg.id, "removed from the queue")
+      end
+      local errors_first = cancel_order == "errors" or (cancel_order == "mixed" and i % 2 == 0)
+      if errors_first then
+        fail()
+      end
+      update(params.root, { kind = "unqueued", id = q.id, client_id = q.msg.params.client_id })
+      if not errors_first then
+        fail()
+      end
+    end
+    local k = release
+    release = nil
+    if k then
+      cancelled = true
+      vim.schedule(k)
+    end
+    return vim.empty_dict()
+  end,
+  ["test/cancel_order"] = function(params)
+    cancel_order = params.order
+    return vim.empty_dict()
+  end,
+  -- Sends `params.update` as a live update, kept for replays unless `params.live_only`.
+  ["test/update"] = function(params)
+    if params.live_only then
+      notify("dev/update", { root = params.root, update = params.update })
+    else
+      update(params.root, params.update)
+    end
+    return vim.empty_dict()
+  end,
+  ["test/session"] = function(params)
+    session_extra = params
     return vim.empty_dict()
   end,
   ["dev/reset"] = function()
@@ -344,6 +389,7 @@ local requests = {
 local function start_turn(msg)
   local params = msg.params
   busy = true
+  client_id = params.client_id
   local turn = params.raw and raw_turn or sketch_turn
   turn(params.root, params, function()
     busy = false
@@ -373,13 +419,19 @@ local function handle(msg)
     end
     -- A raw `steer:` prompt goes into the running turn when nothing is queued.
     if busy and params.raw and #queued == 0 and vim.startswith(params.note, "steer:") then
-      update(params.root, { kind = "steered", note = params.note })
+      update(params.root, { kind = "steered", note = params.note, client_id = params.client_id })
       return respond(msg.id, { steered = true })
     end
     if busy then
       next_queue_id = next_queue_id + 1
       queued[#queued + 1] = { id = next_queue_id, msg = msg }
-      update(params.root, { kind = "queued", id = next_queue_id, mode = params.raw and "raw" or "sketch", note = params.note })
+      update(params.root, {
+        kind = "queued",
+        id = next_queue_id,
+        mode = params.raw and "raw" or "sketch",
+        note = params.note,
+        client_id = params.client_id,
+      })
       return
     end
     return start_turn(msg)
@@ -389,7 +441,7 @@ local function handle(msg)
       if q.id == msg.params.id then
         table.remove(queued, i)
         respond_error(q.msg.id, "removed from the queue")
-        update(msg.params.root, { kind = "unqueued", id = q.id })
+        update(msg.params.root, { kind = "unqueued", id = q.id, client_id = q.msg.params.client_id })
         return respond(msg.id, vim.empty_dict())
       end
     end

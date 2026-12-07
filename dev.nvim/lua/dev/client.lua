@@ -4,12 +4,18 @@ local M = {}
 
 --- Per-root state: session (as reported by the daemon), seq of the last update applied,
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
---- was seen live, and requests queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, queue: function[]}>
+--- was seen live, bytes of text the agent streamed in the running turn, the latest context
+--- usage (`{ used, size, cost? }`), the live subagents (`{ id, name, tools }[]`), and requests
+--- queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, subagents: table[], queue: function[]}>
 M.states = {}
 
+--- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
+---@type fun(root: string, u: table)
+M.on_update = function() end
+
 --- Every root the daemon has something going on for, as `dev/roots` reports them:
---- `{ root, agent?, state, turns, queued }[]`.
+--- `{ root, agent?, state, turns, queued, subagents? }[]`.
 ---@type table[]
 M.roots = {}
 
@@ -28,7 +34,7 @@ M.val = val
 function M.state(root)
   local st = M.states[root]
   if not st then
-    st = { queue = {} }
+    st = { queue = {}, streamed = 0, subagents = {} }
     M.states[root] = st
   end
   return st
@@ -84,6 +90,9 @@ function M.get(root)
   end
 end
 
+-- Updates that leave the state shown in the bar and the statusline as it is.
+local STREAMED = { message = true, thought = true, tool_call = true, tool_call_update = true, plan = true }
+
 local function on_update(_, params)
   local root = params.root
   local st = M.state(root)
@@ -92,11 +101,19 @@ local function on_update(_, params)
   end
   st.seq = params.seq or st.seq
   local u = params.update
-  if u.kind == "turn_started" then
+  local kind = u.kind
+  if kind == "message" or kind == "thought" then
+    -- The bar shows it at its next redraw.
+    st.streamed = st.streamed + #(u.text or "")
+  elseif kind == "usage" then
+    st.usage = u
+    return
+  elseif kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
     st.session.state = "working"
     st.turn_started = vim.uv.now()
-  elseif u.kind == "turn_ended" then
+    st.streamed = 0
+  elseif kind == "turn_ended" then
     st.turn_started = nil
     if st.session then
       st.session.state = "idle"
@@ -105,19 +122,25 @@ local function on_update(_, params)
     require("dev.permission").drop(root)
     require("dev.tour").stale(root)
   end
+  M.on_update(root, u)
   require("dev.activity").apply(root, u, true)
-  if
-    u.kind == "turn_ended"
-    or ((u.kind == "tool_call" or u.kind == "tool_call_update") and u.status == "completed")
-  then
+  if kind == "turn_ended" or ((kind == "tool_call" or kind == "tool_call_update") and u.status == "completed") then
     pcall(vim.cmd.checktime)
   end
-  require("dev.input").refresh()
-  vim.cmd.redrawstatus()
+  if not STREAMED[kind] then
+    require("dev.input").refresh()
+    vim.cmd.redrawstatus()
+    if kind == "turn_started" or kind == "turn_ended" then
+      require("dev.statusline").update(root)
+    end
+  end
 end
 
 local function on_roots(_, params)
   M.roots = val(params.roots) or {}
+  for _, r in ipairs(M.roots) do
+    M.state(r.root).subagents = val(r.subagents) or {}
+  end
   require("dev.input").refresh()
 end
 
@@ -134,11 +157,20 @@ function M.subscribe(root)
     local st = M.state(root)
     st.session = val(result.session)
     st.turn_started = nil
+    st.usage = st.session and val(st.session.usage)
+    st.subagents = st.session and val(st.session.subagents) or {}
     local events = val(result.events) or {}
     st.seq = nil
+    st.streamed = 0
     for _, ev in ipairs(events) do
       if type(ev.seq) == "number" then
         st.seq = math.max(st.seq or ev.seq, ev.seq)
+      end
+      local u = ev.update or ev
+      if u.kind == "turn_started" then
+        st.streamed = 0
+      elseif u.kind == "message" or u.kind == "thought" then
+        st.streamed = st.streamed + #(u.text or "")
       end
     end
     require("dev.activity").rebuild(root, events)
@@ -147,6 +179,7 @@ function M.subscribe(root)
       require("dev.permission").push(p)
     end
     require("dev.input").refresh()
+    require("dev.statusline").update(root)
     vim.cmd.redrawstatus()
   end)
 end

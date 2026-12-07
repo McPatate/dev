@@ -28,6 +28,18 @@ M.status = function()
   return nil
 end
 
+--- How full the context of the agent of `root` is, e.g. `ctx 41%`, nil when unknown; set by `dev`.
+---@type fun(root: string): string?
+M.usage = function()
+  return nil
+end
+
+--- The live subagents of the agent of `root`: `{ id, name }[]`; set by `dev`.
+---@type fun(root: string): table[]
+M.subagents = function()
+  return {}
+end
+
 --- The other roots the daemon has agents on, as `dev/roots` reports them; set by `dev`.
 ---@type fun(root: string): table[]
 M.others = function()
@@ -44,9 +56,14 @@ local spinner
 
 local ns = api.nvim_create_namespace("dev.input")
 
---- Sends waiting for the running turn to end, by root: `{ id, note? }[]` in queue order.
----@type table<string, table[]>
+--- Number of sends waiting for the running turn to end, by root.
+---@type table<string, integer>
 local queues = {}
+
+--- Prompts put back at the top of the input by `restore`, by root, in send order:
+--- `{ seq, lines }[]`; forgotten once the input no longer starts with them.
+---@type table<string, table[]>
+local restored = {}
 
 --- Position in the prompt history while browsing it, and the text that was being typed.
 ---@type table<string, { index: integer, draft: string[] }>
@@ -155,13 +172,43 @@ function M.is_empty(root)
   return text_of(M.buf(root)) == ""
 end
 
---- Puts `text` back in the input of `root` if it is empty; returns whether it did.
-function M.restore(root, text)
-  if not M.is_empty(root) then
-    return false
+--- `entries` (`{ seq, lines }[]`) as one text, with an empty line between them.
+local function joined(entries)
+  local lines = {}
+  for i, e in ipairs(entries) do
+    if i > 1 then
+      lines[#lines + 1] = ""
+    end
+    vim.list_extend(lines, e.lines)
   end
-  set_text(root, vim.split(text, "\n", { plain = true }))
-  return true
+  return lines
+end
+
+--- Puts `text`, the prompt sent `seq`th, back at the top of the input of `root`, with an empty
+--- line between it and what the input holds. Prompts put back one after the other keep their
+--- send order, whatever order they come back in.
+function M.restore(root, text, seq)
+  local buf = M.buf(root)
+  local lines = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
+  local top = restored[root] or {}
+  local prefix = joined(top)
+  local n = #prefix
+  if n == 0 or not vim.deep_equal(prefix, vim.list_slice(lines, 1, n)) or (lines[n + 1] or "") ~= "" then
+    top, n = {}, -1
+  end
+  local rest = vim.list_slice(lines, n + 2)
+  local i = #top + 1
+  while i > 1 and top[i - 1].seq > seq do
+    i = i - 1
+  end
+  table.insert(top, i, { seq = seq, lines = vim.split(text, "\n", { plain = true }) })
+  restored[root] = top
+  local out = joined(top)
+  if #rest > 0 then
+    out[#out + 1] = ""
+    vim.list_extend(out, rest)
+  end
+  set_text(root, out)
 end
 
 --- Appends `lines` to the input of `root` on a new line after its text, followed by an empty
@@ -293,35 +340,94 @@ local function escape(text)
   return (text:gsub("%%", "%%%%"))
 end
 
---- Winbar of an input window: a spinner with what the agent is doing while a turn runs, the
---- sends waiting for that turn, and on the right the agents of the other roots. Empty while
---- no agent works anywhere and nothing is queued. Also returns whether it shows a spinner.
-local function bar(root)
-  local parts = {}
-  local status = M.status(root)
+--- `chunks` (`{ group, text }[]`, `{ false, item }` for a statusline item) as statusline text,
+--- and their width.
+local function render(chunks)
+  local out, width = {}, 0
+  for i, c in ipairs(chunks) do
+    if c[1] then
+      out[i] = ("%%#%s#%s"):format(c[1], escape(c[2]))
+      width = width + api.nvim_strwidth(c[2])
+    else
+      out[i] = c[2]
+    end
+  end
+  return table.concat(out), width
+end
+
+--- `2 agents: Daemon change sets… · Tour and ask-about…` for the subagents in `list`, in
+--- `width` cells at most; nil when that does not fit the count.
+local function agents(list, width)
+  local head = ("  %d agent%s"):format(#list, #list == 1 and "" or "s")
+  local share = math.floor((width - api.nvim_strwidth(head) - 2 - 3 * (#list - 1)) / #list)
+  if share < 4 then
+    return api.nvim_strwidth(head) <= width and head or nil
+  end
+  local names = {}
+  for i, a in ipairs(list) do
+    local name = vim.trim((tostring(a.name or "agent"):gsub("%s+", " ")))
+    if api.nvim_strwidth(name) > share then
+      name = vim.fn.strcharpart(name, 0, share - 1) .. "…"
+    end
+    names[i] = name
+  end
+  return head .. ": " .. table.concat(names, " · ")
+end
+
+--- Winbar of an input window `width` cells wide: a spinner with what the agent is doing while
+--- a turn runs, its subagents, the number of sends waiting for that turn, and on the right the
+--- agents of the other roots. Empty while no agent works anywhere and nothing is queued. Also
+--- returns whether it shows a spinner.
+local function bar(root, width)
+  local left = {}
+  local status, usage = M.status(root), M.usage(root)
   if status then
-    parts[#parts + 1] = ("%%#DevInputSpinner# %s %%#DevInputHint#%s"):format(FRAMES[frame], escape(status))
+    left[1] = { "DevInputSpinner", (" %s "):format(FRAMES[frame]) }
+    -- Too long for the window, the text is cut after the spinner.
+    left[2] = { false, "%<" }
+    left[3] = { "DevInputHint", usage and ("%s · %s"):format(status, usage) or status }
   end
-  local queue = queues[root] or {}
-  local last = queue[#queue]
-  if last then
-    local note = last.note and vim.split(vim.trim(last.note), "\n", { plain = true })[1] or "sketch"
-    parts[#parts + 1] = ("%%#DevInputQueue# ⧗ %d queued%%#DevInputHint# · %s"):format(#queue, escape(note))
-  end
-  local others, working = {}, false
+  local queued = queues[root] or 0
+  local right, working = {}, false
   for _, r in ipairs(M.others(root)) do
     local busy = r.state == "working"
     working = working or busy
-    local name = escape(vim.fs.basename(r.root))
+    local name = vim.fs.basename(r.root)
     if (r.queued or 0) > 0 then
       name = ("%s ⧗%d"):format(name, r.queued)
     end
-    others[#others + 1] = busy and ("%%#DevInputSpinner#%s %%#DevInputHint#%s"):format(FRAMES[frame], name)
-      or ("%%#DevInputHint#○ %s"):format(name)
+    right[#right + 1] = { "DevInputHint", #right > 0 and "  " or "" }
+    if busy then
+      right[#right + 1] = { "DevInputSpinner", FRAMES[frame] .. " " }
+      right[#right + 1] = { "DevInputHint", name }
+    else
+      right[#right + 1] = { "DevInputHint", "○ " .. name }
+    end
   end
-  local text = table.concat(parts, " ")
-  if #others > 0 and (text ~= "" or working) then
-    text = ("%s%%=%s "):format(text, table.concat(others, "  "))
+  local subagents = M.subagents(root)
+  if not (status or queued > 0 or working or #subagents > 0) then
+    return "", false
+  end
+  if not status and usage then
+    left[1] = { "DevInputHint", " " .. usage }
+  end
+  local tail = queued > 0 and { "DevInputQueue", ("  ⧗ %d"):format(queued) }
+  local text, used = render(left)
+  local others, others_width = render(right)
+  if #right > 0 then
+    others_width = others_width + 1
+  end
+  if #subagents > 0 then
+    local line = agents(subagents, width - used - others_width - (tail and api.nvim_strwidth(tail[2]) or 0))
+    if line then
+      text = text .. render({ { "DevInputHint", line } })
+    end
+  end
+  if tail then
+    text = text .. render({ tail })
+  end
+  if #right > 0 then
+    text = ("%s%%=%s "):format(text, others)
   end
   return text, status ~= nil or working
 end
@@ -331,9 +437,9 @@ local function update_bars()
   local running = false
   for root, buf in pairs(bufs) do
     if api.nvim_buf_is_valid(buf) then
-      local text, spinning = bar(root)
-      running = running or spinning
       for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+        local text, spinning = bar(root, api.nvim_win_get_width(w))
+        running = running or spinning
         local old = vim.wo[w].winbar
         if old ~= text then
           api.nvim_set_option_value("winbar", text, { scope = "local", win = w })
@@ -366,9 +472,9 @@ function M.refresh()
   end
 end
 
---- Sets the sends of `root` that wait for the running turn to end, in queue order.
-function M.set_queue(root, queue)
-  queues[root] = queue
+--- Sets the number of sends of `root` that wait for the running turn to end.
+function M.set_queue(root, count)
+  queues[root] = count
   M.refresh()
 end
 
@@ -382,11 +488,13 @@ function M.setup_win(win)
     cursorline = false,
     wrap = true,
     linebreak = true,
-    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root)),
+    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root, api.nvim_win_get_width(win))),
     statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
+  -- The spinner only runs while an input window shows it.
+  M.refresh()
 end
 
 return M

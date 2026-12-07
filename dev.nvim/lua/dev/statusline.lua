@@ -2,8 +2,12 @@ local api = vim.api
 
 local M = {}
 
----@type { command: string?, interval: number, context: fun(root: string): table }
+---@type { command: string?, interval: number, context: fun(root: string): table, working: (fun(root: string): boolean)? }
 M.opts = { interval = 1 }
+
+--- The open panes.
+---@type table<table, true>
+local panes = {}
 
 local ns = api.nvim_create_namespace("dev.statusline")
 local BASIC = { "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5" }
@@ -132,10 +136,34 @@ local function refresh(pane)
   end
 end
 
---- Shows the output of `opts.command` in a pane under window `win`, refreshed every
---- `opts.interval` seconds. The command gets a JSON object on stdin, shaped like the one
---- Claude Code gives its `statusLine` command. Returns nil without a command, else
---- `{ win, stop }`: the caller owns the pane's window and calls `stop()` when it closes.
+--- Runs the command of the panes of `root` now, then every `opts.interval` seconds while
+--- its agent works.
+function M.update(root)
+  local working = M.opts.working and M.opts.working(root)
+  local every = math.max(1, M.opts.interval) * 1000
+  for pane in pairs(panes) do
+    if pane.root == root then
+      refresh(pane)
+      if not working then
+        pane.timer:stop()
+      elseif not pane.timer:is_active() then
+        pane.timer:start(
+          every,
+          every,
+          vim.schedule_wrap(function()
+            refresh(pane)
+          end)
+        )
+      end
+    end
+  end
+end
+
+--- Shows the output of `opts.command` in a pane under window `win`, refreshed when the agent
+--- of `root` starts or ends a turn, and every `opts.interval` seconds while it works. The
+--- command gets a JSON object on stdin, shaped like the one Claude Code gives its `statusLine`
+--- command. Returns nil without a command, else `{ win, stop }`: the caller owns the pane's
+--- window and calls `stop()` when it closes.
 function M.open(win, root)
   if not M.opts.command then
     return nil
@@ -156,17 +184,13 @@ function M.open(win, root)
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = pane_win })
   end
-  local pane = { root = root, buf = buf, win = pane_win, timer = vim.uv.new_timer() }
-  pane.timer:start(
-    0,
-    math.max(1, M.opts.interval) * 1000,
-    vim.schedule_wrap(function()
-      refresh(pane)
-    end)
-  )
+  local pane = { root = root, buf = buf, win = pane_win, timer = assert(vim.uv.new_timer()) }
+  panes[pane] = true
+  M.update(root)
   return {
     win = pane_win,
     stop = function()
+      panes[pane] = nil
       if not pane.timer:is_closing() then
         pane.timer:stop()
         pane.timer:close()

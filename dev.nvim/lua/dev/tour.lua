@@ -145,13 +145,32 @@ local function map_line(moves, l)
   return l + shift, false
 end
 
+--- `vim.text.diff(file.after, buffer)` by buffer, for its `changedtick`: `{ tick, moves }`
+--- with `moves` by file.
+local moves_cache = {}
+
+--- The indices of `vim.text.diff(file.after, buffer text)`.
+local function moves_of(file, buf)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local c = moves_cache[buf]
+  if not (c and c.tick == tick) then
+    c = { tick = tick, moves = setmetatable({}, { __mode = "k" }) }
+    moves_cache[buf] = c
+  end
+  local moves = c.moves[file]
+  if not moves then
+    moves = diff(file.after, api.nvim_buf_get_lines(buf, 0, -1, false))
+    c.moves[file] = moves
+  end
+  return moves
+end
+
 --- Where the hunk of `entry` is in `buf` now: `{ first, last, rows, edited, anchor, above }`
 --- with 1-based `first`..`last`, `rows` the lines it added that are still there, and the
 --- virtual lines going above (or below, past the end) line `anchor`.
 local function locate(entry, buf)
-  local now = api.nvim_buf_get_lines(buf, 0, -1, false)
-  local count = #now
-  local moves = diff(entry.file.after, now)
+  local count = api.nvim_buf_line_count(buf)
+  local moves = moves_of(entry.file, buf)
   local _, _, b, bc = unpack(entry.hunk)
   local first, last, edited
   local rows = {}

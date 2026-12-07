@@ -169,15 +169,43 @@ end
 
 local UNQUEUED = "removed from the queue"
 
+local sends = 0
+
+--- Sends not taken yet by the agent, by `client_id`: `{ root, note?, seq }`, `note` being the
+--- text of a raw prompt.
+---@type table<string, table>
+local unsent = {}
+
+--- Waiting sends of other clients the user took back here, by root and queue id.
+---@type table<string, table<any, true>>
+local taking = {}
+
+--- Puts the prompt of send `client_id` back in the input box, once.
+local function give_back(client_id)
+  local s = unsent[client_id]
+  unsent[client_id] = nil
+  if s and s.note then
+    input.restore(s.root, s.note, s.seq)
+    return true
+  end
+  return false
+end
+
 --- Sends `params` as a turn; the daemon queues it behind a running turn. A raw prompt that
---- does not get its turn goes back to the input box when that is empty; it is in the prompt
---- history either way.
+--- does not get its turn (failed, taken out of the queue, dropped by a cancel) goes back to
+--- the input box; it is in the prompt history either way.
 local function send(root, params)
+  sends = sends + 1
+  local client_id = ("%d-%d"):format(vim.fn.getpid(), sends)
+  params.client_id = client_id
+  local seq = activity.pend(root, client_id, params.note, params.raw and "raw" or "sketch")
+  unsent[client_id] = { root = root, note = params.raw and params.note or nil, seq = seq }
   local function failed(message)
     if message then
       conn.notify_error(message)
     end
-    if params.raw and input.restore(root, params.note) then
+    activity.unpend(root, client_id)
+    if give_back(client_id) then
       vim.notify("dev: your prompt is back in the input box")
     end
   end
@@ -185,15 +213,41 @@ local function send(root, params)
     params.agent = agent
     conn.state(root).agent = agent
     conn.request(root, "dev/send", params, function(err)
-      if err then
-        local message = err.message or vim.inspect(err)
-        -- `unqueue` already put the prompt back.
-        if not message:find(UNQUEUED, 1, true) then
-          failed(message)
-        end
+      if not err then
+        unsent[client_id] = nil
+        activity.unpend(root, client_id)
+        return
+      end
+      local message = err.message or vim.inspect(err)
+      if message:find(UNQUEUED, 1, true) then
+        activity.unpend(root, client_id)
+        give_back(client_id)
+      else
+        failed(message)
       end
     end, true)
   end, failed)
+end
+
+conn.on_update = function(root, u)
+  local client_id = conn.val(u.client_id)
+  if u.kind == "turn_started" or u.kind == "steered" then
+    if client_id then
+      unsent[client_id] = nil
+    end
+  elseif u.kind == "unqueued" then
+    if client_id and unsent[client_id] then
+      give_back(client_id)
+    elseif taking[root] and taking[root][u.id] then
+      taking[root][u.id] = nil
+      local p = vim.iter(activity.queue(root)):find(function(q)
+        return q.id == u.id
+      end)
+      if p and p.mode == "raw" and p.note then
+        input.restore(root, p.note, p.seq)
+      end
+    end
+  end
 end
 
 --- Records `text` in the prompt history of `root` before it is sent.
@@ -233,6 +287,16 @@ end
 
 --- What the agent of `root` is doing while a turn runs, with the seconds since it started
 --- when known; nil when idle.
+--- `n` in a few characters: 850, 1.3k, 12k.
+local function compact(n)
+  if n < 1000 then
+    return tostring(n)
+  elseif n < 10000 then
+    return ("%.1fk"):format(math.floor(n / 100) / 10)
+  end
+  return ("%dk"):format(math.floor(n / 1000))
+end
+
 function input.status(root)
   local st = conn.states[root]
   if not (st and st.session and st.session.state == "working") then
@@ -243,7 +307,25 @@ function input.status(root)
   if st.turn_started then
     text = ("%s · %ds"):format(text, (vim.uv.now() - st.turn_started) / 1000)
   end
+  if st.streamed > 0 then
+    -- About 4 characters per token.
+    text = ("%s · ↓ ~%s tokens"):format(text, compact(math.floor(st.streamed / 4 + 0.5)))
+  end
   return text
+end
+
+function input.usage(root)
+  local usage = conn.states[root] and conn.states[root].usage
+  local used, size = usage and tonumber(conn.val(usage.used)), usage and tonumber(conn.val(usage.size))
+  if not (used and size and size > 0) then
+    return nil
+  end
+  return ("ctx %d%%"):format(math.floor(used / size * 100 + 0.5))
+end
+
+function input.subagents(root)
+  local st = conn.states[root]
+  return st and st.subagents or {}
 end
 
 --- The other roots the daemon has agents on.
@@ -316,8 +398,16 @@ function M.ask(text)
   vim.cmd.startinsert({ bang = true })
 end
 
+--- Cancels the running turn of the current root. The daemon drops the waiting sends too: their
+--- prompts come back in the input box.
 function M.cancel()
   local root = conn.root()
+  taking[root] = taking[root] or {}
+  for _, p in ipairs(activity.queue(root)) do
+    if not (p.client_id and unsent[p.client_id]) then
+      taking[root][p.id] = true
+    end
+  end
   conn.request(root, "dev/cancel", { root = root })
 end
 
@@ -333,8 +423,8 @@ function M.reset()
   end)
 end
 
---- Takes the last prompt waiting behind the running turn out of the queue and puts it back in
---- the input box, which must be empty.
+--- Takes the last prompt waiting behind the running turn out of the queue and puts it back at
+--- the top of the input box.
 function M.unqueue()
   local root = conn.root()
   local queue = activity.queue(root)
@@ -343,15 +433,11 @@ function M.unqueue()
     vim.notify("dev: nothing is queued")
     return
   end
-  if last.note and not input.is_empty(root) then
-    vim.notify("dev: the input box is not empty", vim.log.levels.WARN)
-    return
+  if not (last.client_id and unsent[last.client_id]) then
+    taking[root] = taking[root] or {}
+    taking[root][last.id] = true
   end
-  conn.request(root, "dev/unqueue", { root = root, id = last.id }, function(err)
-    if not err and last.note then
-      input.restore(root, last.note)
-    end
-  end)
+  conn.request(root, "dev/unqueue", { root = root, id = last.id })
 end
 
 --- Opens or closes the panel of the current root, without moving the cursor into it.
@@ -540,6 +626,10 @@ function M.setup(opts)
       command = own.command or command,
       interval = own.interval or interval or 1,
       context = status_context,
+      working = function(root)
+        local st = conn.states[root]
+        return st and st.session and st.session.state == "working" or false
+      end,
     }
   end
   vim.o.autoread = true

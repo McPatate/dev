@@ -155,8 +155,10 @@ local turn1 = {
   "",
   "Let me think.",
   "Ok.",
+  "",
   "Hello world",
   "second line",
+  "",
   "✓ edit  src/main.lua:2",
   "✗ execute  cargo test --all  failed",
   "  ✓ read",
@@ -331,6 +333,8 @@ test("ask sends a raw prompt with the saved agent", function()
   end, "turn end")
   eq({ "", "❯ what?", "", "answer", "✗ error: something went wrong" }, vim.list_slice(lines(), before + 1), "ask turn")
   local params = received("dev/send")[2].params
+  ok(type(params.client_id) == "string" and params.client_id ~= received("dev/send")[1].params.client_id, "client id")
+  params.client_id = nil
   eq({ root = root, note = "what?", raw = true, agent = "opencode" }, params, "params")
   eq(1, selects.agent, "agent not asked again")
 end)
@@ -404,9 +408,9 @@ end
 
 test("thoughts and finished tool calls are folded into a summary", function()
   eq({ 4, 5, "▸ thought 1" }, fold_at(root, 4), "thought lines")
-  eq(nil, fold_at(root, 6), "message is not folded")
-  eq({ 8, 9, "▸ edit 1 · execute 1  ✗ 1 failed" }, fold_at(root, 9), "tool calls")
-  eq(nil, fold_at(root, 10), "plan is not folded")
+  eq(nil, fold_at(root, 7), "message is not folded")
+  eq({ 10, 11, "▸ edit 1 · execute 1  ✗ 1 failed" }, fold_at(root, 11), "tool calls")
+  eq(nil, fold_at(root, 12), "plan is not folded")
 end)
 
 test("a running tool call stays under the fold, which grows as calls finish", function()
@@ -436,7 +440,8 @@ test("a running tool call stays under the fold, which grows as calls finish", fu
   activity.apply(r, { kind = "message", text = "done" }, false)
   activity.apply(r, { kind = "tool_call", id = "e", tool_kind = "read", title = "e", status = "completed" }, false)
   activity.apply(r, { kind = "tool_call", id = "f", tool_kind = "read", title = "f", status = "completed" }, false)
-  eq({ 10, 11, "▸ read 2" }, fold_at(r, 10), "a message starts a new block")
+  eq({ 12, 13, "▸ read 2" }, fold_at(r, 12), "a message starts a new block")
+  eq({ "", "done", "" }, vim.api.nvim_buf_get_lines(activity.buf(r), 8, 11, false), "an empty line around the message")
   panel.close()
 end)
 
@@ -622,12 +627,32 @@ local function input_bar()
   return vim.api.nvim_eval_statusline(vim.wo[panel.input_win()].winbar, { winid = panel.input_win(), use_winbar = true }).str
 end
 
-test("a prompt sent during a turn is queued, can be taken back, and runs after the turn", function()
-  local function type_and_send(text)
-    vim.api.nvim_set_current_win(panel.input_win())
-    vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { text })
-    vim.api.nvim_feedkeys("s", "x", false)
+local pending_ns = vim.api.nvim_get_namespaces()["dev.activity.pending"]
+
+--- `{ row, lines }` of the pending prompts under the conversation of `r`, nil without any.
+local function pending(r)
+  local marks = vim.api.nvim_buf_get_extmarks(activity.buf(r or root), pending_ns, 0, -1, { details = true })
+  if #marks == 0 then
+    return nil
   end
+  eq(1, #marks, "one block of pending prompts")
+  local out = {}
+  for _, chunks in ipairs(marks[1][4].virt_lines) do
+    eq("DevPendingPrompt", chunks[1][2], "pending prompt highlight")
+    out[#out + 1] = table.concat(vim.tbl_map(function(c)
+      return c[1]
+    end, chunks))
+  end
+  return { marks[1][2], out }
+end
+
+local function type_and_send(text)
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, vim.split(text, "\n"))
+  vim.api.nvim_feedkeys("s", "x", false)
+end
+
+test("a prompt sent during a turn is queued, can be taken back, and runs after the turn", function()
   eq("", vim.wo[panel.input_win()].winbar, "no bar when idle")
   local height = vim.fn.winheight(panel.input_win())
   type_and_send("hold")
@@ -640,24 +665,47 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   end, "spinner animates")
   notifications = {}
   type_and_send("second thing")
+  eq({ #lines() - 1, { "", "❯ second thing" } }, pending(), "pending under the last line as soon as sent")
   wait(function()
     return #activity.queue(root) == 1
   end, "queued")
   eq({ "" }, input_lines(), "input cleared")
-  ok(input_bar():match(" is working · %d+s  ⧗ 1 queued · second thing$"), "queue in the bar: " .. input_bar())
+  ok(input_bar():match(" is working · %d+s  ⧗ 1$"), "queue count in the bar: " .. input_bar())
   ok(not has_line("❯ second thing")(), "not started")
+  type_and_send("third\nin two lines")
+  wait(function()
+    return #activity.queue(root) == 2
+  end, "queued twice")
+  eq(
+    { #lines() - 1, { "", "❯ second thing", "", "❯ third", "  in two lines" } },
+    pending(),
+    "pending prompts stack"
+  )
+  ok(input_bar():match("  ⧗ 2$"), "queue count in the bar: " .. input_bar())
 
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "typed meanwhile" })
+  vim.cmd("DevUnqueue")
+  wait(function()
+    return #activity.queue(root) == 1
+  end, "unqueued")
+  wait(function()
+    return input_lines()[1] == "third"
+  end, "prompt back in the input")
+  eq({ "third", "in two lines", "", "typed meanwhile" }, input_lines(), "above the input text")
+  eq({ #lines() - 1, { "", "❯ second thing" } }, pending(), "no longer pending")
   vim.cmd("DevUnqueue")
   wait(function()
     return #activity.queue(root) == 0
-  end, "unqueued")
+  end, "unqueued twice")
   wait(function()
-    return input_lines()[1] == "second thing"
-  end, "prompt back in the input")
-  ok(not input_bar():find("queued", 1, true), "queue gone from the bar")
+    return #input_lines() == 6
+  end, "second prompt back in the input")
+  eq({ "second thing", "", "third", "in two lines", "", "typed meanwhile" }, input_lines(), "in send order")
+  eq(nil, pending(), "nothing pending")
+  ok(not input_bar():find("⧗", 1, true), "queue gone from the bar")
   eq({}, notifications, "taking a prompt back is not an error")
 
-  vim.api.nvim_feedkeys("s", "x", false)
+  type_and_send("second thing")
   wait(function()
     return #activity.queue(root) == 1
   end, "queued again")
@@ -665,7 +713,8 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   assert(client():request_sync("test/release", {}, 2000))
   wait(has_line("❯ second thing"), "queued prompt started")
   eq({}, activity.queue(root), "queue empty")
-  ok(not input_bar():find("queued", 1, true), "queue gone from the bar after the start")
+  eq(nil, pending(), "no longer pending once started")
+  ok(not input_bar():find("⧗", 1, true), "queue gone from the bar after the start")
   raw_turn_done(answers)
   wait(function()
     return vim.wo[panel.input_win()].winbar == ""
@@ -673,11 +722,6 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
 end)
 
 test("a prompt steered into the running turn is shown as a prompt and the turn goes on", function()
-  local function type_and_send(text)
-    vim.api.nvim_set_current_win(panel.input_win())
-    vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { text })
-    vim.api.nvim_feedkeys("s", "x", false)
-  end
   type_and_send("hold")
   wait(has_line("❯ hold"), "turn")
   notifications = {}
@@ -732,6 +776,235 @@ test("the bar lists the agents of the other roots while one of them works", func
   wait(function()
     return vim.wo[panel.input_win()].winbar == ""
   end, "bar gone")
+end)
+
+local function push(u, live_only)
+  assert(client():request_sync("test/update", { root = root, update = u, live_only = live_only }, 2000))
+end
+
+local function working()
+  local st = dev_client.states[root]
+  return st.session and st.session.state == "working"
+end
+
+test("cancel puts the prompts of the waiting sends back in the input, in send order, once", function()
+  for i, order in ipairs({ "updates", "errors", "mixed" }) do
+    assert(client():request_sync("test/cancel_order", { order = order }, 2000))
+    type_and_send("hold")
+    wait(working, "turn " .. order)
+    for _, text in ipairs({ "one", "two\nlines", "three" }) do
+      type_and_send(text)
+    end
+    wait(function()
+      return #activity.queue(root) == 3
+    end, "queued " .. order)
+    -- A send of another client, whose drop the daemon reports later.
+    push({ kind = "queued", id = 100 + i, mode = "raw", note = "theirs", client_id = "other-" .. i })
+    wait(function()
+      return #activity.queue(root) == 4
+    end, "queued theirs " .. order)
+    vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "mine" })
+    notifications = {}
+    vim.cmd("DevCancel")
+    wait(function()
+      return not working()
+    end, "cancelled " .. order)
+    push({ kind = "unqueued", id = 100 + i, client_id = "other-" .. i })
+    local expected = { "one", "", "two", "lines", "", "three", "", "theirs", "", "mine" }
+    wait(function()
+      return vim.deep_equal(expected, input_lines())
+    end, "prompts back " .. order)
+    vim.wait(50)
+    eq(expected, input_lines(), "restored once " .. order)
+    eq({}, activity.queue(root), "queue empty " .. order)
+    eq(nil, pending(), "nothing pending " .. order)
+    eq({}, notifications, "no error " .. order)
+  end
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+end)
+
+test("pending prompts stay in view under the streamed output and come back from a replay", function()
+  local r = base .. "/pending"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  panel.open(r)
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  activity.pend(r, "c-1", "waiting\nfor its turn", "raw")
+  activity.pend(r, "c-2", nil, "sketch")
+  for k = 1, vim.api.nvim_win_get_height(conv) * 2 do
+    activity.apply(r, { kind = "message", text = "line " .. k .. "\n" }, false)
+  end
+  vim.cmd.redraw()
+  local n = vim.api.nvim_buf_line_count(activity.buf(r))
+  eq({ n - 1, { "", "❯ waiting", "  for its turn", "", "❯ sketch" } }, pending(r), "under the last line")
+  local top = vim.fn.line("w0", conv)
+  ok(top > 1, "scrolled")
+  ok(
+    vim.api.nvim_win_text_height(conv, { start_row = top - 1 }).all <= vim.api.nvim_win_get_height(conv),
+    "all on screen"
+  )
+  activity.apply(r, { kind = "queued", id = 7, mode = "raw", note = "waiting\nfor its turn", client_id = "c-1" }, false)
+  activity.apply(
+    r,
+    { kind = "turn_started", mode = "raw", note = "waiting\nfor its turn", client_id = "c-1", queue_id = 7 },
+    false
+  )
+  eq({ "", "❯ sketch" }, pending(r)[2], "taken by its turn")
+  activity.unpend(r, "c-2")
+  eq(nil, pending(r), "failed send")
+  panel.close()
+  panel.open(root)
+
+  local long = {}
+  for k = 1, 8 do
+    long[k] = "l" .. k
+  end
+  activity.pend(r, "c-3", "not answered yet", "raw")
+  activity.rebuild(r, {
+    { update = { kind = "turn_started", mode = "raw", note = "go" } },
+    { update = { kind = "queued", id = 1, mode = "raw", note = "started", client_id = "x-1" } },
+    { update = { kind = "queued", id = 2, mode = "raw", note = table.concat(long, "\n"), client_id = "x-2" } },
+    { update = { kind = "queued", id = 3, mode = "raw", note = "taken back", client_id = "x-3" } },
+    { update = { kind = "queued", id = 4, mode = "sketch", note = "fix", client_id = "c-3" } },
+    { update = { kind = "unqueued", id = 3, client_id = "x-3" } },
+    { update = { kind = "turn_ended", stop_reason = "end_turn" } },
+    { update = { kind = "turn_started", mode = "raw", note = "started", queue_id = 1 } },
+  })
+  eq({
+    "",
+    "❯ l1",
+    "  l2",
+    "  l3",
+    "  l4",
+    "  l5",
+    "  … 3 more lines",
+    "",
+    "❯ sketch fix",
+  }, pending(r)[2], "rebuilt from the replay, in send order")
+  eq(
+    { 2, 4 },
+    vim.tbl_map(function(q)
+      return q.id
+    end, activity.queue(r)),
+    "queue"
+  )
+end)
+
+test("the bar counts the tokens the agent streams and shows how full its context is", function()
+  type_and_send("hold")
+  wait(working, "turn")
+  push({ kind = "message", text = ("x"):rep(3000) })
+  push({ kind = "thought", text = ("y"):rep(400), parent = "agent-call" })
+  wait(function()
+    return input_bar():match(" is working · %d+s · ↓ ~850 tokens$")
+  end, "tokens in the bar")
+  push({ kind = "usage", used = 41000, size = 100000 }, true)
+  push({ kind = "message", text = ("z"):rep(1800) })
+  wait(function()
+    return input_bar():match(" is working · %d+s · ↓ ~1%.3k tokens · ctx 41%%$")
+  end, "context in the bar")
+  push({ kind = "message", text = ("w"):rep(48000) })
+  wait(function()
+    return input_bar():match("↓ ~13k tokens")
+  end, "compact count")
+  assert(client():request_sync("test/release", {}, 2000))
+  wait(function()
+    return not working()
+  end, "turn end")
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "no bar when idle")
+  local here = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0 }
+  local busy = { root = "/w/other", agent = "claude", state = "working", turns = 1, queued = 0 }
+  assert(client():request_sync("test/roots", { roots = { here, busy } }, 2000))
+  wait(function()
+    return input_bar():match("^ ctx 41%%.*other $")
+  end, "context while idle, when the bar shows")
+  assert(client():request_sync("test/roots", { roots = { here } }, 2000))
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "bar gone")
+end)
+
+test("subagents: their work is a count on their tool call line, their tasks are in the bar", function()
+  local r = base .. "/subagents"
+  local function apply(u)
+    activity.apply(r, u, false)
+  end
+  apply({ kind = "turn_started", mode = "raw", note = "go" })
+  apply({
+    kind = "tool_call",
+    id = "ag",
+    tool_name = "Agent",
+    tool_kind = "think",
+    title = "Daemon change sets",
+    status = "in_progress",
+  })
+  apply({
+    kind = "tool_call",
+    id = "s1",
+    parent = "ag",
+    tool_name = "Read",
+    tool_kind = "read",
+    title = "a",
+    status = "pending",
+  })
+  apply({ kind = "tool_call_update", id = "s1", parent = "ag", status = "completed" })
+  apply({ kind = "message", text = "subagent text", parent = "ag" })
+  apply({ kind = "thought", text = "subagent thought", parent = "ag" })
+  apply({
+    kind = "tool_call",
+    id = "s2",
+    parent = "ag",
+    tool_name = "Bash",
+    tool_kind = "execute",
+    title = "b",
+    status = "pending",
+  })
+  local buf = activity.buf(r)
+  eq(
+    { "❯ go", "", "● agent  Daemon change sets · 2 tool calls  in_progress" },
+    vim.api.nvim_buf_get_lines(buf, 0, -1, false),
+    "one line for the subagent"
+  )
+  apply({ kind = "tool_call_update", id = "ag", status = "completed" })
+  eq(
+    "✓ agent  Daemon change sets · 2 tool calls",
+    vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1],
+    "updated in place"
+  )
+
+  local subagents = {
+    { id = "a1", name = "Daemon change sets for the tour of everything since the last review", tools = 3 },
+    { id = "a2", name = "Tour and ask-about-hunk keys in the editor plugin", tools = 5 },
+  }
+  local here = { root = root, agent = "opencode", state = "working", turns = 3, queued = 0, subagents = subagents }
+  assert(client():request_sync("test/roots", { roots = { here } }, 2000))
+  wait(function()
+    return input_bar():find("2 agents", 1, true)
+  end, "agents in the bar")
+  local bar = input_bar()
+  ok(
+    bar:match("^ ctx 41%%  2 agents: Daemon change sets[^·]*… · Tour and ask%-about[^·]*…$"),
+    "names cut: " .. bar
+  )
+  ok(vim.api.nvim_strwidth(bar) <= vim.api.nvim_win_get_width(panel.input_win()), "one line: " .. bar)
+  assert(
+    client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 3, queued = 0 } } }, 2000)
+  )
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "agents gone")
+
+  assert(client():request_sync("test/session", { usage = { used = 1, size = 4 }, subagents = { subagents[2] } }, 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return input_bar():match("^ ctx 25%%  1 agent: Tour and ask%-about%-hunk keys in the editor plugin$")
+  end, "from the subscribed session")
+  assert(client():request_sync("test/session", vim.empty_dict(), 2000))
+  dev_client.subscribe(root)
+  wait(function()
+    return vim.wo[panel.input_win()].winbar == ""
+  end, "gone after a new subscribe")
 end)
 
 test("@ in the input completes files, then symbols from the language servers", function()
@@ -851,6 +1124,7 @@ test("a prompt that fails to send goes back to the empty input", function()
   wait(function()
     return input_lines()[1] == "nothing"
   end, "prompt restored")
+  eq(nil, pending(), "no longer pending")
   eq({ msg = "dev: nothing to send", level = vim.log.levels.ERROR }, notifications[1], "error shown")
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
 end)
@@ -1025,8 +1299,9 @@ end)
 
 test("status pane renders the command's coloured output under the input", function()
   local sl = require("dev.statusline")
+  local runs = base .. "/statusline-runs"
   sl.opts = {
-    command = [[cat; printf '\n\033[38;2;255;0;0mred\033[0m plain']],
+    command = ([[cat; echo >> %s; printf '\n\033[38;2;255;0;0mred\033[0m plain']]):format(runs),
     interval = 1,
     context = function(r)
       return { cwd = r }
@@ -1050,6 +1325,8 @@ test("status pane renders the command's coloured output under the input", functi
   eq({ 0, 3 }, { marks[1][3], marks[1][4].end_col }, "span covers `red`")
   eq(0xff0000, vim.api.nvim_get_hl(0, { name = marks[1][4].hl_group }).fg, "span colour")
   eq(2, vim.api.nvim_win_get_height(pane), "pane height follows the output")
+  vim.wait(1300)
+  eq(1, #vim.fn.readfile(runs), "not run again while the agent is idle")
   local inp = panel.input_win()
   eq(screen_row(inp) + vim.api.nvim_win_get_height(inp) + 1, screen_row(pane), "pane under the input")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(pane) + vim.api.nvim_win_get_height(pane), "pane at the bottom")
@@ -1207,8 +1484,15 @@ test("the inline diff of the tour hunk under the cursor toggles", function()
   vim.api.nvim_win_set_cursor(0, { 7, 0 })
   vim.cmd("DevTourDiff")
   eq({ { { 6, true, "l2", "DevTourDelete" } }, { { 6, "DevTourAdd" } } }, diff(), "removed line above, added line highlighted")
+  local text_diff, diffs = vim.text.diff, 0
+  vim.text.diff = function(...)
+    diffs = diffs + 1
+    return text_diff(...)
+  end
   vim.cmd("DevTourDiff")
   eq({ {}, {} }, diff(), "toggled off")
+  vim.text.diff = text_diff
+  eq(0, diffs, "the buffer is compared again only once it changed")
   vim.api.nvim_win_set_cursor(0, { 10, 0 })
   vim.cmd("DevTourDiff")
   eq({ { { 9, true, "l5", "DevTourDelete" } }, {} }, diff(), "deletion")

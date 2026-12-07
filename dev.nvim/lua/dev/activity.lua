@@ -5,6 +5,8 @@ local M = {}
 -- `ns` holds the marks that track tool-call, plan and permission lines; `hl_ns` holds highlights.
 local ns = api.nvim_create_namespace("dev.activity")
 local hl_ns = api.nvim_create_namespace("dev.activity.hl")
+-- `pending_ns` holds the prompts sent but not taken yet, as virtual lines under the last line.
+local pending_ns = api.nvim_create_namespace("dev.activity.pending")
 
 local function val(x)
   if x == vim.NIL then
@@ -21,6 +23,12 @@ local TOOL_WIDTH = 60
 
 -- Item of a work block that stands for a run of thought lines.
 local THOUGHT = {}
+
+-- Lines of a pending prompt shown before the rest is summed up.
+local PENDING_LINES = 5
+
+-- Tools that run a subagent, by the agent's name for them.
+local AGENT_TOOLS = { Agent = true, Task = true }
 
 local tool_icons = { pending = "○", in_progress = "●", completed = "✓", failed = "✗" }
 local tool_hl = {
@@ -70,6 +78,7 @@ function M.highlights()
     DevError = "DiagnosticError",
     DevPermission = "DiagnosticInfo",
     DevFold = "Comment",
+    DevPendingPrompt = "Comment",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -90,8 +99,8 @@ end
 local function reset(v)
   v.tools, v.marks, v.perms = {}, {}, {}
   v.plan, v.stream, v.empty = nil, nil, true
-  v.blocks, v.block, v.folds, v.fold_sig = {}, nil, nil, nil
-  v.prompts, v.queue, v.expanded = {}, {}, nil
+  v.blocks, v.block, v.folds = {}, nil, nil
+  v.prompts, v.pending, v.expanded = {}, {}, nil
 end
 
 local function done(t)
@@ -109,6 +118,9 @@ local function block_add(v, row, item)
     v.blocks[#v.blocks + 1] = b
   end
   b.items[#b.items + 1] = item
+  if item ~= THOUGHT then
+    item.block = b
+  end
 end
 
 --- Closes the open work block at the last line; call before appending anything else.
@@ -124,61 +136,100 @@ local function mark_row(v, mark)
   return api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
 end
 
---- The folds of the view as `{ first, last, block, count }`, with 1-based lines and `count`
---- the number of the block's items inside the fold; also `v.fold_levels`, their 'foldexpr' values.
-local function folds(v)
-  if v.folds then
-    return v.folds
+--- The fold of block `b` as `{ first, last, block, count }`, with 1-based lines and `count`
+--- the number of the block's items inside the fold; false when it has none. Kept once the
+--- block is closed and all its items are done.
+local function block_fold(v, b)
+  if b.fold ~= nil then
+    return b.fold
   end
-  local list, levels = {}, {}
+  local first = mark_row(v, b.mark) + 1
+  local last = b.last and mark_row(v, b.last) + 1 or api.nvim_buf_line_count(v.buf)
+  local count = 0
+  for _, item in ipairs(b.items) do
+    if item ~= THOUGHT and not done(item) then
+      last = mark_row(v, item.mark)
+      break
+    end
+    count = count + 1
+  end
+  local f = last >= first and { first, last, b, count }
+  if b.last and count == #b.items then
+    b.fold = f
+  end
+  return f
+end
+
+--- Recomputes the folds of the view (`v.folds`, in line order); returns the range of lines
+--- whose folding changed, as `lo, hi` (nil when none did), and the first lines of new folds.
+local function refold(v)
+  local list, lo, hi, new = {}, nil, nil, {}
   for _, b in ipairs(v.blocks) do
-    local first = mark_row(v, b.mark) + 1
-    local last = b.last and mark_row(v, b.last) + 1 or api.nvim_buf_line_count(v.buf)
-    local count = 0
-    for _, item in ipairs(b.items) do
-      if item ~= THOUGHT and not done(item) then
-        last = mark_row(v, item.mark)
-        break
+    local f = block_fold(v, b)
+    local first, last = f and f[1] or 0, f and f[2] or -1
+    local old = b.shown
+    if not old or old[1] ~= first or old[2] ~= last then
+      for _, r in ipairs({ old or { first, last }, { first, last } }) do
+        if r[2] >= r[1] then
+          lo, hi = math.min(lo or r[1], r[1]), math.max(hi or r[2], r[2])
+        end
       end
-      count = count + 1
+      b.shown = { first, last }
     end
-    if last >= first then
-      list[#list + 1] = { first, last, b, count }
-      levels[first] = ">1"
-      for l = first + 1, last do
-        levels[l] = "1"
+    if f then
+      list[#list + 1] = f
+      if not b.folded then
+        b.folded = true
+        new[#new + 1] = first
       end
     end
   end
-  v.folds, v.fold_levels = list, levels
-  return list
+  v.folds = list
+  return lo, hi, new
+end
+
+--- The fold of the view that holds line `lnum`, if any.
+local function fold_at(v, lnum)
+  if not v.folds then
+    refold(v)
+  end
+  local list = v.folds
+  local lo, hi = 1, #list
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local f = list[mid]
+    if lnum < f[1] then
+      hi = mid - 1
+    elseif lnum > f[2] then
+      lo = mid + 1
+    else
+      return f
+    end
+  end
 end
 
 --- 'foldexpr' of a conversation window.
 function M.foldexpr()
   local v = views[vim.b.dev_root]
-  if not v then
+  local f = v and fold_at(v, vim.v.lnum)
+  if not f then
     return "0"
   end
-  folds(v)
-  return v.fold_levels[vim.v.lnum] or "0"
+  return f[1] == vim.v.lnum and ">1" or "1"
 end
 
 --- 'foldtext' of a conversation window: what the folded part of a work block did.
 function M.foldtext()
   local v = views[vim.b.dev_root]
-  local fold
-  for _, f in ipairs(v and folds(v) or {}) do
-    fold = fold or (f[1] == vim.v.foldstart and f)
-  end
-  if not fold then
+  local fold = v and fold_at(v, vim.v.foldstart)
+  if not (fold and fold[1] == vim.v.foldstart) then
     return vim.fn.foldtext()
   end
   local b = fold[3]
   local order, counts, failed = {}, {}, 0
   for i = 1, fold[4] do
     local item = b.items[i]
-    local label = item == THOUGHT and "thought" or item.tool_kind or "tool"
+    local label = item == THOUGHT and "thought" or item.agent and "agent" or item.tool_kind or "tool"
     if not counts[label] then
       order[#order + 1] = label
     end
@@ -331,31 +382,39 @@ function M.jump(root, count)
   end
 end
 
---- The sends of `root` waiting for the running turn to end: `{ id, note?, mode }[]`.
+-- Order of the pending prompts, across roots.
+local pending_seq = 0
+
+--- The sends of `root` waiting for the running turn to end, in send order:
+--- `{ id, seq, client_id?, note?, mode }[]`.
 function M.queue(root)
-  return view(root).queue
+  return vim.tbl_filter(function(p)
+    return p.id ~= nil
+  end, view(root).pending)
 end
 
-local function set_queue(v, queue)
-  v.queue = queue
-  require("dev.input").set_queue(v.root, queue)
-end
+local draw_pending
 
---- Forgets the waiting sends of `root`, which the daemon dropped with the session.
-function M.clear_queue(root)
-  set_queue(view(root), {})
-end
-
-local function unqueue(v, id)
-  if id == nil then
-    return
+--- Forgets the pending prompts that match `client_id` or queue `id` (either may be nil).
+local function take(v, client_id, id)
+  local kept = vim.tbl_filter(function(p)
+    return not ((client_id and p.client_id == client_id) or (id and p.id == id))
+  end, v.pending)
+  if #kept ~= #v.pending then
+    v.pending = kept
+    draw_pending(v)
   end
-  set_queue(
-    v,
-    vim.tbl_filter(function(q)
-      return q.id ~= id
-    end, v.queue)
-  )
+end
+
+--- Scrolls window `w`, whose cursor is on the last line, to show the virtual lines under it.
+local function show_end(w)
+  local top = vim.fn.line("w0", w)
+  local over = api.nvim_win_text_height(w, { start_row = top - 1 }).all - api.nvim_win_get_height(w)
+  if over > 0 then
+    api.nvim_win_call(w, function()
+      vim.cmd(("normal! %d\5"):format(over))
+    end)
+  end
 end
 
 --- Runs `fn` with the buffer modifiable. Windows that showed the end keep showing it: those with
@@ -374,23 +433,14 @@ local function edit(v, fn)
   vim.bo[buf].modifiable = true
   fn()
   vim.bo[buf].modifiable = false
-  v.folds = nil
-  local sig, new = {}, {}
-  for i, f in ipairs(folds(v)) do
-    sig[i] = f[1] .. "-" .. f[2]
-    if not f[3].folded then
-      f[3].folded = true
-      new[#new + 1] = f[1]
-    end
-  end
-  sig = table.concat(sig, " ")
-  if sig ~= v.fold_sig then
-    v.fold_sig = sig
+  local lo, hi, new = refold(v)
+  if lo then
     for _, w in ipairs(wins) do
       if vim.wo[w].foldmethod == "expr" then
         -- A fold can grow over lines that did not change, which 'foldexpr' is not asked about
-        -- again: setting the option computes all folds anew.
-        vim.wo[w].foldmethod = "expr"
+        -- again. Setting 'foldmethod' would ask about every line; this is what treesitter folds
+        -- use for a range.
+        vim._foldupdate(w, lo - 1, hi)
         -- A new fold is created open when the user opened the one before it.
         api.nvim_win_call(w, function()
           for _, lnum in ipairs(new) do
@@ -401,10 +451,16 @@ local function edit(v, fn)
     end
   end
   local n = api.nvim_buf_line_count(buf)
+  if v.pending_mark and api.nvim_buf_get_extmark_by_id(buf, pending_ns, v.pending_mark, {})[1] ~= n - 1 then
+    draw_pending(v)
+  end
   -- The end of the last line, for a wrapped paragraph to scroll as it grows.
   local col = #api.nvim_buf_get_lines(buf, n - 1, n, false)[1]
   for _, w in ipairs(follow) do
     api.nvim_win_set_cursor(w, { n, col })
+    if v.pending_mark then
+      show_end(w)
+    end
   end
 end
 
@@ -451,9 +507,14 @@ local function stream(v, kind, text)
     api.nvim_buf_set_text(v.buf, row, len, row, len, parts)
     first = row + 1
   else
+    -- An empty line between the agent's text and a work block, either way round.
+    local gap = kind == "thought" and v.stream == "message" or kind ~= "thought" and v.block ~= nil
     close_stream(v)
     if kind ~= "thought" then
       block_end(v)
+    end
+    if gap then
+      append(v, { "" })
     end
     first = append(v, parts)
     if kind == "thought" then
@@ -490,7 +551,10 @@ local function tool_text(root, t, full)
   if t.long and not full then
     what = vim.fn.strcharpart(what, 0, TOOL_WIDTH - 1) .. "…"
   end
-  local line = ("%s %s  %s"):format(icon, t.tool_kind or "tool", what)
+  local line = ("%s %s  %s"):format(icon, t.agent and "agent" or t.tool_kind or "tool", what)
+  if t.calls then
+    line = ("%s · %d tool call%s"):format(line, t.calls, t.calls == 1 and "" or "s")
+  end
   if t.status and t.status ~= "completed" then
     line = line .. "  " .. t.status
   end
@@ -505,7 +569,11 @@ local function put_tool(v, t)
     local old = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
     api.nvim_buf_set_text(v.buf, row, 0, row, #old, { line })
   else
+    local gap = v.stream == "message"
     close_stream(v)
+    if gap then
+      append(v, { "" })
+    end
     row = append(v, { line })
     t.mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
     v.marks[t.mark] = t
@@ -541,12 +609,35 @@ local function tool_call(v, u)
     t = { id = u.id }
     v.tools[u.id] = t
   end
-  for _, k in ipairs({ "title", "tool_kind", "status", "locations" }) do
+  for _, k in ipairs({ "title", "tool_kind", "status", "locations", "tool_name" }) do
     if val(u[k]) ~= nil then
       t[k] = u[k]
     end
   end
+  t.agent = t.agent or AGENT_TOOLS[t.tool_name]
+  if t.block then
+    t.block.fold = nil
+  end
   put_tool(v, t)
+end
+
+--- Counts tool call `id` of the subagent run by tool call `parent` on the line of that one.
+local function subagent_call(v, parent, id)
+  local t = v.tools[parent]
+  if not t then
+    t = { id = parent }
+    v.tools[parent] = t
+  end
+  t.agent = true
+  t.seen = t.seen or {}
+  if t.seen[id] then
+    return
+  end
+  t.seen[id] = true
+  t.calls = (t.calls or 0) + 1
+  if t.mark then
+    put_tool(v, t)
+  end
 end
 
 local function plan(v, entries)
@@ -562,6 +653,12 @@ local function plan(v, entries)
     row = api.nvim_buf_get_extmark_by_id(v.buf, ns, v.plan.mark, {})[1]
     api.nvim_buf_clear_namespace(v.buf, hl_ns, row, row + v.plan.count)
     api.nvim_buf_set_lines(v.buf, row, row + v.plan.count, false, lines)
+    if #lines ~= v.plan.count then
+      -- The lines below moved.
+      for _, b in ipairs(v.blocks) do
+        b.fold = nil
+      end
+    end
     v.plan.count = #lines
   elseif #lines > 0 then
     close_stream(v)
@@ -590,15 +687,46 @@ local function prompt_lines(text)
   return lines
 end
 
-local function prompt(v, u)
-  local note = val(u.note)
+--- Text of the prompt of a send with `note` and `mode`.
+local function prompt_text(note, mode)
   note = note and vim.trim(note) or ""
-  local lines
-  if u.mode == "raw" then
-    lines = prompt_lines(note)
-  else
-    lines = prompt_lines(note == "" and "sketch" or "sketch " .. note)
+  if mode == "raw" then
+    return note
   end
+  return note == "" and "sketch" or "sketch " .. note
+end
+
+--- Shows the pending prompts as virtual lines under the last line, in send order.
+function draw_pending(v)
+  if #v.pending == 0 then
+    if v.pending_mark then
+      api.nvim_buf_del_extmark(v.buf, pending_ns, v.pending_mark)
+      v.pending_mark = nil
+    end
+  else
+    local virt = {}
+    for _, p in ipairs(v.pending) do
+      virt[#virt + 1] = { { "", "DevPendingPrompt" } }
+      local lines = prompt_lines(prompt_text(p.note, p.mode))
+      for i = 1, math.min(#lines, PENDING_LINES) do
+        virt[#virt + 1] = { { lines[i], "DevPendingPrompt" } }
+      end
+      if #lines > PENDING_LINES then
+        virt[#virt + 1] = { { ("  … %d more lines"):format(#lines - PENDING_LINES), "DevPendingPrompt" } }
+      end
+    end
+    local row = api.nvim_buf_line_count(v.buf) - 1
+    v.pending_mark = api.nvim_buf_set_extmark(v.buf, pending_ns, row, 0, { id = v.pending_mark, virt_lines = virt })
+  end
+  local queued = #M.queue(v.root)
+  if queued ~= v.queued then
+    v.queued = queued
+    require("dev.input").set_queue(v.root, queued)
+  end
+end
+
+local function prompt(v, u)
+  local lines = prompt_lines(prompt_text(val(u.note), u.mode))
   close_stream(v)
   block_end(v)
   if not v.empty then
@@ -629,16 +757,39 @@ local function show(v, u, live)
   local kind = u.kind
   if kind == "turn_started" then
     v.tools, v.plan = {}, nil
-    unqueue(v, val(u.queue_id))
+    take(v, val(u.client_id), val(u.queue_id))
     prompt(v, u)
   elseif kind == "steered" then
+    take(v, val(u.client_id))
     prompt(v, { mode = "raw", note = u.note })
   elseif kind == "queued" then
-    local queue = vim.list_extend({}, v.queue)
-    queue[#queue + 1] = { id = u.id, note = val(u.note), mode = u.mode }
-    set_queue(v, queue)
+    local client_id = val(u.client_id)
+    local p
+    for i, q in ipairs(v.pending) do
+      if client_id and q.client_id == client_id then
+        p = table.remove(v.pending, i)
+        break
+      end
+    end
+    if not p then
+      pending_seq = pending_seq + 1
+      p = { seq = pending_seq, client_id = client_id }
+    end
+    p.id, p.note, p.mode = u.id, val(u.note), u.mode
+    -- In the order of the queue, before the sends not answered yet.
+    local at = #v.pending + 1
+    while at > 1 and v.pending[at - 1].id == nil do
+      at = at - 1
+    end
+    table.insert(v.pending, at, p)
+    draw_pending(v)
   elseif kind == "unqueued" then
-    unqueue(v, u.id)
+    take(v, val(u.client_id), u.id)
+  elseif val(u.parent) then
+    -- The work of a subagent shows as a count on its own tool call line.
+    if kind == "tool_call" or kind == "tool_call_update" then
+      subagent_call(v, u.parent, u.id)
+    end
   elseif kind == "message" or kind == "thought" then
     stream(v, kind, u.text or "")
   elseif kind == "tool_call" or kind == "tool_call_update" then
@@ -672,16 +823,48 @@ end
 --- Clears the view of `root` and replays `events` (update payloads or full notification params).
 function M.rebuild(root, events)
   local v = view(root)
+  -- Sends the daemon has not answered yet stay pending, unless the events took them.
+  local unanswered = vim.tbl_filter(function(p)
+    return p.id == nil
+  end, v.pending)
   edit(v, function()
     api.nvim_buf_clear_namespace(v.buf, ns, 0, -1)
     api.nvim_buf_clear_namespace(v.buf, hl_ns, 0, -1)
     api.nvim_buf_set_lines(v.buf, 0, -1, false, {})
     reset(v)
+    v.pending = unanswered
     for _, ev in ipairs(events) do
       show(v, ev.update or ev, false)
     end
+    draw_pending(v)
   end)
-  require("dev.input").set_queue(root, v.queue)
+end
+
+--- Shows the prompt of a send of `root` as pending until the daemon reports it taken (by
+--- `client_id`); returns its place in the send order.
+function M.pend(root, client_id, note, mode)
+  local v = view(root)
+  pending_seq = pending_seq + 1
+  v.pending[#v.pending + 1] = { seq = pending_seq, client_id = client_id, note = note, mode = mode }
+  edit(v, function()
+    draw_pending(v)
+  end)
+  return pending_seq
+end
+
+--- Drops the pending prompt of the send `client_id` of `root`, which failed.
+function M.unpend(root, client_id)
+  local v = view(root)
+  edit(v, function()
+    take(v, client_id)
+  end)
+end
+
+--- Forgets the pending prompts of `root`, which the daemon dropped with the session.
+function M.clear_queue(root)
+  local v = view(root)
+  v.pending = {}
+  draw_pending(v)
 end
 
 --- Shows permission request `p` unless the view already does.
