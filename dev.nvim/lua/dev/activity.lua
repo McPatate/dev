@@ -2,7 +2,7 @@ local api = vim.api
 
 local M = {}
 
-M.opts = { height = 12 }
+M.opts = { width = 0.4 }
 
 -- `ns` holds the marks that track tool-call, plan and permission lines; `hl_ns` holds highlights.
 local ns = api.nvim_create_namespace("dev.activity")
@@ -97,6 +97,8 @@ local function view(root)
   local buf = v.buf
   api.nvim_buf_set_name(buf, "dev://activity" .. root)
   vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].filetype = "markdown"
+  pcall(vim.treesitter.start, buf, "markdown")
   vim.bo[buf].modifiable = false
   vim.bo[buf].filetype = "devactivity"
   vim.b[buf].dev_root = root
@@ -267,8 +269,10 @@ end
 
 local function header(v, u)
   local parts = { u.mode == "raw" and "ask" or "sketch" }
-  if val(u.note) and u.note ~= "" then
-    parts[#parts + 1] = oneline(u.note)
+  local note = val(u.note)
+  local body = note and note:find("\n") and vim.split(vim.trim(note), "\n", { plain = true })
+  if note and note ~= "" and not body then
+    parts[#parts + 1] = note
   end
   local stat = val(u.diff_stat)
   if stat then
@@ -280,6 +284,10 @@ local function header(v, u)
   end
   local row = append(v, { "── " .. table.concat(parts, "  ") })
   line_hl(v, row, "DevHeader")
+  if body then
+    append(v, body)
+    append(v, { "" })
+  end
 end
 
 local function footer(v, text, group)
@@ -377,19 +385,21 @@ function M.visible(root)
   return #wins(root) > 0
 end
 
---- Opens the view of `root` in a bottom split; focuses it only if `enter`.
+--- Opens the view of `root` in a full-height split on the right; focuses it only if `enter`.
 function M.open(root, enter)
   local v = view(root)
   local win = api.nvim_open_win(v.buf, enter, {
-    split = "below",
+    split = "right",
     win = -1,
-    height = M.opts.height,
+    width = math.max(40, math.floor(vim.o.columns * M.opts.width)),
   })
-  vim.wo[win].winfixheight = true
+  vim.wo[win].winfixwidth = true
   vim.wo[win].number = false
   vim.wo[win].relativenumber = false
   vim.wo[win].signcolumn = "no"
   vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].conceallevel = 2
   api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(v.buf), 0 })
 end
 

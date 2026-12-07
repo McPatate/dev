@@ -282,6 +282,28 @@ test("ask sends a raw prompt with the saved agent", function()
   eq(1, selects.agent, "agent not asked again")
 end)
 
+test("ask without text composes in a buffer and sends on write", function()
+  local origin = vim.api.nvim_get_current_win()
+  local n = #received("dev/send")
+  dev.ask()
+  local buf = vim.api.nvim_get_current_buf()
+  eq("dev://ask", vim.api.nvim_buf_get_name(buf), "compose buffer is current")
+  vim.cmd.stopinsert()
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "why?", "", "```rs", "fn f() {}", "```" })
+  vim.cmd.write()
+  eq(0, #vim.fn.win_findbuf(buf), "compose window closed")
+  eq(origin, vim.api.nvim_get_current_win(), "focus back on the origin window")
+  wait(function()
+    return #received("dev/send") == n + 1
+  end, "compose send")
+  local note = "why?\n\n```rs\nfn f() {}\n```"
+  eq(note, received("dev/send")[n + 1].params.note, "multi-line note")
+  wait(has_line("```rs"), "multi-line question shown in the activity view")
+  wait(function()
+    return lines()[#lines()] == "── end_turn"
+  end, "compose turn end")
+end)
+
 test("request errors are notified", function()
   notifications = {}
   dev.send("nothing")

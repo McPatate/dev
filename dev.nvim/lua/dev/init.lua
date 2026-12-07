@@ -2,6 +2,7 @@ local api = vim.api
 local conn = require("dev.client")
 local activity = require("dev.activity")
 local permission = require("dev.permission")
+local compose = require("dev.compose")
 
 local M = {}
 
@@ -11,7 +12,8 @@ local defaults = {
   ---@type string? agent id; nil = saved choice, else the daemon's default
   agent = nil,
   keys = true,
-  height = 12,
+  ---@type number width of the activity window, as a fraction of the editor width
+  width = 0.4,
 }
 
 M.opts = vim.deepcopy(defaults)
@@ -174,14 +176,12 @@ function M.send(note)
   })
 end
 
---- Sends `text` as a plain prose prompt (asks for it when nil or empty).
+--- Sends `text` as a plain prose prompt (opens the compose buffer when nil or empty).
 function M.ask(text)
   local root = conn.root()
   if not text or text == "" then
-    vim.ui.input({ prompt = "dev ask: " }, function(input)
-      if input and input ~= "" then
-        send(root, { root = root, note = input, raw = true })
-      end
+    compose.open(function(input)
+      send(root, { root = root, note = input, raw = true })
     end)
     return
   end
@@ -337,7 +337,7 @@ end
 
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-  activity.opts.height = M.opts.height
+  activity.opts.width = M.opts.width
   vim.o.autoread = true
   activity.highlights()
   api.nvim_create_autocmd("ColorScheme", {
