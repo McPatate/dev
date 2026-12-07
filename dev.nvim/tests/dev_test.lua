@@ -593,6 +593,7 @@ end)
 
 test("panel: conversation, input and no status pane at the bottom", function()
   panel.close()
+  vim.o.list = true
   vim.cmd("DevActivity")
   ok(panel.is_open(root), "open")
   local conv, inp = conv_win(), panel.input_win()
@@ -607,6 +608,8 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(screen_row(conv) + vim.api.nvim_win_get_height(conv) + 1, screen_row(inp), "input under the conversation")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
   ok(vim.wo[inp].winfixheight, "input winfixheight")
+  ok(not vim.wo[conv].list and not vim.wo[inp].list, "no list chars: trailing spaces of a stream or a draft unmarked")
+  vim.o.list = false
   eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
   eq("ask OpenCode · s send · ↑ history · q close", input_hint(), "hint in the empty input")
   eq(

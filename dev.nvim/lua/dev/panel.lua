@@ -153,6 +153,8 @@ function M.open(root)
     winbar = "",
     wrap = true,
     linebreak = true,
+    -- The editor's `list` would mark the trailing space of every streamed chunk.
+    list = false,
     conceallevel = 2,
     foldmethod = "expr",
     foldexpr = "v:lua.require'dev.activity'.foldexpr()",

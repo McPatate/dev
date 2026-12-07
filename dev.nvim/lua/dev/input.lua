@@ -94,6 +94,19 @@ function M.highlights()
   end
 end
 
+local pad_ns = api.nvim_create_namespace("dev.input.pad")
+
+--- Keeps an empty line between the bar and the first line of input buffer `buf` while a bar
+--- shows above it.
+local function pad(buf, on)
+  local has = #api.nvim_buf_get_extmarks(buf, pad_ns, 0, -1, { limit = 1 }) > 0
+  if on and not has then
+    api.nvim_buf_set_extmark(buf, pad_ns, 0, 0, { virt_lines = { { { "", "" } } }, virt_lines_above = true })
+  elseif has and not on then
+    api.nvim_buf_clear_namespace(buf, pad_ns, 0, -1)
+  end
+end
+
 --- Sets the text height of input window `win` to its content, within MIN_HEIGHT..MAX_HEIGHT.
 function M.resize(win)
   if not api.nvim_win_is_valid(win) then
@@ -111,7 +124,8 @@ function M.resize(win)
   end
   if lines <= M.MAX_HEIGHT then
     api.nvim_win_call(win, function()
-      vim.fn.winrestview({ topline = 1 })
+      -- `topfill` shows the virtual line above the first line.
+      vim.fn.winrestview({ topline = 1, topfill = 1 })
     end)
   end
 end
@@ -459,6 +473,7 @@ local function update_bars()
         if old ~= text then
           api.nvim_set_option_value("winbar", text, { scope = "local", win = w })
           if (old == "") ~= (text == "") then
+            pad(buf, text ~= "")
             M.resize(w)
           end
         end
@@ -503,6 +518,8 @@ function M.setup_win(win)
     cursorline = false,
     wrap = true,
     linebreak = true,
+    -- The editor's `list` would mark the space just typed at the end of the prompt.
+    list = false,
     winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root, api.nvim_win_get_width(win))),
     statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
   }) do
