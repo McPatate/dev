@@ -400,6 +400,7 @@ function M.open(root, enter)
   vim.wo[win].linebreak = true
   vim.wo[win].conceallevel = 2
   api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(v.buf), 0 })
+  require("dev.statusline").open(win, root)
 end
 
 function M.toggle(root)

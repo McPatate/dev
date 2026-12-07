@@ -93,7 +93,7 @@ local dev = require("dev")
 local dev_client = require("dev.client")
 local activity = require("dev.activity")
 
-dev.setup({ cmd = { vim.v.progpath, "--clean", "-l", plugin .. "/tests/fake_server.lua" } })
+dev.setup({ cmd = { vim.v.progpath, "--clean", "-l", plugin .. "/tests/fake_server.lua" }, statusline = false })
 
 local function client()
   return dev_client.get(root)
@@ -325,6 +325,41 @@ test("toggle closes and reopens the activity window", function()
   ok(not activity.visible(root), "closed")
   vim.cmd("DevActivity")
   ok(activity.visible(root), "opened")
+end)
+
+test("status pane renders the command's coloured output under the activity view", function()
+  local sl = require("dev.statusline")
+  sl.opts = {
+    command = [[cat; printf '\n\033[38;2;255;0;0mred\033[0m plain']],
+    interval = 1,
+    context = function(r)
+      return { cwd = r }
+    end,
+  }
+  vim.cmd("DevActivity")
+  vim.cmd("DevActivity")
+  local pane
+  wait(function()
+    for _, w in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false)[2] == "red plain" then
+        pane = w
+        return true
+      end
+    end
+  end, "status pane output")
+  local buf = vim.api.nvim_win_get_buf(pane)
+  eq(root, vim.json.decode(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]).cwd, "context on stdin")
+  local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { 1, 0 }, { 1, -1 }, { details = true })
+  eq(1, #marks, "one coloured span")
+  eq({ 0, 3 }, { marks[1][3], marks[1][4].end_col }, "span covers `red`")
+  eq(0xff0000, vim.api.nvim_get_hl(0, { name = marks[1][4].hl_group }).fg, "span colour")
+  eq(2, vim.api.nvim_win_get_height(pane), "pane height follows the output")
+  vim.cmd("DevActivity")
+  wait(function()
+    return not vim.api.nvim_win_is_valid(pane)
+  end, "pane closes with the activity window")
+  sl.opts.command = nil
+  vim.cmd("DevActivity")
 end)
 
 test("restart stops the daemon and resubscribes with a new client", function()

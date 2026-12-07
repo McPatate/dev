@@ -1,0 +1,175 @@
+local api = vim.api
+
+local M = {}
+
+---@type { command: string?, interval: number, context: fun(root: string): table }
+M.opts = { interval = 1 }
+
+local ns = api.nvim_create_namespace("dev.statusline")
+local BASIC = { "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5" }
+
+local function basic(n)
+  return vim.g["terminal_color_" .. n] or BASIC[n % 8 + 1]
+end
+
+local function group(st)
+  if not (st.fg or st.bg or st.bold or st.dim or st.italic) then
+    return nil
+  end
+  local key = table.concat({ st.fg or "", st.bg or "", st.bold and "b" or "", st.dim and "d" or "", st.italic and "i" or "" }, "_")
+  local name = "DevStatus_" .. key:gsub("[^%w_]", "")
+  api.nvim_set_hl(0, name, { fg = st.fg, bg = st.bg, bold = st.bold, dim = st.dim, italic = st.italic })
+  return name
+end
+
+local function sgr(st, params)
+  local codes = {}
+  for c in (params == "" and "0" or params):gmatch("[^;]+") do
+    codes[#codes + 1] = tonumber(c) or 0
+  end
+  local i = 1
+  while i <= #codes do
+    local c = codes[i]
+    if c == 0 then
+      st.fg, st.bg, st.bold, st.dim, st.italic = nil, nil, nil, nil, nil
+    elseif c == 1 then
+      st.bold = true
+    elseif c == 2 then
+      st.dim = true
+    elseif c == 3 then
+      st.italic = true
+    elseif c == 22 then
+      st.bold, st.dim = nil, nil
+    elseif c == 23 then
+      st.italic = nil
+    elseif c >= 30 and c <= 37 then
+      st.fg = basic(c - 30)
+    elseif c >= 90 and c <= 97 then
+      st.fg = basic(c - 82)
+    elseif c == 39 then
+      st.fg = nil
+    elseif c >= 40 and c <= 47 then
+      st.bg = basic(c - 40)
+    elseif c >= 100 and c <= 107 then
+      st.bg = basic(c - 92)
+    elseif c == 49 then
+      st.bg = nil
+    elseif (c == 38 or c == 48) and codes[i + 1] == 2 then
+      local hex = ("#%02x%02x%02x"):format(codes[i + 2] or 0, codes[i + 3] or 0, codes[i + 4] or 0)
+      if c == 38 then
+        st.fg = hex
+      else
+        st.bg = hex
+      end
+      i = i + 4
+    elseif (c == 38 or c == 48) and codes[i + 1] == 5 then
+      i = i + 2
+    end
+    i = i + 1
+  end
+end
+
+--- Splits terminal output into plain lines and `{ row, col, end_col, hl_group }` spans.
+--- Colours and bold/dim/italic are kept; 256-colour codes and other escapes are dropped.
+local function parse(out)
+  local clean = out:gsub("\r", ""):gsub("%s+$", ""):gsub("\27%[[%d;?]*[^%d;?m]", "")
+  local lines, spans, st = {}, {}, {}
+  for raw in vim.gsplit(clean, "\n", { plain = true }) do
+    local text, pos, row = "", 1, #lines
+    while true do
+      local s, e, params = raw:find("\27%[([%d;]*)m", pos)
+      local chunk = raw:sub(pos, (s or 0) - 1)
+      if chunk ~= "" then
+        local g = group(st)
+        if g then
+          spans[#spans + 1] = { row, #text, #text + #chunk, g }
+        end
+        text = text .. chunk
+      end
+      if not s then
+        break
+      end
+      sgr(st, params)
+      pos = e + 1
+    end
+    lines[#lines + 1] = text
+  end
+  return lines, spans
+end
+
+local function render(pane, out)
+  if out == pane.last or not api.nvim_buf_is_valid(pane.buf) then
+    return
+  end
+  pane.last = out
+  local lines, spans = parse(out)
+  api.nvim_buf_clear_namespace(pane.buf, ns, 0, -1)
+  api.nvim_buf_set_lines(pane.buf, 0, -1, false, lines)
+  for _, s in ipairs(spans) do
+    api.nvim_buf_set_extmark(pane.buf, ns, s[1], s[2], { end_col = s[3], hl_group = s[4] })
+  end
+  if api.nvim_win_is_valid(pane.win) then
+    api.nvim_win_set_height(pane.win, math.max(1, #lines))
+  end
+end
+
+local function refresh(pane)
+  if pane.running then
+    return
+  end
+  pane.running = true
+  local input = vim.json.encode(M.opts.context(pane.root))
+  local started = pcall(vim.system, { "sh", "-c", M.opts.command }, { stdin = input, text = true, timeout = 5000 }, function(res)
+    pane.running = false
+    if res.code == 0 then
+      vim.schedule(function()
+        render(pane, res.stdout or "")
+      end)
+    end
+  end)
+  if not started then
+    pane.running = false
+  end
+end
+
+--- Shows the output of `opts.command` in a pane under the activity window `win`, refreshed
+--- every `opts.interval` seconds until either window closes. The command gets a JSON
+--- object on stdin, shaped like the one Claude Code gives its `statusLine` command.
+function M.open(win, root)
+  if not M.opts.command then
+    return
+  end
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  local pane_win = api.nvim_open_win(buf, false, { split = "below", win = win, height = 1 })
+  local wo = vim.wo[pane_win]
+  wo.winfixheight = true
+  wo.number = false
+  wo.relativenumber = false
+  wo.signcolumn = "no"
+  wo.foldcolumn = "0"
+  wo.statuscolumn = ""
+  wo.wrap = false
+  wo.cursorline = false
+  local pane = { root = root, buf = buf, win = pane_win, timer = vim.uv.new_timer() }
+  pane.timer:start(
+    0,
+    math.max(1, M.opts.interval) * 1000,
+    vim.schedule_wrap(function()
+      refresh(pane)
+    end)
+  )
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = { tostring(win), tostring(pane_win) },
+    once = true,
+    callback = function()
+      pane.timer:stop()
+      pane.timer:close()
+      vim.schedule(function()
+        pcall(api.nvim_win_close, pane_win, true)
+      end)
+    end,
+  })
+end
+
+return M

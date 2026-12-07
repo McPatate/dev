@@ -3,6 +3,7 @@ local conn = require("dev.client")
 local activity = require("dev.activity")
 local permission = require("dev.permission")
 local compose = require("dev.compose")
+local statusline = require("dev.statusline")
 
 local M = {}
 
@@ -14,6 +15,9 @@ local defaults = {
   keys = true,
   ---@type number width of the activity window, as a fraction of the editor width
   width = 0.4,
+  ---@type false|{ command: string?, interval: number? }|nil status pane under the activity view;
+  --- nil = Claude Code's `statusLine` command when one is configured, false = none
+  statusline = nil,
 }
 
 M.opts = vim.deepcopy(defaults)
@@ -335,9 +339,44 @@ local function keymaps()
   map("<leader>av", M.toggle, "dev: toggle activity")
 end
 
+--- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
+local function claude_statusline()
+  local dir = vim.env.CLAUDE_CONFIG_DIR or vim.fs.joinpath(vim.uv.os_homedir(), ".claude")
+  local f = io.open(vim.fs.joinpath(dir, "settings.json"), "r")
+  if not f then
+    return nil
+  end
+  local ok, settings = pcall(vim.json.decode, f:read("*a"), { luanil = { object = true } })
+  f:close()
+  local line = ok and type(settings) == "table" and settings.statusLine
+  if type(line) == "table" and line.type == "command" and type(line.command) == "string" then
+    return line.command, tonumber(line.refreshInterval)
+  end
+end
+
+local function status_context(root)
+  local st = conn.state(root)
+  local id = st.session and st.session.agent or st.agent
+  return {
+    hook_event_name = "Status",
+    cwd = root,
+    workspace = { current_dir = root, project_dir = root },
+    model = id and { id = id, display_name = id } or nil,
+  }
+end
+
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
   activity.opts.width = M.opts.width
+  if M.opts.statusline ~= false then
+    local own = M.opts.statusline or {}
+    local command, interval = claude_statusline()
+    statusline.opts = {
+      command = own.command or command,
+      interval = own.interval or interval or 1,
+      context = status_context,
+    }
+  end
   vim.o.autoread = true
   activity.highlights()
   api.nvim_create_autocmd("ColorScheme", {
