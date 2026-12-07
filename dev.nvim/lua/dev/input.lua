@@ -260,11 +260,6 @@ function M.buf(root)
     vim.keymap.set("n", lhs, function()
       browse(root, step)
     end, { buf = buf, desc = "dev: prompt history" })
-    -- In insert mode the arrows move in the text being typed.
-    vim.keymap.set("i", "<C-" .. lhs:sub(2), function()
-      browse(root, step)
-      vim.cmd.startinsert({ bang = true })
-    end, { buf = buf, desc = "dev: prompt history" })
   end
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
