@@ -21,8 +21,9 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "dev runs several agent sessions side by side in a workspace. \
 list_sessions shows them; send_message hands another session a message, which runs there as \
-a prompt (or waits behind its running turn), never returning its reply: tell it in the \
-message what to send back, and to whom.";
+a prompt, or reaches its running turn at the agent's next step (mode queue waits for that turn \
+to end instead), never returning its reply: tell it in the message what to send back, and to \
+whom.";
 
 /// Who the server speaks for.
 struct Caller {
@@ -118,9 +119,12 @@ fn tools() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message to another session. In the default queue mode it \
-                runs there as a prompt that says it is from you: at once if it is idle (a closed \
-                one is opened), else after its running turn; draft mode offers it to the user in \
+            "description": "Send a message to another session, as a prompt that says it is \
+                from you. By default (mode now) it goes as the user's prompts do: it starts a turn \
+                there if the session is idle (a closed one is opened), and if it is at work its \
+                agent reads it at its next step, without waiting for its turn to end (or after \
+                that turn when its agent cannot take it mid-turn). Mode queue always waits for \
+                the running turn to end, not to interrupt it; mode draft offers it to the user in \
                 that session's input instead. Returns what happened, never the reply: ask in the \
                 message for an answer by send_message if you need one. Long chains of sessions \
                 messaging each other without the user are held for the user.",
@@ -133,7 +137,7 @@ fn tools() -> Value {
                             or of another as <workspace>/<session>.",
                     },
                     "message": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["queue", "draft"] },
+                    "mode": { "type": "string", "enum": ["now", "queue", "draft"] },
                 },
                 "required": ["to", "message"],
             },
@@ -263,23 +267,23 @@ fn send(caller: &Caller, daemon: &mut Option<Daemon>, arguments: &Value) -> Resu
     let message = arguments["message"]
         .as_str()
         .ok_or_else(|| anyhow!("give message: the text to send"))?;
-    let mode = arguments["mode"].as_str().unwrap_or("queue");
+    let mode = arguments["mode"].as_str();
     // A session name has no `/`: what precedes the last one names a workspace.
     let (root, session) = match to.rsplit_once('/') {
         Some((workspace, session)) if !workspace.is_empty() => (workspace, session),
         _ => (caller.root.as_str(), to),
     };
-    let told = request(
-        daemon,
-        "dev/session/tell",
-        json!({
-            "root": root,
-            "session": session,
-            "from_root": caller.root,
-            "from": caller.session,
-            "message": message,
-            "mode": mode,
-        }),
-    )?;
+    let mut params = json!({
+        "root": root,
+        "session": session,
+        "from_root": caller.root,
+        "from": caller.session,
+        "message": message,
+    });
+    // Absent, the daemon's default applies.
+    if let Some(mode) = mode {
+        params["mode"] = mode.into();
+    }
+    let told = request(daemon, "dev/session/tell", params)?;
     Ok(told["text"].as_str().unwrap_or("sent").to_owned())
 }

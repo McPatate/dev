@@ -569,11 +569,13 @@ impl Conversation {
     }
 
     /// The agent connection when a send may steer the running turn instead of
-    /// queueing: a turn runs, no send waits behind it and the agent supports steering.
+    /// queueing: a turn runs and the agent supports steering. Sends waiting in
+    /// the queue do not stop it: they keep their order among themselves, while a
+    /// steered one reaches the running turn at once.
     pub fn steerable(&self) -> Option<(ConnectionTo<Agent>, SessionId)> {
         let state = self.state();
         let session = state.session.as_ref()?;
-        if !state.busy || !state.queue.is_empty() || !session.steering {
+        if !state.busy || !session.steering {
             return None;
         }
         session.conn.clone()

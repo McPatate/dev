@@ -157,9 +157,14 @@ pub async fn send(
         && let Some(note) = &note
         && !note.trim_start().starts_with('/')
         && let Some((cx, session_id)) = root.steerable()
-        && steer(root, &cx, session_id, note, params.client_id.as_deref()).await
     {
-        return Ok(json!({ "steered": true }));
+        let update = with_client_id(
+            json!({ "kind": "steered", "note": note }),
+            params.client_id.as_deref(),
+        );
+        if steer(root, &cx, session_id, note.clone(), vec![update], None).await {
+            return Ok(json!({ "steered": true }));
+        }
     }
     let client_id = params.client_id.clone();
     let (epoch, entry) = root.enter(client_id.clone(), |id| {
@@ -178,18 +183,36 @@ pub async fn send(
 }
 
 /// Runs `message` in `root`, a session of `context`, as [`send`] runs a raw
-/// prompt but never steered into a running turn: it waits behind it, with the
-/// sends queued before it. Pushes `received`, the update telling it arrived,
-/// if any, with its `delivery` (`started` or `queued`), just before; answers that
-/// delivery at once, the turn running on in the background.
+/// prompt: steered into the running turn when `steer` and the agent takes it
+/// (that turn's hops then count the message's), else waiting behind it with
+/// the sends queued before it. Pushes `received`, the update telling it
+/// arrived, if any, with its `delivery` (`steered`, `started` or `queued`),
+/// just before; answers that delivery at once, a turn running on in the
+/// background.
 pub async fn deliver(
     daemon: &Arc<Daemon>,
     context: &Arc<Root>,
     root: &Arc<Conversation>,
     message: Incoming,
     received: Option<Value>,
+    steering: bool,
 ) -> &'static str {
     let gate = root.gate.lock().await;
+    if steering && let Some((cx, session_id)) = root.steerable() {
+        let mut updates = Vec::new();
+        if let Some(received) = &received {
+            let mut received = received.clone();
+            received["delivery"] = "steered".into();
+            updates.push(received);
+        }
+        let mut steered = json!({ "kind": "steered", "note": message.text });
+        message.fields(&mut steered);
+        updates.push(steered);
+        let prompt = message.prompt();
+        if steer(root, &cx, session_id, prompt, updates, Some(message.hops)).await {
+            return "steered";
+        }
+    }
     let mut delivery = "started";
     let mut queued = json!({ "kind": "queued", "mode": "raw", "note": message.text });
     message.fields(&mut queued);
@@ -395,20 +418,22 @@ async fn run(
     result
 }
 
-/// Asks the agent to take `note` into its running turn; true if it did, in which
-/// case the `steered` update is pushed before any output the note causes.
+/// Asks the agent to take `prompt` into its running turn; true if it did, in
+/// which case `updates` are pushed before any output the prompt causes, and the
+/// running turn's hops become at least `hops`.
 async fn steer(
     root: &Arc<Conversation>,
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
-    note: &str,
-    client_id: Option<&str>,
+    prompt: String,
+    updates: Vec<Value>,
+    hops: Option<u32>,
 ) -> bool {
     let request = UntypedMessage::new(
         "_session/steering",
         json!({
             "sessionId": session_id,
-            "prompt": [ContentBlock::from(note.to_owned())],
+            "prompt": [ContentBlock::from(prompt)],
             "_meta": { "steering": { "idleBehavior": "promptRequired" } },
         }),
     );
@@ -417,7 +442,6 @@ async fn steer(
     };
     let (injected, receiver) = oneshot::channel();
     let root = root.clone();
-    let update = with_client_id(json!({ "kind": "steered", "note": note }), client_id);
     let sent = cx
         .prepare_request(request)
         .on_receiving_result(move |result| async move {
@@ -429,7 +453,13 @@ async fn steer(
                 }
             };
             if steered {
-                root.push(update);
+                if let Some(hops) = hops {
+                    let mut state = root.state();
+                    state.hops = state.hops.max(hops);
+                }
+                for update in updates {
+                    root.push(update);
+                }
             }
             let _ = injected.send(steered);
             Ok(())

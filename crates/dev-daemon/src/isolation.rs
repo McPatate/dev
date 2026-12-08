@@ -413,13 +413,21 @@ async fn git_status(dir: &Path, args: &[&str]) -> Result<(i32, String, String), 
 /// landing changes: it is then refused, and so it is on a conflict, while a
 /// turn of another session that shares the origin runs, and with
 /// uncommitted changes in the session's worktree. Never forced.
+///
+/// With `dry_run`, nothing changes and no confirmation is needed: it answers
+/// `{dry_run, how, branch, into, tree, commits}` or refuses as landing would.
+///
+/// The landed changes wait for review in the origin as they did in the
+/// worktree: by whom its chain says, approved where they were approved there
+/// (see [`changes::landed`]); the answer's `review` lists the files so.
 pub async fn land(
     daemon: &Daemon,
     root: &Arc<Root>,
     conversation: &Arc<Conversation>,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<Value, RpcError> {
-    let (isolated, name, id) = {
+    let (isolated, name, id, agent) = {
         let state = conversation.state();
         let isolated = state.saved.isolated.clone().ok_or_else(|| {
             RpcError::new(format!(
@@ -427,7 +435,8 @@ pub async fn land(
                 state.name
             ))
         })?;
-        (isolated, state.name.clone(), state.id.clone())
+        let agent = state.saved.agent.clone();
+        (isolated, state.name.clone(), state.id.clone(), agent)
     };
     let origin = &isolated.from.tree;
     let Some(into) = isolated.from.branch.clone() else {
@@ -438,7 +447,7 @@ pub async fn land(
             isolated.branch
         )));
     };
-    if !confirm {
+    if !confirm && !dry_run {
         return Err(RpcError::new(format!(
             "landing moves {into} in {}, a branch the user works on: ask the user, then send confirm: true",
             origin.display()
@@ -516,6 +525,13 @@ pub async fn land(
             isolated.branch
         )));
     }
+    let commits = repo
+        .git(&["rev-list", "--count", &tip, "--not", &old], &[])
+        .await
+        .map_err(|error| failed("cannot land", &error))?
+        .trim()
+        .parse::<u64>()
+        .unwrap_or_default();
     let (result, how) = if ancestor(&old, &tip).await? {
         (tip.clone(), "fast-forward")
     } else {
@@ -534,6 +550,18 @@ pub async fn land(
         match code {
             0 => {
                 let tree = out.lines().next().unwrap_or_default().to_owned();
+                if dry_run {
+                    return dry(
+                        origin,
+                        &old,
+                        &tree,
+                        "merge",
+                        &isolated.branch,
+                        &into,
+                        commits,
+                    )
+                    .await;
+                }
                 let message = format!("Merge branch '{}' into {into}", isolated.branch);
                 let commit = repo
                     .git(
@@ -556,8 +584,19 @@ pub async fn land(
             _ => return Err(RpcError::new(format!("git merge-tree failed: {err}"))),
         }
     };
-    // What the origin holds now is recorded before the landing changes it.
-    changes::turn_started(origin, &repo, None, &root.running_for(origin)).await;
+    if dry_run {
+        return dry(origin, &old, &result, how, &isolated.branch, &into, commits).await;
+    }
+    // What both trees hold now is recorded before the landing changes the origin.
+    let worktree = match Repo::open(&isolated.tree).await {
+        Ok(worktree) => {
+            let running = root.running_for(&isolated.tree);
+            changes::catch_up(&isolated.tree, &worktree, &running).await;
+            Some(worktree)
+        }
+        Err(_) => None,
+    };
+    let before = changes::turn_started(origin, &repo, None, &root.running_for(origin)).await;
     let (code, _, err) = git_status(origin, &["read-tree", "-m", "-u", &old, &result]).await?;
     if code != 0 {
         return Err(RpcError::new(format!(
@@ -575,7 +614,31 @@ pub async fn land(
         let _ = git_status(origin, &["read-tree", "-m", "-u", &result, &old]).await;
         return Err(failed("cannot land", &error));
     }
-    changes::turn_ended(&daemon.tree(origin), &repo, &root.running_for(origin)).await;
+    // A session that never ran an agent holds the user's commits alone.
+    let trailers = match &agent {
+        Some(agent) if name != MAIN_SESSION => {
+            format!("Dev-Author: agent\nDev-Agent: {agent}\nDev-Session: {name}")
+        }
+        Some(agent) => format!("Dev-Author: agent\nDev-Agent: {agent}"),
+        None => "Dev-Author: user".to_owned(),
+    };
+    let landing = changes::Landing {
+        from: worktree.as_ref(),
+        branch: &isolated.branch,
+        trailers,
+    };
+    let review = match before {
+        Some(before) => changes::landed(&daemon.tree(origin), &repo, &before, landing)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!("cannot carry the landing's review over: {error:#}")
+            })
+            .ok(),
+        None => None,
+    };
+    if review.is_none() {
+        changes::turn_ended(&daemon.tree(origin), &repo, &root.running_for(origin)).await;
+    }
     let text = format!(
         "landed {} into {into} of {} ({how}, {})",
         isolated.branch,
@@ -599,7 +662,37 @@ pub async fn land(
     workspaces::changed(daemon);
     let mut result = landed;
     result["landed"] = true.into();
+    result["commits"] = commits.into();
+    result["review"] = review.unwrap_or(Value::Null);
     Ok(result)
+}
+
+/// The answer of a dry run that would make the origin's work tree go from
+/// `old` to `result`, or the refusal a landing would meet there.
+async fn dry(
+    origin: &Path,
+    old: &str,
+    result: &str,
+    how: &str,
+    branch: &str,
+    into: &str,
+    commits: u64,
+) -> Result<Value, RpcError> {
+    let (code, _, err) = git_status(origin, &["read-tree", "-m", "-u", "-n", old, result]).await?;
+    if code != 0 {
+        return Err(RpcError::new(format!(
+            "uncommitted changes in {} touch files the landing changes ({err}): commit or stash them, then land again",
+            origin.display()
+        )));
+    }
+    Ok(json!({
+        "dry_run": true,
+        "how": how,
+        "branch": branch,
+        "into": into,
+        "tree": origin,
+        "commits": commits,
+    }))
 }
 
 /// Whether the session `session` may be isolated: `main` never is.

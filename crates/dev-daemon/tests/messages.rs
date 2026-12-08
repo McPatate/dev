@@ -260,8 +260,78 @@ fn a_message_to_an_idle_session_starts_a_turn_there() {
     );
 }
 
+fn tell(root: &str, to: &str, message: &str, mode: Option<&str>) -> Value {
+    let mut params = json!({ "root": root, "session": to, "from": "main", "message": message });
+    if let Some(mode) = mode {
+        params["mode"] = mode.into();
+    }
+    params
+}
+
 #[test]
-fn a_message_waits_behind_a_running_turn_and_is_never_steered() {
+fn a_message_is_steered_into_a_running_turn_like_a_user_prompt() {
+    let fixture = Fixture::new("m-steer");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    let mut oak = fixture.client();
+    let busy = oak.send("dev/send", raw(root, "oak", "busy"));
+    let permission = oak.permission();
+
+    let (_, notifications) = client.turn(raw(root, "main", "[tell oak] look at the parser"));
+    let turn = updates(&notifications);
+    assert_eq!(
+        mcp_answer(&turn, "send_message"),
+        "MCP:send_message:steered into the running turn of oak: its agent reads it at its next step"
+    );
+    let sent = turn.iter().find(|u| u["kind"] == "message_sent").unwrap();
+    assert_eq!(sent["delivery"], "steered");
+    assert_eq!(sent["mode"], "now");
+    let received = oak.update(|u| u["kind"] == "message_received");
+    assert_eq!(received["delivery"], "steered");
+    assert_eq!(received["mode"], "now");
+    assert_eq!(received["hops"], 1);
+    let steered = oak.update(|u| u["kind"] == "steered");
+    assert_eq!(steered["from"], "main");
+    assert_eq!(steered["note"], "look at the parser");
+    assert_eq!(steered["message"], received["message"]);
+    let chunk =
+        oak.update(|u| u["kind"] == "message" && u["text"].as_str().unwrap().contains("STEERED:"));
+    assert_eq!(
+        chunk["text"],
+        "\nSTEERED:message from main (another session of this workspace):\n\nlook at the parser"
+    );
+    let at =
+        |client: &Client, kind: &str| client.position(|m| m["params"]["update"]["kind"] == kind);
+    assert!(at(&oak, "message_received") < at(&oak, "steered"));
+    oak.allow(&permission);
+    assert_eq!(oak.response(busy)["result"]["stop_reason"], "end_turn");
+    assert_eq!(oak.started_notes(), [json!("busy")], "no turn of its own");
+    assert_eq!(entry(&mut client, root, "oak")["turns"], 1);
+}
+
+#[test]
+fn a_message_waits_when_the_agent_cannot_be_steered() {
+    let fixture = Fixture::without_steering("m-nosteer");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    let mut oak = fixture.client();
+    let busy = oak.send("dev/send", raw(root, "oak", "busy"));
+    let permission = oak.permission();
+    let told = client.call("dev/session/tell", tell(root, "oak", "after you", None));
+    assert_eq!(told["delivery"], "queued", "{told}");
+    let received = oak.update(|u| u["kind"] == "message_received");
+    assert_eq!(received["delivery"], "queued");
+    assert_eq!(received["mode"], "now");
+    oak.allow(&permission);
+    assert_eq!(oak.response(busy)["result"]["stop_reason"], "end_turn");
+    oak.update(|u| u["kind"] == "turn_started" && u["note"] == "after you");
+    assert!(seen_of(&oak, "oak").iter().all(|u| u["kind"] != "steered"));
+}
+
+#[test]
+fn a_queued_message_waits_and_user_prompts_still_steer_past_it() {
     let fixture = Fixture::new("m-busy");
     let root = fixture.root();
     let mut client = fixture.client();
@@ -270,7 +340,7 @@ fn a_message_waits_behind_a_running_turn_and_is_never_steered() {
     let busy = oak.send("dev/send", raw(root, "oak", "busy"));
     let permission = oak.permission();
 
-    let (_, notifications) = client.turn(raw(root, "main", "[tell oak] after you"));
+    let (_, notifications) = client.turn(raw(root, "main", "[queue oak] after you"));
     assert_eq!(
         mcp_answer(&updates(&notifications), "send_message"),
         "MCP:send_message:queued in oak, which is at work: it runs once what is ahead of it is done"
@@ -278,23 +348,50 @@ fn a_message_waits_behind_a_running_turn_and_is_never_steered() {
     let queued = oak.update(|u| u["kind"] == "queued");
     assert_eq!(queued["from"], "main");
     assert_eq!(queued["note"], "after you");
-    // A user's raw prompt does not steer past it either: it queues behind it.
-    let user = oak.send("dev/send", raw(root, "oak", "user after"));
-    oak.update(|u| u["kind"] == "queued" && u["note"] == "user after");
+    // What waits in the queue does not hold the user's prompt back.
+    let user = oak.send("dev/send", raw(root, "oak", "user now"));
+    assert_eq!(oak.response(user)["result"], json!({ "steered": true }));
+    oak.update(|u| u["kind"] == "steered" && u["note"] == "user now");
+    // Nor a message in the default mode.
+    let told = client.call("dev/session/tell", tell(root, "oak", "also now", None));
+    assert_eq!(told["delivery"], "steered", "{told}");
     oak.allow(&permission);
     assert_eq!(oak.response(busy)["result"]["stop_reason"], "end_turn");
-    drive(&mut oak, |m| m["id"] == user && m.get("method").is_none());
+    drive(&mut oak, |m| {
+        update_of(m, "oak", |u| {
+            u["kind"] == "turn_started" && u["note"] == "after you"
+        })
+    });
+    drive(&mut oak, ended("oak"));
     let seen = seen_of(&oak, "oak");
-    assert!(seen.iter().all(|u| u["kind"] != "steered"), "{seen:?}");
-    let received = seen
+    let received: Vec<&Value> = seen
         .iter()
-        .find(|u| u["kind"] == "message_received")
-        .unwrap();
-    assert_eq!(received["delivery"], "queued");
-    assert_eq!(
-        oak.started_notes(),
-        [json!("busy"), json!("after you"), json!("user after")]
-    );
+        .filter(|u| u["kind"] == "message_received")
+        .collect();
+    assert_eq!(received[0]["delivery"], "queued");
+    assert_eq!(received[0]["mode"], "queue");
+    assert_eq!(received[1]["delivery"], "steered");
+    assert_eq!(oak.started_notes(), [json!("busy"), json!("after you")]);
+}
+
+#[test]
+fn the_default_mode_is_read_from_the_environment() {
+    let fixture = Fixture::with_env("m-envmode", "", &[("DEV_MESSAGE_MODE", "queue")]);
+    let root = fixture.root();
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    let mut oak = fixture.client();
+    let busy = oak.send("dev/send", raw(root, "oak", "busy"));
+    let permission = oak.permission();
+    let told = client.call("dev/session/tell", tell(root, "oak", "later", None));
+    assert_eq!(told["delivery"], "queued", "{told}");
+    let received = oak.update(|u| u["kind"] == "message_received");
+    assert_eq!(received["mode"], "queue");
+    // A mode given still wins.
+    let told = client.call("dev/session/tell", tell(root, "oak", "now", Some("now")));
+    assert_eq!(told["delivery"], "steered", "{told}");
+    oak.allow(&permission);
+    oak.response(busy);
 }
 
 #[test]
@@ -385,7 +482,7 @@ fn a_message_reopens_a_closed_session_and_runs() {
 
 #[test]
 fn the_hop_cap_holds_the_fourth_hop_until_released_or_dropped() {
-    let fixture = Fixture::new("m-hops");
+    let fixture = Fixture::with_env("m-hops", "", &[("DEV_MESSAGE_HOPS", "3")]);
     let root = fixture.root();
     let mut client = fixture.client();
     create(&mut client, root, json!({ "mode": "blank" }));
@@ -402,7 +499,7 @@ fn the_hop_cap_holds_the_fourth_hop_until_released_or_dropped() {
         raw(
             root,
             "oak",
-            "[tell main] [tell oak] [tell main] [tell oak] x",
+            "[queue main] [queue oak] [queue main] [queue oak] x",
         ),
     );
     drive(&mut driver, held_in_oak);
@@ -484,7 +581,7 @@ fn the_hop_cap_holds_the_fourth_hop_until_released_or_dropped() {
         raw(
             root,
             "oak",
-            "[tell main] [tell oak] [tell main] [tell oak] y",
+            "[queue main] [queue oak] [queue main] [queue oak] y",
         ),
     );
     let held = drive(&mut driver, held_in_oak)["params"]["update"].clone();
@@ -506,6 +603,68 @@ fn the_hop_cap_holds_the_fourth_hop_until_released_or_dropped() {
             .unwrap()
             .contains("no held message")
     );
+}
+
+#[test]
+fn steered_messages_count_their_hops_and_are_held_past_the_cap() {
+    let fixture = Fixture::with_env("m-hopsteer", "", &[("DEV_MESSAGE_HOPS", "3")]);
+    let root = fixture.root();
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    let mut driver = fixture.client();
+    driver.call("dev/subscribe", json!({ "root": root, "session": "main" }));
+    driver.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
+    // No permission is answered until the hold: both turns stay open, and
+    // the two agents steer each other back and forth.
+    driver.send(
+        "dev/send",
+        raw(
+            root,
+            "oak",
+            "[tell main] [tell oak] [tell main] [tell oak] x",
+        ),
+    );
+    let held = |m: &Value| {
+        update_of(m, "oak", |u| {
+            u["kind"] == "message_received" && u["delivery"] == "held"
+        })
+    };
+    driver.find(held);
+    let hops: Vec<(Value, Value, Value)> = driver
+        .seen
+        .iter()
+        .filter(|m| m["params"]["update"]["kind"] == "message_received")
+        .map(|m| {
+            let u = &m["params"]["update"];
+            (
+                m["params"]["session"].clone(),
+                u["hops"].clone(),
+                u["delivery"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hops,
+        [
+            (json!("main"), json!(1), json!("started")),
+            (json!("oak"), json!(2), json!("steered")),
+            (json!("main"), json!(3), json!("steered")),
+            (json!("oak"), json!(4), json!("held")),
+        ]
+    );
+    let asked: Vec<Value> = driver
+        .seen
+        .iter()
+        .filter(|m| m["method"] == "dev/permission")
+        .map(|m| m["params"].clone())
+        .collect();
+    for permission in &asked {
+        driver.allow(permission);
+    }
+    settle(&mut driver, &fixture, root);
+    let oak = entry(&mut client, root, "oak");
+    assert_eq!(oak["held"], 1, "{oak}");
+    assert_eq!(oak["turns"], 1, "a steered message starts no turn");
 }
 
 /// Reads messages, allowing every permission asked, until no session of the

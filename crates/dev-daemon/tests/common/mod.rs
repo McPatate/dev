@@ -310,6 +310,7 @@ pub fn spawn_daemon(
         .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
         .env("DEV_MCP_COMMAND", dev_cli())
         .env_remove("DEV_MESSAGE_HOPS")
+        .env_remove("DEV_MESSAGE_MODE")
         .env_remove("DEV_IDLE_STOP_SECS")
         .env_remove("DEV_AGENT_APPROVALS")
         .envs(env.iter().map(|(key, value)| (key, value)))
@@ -346,6 +347,17 @@ impl Fixture {
 
     pub fn with_agent(tag: &str, args: &str) -> Self {
         Self::stopping_idle(tag, args, None)
+    }
+
+    /// A fixture whose daemon runs with `env` set, from its start.
+    pub fn with_env(tag: &str, args: &str, env: &[(&str, &str)]) -> Self {
+        let mut fixture = Self::with_agent(tag, args);
+        fixture.env = env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        fixture.restart(false);
+        fixture
     }
 
     /// A fixture whose daemon has `DEV_IDLE_STOP_SECS` set to `idle_stop`.

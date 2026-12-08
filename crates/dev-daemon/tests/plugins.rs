@@ -13,7 +13,8 @@ use common::*;
 
 /// A plugin that knows the harnesses `fake` (dev's `custom`, connected once
 /// `connect fake` ran) and `claude`; `mode` in its directory makes `list`
-/// fail as old hippo binaries do (`usage`) or hang (`hang`).
+/// fail as old hippo binaries do (`usage`), hang (`hang`) or take a second
+/// (`slow`).
 const PLUGIN: &str = r#"#!/bin/sh
 d="$(dirname "$0")"
 case "$1" in
@@ -21,6 +22,7 @@ list)
   case "$(cat "$d/mode" 2>/dev/null)" in
     hang) echo $$ > "$d/hang.pid"; sleep 60; exit 0;;
     usage) echo "error: unexpected argument '--list' found" >&2; exit 2;;
+    slow) sleep 1;;
   esac
   if [ -e "$d/connected" ]; then c=true; else c=false; fi
   printf '{"ok":true,"harnesses":[{"harness":"fake","connected":%s},{"harness":"claude","connected":true}]}\n' "$c"
@@ -65,17 +67,18 @@ impl Plugins {
         let other = script("other", OTHER);
         let config = format!(
             r#"# kept by `dev plugins`
+[plugins.other]
+list = "{other}"
+connect = "{other}"
+
 [plugins.fake]
 list = ["{fake}", "list"]
 connect = "{fake} connect {{harness}}"
 statusline = "{fake} statusline"
 statusline_env = {{ FAKE_PIXEL = "1" }}
+statusline_interval = 2.5
 connect_args = {{ custom = ["--quiet"] }}
 harness_names = {{ custom = "fake" }}
-
-[plugins.other]
-list = "{other}"
-connect = "{other}"
 "#,
             fake = fake.display(),
             other = other.display(),
@@ -174,9 +177,19 @@ fn an_offer_accepted_connects_and_restarts_the_agent() {
 
     let listed = client.call("dev/plugins", json!({ "refresh": true }));
     assert_eq!(listed["error"], Value::Null, "{listed}");
+    assert_eq!(listed["checking"], false);
+    let names: Vec<&Value> = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["name"])
+        .collect();
+    assert_eq!(names, ["other", "fake"], "as the file declares them");
     let fake = plugin(&listed, "fake");
     assert_eq!(fake["statusline"]["command"][1], "statusline");
     assert_eq!(fake["statusline"]["env"], json!({ "FAKE_PIXEL": "1" }));
+    assert_eq!(fake["statusline"]["interval"], 2.5);
+    assert!(plugin(&listed, "other")["statusline"].is_null());
     let custom = harness(&listed, "fake", "custom");
     assert_eq!(custom["state"], "not_connected");
     assert_eq!(custom["plugin_harness"], "fake");
@@ -238,9 +251,44 @@ fn an_offer_accepted_connects_and_restarts_the_agent() {
     assert!(notes(&client).is_empty());
     assert_eq!(agent_pid(&mut client, root), second);
 
+    // Connected already: nothing runs and nothing restarts, unless forced.
+    let again = client.call(
+        "dev/plugin/connect",
+        json!({ "plugin": "fake", "harness": "custom", "confirm": true }),
+    );
+    assert_eq!(
+        again,
+        json!({
+            "plugin": "fake", "harness": "custom", "ok": true, "state": "connected",
+            "restart": false, "already": true,
+        })
+    );
+    assert_eq!(plugins.connects(), "fake --quiet\n");
+    client.call(
+        "dev/plugin/decline",
+        json!({ "plugin": "fake", "harness": "custom" }),
+    );
+    let listed = client.call("dev/plugins", json!({}));
+    assert_eq!(harness(&listed, "fake", "custom")["declined"], false);
+    client.notifications.clear();
+    turn(&mut client, root);
+    assert!(notes(&client).is_empty());
+    assert_eq!(agent_pid(&mut client, root), second);
+    let forced = client.call(
+        "dev/plugin/connect",
+        json!({ "plugin": "fake", "harness": "custom", "confirm": true, "force": true }),
+    );
+    assert_eq!(forced["restart"], true, "{forced}");
+    assert!(forced.get("already").is_none());
+    assert_eq!(plugins.connects(), "fake --quiet\nfake --quiet\n");
+    client.notifications.clear();
+    turn(&mut client, root);
+    assert_eq!(notes(&client), [RESTARTED]);
+
+    // `list` says claude is connected: forced, its connect runs and fails.
     let failed = client.call(
         "dev/plugin/connect",
-        json!({ "plugin": "fake", "harness": "claude", "confirm": true }),
+        json!({ "plugin": "fake", "harness": "claude", "confirm": true, "force": true }),
     );
     assert_eq!(failed["ok"], false);
     assert_eq!(failed["outcome"]["hint"], "try fake");
@@ -336,7 +384,7 @@ fn a_failing_or_hanging_list_is_unknown() {
     let mut client = fixture.client();
     let start = Instant::now();
     turn(&mut client, &root);
-    let listed = client.call("dev/plugins", json!({}));
+    let listed = checked(&mut client);
     assert!(start.elapsed() < Duration::from_secs(20));
     let error = plugin(&listed, "fake")["error"].as_str().unwrap();
     assert!(error.contains("did not answer within 300 ms"), "{error}");
@@ -357,6 +405,45 @@ fn a_failing_or_hanging_list_is_unknown() {
     assert!(gone(), "the hanging command was killed");
 }
 
+/// `dev/plugins` once its check is done: from its answer, else from the
+/// `dev/plugins/changed` that follows.
+fn checked(client: &mut Client) -> Value {
+    let listed = client.call("dev/plugins", json!({}));
+    if listed["checking"] != true {
+        return listed;
+    }
+    client.find(|m| m["method"] == "dev/plugins/changed" && m["params"]["checking"] == false)
+        ["params"]
+        .clone()
+}
+
+#[test]
+fn the_first_list_answers_at_once_and_tells_the_check_later() {
+    let fixture = Fixture::new("plugins-checking");
+    let plugins = Plugins::declare(&fixture);
+    plugins.mode("slow");
+    let mut client = fixture.client();
+    let start = Instant::now();
+    let listed = client.call("dev/plugins", json!({}));
+    assert!(start.elapsed() < Duration::from_millis(800));
+    assert_eq!(listed["checking"], true, "{listed}");
+    for entry in plugin(&listed, "fake")["harnesses"].as_array().unwrap() {
+        assert_eq!(entry["state"], "unknown", "{entry}");
+    }
+    let changed = client.find(|m| m["method"] == "dev/plugins/changed")["params"].clone();
+    assert_eq!(changed["checking"], false);
+    assert_eq!(
+        harness(&changed, "fake", "custom")["state"],
+        "not_connected"
+    );
+    let listed = client.call("dev/plugins", json!({}));
+    assert_eq!(listed["checking"], false, "kept");
+    // A refresh waits for the commands.
+    let listed = client.call("dev/plugins", json!({ "refresh": true }));
+    assert_eq!(listed["checking"], false);
+    assert_eq!(harness(&listed, "fake", "custom")["state"], "not_connected");
+}
+
 #[test]
 fn a_config_that_cannot_be_used_says_why() {
     let fixture = Fixture::new("plugins-bad");
@@ -365,6 +452,7 @@ fn a_config_that_cannot_be_used_says_why() {
     let listed = client.call("dev/plugins", json!({}));
     assert_eq!(listed["plugins"], json!([]));
     assert_eq!(listed["error"], Value::Null);
+    assert_eq!(listed["checking"], false);
     std::fs::write(config, "[plugins.x]\nlist = 'a'\n").unwrap();
     let listed = client.call("dev/plugins", json!({}));
     assert_eq!(listed["error"], Value::Null, "read again on refresh only");

@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -12,11 +13,22 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, value};
 use crate::Daemon;
 
 pub enum Plugins {
-    List { refresh: bool },
+    List {
+        refresh: bool,
+    },
     Add(Add),
-    Remove { name: String },
-    Connect { name: String, harness: String },
-    Forget { name: String, harness: String },
+    Remove {
+        name: String,
+    },
+    Connect {
+        name: String,
+        harness: String,
+        force: bool,
+    },
+    Forget {
+        name: String,
+        harness: String,
+    },
 }
 
 #[derive(Default)]
@@ -25,6 +37,7 @@ pub struct Add {
     list: String,
     connect: String,
     statusline: Option<String>,
+    statusline_interval: Option<f64>,
     statusline_env: Vec<(String, String)>,
     env: Vec<(String, String)>,
     connect_args: Vec<(String, String)>,
@@ -45,6 +58,16 @@ fn command(option: &str, line: Option<String>) -> Result<String, String> {
         Some(args) if args.first().is_some_and(|a| !a.is_empty()) => Ok(line),
         Some(_) => Err(format!("{option} needs a command")),
         None => Err(format!("{option}: unclosed quote in {line}")),
+    }
+}
+
+fn seconds(option: &str, arg: Option<String>) -> Result<f64, String> {
+    let arg = arg.ok_or_else(|| format!("{option} needs a number of seconds"))?;
+    match arg.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds),
+        _ => Err(format!(
+            "{option} needs a number of seconds above 0, not {arg}"
+        )),
     }
 }
 
@@ -80,6 +103,9 @@ pub fn parse(rest: Vec<OsString>) -> Result<Plugins, String> {
                     "--list" => add.list = command("--list", next()?)?,
                     "--connect" => add.connect = command("--connect", next()?)?,
                     "--statusline" => add.statusline = Some(command("--statusline", next()?)?),
+                    "--statusline-interval" => {
+                        add.statusline_interval = Some(seconds(&option, next()?)?);
+                    }
                     "--statusline-env" => add.statusline_env.push(pair(&option, next()?)?),
                     "--env" => add.env.push(pair(&option, next()?)?),
                     "--connect-arg" => add.connect_args.push(pair(&option, next()?)?),
@@ -90,6 +116,9 @@ pub fn parse(rest: Vec<OsString>) -> Result<Plugins, String> {
             if add.list.is_empty() || add.connect.is_empty() {
                 return Err("plugins add needs --list and --connect".into());
             }
+            if add.statusline_interval.is_some() && add.statusline.is_none() {
+                return Err("--statusline-interval needs --statusline".into());
+            }
             return Ok(Plugins::Add(add));
         }
         Some("remove") => Plugins::Remove {
@@ -99,7 +128,16 @@ pub fn parse(rest: Vec<OsString>) -> Result<Plugins, String> {
             let name = word(next()?, "NAME")?;
             let harness = word(next()?, "HARNESS")?;
             if verb == "connect" {
-                Plugins::Connect { name, harness }
+                let force = match next()? {
+                    None => false,
+                    Some(flag) if flag == "--force" => true,
+                    Some(extra) => return Err(format!("unexpected argument {extra}")),
+                };
+                Plugins::Connect {
+                    name,
+                    harness,
+                    force,
+                }
             } else {
                 Plugins::Forget { name, harness }
             }
@@ -115,8 +153,14 @@ pub fn parse(rest: Vec<OsString>) -> Result<Plugins, String> {
 pub fn run(plugins: Plugins) -> Result<()> {
     match plugins {
         Plugins::List { refresh } => {
-            let result =
-                Daemon::connect()?.request("dev/plugins", json!({ "refresh": refresh }))?;
+            let mut daemon = Daemon::connect()?;
+            let mut result = daemon.request("dev/plugins", json!({ "refresh": refresh }))?;
+            // The daemon answers at once while its first check runs.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while result["checking"] == true && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                result = daemon.request("dev/plugins", json!({}))?;
+            }
             print(&result, None)
         }
         Plugins::Add(add) => {
@@ -138,8 +182,13 @@ pub fn run(plugins: Plugins) -> Result<()> {
             writeln!(io::stdout(), "removed {name} from {}", path.display())?;
             reread(None)
         }
-        Plugins::Connect { name, harness } => {
-            let params = json!({ "plugin": name, "harness": harness, "confirm": true });
+        Plugins::Connect {
+            name,
+            harness,
+            force,
+        } => {
+            let params =
+                json!({ "plugin": name, "harness": harness, "confirm": true, "force": force });
             let result = Daemon::connect()?.request("dev/plugin/connect", params)?;
             connected(&result)
         }
@@ -169,6 +218,13 @@ fn declaration(add: &Add) -> Table {
     table["connect"] = value(&add.connect);
     if let Some(statusline) = &add.statusline {
         table["statusline"] = value(statusline);
+    }
+    if let Some(interval) = add.statusline_interval {
+        table["statusline_interval"] = if interval.fract() == 0.0 && interval < 1e15 {
+            value(interval as i64)
+        } else {
+            value(interval)
+        };
     }
     if !add.statusline_env.is_empty() {
         table["statusline_env"] = inline(&add.statusline_env);
@@ -322,6 +378,13 @@ fn connected(result: &Value) -> Result<()> {
         bail!(message);
     }
     let mut out = io::stdout().lock();
+    if result["already"] == true {
+        writeln!(
+            out,
+            "{plugin} is connected to {harness} already: nothing ran (--force connects it again)"
+        )?;
+        return Ok(());
+    }
     writeln!(
         out,
         "{plugin} connected to {harness}; its agents restart before their next prompt"

@@ -179,9 +179,15 @@ pub fn render<'a>(
                 }
                 line
             }
-            "steered" => text("note")
-                .map(|note| format!("User, during the turn: {}", note.trim_end()))
-                .unwrap_or_default(),
+            "steered" => {
+                let who = text("from").map_or_else(
+                    || "User".to_owned(),
+                    |from| format!("Message from the session {from}"),
+                );
+                text("note")
+                    .map(|note| format!("{who}, during the turn: {}", note.trim_end()))
+                    .unwrap_or_default()
+            }
             "message" => text("text")
                 .map(|message| format!("{speaker}: {}", message.trim()))
                 .unwrap_or_default(),

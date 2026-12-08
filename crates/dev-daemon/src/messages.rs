@@ -2,15 +2,20 @@
 //! workspace or of another) through `dev mcp`'s `send_message`, or an editor
 //! through `dev/session/tell`.
 //!
-//! A message is never steered into a running turn: it starts a turn in an
-//! idle session (a closed one is opened again) or waits behind the running
-//! one, in arrival order with the user's own queued prompts. A `draft` does
-//! not run: it is kept for the editor to place in the target's input. Each
-//! hop of a chain of turns started by messages counts one more than the turn
-//! that sent it, a user prompt counting 0: past the cap (`$DEV_MESSAGE_HOPS`,
-//! default 3), a message is held for the user to release or drop. Both
-//! transcripts record it: `message_sent` in the sender's, `message_received`
-//! in the target's.
+//! A message in `now` mode goes as a user's raw prompt does: it starts a turn
+//! in an idle session (a closed one is opened again), is steered into the
+//! running one when its agent can take it, and else waits behind it. In
+//! `queue` mode it always waits behind the running turn, in arrival order with
+//! the user's own queued prompts. A `draft` does not run: it is kept for the
+//! editor to place in the target's input. The default mode is `now`, or
+//! `$DEV_MESSAGE_MODE`.
+//!
+//! Each hop of a chain of turns started by messages counts one more than the
+//! turn that sent it, a user prompt counting 0; a steered message is a hop
+//! too, the turn it lands in counting from then on the most of its own hops
+//! and the message's. Past the cap (`$DEV_MESSAGE_HOPS`, default 10), a
+//! message is held for the user to release or drop. Both transcripts record
+//! it: `message_sent` in the sender's, `message_received` in the target's.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -29,21 +34,33 @@ use crate::wire::{self, RpcError};
 pub const LIMIT: usize = 512 * 1024;
 
 /// How many agent-to-agent hops run without the user.
-static HOPS: LazyLock<u32> = LazyLock::new(|| {
-    const DEFAULT: u32 = 3;
-    match std::env::var("DEV_MESSAGE_HOPS") {
-        Ok(value) => value.trim().parse().unwrap_or_else(|_| {
+static HOPS: LazyLock<u32> = LazyLock::new(|| hops(std::env::var("DEV_MESSAGE_HOPS").ok()));
+
+/// The hop cap `$DEV_MESSAGE_HOPS` (`value`) sets.
+fn hops(value: Option<String>) -> u32 {
+    const DEFAULT: u32 = 10;
+    match value {
+        Some(value) => value.trim().parse().unwrap_or_else(|_| {
             tracing::warn!("ignoring DEV_MESSAGE_HOPS={value}: not a number");
             DEFAULT
         }),
-        Err(_) => DEFAULT,
+        None => DEFAULT,
     }
+}
+
+/// The mode of a message that names none.
+static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var("DEV_MESSAGE_MODE") {
+    Ok(value) => Mode::parse(value.trim()).unwrap_or_else(|| {
+        tracing::warn!("ignoring DEV_MESSAGE_MODE={value}: not now, queue or draft");
+        Mode::Now
+    }),
+    Err(_) => Mode::Now,
 });
 
-#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
+    Now,
     Queue,
     Draft,
 }
@@ -51,9 +68,16 @@ pub enum Mode {
 impl Mode {
     fn name(self) -> &'static str {
         match self {
+            Mode::Now => "now",
             Mode::Queue => "queue",
             Mode::Draft => "draft",
         }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        [Mode::Now, Mode::Queue, Mode::Draft]
+            .into_iter()
+            .find(|mode| mode.name() == name)
     }
 }
 
@@ -67,8 +91,8 @@ pub struct Tell {
     /// The sending session, by id or name.
     from: String,
     message: String,
-    #[serde(default)]
-    mode: Mode,
+    /// `$DEV_MESSAGE_MODE`, else `now`, when absent.
+    mode: Option<Mode>,
 }
 
 #[derive(Deserialize)]
@@ -106,9 +130,11 @@ fn workspace_name(daemon: &Daemon, home: &Path) -> String {
 }
 
 /// `dev/session/tell`: see the module's docs. Answers `{delivery, message,
-/// text}`: `delivery` is `started`, `queued`, `held` or `drafted`, `message`
-/// the message's id among those of its target, `text` what happened in words.
+/// text}`: `delivery` is `started`, `steered`, `queued`, `held` or `drafted`,
+/// `message` the message's id among those of its target, `text` what happened
+/// in words.
 pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
+    let mode = tell.mode.unwrap_or(*MODE);
     let target_home = home(daemon, &tell.root)?;
     let from_home = match &tell.from_root {
         Some(from_root) => home(daemon, from_root)?,
@@ -161,7 +187,7 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
         "from": message.from,
         "from_id": message.from_id,
         "text": message.text,
-        "mode": tell.mode.name(),
+        "mode": mode.name(),
         "hops": hops,
     });
     if let Some(workspace) = &message.from_workspace {
@@ -169,12 +195,12 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
     }
     let to = target.name();
     let mut reason = None;
-    let delivery = match tell.mode {
+    let delivery = match mode {
         Mode::Draft => {
             keep(&target_root, &target, message.clone(), received, "drafted");
             "drafted"
         }
-        Mode::Queue if hops > *HOPS => {
+        Mode::Now | Mode::Queue if hops > *HOPS => {
             reason = Some("hop_cap");
             let held = Message {
                 reason: Some("hop_cap".to_owned()),
@@ -184,7 +210,7 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
             keep(&target_root, &target, held, received, "held");
             "held"
         }
-        Mode::Queue => {
+        Mode::Now | Mode::Queue => {
             sessions::reopen(&target_root, &target);
             let incoming = Incoming {
                 id: message.id,
@@ -194,7 +220,16 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
                 text: message.text.clone(),
                 hops,
             };
-            turn::deliver(daemon, &target_root, &target, incoming, Some(received)).await
+            let steering = mode == Mode::Now;
+            turn::deliver(
+                daemon,
+                &target_root,
+                &target,
+                incoming,
+                Some(received),
+                steering,
+            )
+            .await
         }
     };
     let mut sent = json!({
@@ -203,7 +238,7 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
         "to": to,
         "to_id": target.id(),
         "text": message.text,
-        "mode": tell.mode.name(),
+        "mode": mode.name(),
         "delivery": delivery,
     });
     if let Some(workspace) = &to_workspace {
@@ -219,6 +254,9 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
     };
     let text = match delivery {
         "started" => format!("delivered to {named}, which was idle: a turn started there"),
+        "steered" => {
+            format!("steered into the running turn of {named}: its agent reads it at its next step")
+        }
         "queued" => {
             format!("queued in {named}, which is at work: it runs once what is ahead of it is done")
         }
@@ -315,7 +353,7 @@ pub async fn release(
         hops: 0,
     };
     let released = json!({ "kind": "message_released", "message": message.id });
-    let delivery = turn::deliver(daemon, root, &target, incoming, Some(released)).await;
+    let delivery = turn::deliver(daemon, root, &target, incoming, Some(released), false).await;
     let event = json!({
         "kind": "released",
         "session": target.name(),
@@ -398,11 +436,20 @@ mod tests {
             "root": "/w", "session": "main", "from": "1", "message": "hi", "mode": "draft",
         }))
         .unwrap();
-        assert!(tell.mode == Mode::Draft);
+        assert_eq!(tell.mode, Some(Mode::Draft));
         let tell: Tell = serde_json::from_value(json!({
             "root": "w", "session": "main", "from": "1", "message": "hi",
         }))
         .unwrap();
-        assert!(tell.mode == Mode::Queue);
+        assert_eq!(tell.mode, None);
+        assert_eq!(Mode::parse("queue"), Some(Mode::Queue));
+        assert_eq!(Mode::parse("later"), None);
+    }
+
+    #[test]
+    fn the_hop_cap_is_ten_unless_set() {
+        assert_eq!(hops(None), 10);
+        assert_eq!(hops(Some(" 3".into())), 3);
+        assert_eq!(hops(Some("many".into())), 10);
     }
 }

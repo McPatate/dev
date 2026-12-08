@@ -73,6 +73,8 @@ struct Declared {
     statusline: Option<Line>,
     #[serde(default)]
     statusline_env: BTreeMap<String, String>,
+    /// How often an editor runs `statusline`, in seconds.
+    statusline_interval: Option<f64>,
     /// Set for `list` and `connect`.
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -91,6 +93,7 @@ struct Plugin {
     connect: Vec<String>,
     statusline: Option<Vec<String>>,
     statusline_env: BTreeMap<String, String>,
+    statusline_interval: Option<f64>,
     env: BTreeMap<String, String>,
     connect_args: BTreeMap<String, Vec<String>>,
     harness_names: BTreeMap<String, String>,
@@ -98,6 +101,18 @@ struct Plugin {
 
 impl Plugin {
     fn new(name: String, declared: Declared) -> Result<Self, String> {
+        if let Some(interval) = declared.statusline_interval {
+            if declared.statusline.is_none() {
+                return Err(format!(
+                    "plugin {name}: statusline_interval without a statusline"
+                ));
+            }
+            if !(interval.is_finite() && interval > 0.0) {
+                return Err(format!(
+                    "plugin {name}: statusline_interval must be a number of seconds above 0"
+                ));
+            }
+        }
         Ok(Self {
             list: declared.list.args(&name, "list")?,
             connect: declared.connect.args(&name, "connect")?,
@@ -106,6 +121,7 @@ impl Plugin {
                 .map(|line| line.args(&name, "statusline"))
                 .transpose()?,
             statusline_env: declared.statusline_env,
+            statusline_interval: declared.statusline_interval,
             env: declared.env,
             connect_args: declared.connect_args,
             harness_names: declared.harness_names,
@@ -139,10 +155,17 @@ impl Plugin {
     }
 
     fn entry(&self) -> Value {
-        let statusline = self
-            .statusline
-            .as_ref()
-            .map(|command| json!({ "command": command, "env": self.statusline_env }));
+        let statusline = self.statusline.as_ref().map(|command| {
+            let mut statusline = json!({ "command": command, "env": self.statusline_env });
+            if let Some(interval) = self.statusline_interval {
+                statusline["interval"] = if interval.fract() == 0.0 && interval < 1e15 {
+                    (interval as u64).into()
+                } else {
+                    interval.into()
+                };
+            }
+            statusline
+        });
         json!({
             "name": self.name,
             "list": self.list,
@@ -179,6 +202,16 @@ fn read_config(path: &Path) -> (Vec<Plugin>, Option<String>) {
             Err(error) => return (Vec::new(), Some(format!("{}: {error}", path.display()))),
         }
     }
+    // Listed as the file declares them, which the map above does not keep.
+    let order: Vec<String> = text
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|document| {
+            let plugins = document.get("plugins")?.as_table_like()?;
+            Some(plugins.iter().map(|(name, _)| name.to_owned()).collect())
+        })
+        .unwrap_or_default();
+    plugins.sort_by_key(|plugin| order.iter().position(|name| *name == plugin.name));
     (plugins, None)
 }
 
@@ -444,18 +477,25 @@ impl Plugins {
     }
 
     /// The `dev/plugins` result; with `refresh`, the config file is read and
-    /// the `list` commands run again first. `conn` hears of changes from then on.
-    pub async fn list(&self, conn: u64, outbox: &Outbox, refresh: bool) -> Value {
+    /// the `list` commands run again first. Else, with no `list` result kept,
+    /// it answers at once, every state `unknown` and `checking: true`, the
+    /// commands running in the background, and `dev/plugins/changed` tells
+    /// what they said. `conn` hears of changes from then on.
+    pub async fn list(self: &Arc<Self>, conn: u64, outbox: &Outbox, refresh: bool) -> Value {
         lock(&self.listeners).insert(conn, outbox.clone());
         if refresh {
             self.reload();
+            self.listed().await;
+        } else if lock(&self.inner).listed.is_none() {
+            let plugins = self.clone();
+            tokio::spawn(async move { plugins.listed().await });
         }
-        self.listed().await;
         self.snapshot()
     }
 
     fn snapshot(&self) -> Value {
         let inner = lock(&self.inner);
+        let checking = inner.listed.is_none() && !inner.plugins.is_empty();
         let plugins: Vec<Value> = inner
             .plugins
             .iter()
@@ -491,6 +531,7 @@ impl Plugins {
             "config": self.config,
             "error": inner.error,
             "plugins": plugins,
+            "checking": checking,
         })
     }
 
@@ -521,18 +562,33 @@ impl Plugins {
 
     /// `dev/plugin/connect`: runs `plugin`'s `connect` for `harness`, then
     /// its `list`. A connect that succeeds makes the agents of `harness`
-    /// restart before their next prompt.
+    /// restart before their next prompt. A pair `list` says is connected
+    /// already is left alone (`already: true`), unless `force`.
     pub async fn connect(
         &self,
         plugin: &str,
         harness: &str,
         confirm: bool,
+        force: bool,
     ) -> Result<Value, RpcError> {
         let found = self.plugin(plugin, harness)?;
         if !confirm {
             return Err(RpcError::new(format!(
                 "connecting {plugin} edits {harness}'s config files: ask the user, then send confirm: true"
             )));
+        }
+        if !force {
+            let listed = self.listed().await;
+            if state(&found, listed.get(plugin), harness) == State::Connected {
+                return Ok(json!({
+                    "plugin": plugin,
+                    "harness": harness,
+                    "ok": true,
+                    "state": State::Connected.name(),
+                    "restart": false,
+                    "already": true,
+                }));
+            }
         }
         let command = found.connect_args(harness);
         let (ok, outcome) = match run(&command, &found.env, self.connect_timeout).await {
@@ -566,12 +622,17 @@ impl Plugins {
         }))
     }
 
-    /// `dev/plugin/decline`: no more offers of `plugin` for `harness` until forgotten.
+    /// `dev/plugin/decline`: no more offers of `plugin` for `harness` until
+    /// forgotten; nothing for a pair known to be connected.
     pub fn decline(&self, plugin: &str, harness: &str) -> Result<Value, RpcError> {
-        self.plugin(plugin, harness)?;
+        let found = self.plugin(plugin, harness)?;
         let pair = Pair::new(plugin, harness);
         {
             let mut inner = lock(&self.inner);
+            let listed = inner.listed.as_ref().and_then(|l| l.get(plugin));
+            if state(&found, listed, harness) == State::Connected {
+                return Ok(json!({}));
+            }
             if !inner.kept.declined.contains(&pair) {
                 inner.kept.declined.push(pair);
                 self.keep(&inner.kept);
@@ -762,11 +823,16 @@ mod tests {
         std::fs::write(
             &path,
             r#"
+[plugins.zed]
+list = "zed list"
+connect = "zed connect"
+
 [plugins.hippo]
 list = "hippo --agent connect --list"
 connect = ["hippo", "--agent", "connect", "{harness}"]
 statusline = "hippo statusline"
 statusline_env = { HIPPO_PIXEL = "1" }
+statusline_interval = 3
 connect_args = { claude = ["--no-statusline"] }
 harness_names = { agy = "antigravity" }
 "#,
@@ -774,7 +840,8 @@ harness_names = { agy = "antigravity" }
         .unwrap();
         let (plugins, error) = read_config(&path);
         assert!(error.is_none(), "{error:?}");
-        let hippo = &plugins[0];
+        assert_eq!(plugins[0].name, "zed", "as declared, not sorted");
+        let hippo = &plugins[1];
         assert_eq!(hippo.list, ["hippo", "--agent", "connect", "--list"]);
         assert_eq!(
             hippo.connect_args("claude"),
@@ -782,6 +849,32 @@ harness_names = { agy = "antigravity" }
         );
         assert_eq!(hippo.connect_args("agy")[3], "antigravity");
         assert_eq!(hippo.entry()["statusline"]["env"]["HIPPO_PIXEL"], "1");
+        assert_eq!(hippo.entry()["statusline"]["interval"], 3);
+        assert!(plugins[0].entry()["statusline"].is_null());
+
+        let interval = |line: &str| {
+            std::fs::write(
+                &path,
+                format!("[plugins.x]\nlist = \"a\"\nconnect = \"b\"\n{line}\n"),
+            )
+            .unwrap();
+            read_config(&path)
+        };
+        let (plugins, error) = interval("statusline = \"s\"\nstatusline_interval = 0.5");
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(plugins[0].entry()["statusline"]["interval"], 0.5);
+        assert!(
+            interval("statusline_interval = 2")
+                .1
+                .unwrap()
+                .contains("without a statusline")
+        );
+        assert!(
+            interval("statusline = \"s\"\nstatusline_interval = 0")
+                .1
+                .unwrap()
+                .contains("above 0")
+        );
 
         std::fs::write(&path, "[plugins.x]\nlist = \"a\"\nconect = \"b\"\n").unwrap();
         let (plugins, error) = read_config(&path);

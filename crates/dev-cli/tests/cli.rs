@@ -935,6 +935,8 @@ fn plugins_are_declared_in_the_config_file() {
         "hippo --agent connect {harness}",
         "--statusline",
         "hippo statusline",
+        "--statusline-interval",
+        "5",
         "--statusline-env",
         "HIPPO_PIXEL=1",
         "--connect-arg",
@@ -953,6 +955,7 @@ fn plugins_are_declared_in_the_config_file() {
         "list = \"hippo --agent connect --list\"",
         "connect = \"hippo --agent connect {harness}\"",
         "statusline = \"hippo statusline\"",
+        "statusline_interval = 5\n",
         "statusline_env = { HIPPO_PIXEL = \"1\" }",
         "connect_args = { claude = [\"--no-statusline\"] }",
     ] {
@@ -974,7 +977,32 @@ fn plugins_are_declared_in_the_config_file() {
             "X",
         ],
         &["plugins", "connect", "x"],
+        &["plugins", "connect", "x", "claude", "--now"],
         &["plugins", "bogus"],
+        &[
+            "plugins",
+            "add",
+            "x",
+            "--list",
+            "a",
+            "--connect",
+            "b",
+            "--statusline-interval",
+            "2",
+        ],
+        &[
+            "plugins",
+            "add",
+            "x",
+            "--list",
+            "a",
+            "--connect",
+            "b",
+            "--statusline",
+            "s",
+            "--statusline-interval",
+            "0",
+        ],
     ] {
         let (output, _, stderr) = run(dev(&socket, args));
         assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
@@ -1037,6 +1065,16 @@ fn plugins_are_declared_in_the_config_file() {
     assert!(stdout.contains("  changed: [\"fake.json\"]"), "{stdout}");
     let (_, stdout, _) = run(fixture.dev(&["plugins"]));
     assert_eq!(state(&stdout, "custom"), "connected");
+    let (output, stdout, _) = run(fixture.dev(&["plugins", "connect", "fake", "custom"]));
+    assert!(output.status.success());
+    assert!(
+        stdout.starts_with("fake is connected to custom already: nothing ran"),
+        "{stdout}"
+    );
+    let (output, stdout, _) =
+        run(fixture.dev(&["plugins", "connect", "fake", "custom", "--force"]));
+    assert!(output.status.success());
+    assert!(stdout.starts_with("fake connected to custom;"), "{stdout}");
     let (output, _, stderr) = run(fixture.dev(&["plugins", "connect", "fake", "claude"]));
     assert_eq!(output.status.code(), Some(1));
     assert!(

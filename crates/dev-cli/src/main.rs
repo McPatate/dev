@@ -27,10 +27,11 @@ usage: dev ps
        dev mcp
        dev plugins [-r|--refresh]
        dev plugins add NAME --list CMD --connect CMD [--statusline CMD]
+                           [--statusline-interval SECONDS]
                            [--statusline-env KEY=VALUE]... [--env KEY=VALUE]...
                            [--connect-arg HARNESS=ARG]... [--harness-name HARNESS=NAME]...
        dev plugins remove NAME
-       dev plugins connect NAME HARNESS
+       dev plugins connect NAME HARNESS [--force]
        dev plugins forget NAME HARNESS
 
 commands:
@@ -66,10 +67,12 @@ commands:
           in it is the harness's name. --connect-arg adds ARG to connect's
           arguments for HARNESS, --harness-name gives the plugin's name of a
           harness of dev's, --env is set for list and connect,
-          --statusline-env for the status line editors run. connect runs
-          the plugin's connect command for HARNESS (it edits that harness's
+          --statusline-env for the status line editors run, and
+          --statusline-interval how often they run it. connect runs the
+          plugin's connect command for HARNESS (it edits that harness's
           config files) and restarts that harness's agents before their next
-          prompt; forget makes a declined offer, or the line saying the
+          prompt, unless it is connected already (--force runs it anyway, to
+          refresh what it installed); forget makes a declined offer, or the line saying the
           plugin is unsupported, come again
 
 A workspace has a main session, named main, and may have others, each named

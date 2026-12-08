@@ -24,6 +24,13 @@
 //! first, is named, and with several each is also told by a `Dev-One-Of:
 //! <session> <turn> <agent>` trailer (`main` for the main session), as no
 //! file watch tells which of them made it.
+//!
+//! What a landing brings into a tree from an isolated session's worktree is
+//! recorded as that worktree's chain tells it: its segments that made the
+//! landed files' contents are recorded again, with their message and a
+//! `Dev-Landed: <branch>` trailer, and what they do not explain (a merge's
+//! result) as one segment by the session; the approvals of the worktree's
+//! review carry over (see [`landed`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -469,8 +476,14 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
 /// Records the edits to the tree at `tree` since the chain's tip, up to
 /// `snapshot` when the turn already took one, as the user's, or as those of
 /// the turns `running` in other sessions: a turn starts, which its changes are
-/// attributed to from then on, until [`turn_ended`].
-pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>, running: &[Running]) {
+/// attributed to from then on, until [`turn_ended`]. Returns the snapshot
+/// recorded.
+pub async fn turn_started(
+    tree: &Path,
+    repo: &Repo,
+    snapshot: Option<String>,
+    running: &[Running],
+) -> Option<String> {
     let _lock = lock(repo).await;
     flush(tree, repo).await;
     let recorded = async {
@@ -478,11 +491,26 @@ pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>, ru
             Some(tree) => tree,
             None => repo.snapshot().await?,
         };
-        record(repo, &tree, running).await
+        record(repo, &tree, running).await?;
+        anyhow::Ok(tree)
     }
     .await;
+    recorded
+        .inspect_err(|error| tracing::warn!("cannot record the changes before a turn: {error:#}"))
+        .ok()
+}
+
+/// Records the edits to the tree at `tree` since the chain's tip as
+/// [`turn_started`] does, if it has a chain: none is started.
+pub async fn catch_up(tree: &Path, repo: &Repo, running: &[Running]) {
+    let _lock = lock(repo).await;
+    if !resolves(repo, &repo.dev_ref(CHAIN)).await {
+        return;
+    }
+    flush(tree, repo).await;
+    let recorded = async { record(repo, &repo.snapshot().await?, running).await }.await;
     if let Err(error) = recorded {
-        tracing::warn!("cannot record the changes before a turn: {error:#}");
+        tracing::warn!("cannot record the changes of {}: {error:#}", tree.display());
     }
 }
 
@@ -505,6 +533,255 @@ pub async fn turn_ended(tree: &Tree, repo: &Repo, running: &[Running]) -> Option
     }
     recount(tree, repo, &snapshot).await;
     Some(snapshot)
+}
+
+/// A file of a tree: its mode and blob, if it has one there.
+type Version = Option<(String, String)>;
+
+/// The versions of `paths` (relative to the top of the work tree) in `treeish`.
+async fn versions(
+    repo: &Repo,
+    treeish: &str,
+    paths: &[String],
+) -> Result<HashMap<String, Version>> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-name",
+        treeish,
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let listed = repo.git(&args, &[]).await?;
+    let mut found: HashMap<String, Version> = paths.iter().map(|p| (p.clone(), None)).collect();
+    for entry in listed.split_terminator('\0') {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if let [mode, _, id] = meta.split(' ').collect::<Vec<_>>()[..]
+            && let Some(version) = found.get_mut(path)
+        {
+            *version = Some((mode.to_owned(), id.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+/// Who a landing's changes are by, when the worktree's chain does not tell.
+pub struct Landing<'a> {
+    /// The isolated session's worktree, if it is still there.
+    pub from: Option<&'a Repo>,
+    /// The session's branch, which the segments recorded name.
+    pub branch: &'a str,
+    /// The trailers of the segment by the session that holds the rest.
+    pub trailers: String,
+}
+
+/// Records in the chain of `tree` what a landing changed there since
+/// `before`, the snapshot recorded just ahead of it, and carries the review of
+/// the session's worktree over; see the module's doc. Each landed file whose
+/// changes were all approved in the worktree arrives approved, one partly
+/// approved there arrives with the same hunks approved, unless the tree had
+/// changes of its own to review in it, which keep the whole file to review.
+/// Answers the files `{approved, partly, to_review}`.
+pub async fn landed(tree: &Tree, repo: &Repo, before: &str, landing: Landing<'_>) -> Result<Value> {
+    let _lock = lock(repo).await;
+    flush(&tree.path, repo).await;
+    let after = repo.snapshot().await?;
+    let paths: Vec<String> = net(repo, before, &after)
+        .await?
+        .into_iter()
+        .map(|change| format!("{}{}", repo.prefix(), change.path))
+        .collect();
+    let chain = repo.dev_ref(CHAIN);
+    let tip = repo
+        .git(
+            &["for-each-ref", "--format=%(objectname) %(tree)", &chain],
+            &[],
+        )
+        .await?;
+    let [tip, tip_tree] = tip.split_whitespace().collect::<Vec<_>>()[..] else {
+        bail!("{chain} does not exist");
+    };
+    let (tip, tip_tree) = (tip.to_owned(), tip_tree.to_owned());
+    let result = json!({ "approved": [], "partly": [], "to_review": [] });
+    if paths.is_empty() {
+        recount(tree, repo, &after).await;
+        return Ok(result);
+    }
+    let old = versions(repo, before, &paths).await?;
+    let new = versions(repo, &after, &paths).await?;
+
+    // The landed files' versions along the worktree's chain: at its start, then
+    // at each segment that changed one of them.
+    let mut states: Vec<(Option<String>, HashMap<String, Version>)> = Vec::new();
+    let mut theirs_reviewed = None;
+    if let Some(from) = landing.from
+        && resolves(repo, &from.dev_ref(CHAIN)).await
+    {
+        let theirs = from.dev_ref(CHAIN);
+        let start = repo
+            .git(
+                &["rev-list", "--max-parents=0", "--first-parent", &theirs],
+                &[],
+            )
+            .await?;
+        let start = start
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .to_owned();
+        states.push((None, versions(repo, &start, &paths).await?));
+        let range = format!("{start}..{theirs}");
+        let mut args = vec![
+            "--literal-pathspecs",
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--no-show-signature",
+            "--format=%H%x1f%B%x1e",
+            &range,
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        let log = repo.git(&args, &[]).await?;
+        for entry in log.split('\x1e') {
+            let Some((id, message)) = entry.trim_start().split_once('\x1f') else {
+                continue;
+            };
+            let message = format!(
+                "{}\nDev-Landed: {}",
+                message.trim_end(),
+                line(landing.branch)
+            );
+            states.push((Some(message), versions(repo, id, &paths).await?));
+        }
+        theirs_reviewed = match reviewed(from).await? {
+            Some((_, reviewed)) => Some(versions(repo, &reviewed, &paths).await?),
+            None => None,
+        };
+    }
+    // A file's segments count from the last one that left it as it was here.
+    let since: HashMap<&str, usize> = paths
+        .iter()
+        .filter_map(|path| {
+            let at = states
+                .iter()
+                .rposition(|(_, state)| state[path] == old[path])?;
+            Some((path.as_str(), at))
+        })
+        .collect();
+
+    let env = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+    let (mut parent, mut current) = (tip.clone(), tip_tree);
+    let mut held = old.clone();
+    for (at, (message, state)) in states.iter().enumerate().skip(1) {
+        let edits: Vec<Edit> = paths
+            .iter()
+            .filter(|path| since.get(path.as_str()).is_some_and(|&from| from < at))
+            .filter(|path| state[*path] != held[*path])
+            .map(|path| Edit {
+                path: path.clone(),
+                blob: state[path].clone(),
+            })
+            .collect();
+        let edited = edit_tree(repo, &current, &edits).await?;
+        if edited == current {
+            continue;
+        }
+        for edit in edits {
+            held.insert(edit.path, edit.blob);
+        }
+        let message = message.as_deref().unwrap_or_default();
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &edited,
+            "-p",
+            &parent,
+            "-m",
+            message,
+        ];
+        parent = repo.git(&args, &env).await?.trim().to_owned();
+        current = edited;
+    }
+    if current != after {
+        let trailers = format!("{}\nDev-Landed: {}", landing.trailers, line(landing.branch));
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &after,
+            "-p",
+            &parent,
+            "-m",
+            "landed",
+            "-m",
+            &trailers,
+        ];
+        parent = repo.git(&args, &env).await?.trim().to_owned();
+    }
+    if parent != tip {
+        repo.git(&["update-ref", &chain, &parent, &tip], &[])
+            .await?;
+    }
+
+    let Some((approval, ours)) = reviewed(repo).await? else {
+        bail!("{chain} has no review");
+    };
+    let ours_versions = versions(repo, &ours, &paths).await?;
+    let last = states.last().map(|(_, state)| state);
+    let (mut approved, mut partly, mut pending, mut edits) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for path in &paths {
+        let relative = path[repo.prefix().len()..].to_owned();
+        let carried = theirs_reviewed.as_ref().map(|theirs| &theirs[path]);
+        let own_review = ours_versions[path] != old[path];
+        match carried {
+            Some(theirs) if !own_review && *theirs == new[path] => {
+                approved.push(relative);
+                edits.push(Edit {
+                    path: path.clone(),
+                    blob: new[path].clone(),
+                });
+            }
+            Some(theirs)
+                if !own_review
+                    && *theirs != old[path]
+                    && since.contains_key(path.as_str())
+                    && last.is_some_and(|last| last[path] == new[path]) =>
+            {
+                partly.push(relative);
+                edits.push(Edit {
+                    path: path.clone(),
+                    blob: theirs.clone(),
+                });
+            }
+            _ => pending.push(relative),
+        }
+    }
+    let carried = edit_tree(repo, &ours, &edits).await?;
+    if carried != ours {
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &carried,
+            "-p",
+            &approval,
+            "-m",
+            "approved",
+        ];
+        let commit = repo.git(&args, &env).await?;
+        let args = [
+            "update-ref",
+            &repo.dev_ref(REVIEWED),
+            commit.trim(),
+            &approval,
+        ];
+        repo.git(&args, &[]).await?;
+    }
+    recount(tree, repo, &after).await;
+    Ok(json!({ "approved": approved, "partly": partly, "to_review": pending }))
 }
 
 /// `dev/saved`: during a turn, splits the user's write of `path` off the agent's work,
@@ -1532,7 +1809,10 @@ async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String
                 .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
         };
         let origin = match trailer("Dev-Author") {
-            Some("user") => json!({ "author": "user" }),
+            Some("user") => match trailer("Dev-Landed") {
+                Some(branch) => json!({ "author": "user", "landed": branch }),
+                None => json!({ "author": "user" }),
+            },
             Some("agent") => {
                 let Some(agent) = trailer("Dev-Agent") else {
                     continue;
@@ -1550,6 +1830,9 @@ async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String
                 }
                 if let Some(tool) = trailer("Dev-Tool") {
                     origin["tool"] = tool.into();
+                }
+                if let Some(branch) = trailer("Dev-Landed") {
+                    origin["landed"] = branch.into();
                 }
                 if let Some(turn) = trailer("Dev-Turn").and_then(|t| t.parse::<u64>().ok()) {
                     origin["turn"] = turn.into();

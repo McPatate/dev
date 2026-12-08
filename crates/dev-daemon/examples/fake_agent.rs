@@ -3,8 +3,9 @@
 //! On each prompt it echoes the prompt back (`ECHO:` chunk), reports a tool
 //! call on `agent_output.txt`, asks for permission, writes that file in the
 //! session cwd, and ends the turn. It advertises `_session/steering` unless run with
-//! `--no-steering`; a steer during a prompt is echoed as a `STEERED:` chunk, other
-//! steers (and those containing `[idle]`) are answered `promptRequired`.
+//! `--no-steering`; a steer during a prompt is echoed as a `STEERED:` chunk, and
+//! then its `[tell …]` lines make their MCP calls as a prompt's do (see below);
+//! other steers (and those containing `[idle]`) are answered `promptRequired`.
 //!
 //! `--resume` advertises `session/resume`, `--load` advertises `session/load`
 //! (which replays a `REPLAYED:` chunk), and `--fail-restore` refuses both. With
@@ -66,7 +67,8 @@
 //! It keeps the MCP servers its last session request gave it: a prompt
 //! containing `[mcp-servers]` gets them back as an `MCP_SERVERS:<json>` chunk.
 //! It is also a client of the first stdio one: each prompt line
-//! `[tell <to>] <text>` (`[draft <to>] <text>` for draft mode) calls its
+//! `[tell <to>] <text>` (with no mode, `[queue <to>] <text>` for queue mode,
+//! `[draft <to>] <text>` for draft mode) calls its
 //! `send_message`, `[list]` or `[list <workspace>]` its `list_sessions`, each
 //! through a fresh server process (initialize, `tools/list`, `tools/call`),
 //! before the permission; each answers a chunk `MCP_TOOLS:<names>` then
@@ -766,9 +768,16 @@ fn mcp_call(line: &str) -> Option<(String, serde_json::Value)> {
     {
         return Some(("list_sessions".into(), json!({ "workspace": workspace })));
     }
-    for (prefix, mode) in [("[tell ", "queue"), ("[draft ", "draft")] {
+    for (prefix, mode) in [
+        ("[tell ", None),
+        ("[queue ", Some("queue")),
+        ("[draft ", Some("draft")),
+    ] {
         if let Some((to, text)) = line.strip_prefix(prefix).and_then(|r| r.split_once("] ")) {
-            let arguments = json!({ "to": to, "message": text.replace("\\n", "\n"), "mode": mode });
+            let mut arguments = json!({ "to": to, "message": text.replace("\\n", "\n") });
+            if let Some(mode) = mode {
+                arguments["mode"] = mode.into();
+            }
             return Some(("send_message".into(), arguments));
         }
     }
@@ -1158,9 +1167,32 @@ async fn main() {
                         outcome: "injected".into(),
                     })?;
                     cx.send_notification(SessionNotification::new(
-                        request.session_id,
+                        request.session_id.clone(),
                         chunk(format!("\nSTEERED:{steered}")),
-                    ))
+                    ))?;
+                    // Answered first: a call may steer this agent again meanwhile.
+                    let calls: Vec<_> = steered.lines().filter_map(mcp_call).collect();
+                    if calls.is_empty() {
+                        return Ok(());
+                    }
+                    let server = state.lock().unwrap().mcp.first().cloned();
+                    let session_id = request.session_id;
+                    cx.clone().spawn(async move {
+                        for (tool, arguments) in calls {
+                            let server = server.clone();
+                            let answer =
+                                tokio::task::spawn_blocking(move || mcp(server, &tool, arguments))
+                                    .await
+                                    .unwrap_or_else(|error| vec![format!("MCP_ERROR:{error}")]);
+                            for text in answer {
+                                cx.send_notification(SessionNotification::new(
+                                    session_id.clone(),
+                                    chunk(format!("\n{text}")),
+                                ))?;
+                            }
+                        }
+                        Ok(())
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),

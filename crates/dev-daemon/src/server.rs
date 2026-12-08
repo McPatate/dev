@@ -126,6 +126,9 @@ struct PluginHarness {
     harness: String,
     #[serde(default)]
     confirm: bool,
+    /// Connects again a pair already connected.
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -617,8 +620,12 @@ async fn handle(
                 plugin,
                 harness,
                 confirm,
+                force,
             } = parse(params)?;
-            daemon.plugins.connect(&plugin, &harness, confirm).await?
+            daemon
+                .plugins
+                .connect(&plugin, &harness, confirm, force)
+                .await?
         }
         "dev/plugin/decline" => {
             let PluginHarness {

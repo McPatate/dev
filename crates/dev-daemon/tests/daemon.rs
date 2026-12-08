@@ -314,25 +314,24 @@ fn raw_sends_steer_a_running_turn() {
     );
     let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "[idle] later");
     assert_eq!(queued["mode"], "raw");
-    // A raw send behind a waiting one queues too, so it cannot overtake it.
-    let behind = client.send(
+    // What waits in the queue does not keep a raw send from steering.
+    let past = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "behind" }),
+        json!({ "root": root, "raw": true, "note": "past it" }),
     );
-    client.update(|u| u["kind"] == "queued" && u["note"] == "behind");
+    assert_eq!(client.response(past)["result"], json!({ "steered": true }));
+    client.update(|u| u["kind"] == "steered" && u["note"] == "past it");
 
     client.allow(&permission);
     assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
     let ended = client.position(|m| m["params"]["update"]["kind"] == "turn_ended");
     assert!(echoed_at < ended);
-    for send in [idle, behind] {
-        let permission = client.permission();
-        client.allow(&permission);
-        assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
-    }
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(idle)["result"]["stop_reason"], "end_turn");
     assert_eq!(
         client.started_notes(),
-        [json!("first"), json!("[idle] later"), json!("behind")]
+        [json!("first"), json!("[idle] later")]
     );
 
     let subscribed = fixture
