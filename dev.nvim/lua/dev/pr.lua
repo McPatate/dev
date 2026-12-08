@@ -1,0 +1,89 @@
+local api = vim.api
+local conn = require("dev.client")
+
+local M = {}
+
+--- A short label of the context of `root` (default: the current root): `PR #12`, `main` for
+--- the main clone of a repository with PR contexts, else nil.
+function M.label(root)
+  return require("dev.pr.context").label(root or conn.root())
+end
+
+function M.highlights()
+  local links = {
+    DevThread = "DiagnosticInfo",
+    DevThreadResolved = "Comment",
+    DevThreadPending = "DiagnosticHint",
+    DevThreadOld = "Comment",
+  }
+  for group, link in pairs(links) do
+    api.nvim_set_hl(0, group, { link = link, default = true })
+  end
+end
+
+--- Lines `first`..`last` of the visual selection, ending visual mode.
+local function selected()
+  local first, last = vim.fn.line("v"), vim.fn.line(".")
+  vim.cmd("normal! \27")
+  return math.min(first, last), math.max(first, last)
+end
+
+local function commands()
+  local context = require("dev.pr.context")
+  local threads = require("dev.pr.threads")
+  local cmd = api.nvim_create_user_command
+  cmd("DevPR", context.pick, { desc = "dev: switch to the main clone, a PR context, or a PR to open" })
+  cmd("DevPRRemove", function(o)
+    context.remove(tonumber(o.args))
+  end, { nargs = "?", desc = "dev: remove the context of PR [number] (default: the current one), once confirmed" })
+  cmd("DevPRSweep", context.sweep, { desc = "dev: remove the contexts of merged or closed PRs that hold no work" })
+  cmd("DevPRRefresh", function()
+    threads.refresh(conn.root())
+  end, { desc = "dev: fetch the PR's review threads again" })
+  cmd("DevPRThreads", threads.list, { desc = "dev: pick a review thread of the PR" })
+  cmd("DevPRThread", threads.open_at_cursor, { desc = "dev: the conversation on the cursor line" })
+  cmd("DevPRComment", function(o)
+    threads.comment(o.line1, o.line2)
+  end, { range = true, desc = "dev: write a comment on the line or range, for the pending review" })
+  cmd("DevPRSubmit", function()
+    require("dev.pr.submit").submit()
+  end, { desc = "dev: post the pending review, once confirmed" })
+end
+
+local function keymaps()
+  local threads = require("dev.pr.threads")
+  local map = function(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { desc = desc })
+  end
+  map("<leader>aP", "<Cmd>DevPR<CR>", "dev: switch PR context")
+  map("<leader>ao", threads.open_at_cursor, "dev: the PR conversation on the cursor line")
+  map("<leader>aw", function()
+    local line = api.nvim_win_get_cursor(0)[1]
+    threads.comment(line, line)
+  end, "dev: write a PR comment on the cursor line")
+  vim.keymap.set("x", "<leader>aw", function()
+    threads.comment(selected())
+  end, { desc = "dev: write a PR comment on the selected lines" })
+  map("<leader>ar", function()
+    threads.jump(1)
+  end, "dev: next PR thread or pending comment")
+  map("<leader>aR", function()
+    threads.jump(-1)
+  end, "dev: previous PR thread or pending comment")
+  map("<leader>aT", threads.list, "dev: pick a PR thread")
+  map("<leader>aV", "<Cmd>DevPRSubmit<CR>", "dev: submit the PR review")
+end
+
+--- Registers the PR commands, keys (unless dev's `keys` is off), highlights and autocmds.
+function M.setup(group)
+  M.highlights()
+  api.nvim_create_autocmd("ColorScheme", { group = group, callback = M.highlights })
+  require("dev.pr.threads").setup(group)
+  require("dev.pr.editor").setup(group)
+  commands()
+  if require("dev").opts.keys then
+    keymaps()
+  end
+end
+
+return M

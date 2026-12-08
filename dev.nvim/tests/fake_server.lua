@@ -477,6 +477,7 @@ local requests = {
     return vim.empty_dict()
   end,
 }
+dofile(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)) .. "/fake_pr.lua")(requests)
 
 local function start_turn(msg)
   local params = msg.params

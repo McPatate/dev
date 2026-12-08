@@ -1,0 +1,875 @@
+local api = vim.api
+local conn = require("dev.client")
+local util = require("dev.pr.util")
+local editor = require("dev.pr.editor")
+
+local val = conn.val
+
+local M = {}
+
+local ns = api.nvim_create_namespace("dev.pr")
+
+--- The PR of each root as last fetched: `{ gen, cbs, threads?, url?, number?, viewer?,
+--- pending?, body?, error?, loading?, again?, warned? }`. `threads` stays nil until
+--- `dev/pr/threads` answers; `gen` counts the fetches, so that a draw started before one is
+--- dropped.
+local prs = {}
+
+--- The groups of what is placed in each buffer, by mark id: `{ threads, pending, left }`.
+---@type table<integer, table<integer, table>>
+local groups = {}
+
+--- Results computed once and shared while computing, by key: the HEAD text of a file
+--- (`root \0 path`, false when HEAD has no such file), the ref the PR's diff starts from (`root`),
+--- the hunks from that base to HEAD of a file (`old \0 root \0 path`).
+local memo = {}
+
+--- The diff of HEAD to each buffer: `{ key, tick, moves }`, made again when the buffer changed.
+local diffs = {}
+
+--- The fetch (`gen`) whose dots each buffer shows.
+local drawn = {}
+
+--- The open conversation: `{ buf, win, root, threads, pending, regions }`, `threads` and
+--- `pending` being the ids it shows.
+local view
+
+local function state(root)
+  local s = prs[root]
+  if not s then
+    s = { gen = 0, cbs = {} }
+    prs[root] = s
+  end
+  return s
+end
+
+--- What is known of the PR of `root`, nil before any fetch.
+function M.state(root)
+  return prs[root]
+end
+
+--- Calls `cb(value)` with `memo[key]`, computing it once with `make(done)`.
+local function once(key, make, cb)
+  local e = memo[key]
+  if e and e.done then
+    return cb(e.value)
+  end
+  if e then
+    e.waiting[#e.waiting + 1] = cb
+    return
+  end
+  e = { waiting = { cb } }
+  memo[key] = e
+  make(function(value)
+    e.done, e.value = true, value
+    local waiting = e.waiting
+    e.waiting = nil
+    for _, f in ipairs(waiting) do
+      f(value)
+    end
+  end)
+end
+
+--- Forgets what was read from git for `root`: HEAD may have moved.
+local function forget_git(root)
+  for key in pairs(memo) do
+    if key == root or key:find(root .. "\0", 1, true) then
+      memo[key] = nil
+    end
+  end
+  diffs = {}
+end
+
+--- Line `l` of the old side of `moves` (diff indices, `{ a, ac, b, bc }`) on the new side, and
+--- whether it was changed, in which case it is where its replacement starts.
+local function map_line(moves, l)
+  local shift = 0
+  for _, m in ipairs(moves) do
+    local a, ac, b, bc = m[1], m[2], m[3], m[4]
+    if ac > 0 and l >= a and l < a + ac then
+      return bc > 0 and b or b + 1, true
+    end
+    if (ac > 0 and a + ac <= l) or (ac == 0 and a < l) then
+      shift = shift + bc - ac
+    else
+      break
+    end
+  end
+  return l + shift, false
+end
+
+local function head_text(root, path, cb)
+  once(root .. "\0" .. path, function(done)
+    util.git(root, { "show", "HEAD:" .. path }, function(out)
+      done(out or false)
+    end)
+  end, cb)
+end
+
+local function buf_text(buf)
+  return table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"
+end
+
+--- The diff indices of `head` to the text of `buf`.
+local function moves_of(buf, key, head)
+  local d = diffs[buf]
+  local tick = api.nvim_buf_get_changedtick(buf)
+  if not (d and d.key == key and d.tick == tick) then
+    d = { key = key, tick = tick, moves = vim.text.diff(head, buf_text(buf), { result_type = "indices" }) }
+    diffs[buf] = d
+  end
+  return d.moves
+end
+
+--- The ref of the PR's base branch, as the daemon finds it: `branch.<name>.gh-merge-base` on
+--- a remote, upstream, github and origin first; false when there is none.
+local function base_ref(root, cb)
+  once(root, function(done)
+    util.git(root, { "symbolic-ref", "-q", "--short", "HEAD" }, function(branch)
+      if not branch then
+        return done(false)
+      end
+      util.git(root, { "config", "--get", ("branch.%s.gh-merge-base"):format(vim.trim(branch)) }, function(name)
+        if not name then
+          return done(false)
+        end
+        util.git(root, { "for-each-ref", "--format=%(refname)", "refs/remotes/*/" .. vim.trim(name) }, function(refs)
+          local best, rank = false, nil
+          for ref in (refs or ""):gmatch("[^\n]+") do
+            local r = ({ upstream = 1, github = 2, origin = 3 })[ref:match("^refs/remotes/([^/]+)/")] or 4
+            if not rank or r < rank then
+              best, rank = ref, r
+            end
+          end
+          done(best)
+        end)
+      end)
+    end)
+  end, cb)
+end
+
+--- The hunks of `path` from the PR's base to HEAD as diff indices, nil when unknown.
+local function old_hunks(root, path, cb)
+  once("old\0" .. root .. "\0" .. path, function(done)
+    base_ref(root, function(base)
+      if not base then
+        return done(nil)
+      end
+      local args = { "diff", "--no-color", "--no-ext-diff", "-U0", base .. "...HEAD", "--", ":(top,literal)" .. path }
+      util.git(root, args, function(out)
+        if not out then
+          return done(nil)
+        end
+        local hunks = {}
+        for a, ac, b, bc in out:gmatch("\n@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@") do
+          hunks[#hunks + 1] = { tonumber(a), tonumber(ac) or 1, tonumber(b), tonumber(bc) or 1 }
+        end
+        done(hunks)
+      end)
+    end)
+  end, cb)
+end
+
+--- The threads and pending comments of `s` on `path` with a line: `{ line, left, thread?, pending? }`.
+local function items(s, path)
+  local out = {}
+  for _, t in ipairs(s.threads or {}) do
+    local line = tonumber(val(t.line))
+    if t.path == path and line and not val(t.outdated) then
+      out[#out + 1] = { line = line, left = t.side == "LEFT", thread = t }
+    end
+  end
+  for _, c in ipairs(s.pending or {}) do
+    local line = tonumber(val(c.line))
+    if c.path == path and line and not val(c.in_reply_to) then
+      out[#out + 1] = { line = line, left = c.side == "LEFT", pending = c }
+    end
+  end
+  return out
+end
+
+local function clear(buf)
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  groups[buf] = nil
+end
+
+--- `root` and the path from it of file buffer `buf`, if it lies under its root.
+local function file_of(buf)
+  if not conn.is_file_buf(buf) then
+    return nil
+  end
+  local root = conn.root(buf)
+  local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+  if not conn.under(root, name) then
+    return nil
+  end
+  return root, name:sub(#root + 2)
+end
+
+local function draw(buf, list, moves, old)
+  clear(buf)
+  local count = api.nvim_buf_line_count(buf)
+  local rows = {}
+  for _, it in ipairs(list) do
+    local line = it.line
+    if it.left then
+      line = old and map_line(old, line) or line
+    end
+    local row = math.min(math.max(1, (map_line(moves, line))), count)
+    local g = rows[row] or { threads = {}, pending = {}, left = false }
+    rows[row] = g
+    if it.thread then
+      g.threads[#g.threads + 1] = it.thread
+    else
+      g.pending[#g.pending + 1] = it.pending
+    end
+    g.left = g.left or it.left
+  end
+  local placed = {}
+  for row, g in pairs(rows) do
+    local open = vim.iter(g.threads):any(function(t)
+      return not t.resolved
+    end)
+    local hl = open and "DevThread" or #g.pending > 0 and "DevThreadPending" or "DevThreadResolved"
+    local id = api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+      sign_text = "●",
+      sign_hl_group = hl,
+      priority = 30,
+      virt_text = g.left and { { "◂ on the old side", "DevThreadOld" } } or nil,
+      virt_text_pos = g.left and "eol" or nil,
+    })
+    placed[id] = g
+  end
+  groups[buf] = placed
+end
+
+--- Places a dot on each line of file buffer `buf` with a thread or a pending comment of its
+--- root's PR, mapped from the lines of HEAD through the uncommitted changes; then `cb()`.
+function M.place(buf, cb)
+  cb = cb or function() end
+  local root, path = file_of(buf)
+  local s = root and prs[root]
+  if not (s and api.nvim_buf_is_loaded(buf)) then
+    return cb()
+  end
+  local list = items(s, path)
+  local gen = s.gen
+  drawn[buf] = gen
+  if #list == 0 then
+    clear(buf)
+    return cb()
+  end
+  head_text(root, path, function(head)
+    local function go(old)
+      if s.gen ~= gen or not api.nvim_buf_is_valid(buf) then
+        return cb()
+      end
+      if not head then
+        clear(buf)
+      else
+        draw(buf, list, moves_of(buf, root .. "\0" .. path, head), old)
+      end
+      cb()
+    end
+    if vim.iter(list):any(function(it)
+      return it.left
+    end) then
+      old_hunks(root, path, go)
+    else
+      go(nil)
+    end
+  end)
+end
+
+--- Places the dots in every loaded buffer of `root`.
+local function redraw(root)
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if api.nvim_buf_is_loaded(buf) and file_of(buf) == root then
+      M.place(buf)
+    end
+  end
+end
+
+local render
+
+local function changed(root)
+  local s = state(root)
+  s.gen = s.gen + 1
+  redraw(root)
+  if view and view.root == root then
+    render()
+  end
+end
+
+local function load_pending(root, cb)
+  local s = state(root)
+  conn.request(root, "dev/pr/pending", { root = root }, function(err, r)
+    if not err and r then
+      s.pending = val(r.comments) or {}
+      s.body = val(r.body)
+    end
+    cb(s)
+  end, true)
+end
+
+--- Reads the pending review of `root` again (local to the daemon), then `cb(s)`.
+function M.reload_pending(root, cb)
+  load_pending(root, function(s)
+    changed(root)
+    if cb then
+      cb(s)
+    end
+  end)
+end
+
+--- Fetches the threads and the pending review of `root`, the threads anew from GitHub when
+--- `refresh` (else the daemon's last answer), draws them and calls `cb(s)`. A failure is
+--- shown when `refresh`, else once per root.
+function M.fetch(root, refresh, cb)
+  local s = state(root)
+  s.cbs[#s.cbs + 1] = cb
+  if s.loading then
+    s.again = s.again or refresh
+    return
+  end
+  s.loading = true
+  local left = 2
+  local function done()
+    left = left - 1
+    if left > 0 then
+      return
+    end
+    s.loading = false
+    if s.again then
+      s.again = nil
+      return M.fetch(root, true)
+    end
+    local cbs = s.cbs
+    s.cbs = {}
+    changed(root)
+    for _, f in ipairs(cbs) do
+      f(s)
+    end
+  end
+  if refresh then
+    forget_git(root)
+  end
+  conn.request(root, "dev/pr/threads", { root = root, refresh = refresh or nil }, function(err, r)
+    if err then
+      s.error = err.message or vim.inspect(err)
+      if refresh or not s.warned then
+        s.warned = true
+        util.notify("PR threads: " .. s.error, vim.log.levels.WARN)
+      end
+    else
+      s.error = nil
+      s.threads = val(r.threads) or {}
+      s.url, s.number, s.viewer = val(r.url), val(r.number), val(r.viewer)
+    end
+    done()
+  end, true)
+  load_pending(root, done)
+end
+
+--- Calls `cb(s)` once the PR of `root` was fetched, fetching it if it never was.
+function M.ensure(root, cb)
+  local s = prs[root]
+  if s and s.gen > 0 and not s.loading then
+    return cb(s)
+  end
+  M.fetch(root, false, cb)
+end
+
+--- Fetches the threads of `root` anew from GitHub, and says how many there are.
+function M.refresh(root)
+  M.fetch(root, true, function(s)
+    if s.threads then
+      local open = #vim.tbl_filter(function(t)
+        return not t.resolved
+      end, s.threads)
+      util.notify(
+        ("PR #%s: %d thread%s, %d unresolved, %d pending comment%s of yours"):format(
+          tostring(s.number or "?"),
+          #s.threads,
+          #s.threads == 1 and "" or "s",
+          open,
+          #(s.pending or {}),
+          #(s.pending or {}) == 1 and "" or "s"
+        )
+      )
+    end
+  end)
+end
+
+--- Forgets the PR of `root`: it is fetched again at the next need.
+function M.reset(root)
+  prs[root] = nil
+  forget_git(root)
+end
+
+--- What is placed on line `row` (1-based) of `buf`: `{ threads, pending }`, nil when nothing.
+function M.at(buf, row)
+  local found
+  for _, m in ipairs(api.nvim_buf_get_extmarks(buf, ns, { row - 1, 0 }, { row - 1, -1 }, {})) do
+    local g = groups[buf] and groups[buf][m[1]]
+    if g then
+      found = found or { threads = {}, pending = {} }
+      vim.list_extend(found.threads, g.threads)
+      vim.list_extend(found.pending, g.pending)
+    end
+  end
+  return found
+end
+
+--- Moves the cursor to the next (`dir` 1) or previous (-1) line with a dot in the buffer.
+function M.jump(dir)
+  local buf = api.nvim_get_current_buf()
+  local row = api.nvim_win_get_cursor(0)[1] - 1
+  local marks = {}
+  if dir > 0 then
+    marks = api.nvim_buf_get_extmarks(buf, ns, { row + 1, 0 }, -1, { limit = 1 })
+  elseif row > 0 then
+    marks = api.nvim_buf_get_extmarks(buf, ns, { row - 1, 0 }, 0, { limit = 1 })
+  end
+  if not marks[1] then
+    return util.notify(dir > 0 and "no thread below" or "no thread above")
+  end
+  vim.cmd("normal! m'")
+  api.nvim_win_set_cursor(0, { marks[1][2] + 1, 0 })
+end
+
+local function where(t)
+  local line = tonumber(val(t.line))
+  if not line then
+    return t.path
+  end
+  local start = tonumber(val(t.start_line))
+  return start and ("%s:%d-%d"):format(t.path, start, line) or ("%s:%d"):format(t.path, line)
+end
+
+--- Saves a reply to thread `t` of `root` in the pending review.
+local function reply_target(root, t)
+  return {
+    root = root,
+    key = "reply:" .. t.id,
+    title = "reply to " .. where(t),
+    send = function(body, done)
+      conn.request(root, "dev/pr/reply", { root = root, thread = t.id, body = body }, function(err)
+        done(err and (err.message or vim.inspect(err)))
+        if not err then
+          M.reload_pending(root)
+        end
+      end, true)
+    end,
+  }
+end
+
+local function edit_target(root, c)
+  return {
+    root = root,
+    key = "edit:" .. c.id,
+    title = "your pending comment on " .. where(c),
+    text = c.body,
+    send = function(body, done)
+      conn.request(root, "dev/pr/edit", { root = root, id = c.id, body = body }, function(err)
+        done(err and (err.message or vim.inspect(err)))
+        if not err then
+          M.reload_pending(root)
+        end
+      end, true)
+    end,
+  }
+end
+
+--- The thread of `root` with id `id`, as last fetched.
+local function thread(root, id)
+  local s = prs[root]
+  return s and vim.iter(s.threads or {}):find(function(t)
+    return t.id == id
+  end)
+end
+
+local function pending_of(root, id)
+  local s = prs[root]
+  return s and vim.iter(s.pending or {}):find(function(c)
+    return c.id == id
+  end)
+end
+
+local function replies(root, id)
+  return vim.tbl_filter(function(c)
+    return val(c.in_reply_to) == id
+  end, prs[root] and prs[root].pending or {})
+end
+
+--- The lines of the conversation in `view`, and the regions `{ first, last, thread?, pending? }`.
+local function contents(v)
+  local s = prs[v.root] or {}
+  local lines, regions = {}, {}
+  local function add(text)
+    vim.list_extend(lines, util.lines(text))
+  end
+  local function pending_lines(c, t, heading)
+    local first = #lines + 1
+    lines[#lines + 1] = heading
+    lines[#lines + 1] = ""
+    add(c.body)
+    regions[#regions + 1] = { first = first, last = #lines, pending = c, thread = t }
+  end
+  for _, id in ipairs(v.threads) do
+    local t = thread(v.root, id)
+    if t then
+      if #lines > 0 then
+        lines[#lines + 1] = ""
+      end
+      local first = #lines + 1
+      local states = { t.resolved and "resolved" or "unresolved" }
+      if val(t.outdated) then
+        states[#states + 1] = "outdated"
+      end
+      if t.side == "LEFT" then
+        states[#states + 1] = "on the old side"
+      end
+      lines[#lines + 1] = ("## %s · %s"):format(where(t), table.concat(states, " · "))
+      for _, c in ipairs(t.comments or {}) do
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = ("**%s** · %s"):format(c.author, util.ago(c.created))
+        lines[#lines + 1] = ""
+        add(c.body)
+      end
+      for _, c in ipairs(replies(v.root, id)) do
+        lines[#lines + 1] = ""
+        pending_lines(c, t, ("**%s** · pending · e edit · d discard"):format(s.viewer or "you"))
+      end
+      local url = t.comments and t.comments[1] and val(t.comments[1].url)
+      if url then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = url
+      end
+      regions[#regions + 1] = { first = first, last = #lines, thread = t }
+    end
+  end
+  for _, id in ipairs(v.pending) do
+    local c = pending_of(v.root, id)
+    if c then
+      if #lines > 0 then
+        lines[#lines + 1] = ""
+      end
+      pending_lines(c, nil, ("## %s · your pending comment · e edit · d discard"):format(where(c)))
+    end
+  end
+  return lines, regions
+end
+
+function render()
+  local v = view
+  if not (v and api.nvim_win_is_valid(v.win)) then
+    view = nil
+    return
+  end
+  local lines, regions = contents(v)
+  if #lines == 0 then
+    return M.close()
+  end
+  v.regions = regions
+  vim.bo[v.buf].modifiable = true
+  api.nvim_buf_set_lines(v.buf, 0, -1, false, lines)
+  vim.bo[v.buf].modifiable = false
+  local height = math.max(1, math.min(#lines, math.floor(vim.o.lines / 2)))
+  api.nvim_win_set_config(v.win, { height = height })
+end
+
+function M.close()
+  local v = view
+  view = nil
+  if v and api.nvim_win_is_valid(v.win) then
+    pcall(api.nvim_win_close, v.win, true)
+  end
+end
+
+--- The region of the conversation under the cursor: the innermost, else the only thread.
+local function region()
+  local v = view
+  local row = api.nvim_win_get_cursor(v.win)[1]
+  local best
+  for _, r in ipairs(v.regions or {}) do
+    if row >= r.first and row <= r.last and (not best or r.last - r.first < best.last - best.first) then
+      best = r
+    end
+  end
+  if not best and #v.threads == 1 then
+    best = { thread = thread(v.root, v.threads[1]) }
+  end
+  return best or {}
+end
+
+local function resolve(root, t)
+  local verb = t.resolved and "unresolve" or "resolve"
+  util.confirm(("dev: %s this thread on GitHub (%s)?"):format(verb, where(t)), verb, function()
+    conn.request(
+      root,
+      "dev/pr/resolve",
+      { root = root, thread = t.id, resolved = not t.resolved, confirm = true },
+      function(err)
+        if err then
+          return util.notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+        end
+        t.resolved = not t.resolved
+        util.notify(("%s %s"):format(t.resolved and "resolved" or "unresolved", where(t)))
+        changed(root)
+      end,
+      true
+    )
+  end)
+end
+
+local function discard(root, c)
+  util.confirm(("dev: discard your pending comment on %s?"):format(where(c)), "discard", function()
+    conn.request(root, "dev/pr/discard", { root = root, id = c.id }, function(err)
+      if err then
+        return util.notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+      end
+      editor.drop(root, "edit:" .. c.id)
+      M.reload_pending(root)
+    end, true)
+  end)
+end
+
+--- Opens the conversation of the threads `threads` and the pending comments `pending` of
+--- `root` in a float: `r` reply, `R` resolve or unresolve, `gx` open in the browser, `e` / `d`
+--- edit / discard a pending comment, `q` close.
+function M.show(root, threads, pending)
+  M.close()
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].filetype = "markdown"
+  pcall(vim.treesitter.start, buf, "markdown")
+  local width = math.min(90, vim.o.columns - 4)
+  local float = vim.fn.win_gettype() == ""
+  local win = api.nvim_open_win(buf, true, {
+    relative = float and "cursor" or "editor",
+    row = float and 1 or 2,
+    col = float and 0 or math.floor((vim.o.columns - width) / 2),
+    width = width,
+    height = 1,
+    border = vim.o.winborder == "" and "rounded" or nil,
+    title = " PR conversation ",
+    title_pos = "center",
+    footer = " r reply · R resolve · gx open · q close ",
+    footer_pos = "right",
+  })
+  for name, value in pairs({
+    wrap = true,
+    linebreak = true,
+    conceallevel = 2,
+    number = false,
+    relativenumber = false,
+    signcolumn = "no",
+    foldcolumn = "0",
+    statuscolumn = "",
+    spell = false,
+    winfixbuf = true,
+  }) do
+    api.nvim_set_option_value(name, value, { scope = "local", win = win })
+  end
+  view = {
+    root = root,
+    buf = buf,
+    win = win,
+    threads = vim.tbl_map(function(t)
+      return t.id
+    end, threads),
+    pending = vim.tbl_map(function(c)
+      return c.id
+    end, pending),
+  }
+  render()
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { buf = buf, desc = "dev: " .. desc })
+  end
+  map("q", M.close, "close")
+  map("<Esc>", M.close, "close")
+  map("r", function()
+    local t = region().thread
+    if t then
+      editor.open(reply_target(root, t))
+    end
+  end, "reply")
+  map("R", function()
+    local t = region().thread
+    if t then
+      resolve(root, t)
+    end
+  end, "resolve or unresolve the thread")
+  map("gx", function()
+    local url = api.nvim_get_current_line():match("https?://%S+")
+    local t = region().thread
+    url = url or (t and t.comments and t.comments[1] and val(t.comments[1].url))
+    if url then
+      vim.ui.open(url)
+    end
+  end, "open in the browser")
+  map("e", function()
+    local c = region().pending
+    if c then
+      editor.open(edit_target(root, c))
+    else
+      util.notify("e edits a pending comment of yours: put the cursor on one")
+    end
+  end, "edit the pending comment")
+  map("d", function()
+    local c = region().pending
+    if c then
+      discard(root, c)
+    else
+      util.notify("d discards a pending comment of yours: put the cursor on one")
+    end
+  end, "discard the pending comment")
+  return view
+end
+
+--- Opens the conversation on the cursor line of the current buffer.
+function M.open_at_cursor()
+  local buf = api.nvim_get_current_buf()
+  local g = M.at(buf, api.nvim_win_get_cursor(0)[1])
+  if not g then
+    return util.notify("no thread on this line")
+  end
+  M.show(conn.root(buf), g.threads, g.pending)
+end
+
+--- Opens the comment editor for lines `first`..`last` of the current buffer, once mapped to
+--- the PR's HEAD: lines with uncommitted changes are not in it.
+function M.comment(first, last)
+  local buf = api.nvim_get_current_buf()
+  local root, path = file_of(buf)
+  if not root then
+    return util.notify("comments go on lines of a file of the PR")
+  end
+  head_text(root, path, function(head)
+    if not head then
+      return util.notify(path .. " is not in HEAD: comments go on lines of the PR's HEAD", vim.log.levels.WARN)
+    end
+    local back = vim.tbl_map(function(m)
+      return { m[3], m[4], m[1], m[2] }
+    end, moves_of(buf, root .. "\0" .. path, head))
+    for l = first, last do
+      local _, dirty = map_line(back, l)
+      if dirty then
+        return util.notify(
+          ("line %d has uncommitted changes: comments go on lines of the PR's HEAD"):format(l),
+          vim.log.levels.WARN
+        )
+      end
+    end
+    local line, start = map_line(back, last), map_line(back, first)
+    start = start < line and start or nil
+    local lines = start and ("%d-%d"):format(start, line) or tostring(line)
+    editor.open({
+      root = root,
+      key = ("comment:%s:%s"):format(path, lines),
+      title = ("comment on %s:%s"):format(path, lines),
+      send = function(body, done)
+        local params = { root = root, path = path, line = line, start_line = start, side = "RIGHT", body = body }
+        conn.request(root, "dev/pr/comment", params, function(err)
+          done(err and (err.message or vim.inspect(err)))
+          if not err then
+            M.reload_pending(root)
+          end
+        end, true)
+      end,
+    })
+  end)
+end
+
+--- Opens file `path` of `root` in an editor window, with the cursor on the dot of thread `t`.
+local function go_to(root, t)
+  local panel = require("dev.panel")
+  local win = panel.editor_win(api.nvim_get_current_win()) or panel.new_editor_win()
+  api.nvim_set_current_win(win)
+  vim.cmd.edit(vim.fn.fnameescape(root .. "/" .. t.path))
+  local buf = api.nvim_get_current_buf()
+  M.place(buf, function()
+    for id, g in pairs(groups[buf] or {}) do
+      if vim.tbl_contains(g.threads, t) then
+        local m = api.nvim_buf_get_extmark_by_id(buf, ns, id, {})
+        if m[1] and api.nvim_get_current_buf() == buf then
+          api.nvim_win_set_cursor(0, { m[1] + 1, 0 })
+        end
+        return
+      end
+    end
+  end)
+end
+
+--- Lists every thread of the PR of the current root to jump to; an outdated one opens its
+--- conversation.
+function M.list()
+  local root = conn.root()
+  M.ensure(root, function(s)
+    if not s.threads then
+      return util.notify("no PR threads here" .. (s.error and ": " .. s.error or ""))
+    end
+    if #s.threads == 0 then
+      return util.notify(("PR #%s has no review thread"):format(tostring(s.number or "?")))
+    end
+    local sorted = vim.list_slice(s.threads)
+    table.sort(sorted, function(a, b)
+      if a.path ~= b.path then
+        return a.path < b.path
+      end
+      return (tonumber(val(a.line)) or 0) < (tonumber(val(b.line)) or 0)
+    end)
+    require("dev.permission").select(sorted, {
+      prompt = ("dev PR #%s threads"):format(tostring(s.number or "?")),
+      kind = "dev.pr.threads",
+      format_item = function(t)
+        local states = { t.resolved and "resolved" or "unresolved" }
+        if val(t.outdated) then
+          states[#states + 1] = "outdated"
+        end
+        local first = t.comments and t.comments[1]
+        return ("%s %s  %s  [%s]"):format(
+          t.resolved and "○" or "●",
+          where(t),
+          first and util.first_line(first.body) or "",
+          table.concat(states, ", ")
+        )
+      end,
+    }, function(t)
+      if not t then
+        return
+      end
+      if val(t.outdated) or not tonumber(val(t.line)) then
+        return M.show(root, { t }, {})
+      end
+      go_to(root, t)
+    end)
+  end)
+end
+
+function M.setup(group)
+  api.nvim_create_autocmd({ "BufWinEnter", "BufReadPost" }, {
+    group = group,
+    callback = function(ev)
+      local root = file_of(ev.buf)
+      if not root then
+        return
+      end
+      local s = prs[root]
+      if s and s.gen > 0 and (ev.event == "BufReadPost" or drawn[ev.buf] ~= s.gen) then
+        M.place(ev.buf)
+      elseif not s and require("dev.pr.context").number(root) then
+        M.fetch(root, false)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    callback = function(ev)
+      groups[ev.buf], diffs[ev.buf], drawn[ev.buf] = nil, nil, nil
+    end,
+  })
+end
+
+return M

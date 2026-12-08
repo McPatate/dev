@@ -979,6 +979,7 @@ function M.setup(opts)
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   review.setup(group)
   panel.setup(group)
+  require("dev.pr").setup(group)
   conn.setup(M.opts.cmd)
   commands()
   if M.opts.keys then
