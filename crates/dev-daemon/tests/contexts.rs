@@ -301,16 +301,29 @@ impl Hub {
         hub.answer("view-3", &view("main", "alice", true, false));
         hub.answer("view-4", &view("topic", "acme", false, false));
 
+        // Each answer is `<key>.json`; `fail-<key>` makes that call fail with its text.
         let gh = format!(
             "#!/bin/sh\nd='{}'\nprintf '%s\\n' \"$*\" >> \"$d/argv\"\n\
+             case \"$*\" in *'--input -'*) {{ cat; echo; }} >> \"$d/stdin\" ;; esac\n\
              if [ -f \"$d/fail\" ]; then cat \"$d/fail\" >&2; exit \"$(cat \"$d/fail-code\")\"; fi\n\
              case \"$*\" in\n\
-             *'--author @me'*) cat \"$d/mine.json\" ;;\n\
-             *'review-requested:@me'*) cat \"$d/review.json\" ;;\n\
-             'pr view '*) cat \"$d/view-$3.json\" ;;\n\
-             'api graphql '*) cat \"$d/graphql.json\" ;;\n\
+             *'--author @me'*) k=mine ;;\n\
+             *'review-requested:@me'*) k=review ;;\n\
+             'pr view --json number') k=current ;;\n\
+             'pr view '*) k=\"view-$3\" ;;\n\
+             *'-f threads=t1'*) k=threads-2 ;;\n\
+             *reviewThreads*) k=threads ;;\n\
+             *'node(id:'*) k=comments-2 ;;\n\
+             *'ReviewThread(input'*) k=resolve ;;\n\
+             'api graphql --input -') k=replies ;;\n\
+             'api --method POST '*'/events --input -') k=submitted ;;\n\
+             'api --method POST '*) k=draft ;;\n\
+             'api --method DELETE '*) k=deleted ;;\n\
+             'api graphql '*) k=graphql ;;\n\
              *) echo \"unexpected gh $*\" >&2; exit 1 ;;\n\
-             esac\n",
+             esac\n\
+             if [ -f \"$d/fail-$k\" ]; then cat \"$d/fail-$k\" >&2; exit 1; fi\n\
+             cat \"$d/$k.json\"\n",
             hub.answers.display()
         );
         let script = bin.join("gh");
@@ -1015,4 +1028,582 @@ fn gh_failures_read_as_one_line() {
     );
     // What needs no network works without it.
     client.call("dev/contexts", json!({ "root": root }));
+}
+
+impl Hub {
+    /// The `PATH` the daemon starts with: the fake `gh` first.
+    fn gh_path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        )
+    }
+
+    /// The request bodies `gh` read, one per `--input -` call.
+    fn inputs(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.answers.join("stdin"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn fail(&self, key: &str, message: &str) {
+        std::fs::write(self.answers.join(format!("fail-{key}")), message).unwrap();
+    }
+
+    fn succeed(&self, key: &str) {
+        std::fs::remove_file(self.answers.join(format!("fail-{key}"))).unwrap();
+    }
+
+    /// Where the daemon stores what it keeps for `root`.
+    fn stored(&self, root: &Path) -> PathBuf {
+        let name = root
+            .to_str()
+            .unwrap()
+            .replace('%', "%25")
+            .replace('/', "%2F");
+        self.dir.join("sessions").join(name)
+    }
+
+    /// GitHub's threads and reviews of PR #1, in two pages, one thread's
+    /// comments in two as well.
+    fn answer_threads(&self) {
+        let comment = |id: &str, author: &str, body: &str| {
+            json!({
+                "id": id, "author": { "login": author }, "body": body,
+                "createdAt": "2026-12-01T10:00:00Z",
+                "url": format!("https://github.com/acme/widget/pull/1#discussion_{id}"),
+            })
+        };
+        let pr = |threads: Value, reviews: Value| {
+            json!({ "data": {
+                "viewer": { "login": "me" },
+                "repository": { "pullRequest": {
+                    "url": "https://github.com/acme/widget/pull/1",
+                    "reviewThreads": threads,
+                    "reviews": reviews,
+                } },
+            } })
+        };
+        self.answer(
+            "threads",
+            &pr(
+                json!({
+                    "pageInfo": { "hasNextPage": true, "endCursor": "t1" },
+                    "nodes": [{
+                        "id": "T1", "path": "lib.txt", "line": 2, "startLine": 2,
+                        "diffSide": "RIGHT", "isResolved": false, "isOutdated": false,
+                        "comments": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                            "nodes": [comment("C1", "alice", "Why L2?")],
+                        },
+                    }],
+                }),
+                json!({
+                    "pageInfo": { "hasNextPage": true, "endCursor": "r1" },
+                    "nodes": [
+                        { "author": { "login": "alice" }, "state": "COMMENTED", "body": "A few things", "submittedAt": "2026-12-01T10:00:00Z" },
+                        { "author": { "login": "bob" }, "state": "APPROVED", "body": "", "submittedAt": "2026-12-02T10:00:00Z" },
+                    ],
+                }),
+            ),
+        );
+        self.answer(
+            "threads-2",
+            &pr(
+                json!({
+                    "pageInfo": { "hasNextPage": false, "endCursor": "t2" },
+                    "nodes": [
+                        {
+                            "id": "T2", "path": "feature.txt", "line": 2, "startLine": 1,
+                            "diffSide": "RIGHT", "isResolved": true, "isOutdated": false,
+                            "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [comment("C3", "bob", "Both lines")] },
+                        },
+                        {
+                            "id": "T3", "path": "lib.txt", "line": null, "startLine": null,
+                            "diffSide": "LEFT", "isResolved": false, "isOutdated": true,
+                            "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [comment("C4", "carol", "Gone")] },
+                        },
+                    ],
+                }),
+                json!({
+                    "pageInfo": { "hasNextPage": false, "endCursor": "r2" },
+                    "nodes": [
+                        { "author": { "login": "me" }, "state": "PENDING", "body": "draft on the web", "submittedAt": null },
+                        { "author": null, "state": "CHANGES_REQUESTED", "body": "Fix it", "submittedAt": "2026-12-03T10:00:00Z" },
+                    ],
+                }),
+            ),
+        );
+        self.answer(
+            "comments-2",
+            &json!({ "data": { "node": { "comments": {
+                "pageInfo": { "hasNextPage": false, "endCursor": "c2" },
+                "nodes": [comment("C2", "bob", "Agreed")],
+            } } } }),
+        );
+    }
+}
+
+#[test]
+fn pr_threads_are_fetched_whole_once() {
+    let hub = Hub::new("pr-threads");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    hub.answer_threads();
+    let before = hub.asked().len();
+    let threads = client.call("dev/pr/threads", json!({ "root": root }));
+    let at = |id: &str| format!("https://github.com/acme/widget/pull/1#discussion_{id}");
+    assert_eq!(
+        threads,
+        json!({
+            "number": 1,
+            "url": "https://github.com/acme/widget/pull/1",
+            "viewer": "me",
+            "threads": [
+                {
+                    "id": "T1", "path": "lib.txt", "line": 2, "side": "RIGHT",
+                    "resolved": false, "outdated": false,
+                    "comments": [
+                        { "id": "C1", "author": "alice", "body": "Why L2?", "created": "2026-12-01T10:00:00Z", "url": at("C1") },
+                        { "id": "C2", "author": "bob", "body": "Agreed", "created": "2026-12-01T10:00:00Z", "url": at("C2") },
+                    ],
+                },
+                {
+                    "id": "T2", "path": "feature.txt", "line": 2, "start_line": 1, "side": "RIGHT",
+                    "resolved": true, "outdated": false,
+                    "comments": [{ "id": "C3", "author": "bob", "body": "Both lines", "created": "2026-12-01T10:00:00Z", "url": at("C3") }],
+                },
+                {
+                    "id": "T3", "path": "lib.txt", "line": null, "side": "LEFT",
+                    "resolved": false, "outdated": true,
+                    "comments": [{ "id": "C4", "author": "carol", "body": "Gone", "created": "2026-12-01T10:00:00Z", "url": at("C4") }],
+                },
+            ],
+            "reviews": [
+                { "author": "alice", "state": "COMMENTED", "body": "A few things", "submitted": "2026-12-01T10:00:00Z" },
+                { "author": "ghost", "state": "CHANGES_REQUESTED", "body": "Fix it", "submitted": "2026-12-03T10:00:00Z" },
+            ],
+        })
+    );
+    let asked = hub.asked()[before..].to_vec();
+    assert_eq!(asked.len(), 3, "{asked:#?}");
+    let fixed = "api graphql -F owner={owner} -F name={repo} -F number=1";
+    assert!(
+        asked[0].starts_with(&format!(
+            "{fixed} -F withThreads=true -F withReviews=true -f query=query("
+        )),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[1].starts_with(&format!(
+            "{fixed} -F withThreads=true -F withReviews=true -f threads=t1 -f reviews=r1 -f query="
+        )),
+        "{}",
+        asked[1]
+    );
+    assert!(
+        asked[2].starts_with("api graphql -f id=T1 -f after=c1 -f query=query("),
+        "{}",
+        asked[2]
+    );
+
+    // Kept: asked again, no network; refreshed, fetched again.
+    assert_eq!(
+        client.call("dev/pr/threads", json!({ "root": root })),
+        threads
+    );
+    assert_eq!(hub.asked().len(), before + 3);
+    client.call("dev/pr/threads", json!({ "root": root, "refresh": true }));
+    assert_eq!(hub.asked().len(), before + 6);
+
+    // The main clone's PR is its branch's, which gh looks up.
+    hub.answer("current", &json!({ "number": 1 }));
+    let main = client.call("dev/pr/threads", json!({ "root": hub.root() }));
+    assert_eq!(main["threads"], threads["threads"]);
+    assert_eq!(hub.asked()[before + 6], "pr view --json number");
+}
+
+#[test]
+fn a_pending_review_is_kept_until_submitted() {
+    let mut hub = Hub::new("pr-pending");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    hub.answer_threads();
+
+    // Comments on lines of the diff: changed ones and the context around them.
+    let comment = |client: &mut Client, extra: Value| {
+        let mut params = json!({ "root": root, "body": "Why?" });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.call_raw("dev/pr/comment", params)
+    };
+    let id = |response: Value| response["result"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        id(comment(
+            &mut client,
+            json!({ "path": "lib.txt", "line": 2, "body": "Rename it" })
+        )),
+        "p1"
+    );
+    assert_eq!(
+        id(comment(
+            &mut client,
+            json!({ "path": "feature.txt", "start_line": 1, "line": 2, "side": "RIGHT" })
+        )),
+        "p2"
+    );
+    assert_eq!(
+        id(comment(
+            &mut client,
+            json!({ "path": "lib.txt", "line": 5, "side": "LEFT" })
+        )),
+        "p3"
+    );
+    let refused = comment(&mut client, json!({ "path": "README", "line": 1 }));
+    assert_eq!(
+        refused["error"]["message"],
+        "README:1 (head side) is not in the PR's diff: GitHub takes comments on the lines its diff shows, a range within one hunk"
+    );
+    let refused = comment(&mut client, json!({ "path": "feature.txt", "line": 3 }));
+    assert!(refused.get("error").is_some(), "{refused}");
+    let refused = comment(
+        &mut client,
+        json!({ "path": "feature.txt", "start_line": 2, "line": 1 }),
+    );
+    assert!(refused.get("error").is_some(), "{refused}");
+    let refused = comment(
+        &mut client,
+        json!({ "path": "lib.txt", "line": 2, "body": " \n" }),
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "invalid params: the comment is empty"
+    );
+
+    // A reply to a thread, which is fetched for it.
+    let reply = client.call(
+        "dev/pr/reply",
+        json!({ "root": root, "thread": "T1", "body": "Because" }),
+    );
+    assert_eq!(reply["id"], "p4");
+    let error = client.error(
+        "dev/pr/reply",
+        json!({ "root": root, "thread": "T9", "body": "?" }),
+    );
+    assert_eq!(error, "PR #1 has no thread T9");
+    client.call(
+        "dev/pr/body",
+        json!({ "root": root, "body": "Nearly there" }),
+    );
+    client.call(
+        "dev/pr/edit",
+        json!({ "root": root, "id": "p2", "body": "Both of these" }),
+    );
+    client.call("dev/pr/discard", json!({ "root": root, "id": "p3" }));
+    let error = client.error("dev/pr/discard", json!({ "root": root, "id": "p3" }));
+    assert_eq!(error, "there is no pending comment p3");
+
+    // On disk at once, for the user alone, and there after a restart.
+    let file = hub.stored(&one).join("pr-review.json");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let path = hub.gh_path();
+    hub.restart(&path);
+    let mut client = hub.client();
+    let pending = json!({
+        "comments": [
+            { "id": "p1", "path": "lib.txt", "line": 2, "side": "RIGHT", "body": "Rename it" },
+            { "id": "p2", "path": "feature.txt", "line": 2, "start_line": 1, "side": "RIGHT", "body": "Both of these" },
+            { "id": "p4", "path": "lib.txt", "line": 2, "side": "RIGHT", "body": "Because", "in_reply_to": "T1" },
+        ],
+        "body": "Nearly there",
+        "number": 1,
+    });
+    assert_eq!(
+        client.call("dev/pr/pending", json!({ "root": root })),
+        pending
+    );
+
+    // Not without confirmation, and nothing is sent.
+    let asked = hub.asked().len();
+    let error = client.error("dev/pr/submit", json!({ "root": root, "event": "COMMENT" }));
+    assert_eq!(
+        error,
+        "submitting posts the review on GitHub: ask the user, then send confirm: true"
+    );
+    assert_eq!(hub.asked().len(), asked);
+
+    let submit = json!({ "root": root, "event": "COMMENT", "confirm": true });
+    let draft = json!({
+        "id": 77, "node_id": "PRR_77",
+        "html_url": "https://github.com/acme/widget/pull/1#pullrequestreview-77",
+    });
+    hub.answer("draft", &draft);
+    hub.answer(
+        "replies",
+        &json!({ "data": { "r0": { "comment": { "id": "C9" } } } }),
+    );
+    hub.answer("submitted", &draft);
+    hub.answer("deleted", &draft);
+
+    // The draft cannot be made: nothing posted, nothing lost.
+    hub.fail("draft", "gh: Unprocessable Entity (HTTP 422)");
+    let error = client.error("dev/pr/submit", submit.clone());
+    assert_eq!(
+        error,
+        "nothing was posted: gh api POST repos/{owner}/{repo}/pulls/1/reviews failed: gh: Unprocessable Entity (HTTP 422)"
+    );
+    hub.succeed("draft");
+    // Its submission fails: the draft is deleted.
+    hub.fail("submitted", "gh: Not Found (HTTP 404)");
+    let error = client.error("dev/pr/submit", submit.clone());
+    assert_eq!(
+        error,
+        "nothing was posted: gh api POST repos/{owner}/{repo}/pulls/1/reviews/77/events failed: gh: Not Found (HTTP 404)"
+    );
+    assert_eq!(
+        hub.asked().last().unwrap(),
+        "api --method DELETE repos/{owner}/{repo}/pulls/1/reviews/77"
+    );
+    // And the draft cannot be deleted either: the user is told where it is.
+    hub.fail("deleted", "gh: Bad credentials (HTTP 401)");
+    let error = client.error("dev/pr/submit", submit.clone());
+    assert_eq!(
+        error,
+        "nothing was published, but a draft of the review is left on GitHub, visible to you alone: \
+         delete it at https://github.com/acme/widget/pull/1#pullrequestreview-77 before submitting again \
+         (gh api DELETE repos/{owner}/{repo}/pulls/1/reviews/77 failed: gh: Bad credentials (HTTP 401)); \
+         gh api POST repos/{owner}/{repo}/pulls/1/reviews/77/events failed: gh: Not Found (HTTP 404)"
+    );
+    hub.succeed("deleted");
+    hub.succeed("submitted");
+    assert_eq!(
+        client.call("dev/pr/pending", json!({ "root": root })),
+        pending
+    );
+
+    // Posted as one review: a draft with the line comments and the summary, the
+    // replies added to it, then submitted.
+    let asked = hub.asked().len();
+    let inputs = hub.inputs().len();
+    let posted = client.call("dev/pr/submit", submit.clone());
+    assert_eq!(
+        posted,
+        json!({ "url": "https://github.com/acme/widget/pull/1#pullrequestreview-77" })
+    );
+    let calls = hub.asked()[asked..].to_vec();
+    assert_eq!(
+        calls[..3],
+        [
+            "api --method POST repos/{owner}/{repo}/pulls/1/reviews --input -",
+            "api graphql --input -",
+            "api --method POST repos/{owner}/{repo}/pulls/1/reviews/77/events --input -",
+        ]
+    );
+    // Then the threads, fetched again.
+    assert!(calls[3].contains("reviewThreads"), "{calls:#?}");
+    let head = hub.git(&one, &["rev-parse", "HEAD"]).trim().to_owned();
+    let bodies = hub.inputs()[inputs..].to_vec();
+    assert_eq!(
+        bodies[0],
+        json!({
+            "commit_id": head,
+            "body": "Nearly there",
+            "comments": [
+                { "path": "lib.txt", "line": 2, "side": "RIGHT", "body": "Rename it" },
+                { "path": "feature.txt", "line": 2, "side": "RIGHT", "start_line": 1, "start_side": "RIGHT", "body": "Both of these" },
+            ],
+        })
+    );
+    assert_eq!(
+        bodies[1],
+        json!({
+            "query": "mutation($review: ID!, $thread0: ID!, $body0: String!) { r0: addPullRequestReviewThreadReply(input: {pullRequestReviewId: $review, pullRequestReviewThreadId: $thread0, body: $body0}) { comment { id } } }",
+            "variables": { "review": "PRR_77", "thread0": "T1", "body0": "Because" },
+        })
+    );
+    assert_eq!(bodies[2], json!({ "event": "COMMENT" }));
+    assert_eq!(
+        client.call("dev/pr/pending", json!({ "root": root })),
+        json!({ "comments": [] })
+    );
+
+    // Nothing to say is refused here, but an approval may be bare: one call.
+    for event in ["COMMENT", "REQUEST_CHANGES"] {
+        let error = client.error(
+            "dev/pr/submit",
+            json!({ "root": root, "event": event, "confirm": true }),
+        );
+        assert_eq!(
+            error,
+            "nothing to submit: write a comment, a reply or a summary first, or approve"
+        );
+    }
+    let asked = hub.asked().len();
+    client.call(
+        "dev/pr/submit",
+        json!({ "root": root, "event": "APPROVE", "confirm": true }),
+    );
+    assert_eq!(
+        hub.asked()[asked],
+        "api --method POST repos/{owner}/{repo}/pulls/1/reviews --input -"
+    );
+    assert_eq!(
+        hub.inputs().last().unwrap(),
+        &json!({ "commit_id": head, "event": "APPROVE" })
+    );
+}
+
+#[test]
+fn threads_are_resolved_on_confirmation() {
+    let hub = Hub::new("pr-resolve");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    hub.answer_threads();
+    client.call("dev/pr/threads", json!({ "root": root }));
+    let asked = hub.asked().len();
+    let error = client.error(
+        "dev/pr/resolve",
+        json!({ "root": root, "thread": "T1", "resolved": true }),
+    );
+    assert_eq!(
+        error,
+        "resolving a thread changes it on GitHub: ask the user, then send confirm: true"
+    );
+    assert_eq!(hub.asked().len(), asked);
+    hub.answer(
+        "resolve",
+        &json!({ "data": { "resolveReviewThread": { "thread": { "id": "T1", "isResolved": true } } } }),
+    );
+    client.call(
+        "dev/pr/resolve",
+        json!({ "root": root, "thread": "T1", "resolved": true, "confirm": true }),
+    );
+    assert_eq!(
+        hub.asked()[asked..],
+        [
+            "api graphql -f id=T1 -f query=mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }"
+        ]
+    );
+    let threads = client.call("dev/pr/threads", json!({ "root": root }));
+    assert_eq!(threads["threads"][0]["resolved"], true);
+    assert_eq!(hub.asked().len(), asked + 1);
+    hub.answer(
+        "resolve",
+        &json!({ "data": { "unresolveReviewThread": { "thread": { "id": "T2", "isResolved": false } } } }),
+    );
+    client.call(
+        "dev/pr/resolve",
+        json!({ "root": root, "thread": "T2", "resolved": false, "confirm": true }),
+    );
+    assert!(
+        hub.asked()
+            .last()
+            .unwrap()
+            .contains("unresolveReviewThread(input")
+    );
+    let threads = client.call("dev/pr/threads", json!({ "root": root }));
+    assert_eq!(threads["threads"][1]["resolved"], false);
+}
+
+#[test]
+fn removing_a_context_ends_what_the_daemon_holds_there() {
+    let hub = Hub::new("ctx-release");
+    let mut client = hub.client();
+    let root = hub.root().to_owned();
+    let one = hub.open(&mut client, 1);
+    let context = one.to_str().unwrap().to_owned();
+    client.turn(&context, "[write lib.txt] agent\\n");
+    hub.commit(&one, "Me", "agent's");
+    hub.git(&one, &["push", "-q"]);
+    let stored = hub.stored(&one);
+    assert!(stored.join("meta.json").exists());
+
+    // A turn running there keeps it.
+    let send = client.send(
+        "dev/send",
+        json!({ "root": context, "raw": true, "note": "[ask]" }),
+    );
+    let permission = loop {
+        let message = client.read();
+        if message["method"] == "dev/permission" {
+            break message["params"].clone();
+        }
+    };
+    let remove = json!({ "root": root, "number": 1 });
+    let error = client.error("dev/context/remove", remove.clone());
+    assert_eq!(
+        error,
+        "the context of PR #1 is kept: an agent turn is running in it; remove it with force to lose that"
+    );
+    let mut permission = permission;
+    loop {
+        client.send(
+            "dev/permissionReply",
+            json!({ "root": context, "id": permission["id"], "option_id": "allow" }),
+        );
+        let message = loop {
+            let message = client.read();
+            if message["id"] == send || message["method"] == "dev/permission" {
+                break message;
+            }
+        };
+        if message["id"] == send {
+            break;
+        }
+        permission = message["params"].clone();
+    }
+    if !hub.git(&one, &["status", "--porcelain"]).is_empty() {
+        hub.commit(&one, "Me", "agent's again");
+        hub.git(&one, &["push", "-q"]);
+    }
+
+    // So does a review not submitted.
+    client.call(
+        "dev/pr/comment",
+        json!({ "root": context, "path": "feature.txt", "line": 1, "body": "Hm" }),
+    );
+    let error = client.error("dev/context/remove", remove.clone());
+    assert_eq!(
+        error,
+        "the context of PR #1 is kept: it has a pending review not submitted (1 comment); remove it with force to lose that"
+    );
+    client.call("dev/pr/discard", json!({ "root": context, "id": "p1" }));
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(roots["roots"][0]["root"], context);
+
+    client.call("dev/context/remove", remove);
+    assert!(!one.exists());
+    assert!(!stored.exists());
+    assert_eq!(client.call("dev/roots", json!({})), json!({ "roots": [] }));
+    let log = std::fs::read_to_string(hub.dir.join("daemon.log")).unwrap();
+    assert!(!log.contains("cannot"), "{log}");
+}
+
+#[test]
+fn dev_is_excluded_when_a_root_is_first_loaded() {
+    let hub = Hub::new("ctx-load");
+    let mut client = hub.client();
+    // Not a contexts request: any request that loads the root.
+    client.call("dev/subscribe", json!({ "root": hub.root() }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub.exclude().ends_with("/.dev/\n") {
+        assert!(Instant::now() < deadline, "{}", hub.exclude());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A root that is no git work tree is fine.
+    let plain = hub.dir.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    client.call("dev/subscribe", json!({ "root": plain }));
+    client.call("dev/contexts", json!({ "root": hub.root() }));
+    assert_eq!(dev_lines(&hub.exclude()), 1);
 }

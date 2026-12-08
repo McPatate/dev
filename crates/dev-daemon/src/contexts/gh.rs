@@ -7,6 +7,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::wire::RpcError;
@@ -16,6 +18,23 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs `gh args` in `cwd`, which picks the repository, and parses its JSON output.
 pub async fn json<T: DeserializeOwned>(cwd: &Path, args: &[&str]) -> Result<T, RpcError> {
+    run(cwd, args, None).await
+}
+
+/// [`json`] for `gh api ... --input -`, which reads its request body from `input`.
+pub async fn send<T: DeserializeOwned>(
+    cwd: &Path,
+    args: &[&str],
+    input: &Value,
+) -> Result<T, RpcError> {
+    run(cwd, args, Some(input.to_string().into_bytes())).await
+}
+
+async fn run<T: DeserializeOwned>(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+) -> Result<T, RpcError> {
     let mut command = Command::new("gh");
     command
         .current_dir(cwd)
@@ -23,9 +42,22 @@ pub async fn json<T: DeserializeOwned>(cwd: &Path, args: &[&str]) -> Result<T, R
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = match tokio::time::timeout(TIMEOUT, command.output()).await {
+    let output = async {
+        let mut child = command.spawn()?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(&input).await?;
+        }
+        child.wait_with_output().await
+    };
+    let output = match tokio::time::timeout(TIMEOUT, output).await {
         Err(_) => {
             return Err(RpcError::new(
                 "GitHub did not answer within a minute: check the network",
@@ -41,14 +73,29 @@ pub async fn json<T: DeserializeOwned>(cwd: &Path, args: &[&str]) -> Result<T, R
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RpcError::new(failure(args, output.status.code(), &stderr)));
+        let mut message = failure(args, output.status.code(), &stderr);
+        if let Some(details) = details(&output.stdout) {
+            message.push_str(&format!(": {details}"));
+        }
+        return Err(RpcError::new(message));
     }
     serde_json::from_slice(&output.stdout).map_err(|error| {
         RpcError::new(format!(
-            "gh {} gave an unexpected answer: {error}",
-            args[..2.min(args.len())].join(" ")
+            "{} gave an unexpected answer: {error}",
+            named(args)
         ))
     })
+}
+
+/// What the body of a failed `gh api` request says beyond its status, in one line.
+fn details(stdout: &[u8]) -> Option<String> {
+    let body: Value = serde_json::from_slice(stdout).ok()?;
+    let errors: Vec<&str> = body["errors"]
+        .as_array()?
+        .iter()
+        .filter_map(|error| error.as_str().or_else(|| error["message"].as_str()))
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("; ").replace('\n', " "))
 }
 
 /// What a failed `gh` run means, in one line.
@@ -83,7 +130,30 @@ fn failure(args: &[&str], code: Option<i32>, stderr: &str) -> String {
     ]) {
         return format!("cannot reach GitHub, check the network: {line}");
     }
-    format!("gh {} failed: {line}", args[..2.min(args.len())].join(" "))
+    format!("{} failed: {line}", named(args))
+}
+
+/// The command `args` run, for a message: `gh pr list`, `gh api POST <endpoint>`.
+fn named(args: &[&str]) -> String {
+    if args.first() != Some(&"api") {
+        return format!("gh {}", args[..2.min(args.len())].join(" "));
+    }
+    let (mut method, mut endpoint) = (None, None);
+    let mut rest = args[1..].iter();
+    while let Some(&arg) = rest.next() {
+        match arg {
+            "--method" | "-X" => method = rest.next(),
+            "-f" | "-F" | "--input" | "-H" => {
+                rest.next();
+            }
+            _ if endpoint.is_none() && !arg.starts_with('-') => endpoint = Some(arg),
+            _ => {}
+        }
+    }
+    let method = method
+        .map(|method| format!("{method} "))
+        .unwrap_or_default();
+    format!("gh api {method}{}", endpoint.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -113,5 +183,19 @@ mod tests {
             ),
             "gh pr list failed: GraphQL: Could not resolve to a PullRequest with the number of 9. (repository.pullRequest)"
         );
+        let post = [
+            "api",
+            "--method",
+            "POST",
+            "repos/{owner}/{repo}/pulls/1/reviews",
+            "--input",
+            "-",
+        ];
+        assert_eq!(
+            failure(&post, Some(1), "gh: Unprocessable Entity (HTTP 422)"),
+            "gh api POST repos/{owner}/{repo}/pulls/1/reviews failed: gh: Unprocessable Entity (HTTP 422)"
+        );
+        let body = br#"{"message":"Unprocessable Entity","errors":["Line could not be resolved"]}"#;
+        assert_eq!(details(body).as_deref(), Some("Line could not be resolved"));
     }
 }

@@ -13,9 +13,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::changes::Running;
+use crate::contexts;
 use crate::registry::Registry;
 use crate::session::{self, Session};
-use crate::store::{Saved, Store};
+use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
 
 const LOG_LIMIT: usize = 2000;
@@ -69,12 +70,16 @@ impl Daemon {
         }
     }
 
-    /// The root at `path`, loaded from its stored conversation on first use.
+    /// The root at `path`, loaded from its stored conversation on first use, when
+    /// its repository also gets `.dev/` ignored.
     pub fn root(&self, path: &Path) -> Arc<Root> {
         let mut roots = lock(&self.roots);
         roots
             .entry(path.to_path_buf())
             .or_insert_with(|| {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(contexts::exclude_root(path.to_path_buf()));
+                }
                 Arc::new(Root::load(
                     path.to_path_buf(),
                     self.changed.clone(),
@@ -83,6 +88,44 @@ impl Daemon {
                 ))
             })
             .clone()
+    }
+
+    /// Where the root at `path` keeps what it stores.
+    pub fn stored(&self, path: &Path) -> PathBuf {
+        store::dir(&self.sessions, path)
+    }
+
+    /// The directories of what the roots at or under `dir` stored.
+    pub fn stored_under(&self, dir: &Path) -> Vec<PathBuf> {
+        store::dirs_under(&self.sessions, dir)
+    }
+
+    /// A root at or under `dir` where a turn runs, if any.
+    pub fn running_under(&self, dir: &Path) -> Option<PathBuf> {
+        self.roots()
+            .into_iter()
+            .find(|root| root.path.starts_with(dir) && root.state().busy)
+            .map(|root| root.path.clone())
+    }
+
+    /// Ends what the daemon holds for `dir`, a directory that is gone, and the
+    /// roots under it: their agents, the roots themselves and what they stored.
+    pub fn forget(&self, dir: &Path) {
+        let forgotten: Vec<Arc<Root>> = {
+            let mut roots = lock(&self.roots);
+            let paths: Vec<PathBuf> = roots
+                .keys()
+                .filter(|p| p.starts_with(dir))
+                .cloned()
+                .collect();
+            paths.iter().filter_map(|path| roots.remove(path)).collect()
+        };
+        for root in forgotten {
+            root.state().store = None;
+            root.reset();
+        }
+        store::remove_under(&self.sessions, dir);
+        self.changed.notify_one();
     }
 
     pub fn roots(&self) -> Vec<Arc<Root>> {

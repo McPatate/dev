@@ -11,7 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes;
-use crate::contexts::{self, review as pr};
+use crate::contexts::{self, comments, review as pr};
 use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
@@ -116,7 +116,7 @@ struct Approve {
 
 #[derive(Deserialize)]
 struct PrApprove {
-    files: Option<Vec<contexts::Approved>>,
+    files: Option<Vec<changes::Approved>>,
     #[serde(default)]
     all: bool,
 }
@@ -126,6 +126,44 @@ struct Context {
     number: u64,
     #[serde(default)]
     force: bool,
+}
+
+#[derive(Deserialize)]
+struct Threads {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    thread: String,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct EditComment {
+    id: String,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct Submit {
+    event: comments::Event,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    thread: String,
+    resolved: bool,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -304,9 +342,9 @@ async fn handle(
         }
         "dev/context/remove" => {
             let Context { number, force } = parse(params)?;
-            contexts::remove(&root_path(params)?, number, force).await?
+            contexts::remove(daemon, &root_path(params)?, number, force).await?
         }
-        "dev/context/sweep" => contexts::sweep(&root_path(params)?).await?,
+        "dev/context/sweep" => contexts::sweep(daemon, &root_path(params)?).await?,
         "dev/pr/review" => {
             let root = root_path(params)?;
             pr::review(&root, &pr_repo(&root).await?).await?
@@ -320,6 +358,46 @@ async fn handle(
             let root = root_path(params)?;
             let PrApprove { files, all } = parse(params)?;
             pr::approve(&pr_repo(&root).await?, files, all).await?
+        }
+        "dev/pr/threads" => {
+            let Threads { refresh } = parse(params)?;
+            comments::threads(&root_path(params)?, refresh).await?
+        }
+        "dev/pr/pending" => comments::pending(&daemon.stored(&root_path(params)?))?,
+        "dev/pr/comment" => {
+            let root = root_path(params)?;
+            comments::comment(&root, &daemon.stored(&root), parse(params)?).await?
+        }
+        "dev/pr/reply" => {
+            let root = root_path(params)?;
+            let Reply { thread, body } = parse(params)?;
+            comments::reply(&root, &daemon.stored(&root), thread, body).await?
+        }
+        "dev/pr/edit" => {
+            let EditComment { id, body } = parse(params)?;
+            let body = body.ok_or_else(|| RpcError::invalid_params("body is missing"))?;
+            comments::edit(&daemon.stored(&root_path(params)?), &id, body)?
+        }
+        "dev/pr/discard" => {
+            let EditComment { id, .. } = parse(params)?;
+            comments::discard(&daemon.stored(&root_path(params)?), &id)?
+        }
+        "dev/pr/body" => {
+            let Body { body } = parse(params)?;
+            comments::body(&daemon.stored(&root_path(params)?), body)?
+        }
+        "dev/pr/submit" => {
+            let root = root_path(params)?;
+            let Submit { event, confirm } = parse(params)?;
+            comments::submit(&root, &daemon.stored(&root), event, confirm).await?
+        }
+        "dev/pr/resolve" => {
+            let Resolve {
+                thread,
+                resolved,
+                confirm,
+            } = parse(params)?;
+            comments::resolve(&root_path(params)?, &thread, resolved, confirm).await?
         }
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),

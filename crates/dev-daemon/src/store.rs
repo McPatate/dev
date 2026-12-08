@@ -71,10 +71,56 @@ pub struct Loaded {
     pub transcript: Vec<Value>,
 }
 
+/// Where the conversation of `root` is stored.
+pub fn dir(sessions: &Path, root: &Path) -> PathBuf {
+    sessions.join(escape(root))
+}
+
+/// The directories of what is stored for `dir` and the roots under it.
+pub fn dirs_under(sessions: &Path, dir: &Path) -> Vec<PathBuf> {
+    let name = escape(dir);
+    let mut nested = name.clone();
+    nested.push("%2F");
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let found = entry.file_name();
+            found == name || found.as_bytes().starts_with(nested.as_bytes())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Deletes what is stored for `dir` and the roots under it.
+pub fn remove_under(sessions: &Path, dir: &Path) {
+    for stored in dirs_under(sessions, dir) {
+        if let Err(error) = fs::remove_dir_all(&stored) {
+            tracing::warn!(dir = %stored.display(), "cannot delete the stored conversation: {error}");
+        }
+    }
+}
+
+/// Replaces the file at `path` with `bytes` at once, readable by the user alone,
+/// making its directory if need be.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let temporary = path.with_extension("tmp");
+    let mut file = create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
+}
+
 impl Store {
     pub fn new(sessions: &Path, root: &Path) -> Self {
         Self {
-            dir: sessions.join(escape(root)),
+            dir: dir(sessions, root),
             root: root.to_path_buf(),
             transcript: None,
             lines: 0,

@@ -6,11 +6,9 @@
 //! What a context's creation added to the repository's config is listed in
 //! `dev-context` in the worktree's git dir, for its removal to take back.
 
-mod diff;
+pub mod comments;
 mod gh;
 pub mod review;
-
-pub use diff::Approved;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -23,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::snapshot::Repo;
+use crate::state::Daemon;
 use crate::wire::RpcError;
 
 const DIR: &str = ".dev";
@@ -144,12 +143,35 @@ async fn worktrees(repo: &Repo) -> Result<Vec<Worktree>> {
     Ok(worktrees)
 }
 
+/// [`exclude`] for the repository of `root`, if it is in a git work tree with a
+/// main work tree.
+pub async fn exclude_root(root: PathBuf) {
+    let Ok(repo) = Repo::open(&root).await else {
+        return;
+    };
+    let main = match worktrees(&repo).await.as_deref() {
+        Ok([first, ..]) if !first.bare => first.path.clone(),
+        _ => return,
+    };
+    if main == root {
+        exclude(&repo, &main).await;
+    } else if let Ok(repo) = Repo::open(&main).await {
+        exclude(&repo, &main).await;
+    }
+}
+
 /// Makes sure git ignores `.dev/` in the main work tree at `main`, through the
 /// common git dir's `info/exclude` so that its worktrees share it, unless
 /// something ignores it already. Done once per repository; never fails.
 async fn exclude(repo: &Repo, main: &Path) {
     static DONE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    // Roots of one repository load at once.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let done = || DONE.lock().unwrap_or_else(PoisonError::into_inner);
+    if done().contains(main) {
+        return;
+    }
+    let _one = ONE.lock().await;
     if done().contains(main) {
         return;
     }
@@ -851,19 +873,47 @@ async fn create(
     Ok(())
 }
 
-/// `dev/context/remove`: removes the context of PR `number` and what its creation
-/// added, refusing to lose uncommitted or unpushed work unless `force`.
-pub async fn remove(root: &Path, number: u64, force: bool) -> Result<Value, RpcError> {
+/// `dev/context/remove`: removes the context of PR `number`, what its creation
+/// added and what the daemon holds for it, refusing to lose uncommitted or
+/// unpushed work, a running turn or an unsubmitted review unless `force`.
+pub async fn remove(
+    daemon: &Daemon,
+    root: &Path,
+    number: u64,
+    force: bool,
+) -> Result<Value, RpcError> {
     let main = Main::find(root).await?;
     let _lock = lock(&main.path).await;
     let worktree = main.context(number)?;
-    if !force && let Some(why) = status(&main, &worktree.path).await?.unsafe_to_remove() {
-        return Err(RpcError::new(format!(
-            "the context of PR #{number} is kept: {why}; remove it with force to lose that"
-        )));
+    if !force {
+        let why = status(&main, &worktree.path).await?.unsafe_to_remove();
+        if let Some(why) = why.or_else(|| held(daemon, &worktree.path)) {
+            return Err(RpcError::new(format!(
+                "the context of PR #{number} is kept: {why}; remove it with force to lose that"
+            )));
+        }
     }
     drop_context(&main, &worktree.path, force).await?;
+    release(daemon, &worktree.path);
     Ok(json!({}))
+}
+
+/// What the daemon holds for the context at `path` that its removal would lose.
+fn held(daemon: &Daemon, path: &Path) -> Option<String> {
+    if daemon.running_under(path).is_some() {
+        return Some("an agent turn is running in it".to_owned());
+    }
+    daemon
+        .stored_under(path)
+        .iter()
+        .find_map(|dir| comments::unsent(dir))
+}
+
+/// Ends what the daemon holds for the context at `path`, which is gone.
+fn release(daemon: &Daemon, path: &Path) {
+    daemon.forget(path);
+    comments::forget(path);
+    review::forget(path);
 }
 
 async fn drop_context(main: &Main, path: &Path, force: bool) -> Result<()> {
@@ -901,7 +951,7 @@ async fn drop_context(main: &Main, path: &Path, force: bool) -> Result<()> {
 
 /// `dev/context/sweep`: removes the contexts of merged or closed PRs that hold
 /// no work of their own, with one `gh` query; tells why the others are kept.
-pub async fn sweep(root: &Path) -> Result<Value, RpcError> {
+pub async fn sweep(daemon: &Daemon, root: &Path) -> Result<Value, RpcError> {
     let main = Main::find(root).await?;
     let _lock = lock(&main.path).await;
     let contexts = main.contexts();
@@ -951,11 +1001,16 @@ pub async fn sweep(root: &Path) -> Result<Value, RpcError> {
             Ok(status) => status.unsafe_to_remove(),
             Err(error) => Some(format!("{error:#}")),
         };
+        let why = why.or_else(|| held(daemon, &worktree.path));
         let result = match why {
             Some(why) => Err(why),
-            None => drop_context(&main, &worktree.path, false)
-                .await
-                .map_err(|error| format!("{error:#}")),
+            None => match drop_context(&main, &worktree.path, false).await {
+                Ok(()) => {
+                    release(daemon, &worktree.path);
+                    Ok(())
+                }
+                Err(error) => Err(format!("{error:#}")),
+            },
         };
         match result {
             Ok(()) => removed.push(number),

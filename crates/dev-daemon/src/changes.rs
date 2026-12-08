@@ -31,10 +31,11 @@ use crate::wire::RpcError;
 
 const CHAIN: &str = "changes";
 const REVIEWED: &str = "reviewed";
-const LARGE: u64 = 2 << 20;
+/// Files above this size are not shown.
+pub(crate) const LARGE: u64 = 2 << 20;
 
 /// Commits are made as this, whatever the user's git config says.
-const IDENTITY: [(&str, &str); 4] = [
+pub(crate) const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "dev"),
     ("GIT_AUTHOR_EMAIL", "dev@localhost"),
     ("GIT_COMMITTER_NAME", "dev"),
@@ -547,6 +548,12 @@ pub struct Approved {
     content: Option<String>,
 }
 
+impl Approved {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// `dev/approve`: gives the reviewed tree `files`' contents, or the work tree's
 /// under the root with `all`; returns the hunks left to review.
 pub async fn approve(
@@ -611,10 +618,9 @@ pub async fn approve(
     Ok(json!({ "hunks": hunks }))
 }
 
-/// The reviewed tree with `files` set to their content, hashed as the work tree's
-/// files at their path are. A file keeps its mode in the work tree, else in the
-/// reviewed tree.
-async fn approve_files(
+/// `tree` with `files` set to their content, hashed as the work tree's files at
+/// their path are. A file keeps its mode in the work tree, else in `tree`.
+pub(crate) async fn approve_files(
     repo: &Repo,
     tree: &str,
     snapshot: &str,
@@ -697,7 +703,7 @@ async fn recount(root: &Root, repo: &Repo, snapshot: &str) {
 }
 
 /// `path` if it names a path under the root: relative, without `.`, `..` or newlines.
-fn relative(path: &str) -> Result<&str, RpcError> {
+pub(crate) fn relative(path: &str) -> Result<&str, RpcError> {
     let plain = !path.is_empty()
         && !path.contains('\n')
         && Path::new(path)
@@ -829,14 +835,17 @@ async fn with_content(
 }
 
 /// A file of a tree to set to a blob, `(mode, id)`, or to remove.
-struct Edit {
+pub(crate) struct Edit {
     /// From the top of the work tree.
-    path: String,
-    blob: Option<(String, String)>,
+    pub(crate) path: String,
+    pub(crate) blob: Option<(String, String)>,
 }
 
 /// `tree` with `edits` made, through a private index.
-async fn edit_tree(repo: &Repo, tree: &str, edits: &[Edit]) -> Result<String> {
+pub(crate) async fn edit_tree(repo: &Repo, tree: &str, edits: &[Edit]) -> Result<String> {
+    if edits.is_empty() {
+        return Ok(tree.to_owned());
+    }
     let none = "0".repeat(tree.len());
     let mut info = Vec::new();
     for edit in edits {
@@ -860,23 +869,23 @@ async fn edit_tree(repo: &Repo, tree: &str, edits: &[Edit]) -> Result<String> {
 }
 
 /// A file that differs under the root between two trees.
-struct Change {
+pub(crate) struct Change {
     /// Relative to the root.
-    path: String,
-    status: &'static str,
+    pub(crate) path: String,
+    pub(crate) status: &'static str,
     /// The hunks of its diff, one at least: a binary file, an empty one or a mere
     /// change of mode counts as one.
-    hunks: u64,
-    binary: bool,
+    pub(crate) hunks: u64,
+    pub(crate) binary: bool,
     /// Its blob on each side, if any.
-    blobs: [Option<String>; 2],
+    pub(crate) blobs: [Option<String>; 2],
     /// Its mode in the second tree.
-    mode: String,
+    pub(crate) mode: String,
 }
 
 /// The files that differ under the root from tree `from` to tree `to`, from one
 /// `git diff` with both its raw and its `-U0` patch output.
-async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>> {
+pub(crate) async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>> {
     let out = repo
         .git_bytes(&[
             "diff",
@@ -946,12 +955,12 @@ async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
-fn total(changes: &[Change]) -> u64 {
+pub(crate) fn total(changes: &[Change]) -> u64 {
     changes.iter().map(|change| change.hunks).sum()
 }
 
 /// The sizes of the blobs `ids`.
-async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'a str, u64>> {
+pub(crate) async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'a str, u64>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1055,7 +1064,7 @@ async fn attribute(
 
 /// The ranges `(start, count)` of the lines of `after` that differ from the blob
 /// `ids[0]`: all of them when there is none.
-async fn changed_lines(
+pub(crate) async fn changed_lines(
     repo: &Repo,
     ids: &[Option<String>; 2],
     after: &str,

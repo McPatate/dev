@@ -7,3 +7,5 @@ A daemon that connects an editor to coding agents: LSP server to the editor, Age
 The options picked for a workspace's sessions (model, effort, mode, …) are kept per agent, so switching the workspace to another agent neither applies nor loses them. OpenCode, which only knows asking before anything that is not a read, gets one more option from the daemon, `approvals`: `all` answers every permission request with allow.
 
 An agent that sits idle with no editor subscribed to its workspace is stopped after 10 minutes (`DEV_IDLE_STOP_SECS` sets the delay in seconds, `0` never stops it); the next prompt resumes its session.
+
+A pull request opens as a context of its own, a git worktree under `.dev/` (which the daemon makes git ignore in every repository it works in). There its review conversations show at their lines, and what you write (comments, replies, a summary) stays on your machine, kept across restarts, until you submit it as one review; nothing goes to GitHub, through `gh`, without your confirmation. Removing a context also stops its agent and deletes what the daemon stored for it, unless a turn is running there or a review is not submitted.

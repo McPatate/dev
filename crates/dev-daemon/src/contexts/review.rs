@@ -17,8 +17,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::diff::{self, Approved, Edit};
 use super::{base_remote, number, stored};
+use crate::changes::{self, Approved, Edit};
 use crate::snapshot::Repo;
 use crate::wire::RpcError;
 
@@ -30,6 +30,11 @@ static REVIEWING: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Mute
 
 fn reviewing() -> std::sync::MutexGuard<'static, HashMap<PathBuf, String>> {
     REVIEWING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Forgets the snapshots taken for the roots at or under `dir`.
+pub(super) fn forget(dir: &Path) {
+    reviewing().retain(|root, _| !root.starts_with(dir));
 }
 
 /// Serializes the updates of a work tree's viewed state.
@@ -48,7 +53,7 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
 /// The merge base of HEAD and the PR's base branch: `branch.<name>.gh-merge-base`
 /// (which `dev/context/open` and `gh pr create` set) on the base remote, else
 /// that remote's default branch.
-async fn merge_base(repo: &Repo) -> Result<String, RpcError> {
+pub(super) async fn merge_base(repo: &Repo) -> Result<String, RpcError> {
     let branch = repo
         .git(&["symbolic-ref", "-q", "--short", "HEAD"], &[])
         .await
@@ -101,7 +106,7 @@ async fn viewed(repo: &Repo, base: &str) -> Result<(String, String)> {
 }
 
 async fn commit(repo: &Repo, tree: &str, base: &str) -> Result<String> {
-    let env = diff::IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+    let env = changes::IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
     let args = [
         "commit-tree",
         "--no-gpg-sign",
@@ -127,7 +132,7 @@ async fn rebuilt(repo: &Repo, old: &str, base: &str) -> Result<String> {
         .into_iter()
         .filter(|edit| !unviewed.contains(&edit.path))
         .collect();
-    diff::edit_tree(repo, base, &kept).await
+    changes::edit_tree(repo, base, &kept).await
 }
 
 /// The files of the whole repository that differ from `from` to `to`, as the
@@ -163,7 +168,7 @@ async fn raw(repo: &Repo, from: &str, to: &str) -> Result<Vec<Edit>> {
 }
 
 /// The PR number of a context root.
-fn context_number(root: &Path) -> Option<u64> {
+pub(super) fn context_number(root: &Path) -> Option<u64> {
     root.ancestors()
         .find(|dir| dir.parent().and_then(Path::file_name) == Some(OsStr::new(super::DIR)))
         .and_then(number)
@@ -177,13 +182,13 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
     let _lock = lock(repo).await;
     let (_, viewed) = viewed(repo, &base).await?;
     reviewing().insert(root.to_path_buf(), snapshot.clone());
-    let changes = diff::net(repo, &viewed, &snapshot).await?;
+    let changes = changes::net(repo, &viewed, &snapshot).await?;
     let ids: Vec<&str> = changes
         .iter()
         .flat_map(|c| c.blobs.iter().flatten())
         .map(String::as_str)
         .collect();
-    let sizes = diff::sizes(repo, &ids).await?;
+    let sizes = changes::sizes(repo, &ids).await?;
     let files: Vec<Value> = changes
         .iter()
         .map(|change| {
@@ -192,7 +197,7 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
             let large = change.blobs.iter().flatten().any(|id| {
                 sizes
                     .get(id.as_str())
-                    .is_some_and(|&size| size > diff::LARGE)
+                    .is_some_and(|&size| size > changes::LARGE)
             });
             if large {
                 file["skipped"] = "large".into();
@@ -202,7 +207,7 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
             file
         })
         .collect();
-    let mut result = json!({ "base": base, "files": files, "hunks": diff::total(&changes) });
+    let mut result = json!({ "base": base, "files": files, "hunks": changes::total(&changes) });
     if let Some(number) = context_number(root) {
         result["number"] = number.into();
     }
@@ -213,7 +218,7 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
 /// `dev/pr/review` (taking one if there was none), with the PR's commits that
 /// last touched the lines that differ, or the user for lines not committed.
 pub async fn review_file(root: &Path, repo: &Repo, path: &str) -> Result<Value, RpcError> {
-    let path = diff::relative(path)?;
+    let path = changes::relative(path)?;
     let base = merge_base(repo).await?;
     let (snapshot, viewed) = {
         let _lock = lock(repo).await;
@@ -244,7 +249,11 @@ pub async fn review_file(root: &Path, repo: &Repo, path: &str) -> Result<Value, 
     }
     let skipped =
         |why| json!({ "before": null, "after": null, "origins": [], "lines": [], "skipped": why });
-    if blobs.iter().flatten().any(|&(_, size)| size > diff::LARGE) {
+    if blobs
+        .iter()
+        .flatten()
+        .any(|&(_, size)| size > changes::LARGE)
+    {
         return Ok(skipped("large"));
     }
     let mut contents = [None, None];
@@ -277,7 +286,7 @@ async fn attribute(
     ids: &[Option<String>; 2],
     after: &str,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let changed = diff::changed_lines(repo, ids, after).await?;
+    let changed = changes::changed_lines(repo, ids, after).await?;
     if changed.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -404,18 +413,18 @@ pub async fn approve(
         (files, _) => files.unwrap_or_default(),
     };
     for file in &files {
-        diff::relative(file.path())?;
+        changes::relative(file.path())?;
     }
     let (base, snapshot) = tokio::join!(merge_base(repo), repo.snapshot());
     let (base, snapshot) = (base?, snapshot?);
     let _lock = lock(repo).await;
     let (commit, tree) = viewed(repo, &base).await?;
     let approved = if !all {
-        diff::approve_files(repo, &tree, &snapshot, &files).await?
+        changes::approve_files(repo, &tree, &snapshot, &files).await?
     } else if repo.prefix().is_empty() {
         snapshot.clone()
     } else {
-        let edits: Vec<Edit> = diff::net(repo, &tree, &snapshot)
+        let edits: Vec<Edit> = changes::net(repo, &tree, &snapshot)
             .await?
             .into_iter()
             .map(|change| Edit {
@@ -423,7 +432,7 @@ pub async fn approve(
                 blob: change.blobs[1].clone().map(|id| (change.mode, id)),
             })
             .collect();
-        diff::edit_tree(repo, &tree, &edits).await?
+        changes::edit_tree(repo, &tree, &edits).await?
     };
     if approved != tree {
         let approval = self::commit(repo, &approved, &base).await?;
@@ -431,6 +440,6 @@ pub async fn approve(
         repo.git(&["update-ref", &name, &approval, &commit], &[])
             .await?;
     }
-    let hunks = diff::total(&diff::net(repo, &approved, &snapshot).await?);
+    let hunks = changes::total(&changes::net(repo, &approved, &snapshot).await?);
     Ok(json!({ "hunks": hunks }))
 }
