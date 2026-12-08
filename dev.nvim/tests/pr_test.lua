@@ -576,6 +576,54 @@ test("a comment on lines mapped back to HEAD", function()
   end, "the editor closing once saved")
 end)
 
+test("a suggestion holds the HEAD lines its comment spans, the cursor in it", function()
+  api.nvim_set_current_buf(abuf)
+  -- Buffer lines 7-8 are HEAD lines 5-6; then a7 deleted in the buffer, lines 8-9 span HEAD 6-8.
+  threads.comment(7, 8, true)
+  wait(function()
+    return float_lines() ~= nil
+  end, "the editor")
+  local lines, win = float_lines()
+  eq({ "```suggestion", "A5", "a6", "```" }, lines, "the lines in a block")
+  eq({ 2, 0 }, api.nvim_win_get_cursor(win), "the cursor on its first line")
+  eq(win, api.nvim_get_current_win(), "in the editor")
+  eq("n", api.nvim_get_mode().mode, "to edit the lines")
+  eq(" suggestion on src/a.lua:5-6 ", api.nvim_win_get_config(win).title[1][1], "titled")
+  close_floats()
+  local kept, modified = api.nvim_buf_get_lines(abuf, 0, -1, false), vim.bo[abuf].modified
+  eq("a7", kept[9], "a7 at buffer line 9")
+  api.nvim_buf_set_lines(abuf, 8, 9, false, {})
+  threads.comment(8, 9, true)
+  wait(function()
+    return (float_lines() or {})[1] == "```suggestion"
+  end, "the editor on a range with a deleted line")
+  lines = float_lines()
+  eq({ "```suggestion", "a6", "a7", "a8", "```" }, lines, "every HEAD line the range spans")
+  api.nvim_buf_set_lines(0, 1, 4, false, { "a6", "a7 = 7", "a8" })
+  vim.cmd.write()
+  wait(function()
+    return #received(ctx12, "dev/pr/comment") == 2
+  end, "the suggestion")
+  eq({
+    root = ctx12,
+    path = "src/a.lua",
+    line = 8,
+    start_line = 6,
+    side = "RIGHT",
+    body = "```suggestion\na6\na7 = 7\na8\n```",
+  }, received(ctx12, "dev/pr/comment")[2], "the comment spans exactly the lines of the block")
+  wait(function()
+    return float_lines() == nil
+  end, "the editor closing once saved")
+  api.nvim_buf_set_lines(abuf, 0, -1, false, kept)
+  vim.bo[abuf].modified = modified
+  -- Out of the pending review again, for the tests after.
+  fake = read_fake()
+  table.remove(fake.pending)
+  write_fake()
+  threads.reload_pending(ctx12)
+end)
+
 local draft_key = "comment:src/a.lua:18"
 
 test("a refused comment keeps its text, across a close and a restart", function()

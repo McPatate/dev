@@ -186,9 +186,18 @@ local function clear_diff(keep_every)
   draw()
 end
 
+--- Brings the tree of the review's files up to date, if one was opened.
+local function tree_changed()
+  local tree = package.loaded["dev.tree"]
+  if tree then
+    tree.refresh()
+  end
+end
+
 local function redraw_indicator()
   require("dev.input").refresh()
   vim.cmd.redrawstatus()
+  tree_changed()
 end
 
 --- Ends the walk of `r`: the next one numbers the hunks as they are then.
@@ -843,6 +852,11 @@ local function land(slot, dir)
   local r, move = review, moves
   prefetch(slot, dir or 1, function()
     if review == r and moves == move and r.walk then
+      -- A fetch that came in meanwhile has the files without their content: fetched again.
+      local f = file_of(r, slot.path)
+      if f and not (f.before or f.skipped) then
+        return land(slot, dir)
+      end
       arrive(slot, dir)
     end
   end)
@@ -898,6 +912,7 @@ local function state(root)
     clear_header()
     clear_diff()
     review = r
+    tree_changed()
   end
   return r
 end
@@ -1032,11 +1047,11 @@ end
 --- Runs `cb` once the review of the current root is loaded, loading it if needed; at once on
 --- the list there is while it is fetched again. With `here`, once the content of the file of
 --- the current buffer is in too.
-local function with_review(cb, here)
-  local r = state(conn.root())
+local function with_review(cb, here, root)
+  local r = state(root or conn.root())
   local function go()
     if review ~= r then
-      return with_review(cb, here)
+      return with_review(cb, here, root)
     end
     local f = here and M.in_review(api.nvim_get_current_buf())
     f = f and file_of(r, f)
@@ -1098,6 +1113,38 @@ function M.go(dir, nth)
     end
     step(dir, fresh and dir > 0 and 0 or nil)
   end)
+end
+
+--- The walk of the review in use, for a list of its files: `{ root, name, slots, n? }`, `slots`
+--- as `sync_walk` keeps them, `n` the number of the file the walk is at. Without a walk, nil, what there is instead and the root of the review.
+function M.walk()
+  local r = review
+  if not r then
+    return nil, "no review yet"
+  end
+  if not r.walk then
+    return nil, r.files and (r.total == 0 and nothing(r) or name(r) .. ": no walk yet") or "loading…", r.root
+  end
+  return { root = r.root, name = name(r), slots = r.walk.slots, n = r.n }
+end
+
+--- Starts a walk of the review of `root` (default: the current one) unless one runs.
+function M.walk_start(root)
+  with_review(function()
+    entries_of(review)
+    if review.total > 0 then
+      start_walk(review)
+    end
+    tree_changed()
+  end, nil, root)
+end
+
+--- Goes to file number `n` of the walk of the review in use.
+function M.visit(n)
+  local slot = review and review.walk and review.walk.slots[n]
+  if slot then
+    land(slot)
+  end
 end
 
 --- Goes to the next (`dir` = 1) or previous (-1) hunk of the file of the current buffer,

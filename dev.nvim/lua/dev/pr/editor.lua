@@ -163,11 +163,14 @@ local function make_buf(e)
     vim.bo[buf].modified = false
     keep(e)
   end)
+  -- Not 'modified' on each keystroke: a change of it redraws every window with a status line.
   on("TextChangedI", function()
-    vim.bo[buf].modified = false
     keep_soon(e)
   end)
   on({ "InsertLeave", "BufHidden", "BufUnload" }, function()
+    if api.nvim_buf_is_valid(buf) then
+      vim.bo[buf].modified = false
+    end
     keep(e)
   end)
   vim.keymap.set("n", "s", function()
@@ -179,11 +182,12 @@ local function make_buf(e)
   return buf
 end
 
---- Opens the comment editor of `target`: `{ root, key, title, text?, empty?, send(body, done) }`.
---- `key` names what is written (the same key brings the same text back, after the window was
---- closed or the editor restarted), `text` is the text to start from without a draft, `empty`
---- allows saving an empty text, and `send` saves the text, calling `done(err_message?)`; the
---- editor goes once it is saved, and keeps the text on an error, which it shows.
+--- Opens the comment editor of `target`: `{ root, key, title, text?, cursor?, empty?, send(body,
+--- done) }`. `key` names what is written (the same key brings the same text back, after the
+--- window was closed or the editor restarted), `text` is the text to start from without a
+--- draft, `cursor` the place to put the cursor at in a new window, `empty` allows saving an
+--- empty text, and `send` saves the text, calling `done(err_message?)`; the editor goes once it
+--- is saved, and keeps the text on an error, which it shows.
 function M.open(target)
   local id = target.key .. "\0" .. target.root
   local e = editors[id]
@@ -226,6 +230,9 @@ function M.open(target)
     winfixbuf = true,
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = e.win })
+  end
+  if target.cursor then
+    pcall(api.nvim_win_set_cursor, e.win, target.cursor)
   end
   if vim.trim(text_of(e.buf)) == "" then
     -- After the picker that may have opened it is done with the mode.

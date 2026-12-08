@@ -8,6 +8,7 @@ local panel = require("dev.panel")
 local statusline = require("dev.statusline")
 local top = require("dev.top")
 local review = require("dev.review")
+local agents = require("dev.agents")
 
 local M = {}
 
@@ -425,6 +426,7 @@ end
 
 input.review = review.indicator
 input.follow = activity.follow
+input.on_bars = agents.refresh
 
 conn.on_roots = function(entry)
   input.hint(entry.root)
@@ -903,6 +905,22 @@ local function commands()
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
+  cmd("DevAgents", function(o)
+    if o.args == "" then
+      agents.toggle()
+    else
+      agents.set(o.args)
+    end
+  end, {
+    nargs = "?",
+    complete = function()
+      return { "auto", "open", "closed" }
+    end,
+    desc = "dev: the agents strip beside the conversation: keep it open or closed, or auto",
+  })
+  cmd("DevReviewTree", function()
+    require("dev.tree").toggle()
+  end, { desc = "dev: toggle the tree of the files of the review" })
   cmd("DevReviewNext", function(o)
     review.go(1, o.count)
   end, { count = 0, desc = "dev: next file to review, or file number {count}" })
@@ -979,6 +997,10 @@ local function keymaps()
     review.hunk(-1)
   end, "dev: previous hunk of the file to review")
   map("<leader>at", top.toggle, "dev: what every agent is doing")
+  map("<leader>ag", agents.toggle, "dev: keep the agents strip open, or closed")
+  map("<leader>af", function()
+    require("dev.tree").toggle()
+  end, "dev: toggle the tree of the files of the review")
   map("<leader>ad", function()
     review.toggle_diff()
   end, "dev: toggle the inline diff of the review hunk")
@@ -1046,6 +1068,8 @@ function M.setup(opts)
     input.highlights()
     review.highlights()
     top.highlights()
+    agents.highlights()
+    require("dev.tree").highlights()
   end
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })
@@ -1053,6 +1077,7 @@ function M.setup(opts)
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   review.setup(group)
   panel.setup(group)
+  agents.setup(group)
   require("dev.pr").setup(group)
   conn.setup(M.opts.cmd)
   commands()

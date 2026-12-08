@@ -6,7 +6,7 @@ M.opts = { height = 0.4 }
 
 local MIN_HEIGHT = 10
 
---- Open panels by tabpage: `{ root, conv, input, status?, autocmds, closing? }`.
+--- Open panels by tabpage: `{ root, conv, input, status?, strip?, autocmds, closing? }`.
 ---@type table<integer, table>
 local panels = {}
 
@@ -17,7 +17,10 @@ local function wo(win, opts)
 end
 
 local function panel_wins(p)
-  return { p.conv, p.input, p.status and p.status.win }
+  local wins = { p.conv, p.input }
+  wins[#wins + 1] = p.status and p.status.win
+  wins[#wins + 1] = p.strip
+  return wins
 end
 
 local function teardown(tab)
@@ -33,10 +36,11 @@ local function teardown(tab)
   if p.status then
     p.status.stop()
   end
-  -- A tabpage cannot lose its last window: leave an empty one when only the panel is left.
+  -- A tabpage cannot lose its last window: leave an empty one when only the panel and dev's
+  -- other windows are left.
   if tab == api.nvim_get_current_tabpage() then
     local others = vim.tbl_filter(function(w)
-      return api.nvim_win_get_config(w).relative == "" and not vim.tbl_contains(panel_wins(p), w)
+      return api.nvim_win_get_config(w).relative == "" and not vim.tbl_contains(panel_wins(p), w) and not M.owns(w)
     end, api.nvim_tabpage_list_wins(tab))
     if #others == 0 then
       M.new_editor_win(api.nvim_create_buf(true, false))
@@ -75,8 +79,11 @@ function M.is_open(root)
   return p ~= nil and (root == nil or p.root == root)
 end
 
---- Whether `win` belongs to a panel of any tabpage.
+--- Whether `win` is one of dev's own windows: a panel's of any tabpage, the review tree.
 function M.owns(win)
+  if api.nvim_win_is_valid(win) and vim.w[win].dev_panel then
+    return true
+  end
   for _, p in pairs(panels) do
     for _, w in ipairs(panel_wins(p)) do
       if w == win then
@@ -150,6 +157,125 @@ end
 function M.close()
   local _, tab = current()
   teardown(tab)
+end
+
+--- The root of the panel of the current tabpage, if open.
+function M.root()
+  local p = current()
+  return p and p.root
+end
+
+local STRIP_OPTIONS = {
+  winfixwidth = true,
+  winfixheight = true,
+  number = false,
+  relativenumber = false,
+  signcolumn = "no",
+  foldcolumn = "0",
+  statuscolumn = "",
+  winbar = "",
+  wrap = false,
+  cursorline = false,
+  list = false,
+  spell = false,
+}
+
+--- Runs `fn` keeping what the conversation window of `p` shows: its top line and cursor, so
+--- that it follows the end, or stays where the user scrolled to, as it did.
+local function keep_view(p, fn)
+  local view = api.nvim_win_call(p.conv, vim.fn.winsaveview)
+  fn()
+  if api.nvim_win_is_valid(p.conv) then
+    api.nvim_win_call(p.conv, function()
+      vim.fn.winrestview(view)
+    end)
+    require("dev.activity").update_follow(p.root)
+  end
+end
+
+local function close_strip(p)
+  local w = p.strip
+  p.strip = nil
+  if w and api.nvim_win_is_valid(w) then
+    api.nvim_win_close(w, true)
+  end
+end
+
+local function open_strip(p, buf, width)
+  local win = api.nvim_open_win(buf, false, { split = "right", win = p.conv, width = width })
+  wo(win, STRIP_OPTIONS)
+  M.own(win)
+  p.strip, p.strip_width = win, width
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      -- Closed by the user: not by `strip()`, nor with the panel.
+      if p.strip == win and not p.closing then
+        p.strip = nil
+        vim.schedule(require("dev.agents").closed)
+      end
+    end,
+  })
+end
+
+--- Shows `buf` in a strip `width` columns wide right of the conversation window of the current
+--- tabpage's panel, as high as it, the input staying under both; closes the strip when `buf` is
+--- nil. Takes no width while closed, and leaves the view of the conversation as it is.
+function M.strip(buf, width)
+  local p = current()
+  if not p then
+    return
+  end
+  local open = p.strip ~= nil and api.nvim_win_is_valid(p.strip)
+  if not buf and not open then
+    p.strip = nil
+    return
+  end
+  if buf and open and api.nvim_win_get_buf(p.strip) == buf then
+    p.strip_width = width
+    if api.nvim_win_get_width(p.strip) ~= width then
+      api.nvim_win_set_width(p.strip, width)
+    end
+    return
+  end
+  keep_view(p, function()
+    close_strip(p)
+    if buf then
+      open_strip(p, buf, width)
+    end
+  end)
+end
+
+--- Puts the panel of the current tabpage back across the whole width of the editor, under every
+--- other window, after a window was opened beside it (`:topleft vsplit`, a file tree).
+function M.fit()
+  local p = current()
+  if not p or p.fitting or api.nvim_win_get_width(p.input) == vim.o.columns then
+    return
+  end
+  p.fitting = true
+  local strip = p.strip and api.nvim_win_is_valid(p.strip) and p.strip
+  local strip_buf, strip_width = strip and api.nvim_win_get_buf(strip), p.strip_width
+  local conv_height = api.nvim_win_get_height(p.conv)
+  keep_view(p, function()
+    close_strip(p)
+    -- In order, each one at the very bottom, across the whole width.
+    for _, w in ipairs({ p.conv, p.input, p.status and p.status.win }) do
+      if api.nvim_win_is_valid(w) then
+        api.nvim_win_set_config(w, { split = "below", win = -1 })
+      end
+    end
+    if p.status and api.nvim_win_is_valid(p.status.win) then
+      api.nvim_win_set_height(p.status.win, 1)
+    end
+    require("dev.input").resize(p.input)
+    api.nvim_win_set_height(p.conv, conv_height)
+    if strip_buf then
+      open_strip(p, strip_buf, strip_width)
+    end
+  end)
+  p.fitting = nil
 end
 
 --- Opens the panel of `root` at the bottom of the current tabpage without focusing it; a
@@ -251,6 +377,7 @@ function M.open(root)
     end,
   })
   p.autocmds = { closed, entered }
+  require("dev.agents").refresh()
 end
 
 --- The editor window the cursor was last in, by tabpage.
@@ -298,6 +425,24 @@ local function guard()
 end
 
 function M.setup(group)
+  -- A window opened beside the panel (neo-tree's on the left, a `:vertical topleft` split)
+  -- narrows it: it takes the whole width back.
+  api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local p = current()
+      if not p or p.fitting then
+        return
+      end
+      if api.nvim_win_get_width(p.input) ~= vim.o.columns then
+        M.fit()
+      end
+      -- Windows evened out give the strip their share of the width: it keeps its own.
+      if p.strip and api.nvim_win_is_valid(p.strip) and api.nvim_win_get_width(p.strip) ~= p.strip_width then
+        api.nvim_win_set_width(p.strip, p.strip_width)
+      end
+    end,
+  })
   api.nvim_create_autocmd("WinLeave", {
     group = group,
     callback = function()

@@ -765,9 +765,26 @@ function M.open_at_cursor()
   M.show(conn.root(buf), g.threads, g.pending)
 end
 
+--- `lines` in a GitHub suggestion block, its fence longer than any run of backticks in them.
+local function suggestion(lines)
+  local longest = 2
+  for _, l in ipairs(lines) do
+    for run in l:gmatch("`+") do
+      longest = math.max(longest, #run)
+    end
+  end
+  local fence = ("`"):rep(longest + 1)
+  local out = { fence .. "suggestion" }
+  vim.list_extend(out, lines)
+  out[#out + 1] = fence
+  return out
+end
+
 --- Opens the comment editor for lines `first`..`last` of the current buffer, once mapped to
---- the PR's HEAD: lines with uncommitted changes are not in it.
-function M.comment(first, last)
+--- the PR's HEAD: lines with uncommitted changes are not in it. With `suggest`, the editor
+--- starts with a suggestion block holding the HEAD lines the comment spans, which a suggestion
+--- replaces: exactly those, also when lines of HEAD were deleted in the buffer between them.
+function M.comment(first, last, suggest)
   local buf = api.nvim_get_current_buf()
   local root, path = file_of(buf)
   if not root then
@@ -792,10 +809,18 @@ function M.comment(first, last)
     local line, start = map_line(back, last), map_line(back, first)
     start = start < line and start or nil
     local lines = start and ("%d-%d"):format(start, line) or tostring(line)
+    local what = suggest and "suggestion" or "comment"
+    local text, cursor
+    if suggest then
+      local block = suggestion(vim.list_slice(vim.split(head, "\n", { plain = true }), start or line, line))
+      text, cursor = table.concat(block, "\n"), { 2, 0 }
+    end
     editor.open({
       root = root,
-      key = ("comment:%s:%s"):format(path, lines),
-      title = ("comment on %s:%s"):format(path, lines),
+      key = ("%s:%s:%s"):format(what, path, lines),
+      title = ("%s on %s:%s"):format(what, path, lines),
+      text = text,
+      cursor = cursor,
       send = function(body, done)
         local params = { root = root, path = path, line = line, start_line = start, side = "RIGHT", body = body }
         conn.request(root, "dev/pr/comment", params, function(err)

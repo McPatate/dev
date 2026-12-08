@@ -76,6 +76,10 @@ end
 --- Whether a restart of the daemon waits for the agents to be idle; set by `dev`.
 M.restart_pending = false
 
+--- Called each time the bars are brought up to date (on a change, and with the spinner while an
+--- agent works), for what shows the same state; set by `dev`.
+M.on_bars = function() end
+
 ---@type table<string, integer>
 local bufs = {}
 
@@ -140,9 +144,13 @@ function M.resize(win)
   -- Lines freed by shrinking go to the conversation window: hand them to the editor windows.
   local conv = require("dev.panel").conv_of(win)
   local conv_height = conv and api.nvim_win_is_valid(conv) and api.nvim_win_get_height(conv)
-  api.nvim_win_set_height(win, bar + math.min(M.MAX_HEIGHT, math.max(M.MIN_HEIGHT, lines)))
-  if conv_height then
-    api.nvim_win_set_height(conv, conv_height)
+  local height = bar + math.min(M.MAX_HEIGHT, math.max(M.MIN_HEIGHT, lines))
+  -- Setting a height, even the same one, redraws the windows around: only on a change.
+  if height ~= api.nvim_win_get_height(win) then
+    api.nvim_win_set_height(win, height)
+    if conv_height then
+      api.nvim_win_set_height(conv, conv_height)
+    end
   end
   if lines <= M.MAX_HEIGHT then
     api.nvim_win_call(win, function()
@@ -352,9 +360,13 @@ function M.buf(root)
   api.nvim_create_autocmd("BufWriteCmd", { buf = buf, callback = send })
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     buf = buf,
-    callback = function()
-      -- A draft must not make `:qa` fail with "No write since last change".
-      vim.bo[buf].modified = false
+    callback = function(ev)
+      -- A draft must not make `:qa` fail with "No write since last change". Not on every
+      -- keystroke of insert mode: a change of 'modified' redraws the status lines, and every
+      -- window that has one, the conversation's included.
+      if ev.event == "TextChanged" then
+        vim.bo[buf].modified = false
+      end
       resize_all(buf)
       M.hint(root)
       save_draft_soon(root)
@@ -363,6 +375,7 @@ function M.buf(root)
   api.nvim_create_autocmd({ "InsertLeave", "BufLeave", "BufHidden" }, {
     buf = buf,
     callback = function()
+      vim.bo[buf].modified = false
       M.save_draft(root)
     end,
   })
@@ -510,6 +523,7 @@ local function update_bars()
       end
     end
   end
+  M.on_bars()
   return running
 end
 

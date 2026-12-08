@@ -104,6 +104,35 @@ local function inline_query()
   return text
 end
 
+local block_highlights
+
+--- The markdown highlights of the conversation: the user's, but a code fence's line is not
+--- concealed whole (`conceal_lines`), only its text. A window with lines concealed whole is
+--- drawn again entirely whenever any window's status line changes (a statusline plugin does on
+--- every keystroke), which flickers. Nil when there is no such query.
+local function block_query()
+  if block_highlights ~= nil then
+    return block_highlights or nil
+  end
+  block_highlights = false
+  local files = vim.treesitter.query.get_files("markdown", "highlights")
+  if #files == 0 then
+    return nil
+  end
+  local text = table.concat(
+    vim.tbl_map(function(f)
+      return table.concat(vim.fn.readfile(f), "\n")
+    end, files),
+    "\n"
+  )
+  text = text:gsub('%(#set! conceal_lines ""%)', "")
+  if not pcall(vim.treesitter.query.parse, "markdown", text) then
+    return nil
+  end
+  block_highlights = text
+  return text
+end
+
 -- Lines a markdown tree of the conversation holds before the next prompt starts another one.
 local REGION_LINES = 400
 
@@ -252,11 +281,6 @@ end
 --- the number of the block's items inside the fold; false when it has none. Kept once the
 --- block is closed and all its items are done.
 local function block_fold(v, b)
-  local c = b.summary
-  if c then
-    local first = mark_row(v, b.mark) + 2
-    return c.count > 0 and { first, first + c.count - 1, b, c.count }
-  end
   if b.fold ~= nil then
     return b.fold
   end
@@ -343,9 +367,6 @@ function M.foldtext()
     return vim.fn.foldtext()
   end
   local b = fold[3]
-  if b.summary then
-    return { { ("▸ summary · %d line%s"):format(fold[4], fold[4] == 1 and "" or "s"), "DevFold" } }
-  end
   local order, counts, failed = {}, {}, 0
   for i = 1, fold[4] do
     local item = b.items[i]
@@ -460,7 +481,11 @@ local function view(root)
   -- Before the filetype: a `vim.treesitter.start` of the user's on FileType then keeps these.
   local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
   if ok and parser then
-    pcall(vim.treesitter.highlighter.new, parser, { queries = { markdown_inline = inline_query() } })
+    pcall(
+      vim.treesitter.highlighter.new,
+      parser,
+      { queries = { markdown = block_query(), markdown_inline = inline_query() } }
+    )
   end
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
@@ -1056,13 +1081,14 @@ local function compaction_text(c)
   return "◇ compacting…", "DevCompaction"
 end
 
---- The compaction `id`, its line written at the end when new; its summary is folded under it.
+--- The compaction `id`, its line written at the end when new. Its summary is not shown: the
+--- line says what happened, the conversation above it is what the user reads.
 local function compaction(v, id)
   local c = v.compactions[id]
   if c then
     return c
   end
-  c = { id = id, status = "started", count = 0 }
+  c = { id = id, status = "started" }
   v.compactions[id] = c
   local gap = v.stream == "message"
   close_stream(v)
@@ -1073,31 +1099,8 @@ local function compaction(v, id)
   local line, group = compaction_text(c)
   local row = append(v, { line })
   c.mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
-  v.blocks[#v.blocks + 1] = { summary = c, mark = c.mark }
   range_hl(v, row, #line, group)
   return c
-end
-
---- Appends `text` to the summary of compaction `id`, under its line.
-local function summary(v, id, text)
-  local c = compaction(v, id)
-  local parts = vim.split(text, "\n", { plain = true })
-  local row, count = mark_row(v, c.mark) + c.count, c.count
-  local below = row + 1 < api.nvim_buf_line_count(v.buf)
-  if count == 0 then
-    api.nvim_buf_set_lines(v.buf, row + 1, row + 1, false, parts)
-    c.count = #parts
-  else
-    local len = #api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
-    api.nvim_buf_set_text(v.buf, row, len, row, len, parts)
-    c.count = c.count + #parts - 1
-  end
-  if below and c.count ~= count then
-    -- The lines below moved.
-    for _, b in ipairs(v.blocks) do
-      b.fold = nil
-    end
-  end
 end
 
 local function compaction_update(v, u)
@@ -1278,8 +1281,6 @@ local function show(v, u, live)
     take(v, val(u.client_id), u.id)
   elseif kind == "compaction" then
     compaction_update(v, u)
-  elseif kind == "compaction_summary" then
-    summary(v, u.id, u.text or "")
   elseif val(u.parent) then
     -- The work of a subagent shows as a count on its own tool call line.
     if kind == "tool_call" or kind == "tool_call_update" then
@@ -1322,11 +1323,7 @@ local function flush(v)
   v.chunks = nil
   edit(v, function()
     for _, c in ipairs(chunks) do
-      if c[1] == "compaction_summary" then
-        summary(v, c[3], c[2])
-      else
-        stream(v, c[1], c[2])
-      end
+      stream(v, c[1], c[2])
     end
   end)
 end
@@ -1334,9 +1331,12 @@ end
 --- Renders one `dev/update` payload; `live` is false while replaying retained events. Live
 --- text chunks are written together once per FRAME, and before anything else.
 function M.apply(root, u, live)
-  local v = view(root)
   local kind = u.kind
-  if kind == "message" or kind == "thought" or kind == "compaction_summary" then
+  if kind == "compaction_summary" then
+    return
+  end
+  local v = view(root)
+  if kind == "message" or kind == "thought" then
     if val(u.parent) then
       return
     end
@@ -1369,6 +1369,19 @@ function M.apply(root, u, live)
   end)
 end
 
+-- Kinds of events that only come inside a turn: a replay starting with one was cut by the
+-- daemon's cap on the events it keeps.
+local MID_TURN = {
+  message = true,
+  thought = true,
+  tool_call = true,
+  tool_call_update = true,
+  plan = true,
+  steered = true,
+  turn_ended = true,
+  compaction_summary = true,
+}
+
 --- Clears the view of `root` and replays `events` (update payloads or full notification params).
 function M.rebuild(root, events)
   local v = view(root)
@@ -1389,6 +1402,10 @@ function M.rebuild(root, events)
     api.nvim_buf_set_lines(v.buf, 0, -1, false, {})
     reset(v)
     v.pending = unanswered
+    local first = events[1] and (events[1].update or events[1])
+    if first and (val(first.parent) or MID_TURN[first.kind]) then
+      footer(v, "· earlier conversation not replayed: the daemon keeps its latest events only", "DevFooter")
+    end
     for _, ev in ipairs(events) do
       show(v, ev.update or ev, false)
     end
@@ -1444,6 +1461,24 @@ function M.subagent(root, id, label, settings)
       put_tool(v, t)
     end)
   end
+end
+
+--- The number of tool calls the running (else the last) turn of `root` made, those of its
+--- subagents aside; with `id`, of those the subagent run by tool call `id` made.
+function M.tool_calls(root, id)
+  local v = views[root]
+  if not v then
+    return 0
+  end
+  if id then
+    local t = tool_of(v, id)
+    return t and t.calls or 0
+  end
+  local n = 0
+  for _, t in pairs(v.tools) do
+    n = n + (t.mark and 1 or 0)
+  end
+  return n
 end
 
 --- Shows the tool calls of `root` that run the live subagents `ids` (a set) as running, and

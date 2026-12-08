@@ -490,6 +490,20 @@ test("bracketed text keeps its brackets, links stay concealed, in the conversati
   vim.treesitter.start(other, "markdown")
   eq({ "a b c" }, screen(w, 1), "other markdown buffers keep their conceal")
   vim.api.nvim_win_close(w, true)
+
+  -- Lines concealed whole make the window draw all of its lines again at each change of a status
+  -- line: a fence's line stays, empty.
+  activity.rebuild(r, {
+    { kind = "turn_started", mode = "raw", note = "go" },
+    { kind = "message", text = "Code:\n\n```lua\nlocal x = 1\n```\n\nEnd." },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+  })
+  eq({ "❯ go", "", "Code:", "", "", "local x = 1", "", "", "End." }, screen(win, 9), "fence lines kept, empty")
+  vim.api.nvim_buf_set_lines(other, 0, -1, false, { "```lua", "local x = 1", "```", "z" })
+  w = vim.api.nvim_open_win(other, false, { split = "above", win = -1, height = 2 })
+  vim.wo[w].conceallevel = 2
+  eq({ "local x = 1", "z" }, screen(w, 2), "other markdown buffers keep theirs concealed whole")
+  vim.api.nvim_win_close(w, true)
   panel.open(root)
 end)
 
@@ -889,6 +903,33 @@ test("the input sends on s and :w in normal mode, and stays open", function()
   vim.api.nvim_feedkeys("s", "x", false)
   eq({ { msg = "dev: nothing to send", level = vim.log.levels.WARN } }, notifications, "empty input warns")
   eq(n, #received("dev/send"), "empty input not sent")
+end)
+
+-- Setting 'modified' redraws every line of the conversation window: not on each keystroke.
+test("typing in the input sets no option, the draft is no pending write once insert mode ends", function()
+  local buf = input.buf(root)
+  vim.api.nvim_set_current_win(panel.input_win())
+  local sets = 0
+  local au = vim.api.nvim_create_autocmd("OptionSet", {
+    pattern = "modified",
+    callback = function()
+      sets = sets + 1
+    end,
+  })
+  -- What a keystroke in insert mode does.
+  for _, text in ipairs({ "a", "a draft" }) do
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
+  end
+  eq(0, sets, "'modified' left alone while typing")
+  ok(vim.bo[buf].modified, "modified while typing")
+  vim.api.nvim_exec_autocmds("InsertLeave", { buffer = buf })
+  ok(not vim.bo[buf].modified, "unmodified once insert mode ends")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "a draft, edited" })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  ok(not vim.bo[buf].modified, "unmodified after a normal mode change")
+  vim.api.nvim_del_autocmd(au)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
 end)
 
 local history = require("dev.history")
@@ -1344,6 +1385,88 @@ test("subagents: their work is a count on their tool call line, named, their tas
   end, "gone after a new subscribe")
 end)
 
+test("the agents strip shows beside the conversation while subagents run, or as pinned", function()
+  local agents = require("dev.agents")
+
+  panel.open(root)
+  local input_win = panel.input_win()
+  local conv = panel.conv_of(input_win)
+  local function strip()
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)) == "dev://agents" .. root then
+        return w
+      end
+    end
+  end
+  local function roots_with(subagents)
+    local here = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0, subagents = subagents }
+    assert(client():request_sync("test/roots", { roots = { here } }, 2000))
+    wait(function()
+      return #dev_client.states[root].subagents == #subagents
+    end, #subagents .. " subagents")
+  end
+  local width = vim.api.nvim_win_get_width
+  local last = vim.api.nvim_buf_line_count(activity.buf(root))
+  vim.api.nvim_win_set_cursor(conv, { last, 0 })
+  local function following(what)
+    eq(last, vim.api.nvim_win_get_cursor(conv)[1], what .. ": the cursor stays on the last line")
+    eq(true, (activity.follow(root)), what .. ": following")
+  end
+  -- The last subscribe of the test before may still be on its way: it had one subagent.
+  vim.wait(100)
+  roots_with({})
+  eq(nil, strip(), "none without subagents")
+  eq(vim.o.columns, width(conv), "the conversation as wide as the editor")
+
+  roots_with({ { id = "a1", name = "brave-otter", task = "map the review code", tools = 3 } })
+  ok(strip(), "shown while a subagent runs")
+  local w = strip()
+  eq(agents.WIDTH, width(w), "its width")
+  eq(vim.api.nvim_win_get_height(conv), vim.api.nvim_win_get_height(w), "as high as the conversation")
+  eq(vim.api.nvim_win_get_position(conv)[1], vim.api.nvim_win_get_position(w)[1], "beside it")
+  eq(vim.o.columns, width(input_win), "the input under both, the whole width")
+  eq(vim.o.columns, width(conv) + 1 + width(w), "the conversation gave it its width")
+  following("shown")
+  eq({
+    "○ main",
+    "  idle",
+    "● brave-otter         0s",
+    "  3 tools · map the rev…",
+  }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), "main first, then the subagents")
+  eq(true, vim.wo[w].winfixbuf, "keeps its buffer")
+  ok(panel.owns(w), "a panel window")
+  ok(panel.editor_win(w) ~= w, "no file goes there")
+
+  roots_with({})
+  eq(nil, strip(), "gone with the subagents")
+  eq(vim.o.columns, width(conv), "its width back to the conversation")
+  following("gone")
+
+  vim.cmd("DevAgents open")
+  ok(strip(), "pinned open: shown without subagents")
+  eq({ "○ main", "  idle" }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(strip()), 0, -1, false), "main")
+  vim.cmd("DevAgents closed")
+  roots_with({ { id = "a2", name = "lucky-bison", tools = 1 } })
+  eq(nil, strip(), "pinned closed: not shown with subagents")
+  vim.cmd("DevAgents auto")
+  ok(strip(), "auto again")
+  vim.api.nvim_win_close(strip(), true)
+  vim.wait(50)
+  eq("closed", agents.mode, "closed by the user: stays closed")
+  ok(panel.is_open(root), "the panel stays")
+  roots_with({ { id = "a2", name = "lucky-bison", tools = 2 } })
+  eq(nil, strip(), "still closed")
+  agents.toggle()
+  ok(strip(), "the toggle opens it")
+  panel.close()
+  eq(nil, strip(), "closed with the panel")
+  panel.open(root)
+  ok(strip(), "back with the panel")
+  agents.set("auto")
+  roots_with({})
+  eq(nil, strip(), "gone")
+end)
+
 test("subagent lines: stopped when their turn ends, running while the subagent lives", function()
   local r = base .. "/stale"
   local function apply(u)
@@ -1384,7 +1507,7 @@ test("subagent lines: stopped when their turn ends, running while the subagent l
   roots({})
 end)
 
-test("a compaction is one line updated in place, its summary folded under it", function()
+test("a compaction is one line updated in place, its summary not shown", function()
   local r = base .. "/compaction"
   local function apply(u, live)
     activity.apply(r, u, live or false)
@@ -1402,7 +1525,6 @@ test("a compaction is one line updated in place, its summary folded under it", f
   apply({ kind = "compaction_summary", id = "k1", text = " for X.\nThen Y." })
   apply({ kind = "tool_call", id = "t", tool_kind = "read", title = "f", status = "completed" })
   apply({ kind = "tool_call", id = "u", tool_kind = "read", title = "g", status = "completed" })
-  eq({ 8, 9, "▸ read 2" }, fold_at(r, 8), "tool calls folded")
   apply({ kind = "compaction_summary", id = "k1", text = "\nAnd Z." })
   eq({
     "❯ go",
@@ -1410,14 +1532,10 @@ test("a compaction is one line updated in place, its summary folded under it", f
     "some text",
     "",
     "◇ compacting…",
-    "The user asked for X.",
-    "Then Y.",
-    "And Z.",
     "✓ read  f",
     "✓ read  g",
-  }, shown(), "summary under its line")
-  eq({ 6, 8, "▸ summary · 3 lines" }, fold_at(r, 6), "summary folded")
-  eq({ 9, 10, "▸ read 2" }, fold_at(r, 9), "the fold below moved with its lines")
+  }, shown(), "no summary under its line")
+  eq({ 6, 7, "▸ read 2" }, fold_at(r, 6), "tool calls folded")
   eq(nil, fold_at(r, 5), "the compaction line is not folded")
   apply({ kind = "compaction", id = "k1", status = "completed", before = 412000, after = 38000 })
   eq("◆ context compacted · 412k → 38k", shown()[5], "completed, in place")
@@ -1432,24 +1550,22 @@ test("a compaction is one line updated in place, its summary folded under it", f
   )
   apply({ kind = "turn_ended", stop_reason = "end_turn" })
 
-  -- Outside any turn, live, its summary in one chunk.
+  -- Outside any turn, live: the summary's chunks start no frame and write nothing.
   local n = #shown()
   apply({ kind = "compaction", id = "k2", status = "started" }, true)
   apply({ kind = "compaction_summary", id = "k2", text = "one" }, true)
   apply({ kind = "compaction_summary", id = "k2", text = " line" }, true)
   eq({ "◇ compacting…" }, vim.list_slice(shown(), n + 1), "the line at once")
-  wait(function()
-    return shown()[n + 2] == "one line"
-  end, "summary written with its frame")
+  vim.wait(3 * activity.FRAME)
   apply({ kind = "compaction", id = "k2", status = "completed" }, true)
-  eq({ "◆ context compacted", "one line" }, vim.list_slice(shown(), n + 1), "without sizes")
+  eq({ "◆ context compacted" }, vim.list_slice(shown(), n + 1), "without sizes, nothing under it")
   apply({ kind = "compaction", id = "k3", status = "started" })
   apply({ kind = "compaction", id = "k3", status = "failed", error = "too\nlong" })
   apply({ kind = "compaction", id = "k4", status = "started" })
   apply({ kind = "compaction", id = "k4", status = "cancelled" })
   eq(
     { "✗ compaction failed: too long", "■ compaction cancelled" },
-    vim.list_slice(shown(), n + 3),
+    vim.list_slice(shown(), n + 2),
     "failed and cancelled"
   )
 
@@ -1471,7 +1587,7 @@ test("a compaction is one line updated in place, its summary folded under it", f
     { kind = "compaction", id = "k4", status = "cancelled" },
   })
   eq(before, shown(), "replayed")
-  eq({ 6, 8, "▸ summary · 3 lines" }, fold_at(r, 6), "summary folded after a replay")
+  eq({ 6, 7, "▸ read 2" }, fold_at(r, 6), "folds after a replay")
   panel.open(root)
 
   local function bar_has(text)
@@ -1503,6 +1619,24 @@ test("a compaction is one line updated in place, its summary folded under it", f
   end, "bar gone again")
   apply({ kind = "note", text = "claude stopped after 10 min of inactivity" })
   eq("· claude stopped after 10 min of inactivity", shown()[#shown()], "a note is one quiet line")
+end)
+
+test("a replay cut in the middle of a turn says that the conversation before is not shown", function()
+  local r = base .. "/cut"
+  local buf = activity.buf(r)
+  local cut = "· earlier conversation not replayed: the daemon keeps its latest events only"
+  activity.rebuild(r, {
+    { kind = "tool_call_update", id = "s1", parent = "a", status = "completed" },
+    { kind = "message", text = "done" },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+  })
+  eq({ cut, "done" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "a subagent's event first")
+  activity.rebuild(r, { { update = { kind = "message", text = "the end" } } })
+  eq({ cut, "the end" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "a message first")
+  activity.rebuild(r, { { kind = "turn_started", mode = "raw", note = "go" } })
+  eq({ "❯ go", "" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "a whole turn")
+  activity.rebuild(r, {})
+  eq({ "" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "nothing")
 end)
 
 test("the model and effort pickers set the session's config options", function()
@@ -3374,6 +3508,115 @@ test("files keep their numbers while walking: approved, reverted and new ones", 
   vim.cmd("DevReviewRestart")
   review_step("1DevReviewNext", "review 1/3 · hunk 1/1 · Claude Code")
   eq(f(2), vim.api.nvim_buf_get_name(0), "numbered again from the files as they are")
+  set_review(0)
+end)
+
+test("the review tree lists the walk's files as a tree, follows the walk, leaves the panel the whole width", function()
+  local tree = require("dev.tree")
+  vim.api.nvim_set_current_win(main_win)
+  local files = {}
+  for i, path in ipairs({ "src/f1.lua", "src/deep/only/g.lua", "top.lua" }) do
+    vim.fn.mkdir(vim.fs.dirname(root .. "/" .. path), "p")
+    vim.fn.writefile({ "a", "B" }, root .. "/" .. path)
+    files[i] = {
+      path = path,
+      status = "M",
+      before = "a\nb\n",
+      after = "a\nB\n",
+      origins = { rework },
+      lines = { { start = 2, count = 1, origin = 0 } },
+    }
+  end
+  new_review(files, root .. "/src/f1.lua", "a\nB\n")
+  set_review(3, 3)
+  panel.open(root)
+  local conv = panel.conv_of(panel.input_win())
+  vim.cmd("DevReviewTree")
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_win_get_buf(win)
+  eq("dev://review-tree", vim.api.nvim_buf_get_name(buf), "the cursor in the tree")
+  local function shown()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  wait(function()
+    return shown()[1]:find("left", 1, true) ~= nil
+  end, "the walk")
+  eq({
+    " review · 3 of 3 left",
+    " ▾ src/",
+    "   ▾ deep/only/",
+    "     ○ 2 g.lua",
+    "   ○ 1 f1.lua",
+    " ○ 3 top.lua",
+  }, shown(), "directories first, a chain of them on one line, the walk's numbers")
+  eq(0, vim.api.nvim_win_get_position(win)[1], "at the top")
+  eq(0, vim.api.nvim_win_get_position(win)[2], "on the left")
+  eq(tree.WIDTH, vim.api.nvim_win_get_width(win), "its width")
+  ok(vim.api.nvim_win_get_position(conv)[1] >= vim.api.nvim_win_get_height(win), "above the panel")
+  eq(vim.o.columns, vim.api.nvim_win_get_width(conv), "the conversation the whole width")
+  eq(vim.o.columns, vim.api.nvim_win_get_width(panel.input_win()), "the input the whole width")
+  eq(true, vim.wo[win].winfixbuf, "keeps its buffer")
+  eq({}, vim.fn.getjumplist(win)[1], "no jump list")
+
+  vim.api.nvim_win_set_cursor(win, { 6, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return review_header() == "review 3/3 · hunk 1/1 · Claude Code"
+  end, "<CR> goes to the file")
+  ok(vim.api.nvim_get_current_win() ~= win, "in an editor window")
+  eq(root .. "/top.lua", vim.api.nvim_buf_get_name(0), "that file")
+  local current = vim.api.nvim_get_namespaces()["dev.tree"]
+  local function marked()
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, current, 0, -1, { details = true })) do
+      if m[4].hl_group == "DevTreeCurrent" then
+        return shown()[m[2] + 1]
+      end
+    end
+  end
+  eq(" ○ 3 top.lua", marked(), "the current file marked")
+  review_step("1DevReviewNext", "review 1/3 · hunk 1/1 · Claude Code")
+  eq("   ○ 1 f1.lua", marked(), "the tree follows the walk")
+  eq(5, vim.api.nvim_win_get_cursor(win)[1], "its cursor too")
+  vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
+  wait(function()
+    return shown()[5] == "   ✓ 1 f1.lua"
+  end, "approved")
+  eq(" review · 2 of 3 left", shown()[1], "the count")
+  wait(function()
+    return marked() == "     ○ 2 g.lua"
+  end, "on to the next file")
+
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { 3, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq(
+    { " review · 2 of 3 left", " ▾ src/", "   ▸ deep/only/", "   ✓ 1 f1.lua", " ○ 3 top.lua" },
+    shown(),
+    "closed"
+  )
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq(6, #shown(), "open again")
+
+  -- A window opened on the left of everything, as neo-tree's is: the panel takes the width back.
+  vim.cmd("topleft 20vsplit")
+  local side = vim.api.nvim_get_current_win()
+  vim.api.nvim_exec_autocmds("WinResized", {})
+  eq(vim.o.columns, vim.api.nvim_win_get_width(conv), "the conversation the whole width again")
+  eq(vim.o.columns, vim.api.nvim_win_get_width(panel.input_win()), "the input too")
+  vim.api.nvim_win_close(side, true)
+
+  vim.cmd("DevReviewTree")
+  ok(not vim.api.nvim_win_is_valid(win), "toggled closed")
+  ok(panel.is_open(root), "the panel stays")
+  vim.cmd("DevReviewTree")
+  win = vim.api.nvim_get_current_win()
+  eq(buf, vim.api.nvim_win_get_buf(win), "open again, on the same buffer")
+  vim.api.nvim_feedkeys("q", "x", false)
+  ok(not vim.api.nvim_win_is_valid(win), "q closes it")
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("silent buffer " .. buf)
+  vim.wait(50)
+  ok(vim.api.nvim_get_current_buf() ~= buf, "not in an editor window")
   set_review(0)
 end)
 
