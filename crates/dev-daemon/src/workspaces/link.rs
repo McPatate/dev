@@ -135,6 +135,7 @@ pub async fn tree_meta(path: &Path, auto: bool) -> TreeMeta {
         stack,
         auto,
         known: branches(path).await,
+        session: None,
     }
 }
 

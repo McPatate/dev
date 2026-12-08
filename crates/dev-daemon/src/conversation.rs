@@ -21,6 +21,7 @@ use crate::handover::{self, Handover, How, Rendered};
 use crate::registry::{self, Registry};
 use crate::replay::{Kept, Log};
 use crate::root::Layout;
+use crate::rules::{self, Rules, Subject};
 use crate::session::Session;
 use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
@@ -66,6 +67,7 @@ pub struct Conversation {
     /// How long its agent may sit idle with nobody subscribed before it is
     /// stopped; `None` keeps it running.
     idle_stop: Option<Duration>,
+    rules: Arc<Rules>,
 }
 
 #[derive(Default)]
@@ -114,6 +116,9 @@ pub struct ConversationState {
     unstored: bool,
     /// The task that stops the agent once it has been idle long enough.
     idle_timer: Option<AbortHandle>,
+    /// The agent-to-agent hops of the running or last turn: 0 for a turn of
+    /// the user's, one more than its sender's for one a message started.
+    pub hops: u32,
 }
 
 struct Waiter {
@@ -199,11 +204,25 @@ struct Pending {
     generation: u64,
     params: Value,
     responder: Responder<RequestPermissionResponse>,
+    /// The rule [`rules::ALWAYS`] makes, with the request's `allow_once` option
+    /// it is answered with, when the daemon added that option.
+    rule: Option<(Subject, String)>,
+}
+
+/// What a permission request tells of its tool call, for the rules: what it
+/// lacks is taken from the call's updates.
+#[derive(Default)]
+pub struct Probe {
+    pub tool_name: Option<String>,
+    pub kind: Option<String>,
+    pub input: Option<Value>,
+    pub locations: Vec<String>,
 }
 
 impl Conversation {
     /// The conversation `store` holds, of the context at `path`, named `name`
     /// with the id `id`.
+    #[expect(clippy::too_many_arguments)]
     pub fn load(
         path: PathBuf,
         layout: Arc<Mutex<Layout>>,
@@ -212,6 +231,7 @@ impl Conversation {
         mut store: Store,
         changed: Arc<Notify>,
         idle_stop: Option<Duration>,
+        rules: Arc<Rules>,
     ) -> Self {
         let loaded = store.load();
         let mut state = ConversationState {
@@ -234,6 +254,7 @@ impl Conversation {
             state: Mutex::new(state),
             changed,
             idle_stop,
+            rules,
         }
     }
 
@@ -376,7 +397,21 @@ impl Conversation {
         client_id: Option<String>,
         queued: impl FnOnce(u64) -> Value,
     ) -> (u64, Entry) {
+        self.enter_announced(client_id, |_| None, queued)
+    }
+
+    /// [`Conversation::enter`], pushing first under the same lock the update
+    /// `announce` makes of whether the send is to wait (`true`) or start.
+    pub fn enter_announced(
+        self: &Arc<Self>,
+        client_id: Option<String>,
+        announce: impl FnOnce(bool) -> Option<Value>,
+        queued: impl FnOnce(u64) -> Value,
+    ) -> (u64, Entry) {
         let mut state = self.state();
+        if let Some(update) = announce(state.busy) {
+            state.push(&self.path, update);
+        }
         let epoch = state.epoch;
         if !state.busy {
             state.busy = true;
@@ -631,6 +666,33 @@ impl Conversation {
         entry
     }
 
+    /// What `dev/session/list` tells of it besides its entry: where its agent
+    /// runs (`cwd`), the tool call it runs (`activity`) and its last prompt
+    /// (`last_prompt`), these two cut to a line.
+    pub fn status(&self, entry: &mut Value) {
+        let state = self.state();
+        let cwd = match (&state.saved.isolated, &state.saved.cwd) {
+            (Some(isolated), _) => isolated.tree.clone(),
+            (None, Some(cwd)) => cwd.clone(),
+            (None, None) => self.layout().cwd,
+        };
+        entry["cwd"] = json!(cwd);
+        if let Some(activity) = state.activity(None) {
+            entry["activity"] = short(activity).into();
+        }
+        let last = state.log.iter().rev().find(|update| {
+            update["kind"] == "turn_started" && !update.get("parent").is_some_and(Value::is_string)
+        });
+        if let Some(last) = last {
+            let prompt = match (last["note"].as_str(), last["from"].as_str()) {
+                (Some(note), Some(from)) => format!("message from {from}: {note}"),
+                (Some(note), None) => note.to_owned(),
+                (None, _) => "sketch".to_owned(),
+            };
+            entry["last_prompt"] = short(&prompt).into();
+        }
+    }
+
     /// Its `dev/top` entry in the list of its context's sessions.
     pub fn top_entry(&self) -> Value {
         let mut entry = self.top();
@@ -724,7 +786,8 @@ impl Conversation {
         generation: u64,
         title: String,
         tool_call_id: String,
-        options: Vec<Value>,
+        mut options: Vec<Value>,
+        probe: Probe,
         responder: Responder<RequestPermissionResponse>,
     ) {
         let mut state = self.state();
@@ -746,6 +809,36 @@ impl Conversation {
             ));
             return;
         }
+        // The daemon's own "always allow", for a request whose agent offers none.
+        let once = options
+            .iter()
+            .find(|option| option["kind"] == "allow_once")
+            .and_then(|option| option["id"].as_str())
+            .map(str::to_owned);
+        let always = options.iter().any(|o| o["kind"] == "allow_always");
+        let agent = state.agent().map(str::to_owned);
+        let subject = match (&once, &agent) {
+            (Some(_), Some(_)) if !always => state.subject(&tool_call_id, probe),
+            _ => None,
+        };
+        let mut rule = None;
+        if let (Some(subject), Some(once), Some(agent)) = (subject, once, agent) {
+            if let Some(found) = self.rules.find(&self.path, &agent, &subject) {
+                let text = format!("allowed by rule: {}", subject.describe());
+                let note = json!({ "kind": "note", "text": text, "rule": found });
+                state.push(&self.path, note);
+                drop(state);
+                tracing::info!(root = %self.path.display(), session = self.name(), tool_call_id, "allowed by rule {found}: {title}");
+                let selected = SelectedPermissionOutcome::new(once);
+                let _ = responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(selected),
+                ));
+                self.changed.notify_one();
+                return;
+            }
+            options.push(subject.option(&agent));
+            rule = Some((subject, once));
+        }
         state.next_permission += 1;
         let id = state.next_permission;
         let params = json!({
@@ -756,6 +849,10 @@ impl Conversation {
             "tool_call_id": tool_call_id,
             "options": options,
         });
+        let mut params = params;
+        if let Some(agent) = state.agent() {
+            params["agent"] = agent.into();
+        }
         state.broadcast(&wire::notification("dev/permission", params.clone()));
         state.permissions.insert(
             id,
@@ -763,6 +860,7 @@ impl Conversation {
                 generation,
                 params,
                 responder,
+                rule,
             },
         );
         self.settle(&mut state);
@@ -781,6 +879,19 @@ impl Conversation {
             return false;
         };
         self.changed.notify_one();
+        let option_id = match (option_id, pending.rule) {
+            (Some(option), Some((subject, once))) if option == rules::ALWAYS => {
+                let agent = pending.params["agent"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let rule = self.rules.add(&self.path, &agent, subject.clone());
+                let text = format!("always allowed from now on: {}", subject.describe());
+                self.push(json!({ "kind": "note", "text": text, "rule": rule }));
+                Some(once)
+            }
+            (option_id, _) => option_id,
+        };
         let outcome = match option_id {
             Some(option) => {
                 RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option))
@@ -838,10 +949,16 @@ impl Conversation {
                 state.drop_waiter(&self.path, waiter, "the session was reset");
             }
             let state = &mut *state;
+            // Its worktree and the messages waiting for the user are no part
+            // of the conversation.
             state.saved = Saved {
                 preferences: std::mem::take(&mut state.saved.preferences),
                 name: state.saved.name.take(),
                 created: state.saved.created,
+                isolated: state.saved.isolated.take(),
+                held: std::mem::take(&mut state.saved.held),
+                drafts: std::mem::take(&mut state.saved.drafts),
+                messages: state.saved.messages,
                 ..Saved::default()
             };
             state.usage = None;
@@ -979,6 +1096,18 @@ fn approvals_option(value: &str) -> Value {
             },
         ],
     })
+}
+
+/// `text` on one line of 100 characters at most.
+fn short(text: &str) -> String {
+    const WIDTH: usize = 100;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= WIDTH {
+        return line;
+    }
+    let mut cut: String = line.chars().take(WIDTH - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// `update` with the `client_id` of the send it is about, when it has one.
@@ -1141,6 +1270,35 @@ impl ConversationState {
         self.push(root, note);
         self.save();
         session
+    }
+
+    /// What a rule covering the permission request about the tool call
+    /// `id` would cover, from `probe` and the call's updates.
+    fn subject(&self, id: &str, mut probe: Probe) -> Option<Subject> {
+        let logged = self
+            .log
+            .iter()
+            .rev()
+            .find(|entry| entry["kind"] == "tool_call" && entry["id"] == id);
+        if let Some(logged) = logged {
+            let text = |key: &str| logged[key].as_str().map(str::to_owned);
+            probe.tool_name = probe.tool_name.or_else(|| text("tool_name"));
+            probe.kind = probe.kind.or_else(|| text("tool_kind"));
+            if probe.locations.is_empty() {
+                probe.locations = logged["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l["path"].as_str().map(str::to_owned))
+                    .collect();
+            }
+        }
+        Subject::of(
+            probe.tool_name.as_deref(),
+            probe.kind.as_deref(),
+            probe.input.as_ref(),
+            &probe.locations,
+        )
     }
 
     /// The `approvals` preference of the root's agent, if it has one.
@@ -1752,6 +1910,24 @@ pub fn describe_saved(saved: &Saved, entry: &mut Value) {
     }
     if let Some(origin) = &saved.origin {
         entry["origin"] = origin.clone();
+    }
+    if let Some(isolated) = &saved.isolated {
+        entry["isolated"] = json!({
+            "tree": isolated.tree,
+            "branch": isolated.branch,
+            "from": {
+                "tree": isolated.from.tree,
+                "branch": isolated.from.branch,
+                "commit": isolated.from.commit,
+            },
+        });
+    }
+    if !saved.held.is_empty() {
+        entry["held"] = saved.held.len().into();
+        entry["attention"] = "held".into();
+    }
+    if !saved.drafts.is_empty() {
+        entry["drafts"] = saved.drafts.len().into();
     }
 }
 

@@ -14,6 +14,7 @@ use crate::contexts::poll::GitHub;
 use crate::registry::Registry;
 use crate::root::Layout;
 pub use crate::root::Root;
+use crate::rules::Rules;
 use crate::session;
 use crate::store;
 use crate::tree::Tree;
@@ -38,6 +39,7 @@ pub struct Daemon {
     pub data: PathBuf,
     pub github: GitHub,
     pub workspaces: Workspaces,
+    pub rules: Arc<Rules>,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
@@ -56,13 +58,16 @@ impl Daemon {
         data: PathBuf,
         idle_stop: Option<Duration>,
     ) -> Self {
-        let workspaces = Workspaces::load(sessions.parent().unwrap_or(&sessions));
+        let state = sessions.parent().unwrap_or(&sessions);
+        let workspaces = Workspaces::load(state);
+        let rules = Arc::new(Rules::load(state));
         Self {
             registry,
             sessions,
             data,
             github: GitHub::from_env(),
             workspaces,
+            rules,
             roots: Mutex::default(),
             trees: Mutex::default(),
             shutdown: Notify::new(),
@@ -88,6 +93,7 @@ impl Daemon {
                     self.changed.clone(),
                     &self.sessions,
                     self.idle_stop,
+                    self.rules.clone(),
                 ))
             })
             .clone()
@@ -125,12 +131,17 @@ impl Daemon {
             .clone()
     }
 
-    /// The agent turns running in the workspace the tree at `path` is in:
-    /// what its changes no tool call accounts for go to.
+    /// The agent turns running in the workspace the tree at `path` is in that
+    /// may change it: what its changes no tool call accounts for go to.
     pub fn running_in(&self, path: &Path) -> Vec<Running> {
         let home = self.home(path);
         let root = lock(&self.roots).get(&home).cloned();
-        root.map(|root| root.running()).unwrap_or_default()
+        root.map(|root| root.running_for(path)).unwrap_or_default()
+    }
+
+    /// The conversations of the workspace whose home is `home`, if loaded.
+    pub fn loaded(&self, home: &Path) -> Option<Arc<Root>> {
+        lock(&self.roots).get(home).cloned()
     }
 
     /// The tree a per-tree request names with `path`: `path`, unless it is

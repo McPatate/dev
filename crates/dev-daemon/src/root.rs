@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 
 use crate::changes::{Review, Running};
 use crate::conversation::{Conversation, describe_saved};
+use crate::rules::Rules;
 use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
@@ -31,6 +32,8 @@ pub struct Layout {
     pub cwd: PathBuf,
     /// The workspace's name, for a named one.
     pub name: Option<String>,
+    /// The trees that are a session's own worktree, with that session's id.
+    pub owned: Vec<(PathBuf, String)>,
 }
 
 impl Layout {
@@ -41,7 +44,22 @@ impl Layout {
             trees: vec![home.to_path_buf()],
             cwd: home.to_path_buf(),
             name: None,
+            owned: Vec::new(),
         }
+    }
+
+    /// The id of the session whose own worktree the tree `tree` is, if it is one.
+    pub fn owner(&self, tree: &Path) -> Option<&str> {
+        self.owned
+            .iter()
+            .find(|(owned, _)| owned == tree)
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// Whether the turns of the session `id` record their changes in the tree
+    /// `tree`: any tree but another session's own worktree.
+    pub fn records(&self, tree: &Path, id: &str) -> bool {
+        self.owner(tree).is_none_or(|owner| owner == id)
     }
 
     /// The directories an agent started in `cwd` is given besides it: the
@@ -80,6 +98,7 @@ pub struct Root {
     stored: PathBuf,
     changed: Arc<Notify>,
     idle_stop: Option<Duration>,
+    rules: Arc<Rules>,
     main: Arc<Conversation>,
     state: Mutex<RootState>,
     /// The sessions as `dev/sessions/changed` last told them; `None` while
@@ -142,6 +161,7 @@ impl Root {
         changed: Arc<Notify>,
         sessions: &Path,
         idle_stop: Option<Duration>,
+        rules: Arc<Rules>,
     ) -> Self {
         let path = layout.home.clone();
         let layout = Arc::new(Mutex::new(layout));
@@ -155,6 +175,7 @@ impl Root {
             Store::at(stored.clone(), &spelling),
             changed.clone(),
             idle_stop,
+            rules.clone(),
         );
         let others = store::sessions(&stored, &spelling)
             .into_iter()
@@ -171,6 +192,7 @@ impl Root {
             stored,
             changed,
             idle_stop,
+            rules,
             main: Arc::new(main),
             state: Mutex::new(RootState { others }),
             told: Mutex::default(),
@@ -197,6 +219,19 @@ impl Root {
         Ok(self.loaded(&mut state.others[at]))
     }
 
+    /// The name of the session `id`, without loading it.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        if id == MAIN_SESSION {
+            return Some(MAIN_SESSION.to_owned());
+        }
+        let state = self.state();
+        let slot = state
+            .others
+            .iter()
+            .find(|slot| slot.id().to_string() == id)?;
+        Some(slot.name())
+    }
+
     fn no_session(&self, session: &str) -> RpcError {
         RpcError::new(format!(
             "there is no session {session} in {}",
@@ -214,6 +249,7 @@ impl Root {
                 Store::at(dir.clone(), &self.spelling),
                 self.changed.clone(),
                 self.idle_stop,
+                self.rules.clone(),
             ));
             *slot = Slot::Loaded {
                 id: *id,
@@ -253,12 +289,16 @@ impl Root {
         true
     }
 
-    /// The agent turns running in its sessions, in the order of the sessions:
-    /// what the changes of its trees no tool call accounts for go to.
-    pub fn running(&self) -> Vec<Running> {
+    /// The agent turns running in its sessions that may change the tree
+    /// `tree`, in the order of the sessions: what its changes no tool call
+    /// accounts for go to. All, but for a session's own worktree, whose
+    /// session's alone.
+    pub fn running_for(&self, tree: &Path) -> Vec<Running> {
+        let layout = self.layout();
         let conversations = self.conversations();
         conversations
             .iter()
+            .filter(|conversation| layout.records(tree, &conversation.id()))
             .filter_map(|conversation| conversation.state().running.clone())
             .collect()
     }
@@ -330,6 +370,16 @@ impl Root {
     /// tool counts when `tools`: what `dev/session/list` answers.
     pub fn sessions(&self, tools: bool) -> Vec<Value> {
         self.listed(|conversation| conversation.entry(tools))
+    }
+
+    /// [`Root::sessions`] with tools, each with its [`Conversation::status`]:
+    /// what `dev/session/list` answers.
+    pub fn list(&self) -> Vec<Value> {
+        self.listed(|conversation| {
+            let mut entry = conversation.entry(true);
+            conversation.status(&mut entry);
+            entry
+        })
     }
 
     fn listed(&self, live: impl Fn(&Conversation) -> Value) -> Vec<Value> {
@@ -465,6 +515,7 @@ impl Root {
             store,
             self.changed.clone(),
             self.idle_stop,
+            self.rules.clone(),
         ));
         state.others.push(Slot::Loaded {
             id,

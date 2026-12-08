@@ -127,10 +127,80 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub told: Option<Vec<PathBuf>>,
+    /// The worktree of its own an isolated session runs in.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub isolated: Option<Isolated>,
+    /// Messages of other sessions held for the user: past the hop cap, or
+    /// sent while it was closed.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub held: Vec<Message>,
+    /// Messages of other sessions offered to the editor, to place in its input.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub drafts: Vec<Message>,
+    /// The id last given to a message to it.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        deserialize_with = "or_default"
+    )]
+    pub messages: u64,
+}
+
+/// Where an isolated session works, and what its worktree was made from.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Isolated {
+    /// Its worktree, resolved: a tree of its workspace.
+    pub tree: PathBuf,
+    pub branch: String,
+    pub from: Origin,
+}
+
+/// The tree an isolated session's worktree was made from, as it was then.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Origin {
+    pub tree: PathBuf,
+    /// Its branch; `None` when it was detached.
+    pub branch: Option<String>,
+    pub commit: String,
+}
+
+/// A message of another session of the workspace, kept until it runs or is
+/// taken or dropped.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Message {
+    pub id: u64,
+    /// The sender's name when it sent it, and its id.
+    pub from: String,
+    pub from_id: String,
+    /// The sender's workspace, when it is another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_workspace: Option<String>,
+    pub text: String,
+    /// When it was sent, in unix seconds.
+    pub at: u64,
+    /// Why it is held: `hop_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The native session of an agent the conversation was switched away from.

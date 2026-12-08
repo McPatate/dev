@@ -3,6 +3,7 @@
 //! one's conversation: forked by the agent itself when it can, else with that
 //! conversation rendered ahead of its first prompt (see [`crate::handover`]).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::SessionId;
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use crate::contexts::poll;
 use crate::conversation::Conversation;
 use crate::handover;
+use crate::isolation;
 use crate::registry;
 use crate::state::{Daemon, Root};
 use crate::store::Saved;
@@ -35,6 +37,24 @@ pub struct Create {
     source: Option<String>,
     agent: Option<String>,
     name: Option<String>,
+    /// It works in a worktree of its own.
+    #[serde(default)]
+    isolated: bool,
+    /// The tree its worktree is made from, for an isolated one.
+    tree: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Isolate {
+    session: String,
+    tree: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Land {
+    session: String,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +86,11 @@ pub struct Delete {
 
 /// `dev/session/list`.
 pub fn list(root: &Root) -> Value {
-    json!({ "root": root.path, "sessions": root.sessions(true) })
+    let mut list = json!({ "root": root.path, "sessions": root.list() });
+    if let Some(name) = root.layout().name {
+        list["workspace"] = name.into();
+    }
+    list
 }
 
 /// `dev/session/create`: a session made from the session `source` of the same
@@ -86,6 +110,20 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
             )));
         }
     }
+    if create.tree.is_some() && !create.isolated {
+        return Err(RpcError::invalid_params(
+            "tree is where an isolated session's worktree is made from: give isolated: true",
+        ));
+    }
+    let origin = if create.isolated {
+        let source = match create.mode {
+            Mode::Fork => root.session(create.source.as_deref())?,
+            Mode::Blank => root.main().clone(),
+        };
+        Some(isolation::origin(root, &source, create.tree.as_deref())?)
+    } else {
+        None
+    };
     let conversation = match create.mode {
         Mode::Blank => {
             if create.source.is_some() {
@@ -97,9 +135,13 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
                 preferences: root.main().state().saved.preferences.clone(),
                 ..Saved::default()
             };
-            root.create(create.name.as_deref(), saved)?
+            let conversation = root.create(create.name.as_deref(), saved)?;
+            if let Some(origin) = &origin {
+                isolate_new(daemon, root, &conversation, origin).await?;
+            }
+            conversation
         }
-        Mode::Fork => fork(daemon, root, create).await?,
+        Mode::Fork => fork(daemon, root, create, origin.as_deref()).await?,
     };
     let event =
         json!({ "kind": "created", "session": conversation.name(), "id": conversation.id() });
@@ -108,10 +150,36 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
     Ok(conversation.entry(false))
 }
 
+/// Makes the worktree of `conversation`, a session just created, from the
+/// tree `origin`; the session is deleted again if it cannot be made.
+async fn isolate_new(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    conversation: &Arc<Conversation>,
+    origin: &Path,
+) -> Result<(), RpcError> {
+    match isolation::make(daemon, root, conversation, origin).await {
+        Ok(made) => {
+            {
+                let mut state = conversation.state();
+                state.saved.isolated = Some(made.isolated.clone());
+                state.save();
+            }
+            conversation.push(made.note("isolated in"));
+            Ok(())
+        }
+        Err(error) => {
+            let _ = root.delete(&conversation.id(), true);
+            Err(error)
+        }
+    }
+}
+
 async fn fork(
     daemon: &Daemon,
     root: &Arc<Root>,
     create: Create,
+    origin: Option<&Path>,
 ) -> Result<Arc<Conversation>, RpcError> {
     let source = root.session(create.source.as_deref())?;
     let from = source.name();
@@ -136,6 +204,9 @@ async fn fork(
         ..Saved::default()
     };
     let conversation = root.create(create.name.as_deref(), saved)?;
+    if let Some(origin) = origin {
+        isolate_new(daemon, root, &conversation, origin).await?;
+    }
     let spec = agent
         .as_deref()
         .and_then(|agent| daemon.registry.get(agent))
@@ -241,15 +312,97 @@ pub fn reopen(root: &Root, conversation: &Conversation) {
     }
 }
 
-/// `dev/session/delete`: deletes the session and its stored conversation.
-pub fn delete(daemon: &Daemon, root: &Root, delete: Delete) -> Result<Value, RpcError> {
+/// `dev/session/delete`: deletes the session and its stored conversation, and
+/// the worktree and branch of an isolated one: refused, unless `force`, while
+/// that would lose uncommitted changes there or commits of its branch that
+/// are neither in the branch it was made from nor pushed.
+pub async fn delete(daemon: &Daemon, root: &Root, delete: Delete) -> Result<Value, RpcError> {
     if !delete.confirm {
         return Err(RpcError::new(format!(
             "deleting the session {} loses its conversation: ask the user, then send confirm: true",
             delete.session
         )));
     }
+    let isolated = if delete.session == MAIN_SESSION {
+        None
+    } else {
+        root.session(Some(&delete.session))?
+            .state()
+            .saved
+            .isolated
+            .clone()
+    };
+    if let Some(isolated) = &isolated
+        && !delete.force
+        && let Some(lost) = isolation::unsafe_to_delete(isolated).await
+    {
+        return Err(RpcError::new(format!(
+            "the session {} is kept: {lost}; land it, push it or commit it, or delete with force: true to lose that",
+            delete.session
+        )));
+    }
     root.delete(&delete.session, delete.force)?;
+    if let Some(isolated) = &isolated {
+        isolation::remove(daemon, &root.path, isolated).await;
+    }
     poll::contexts_changed(daemon);
     Ok(json!({}))
+}
+
+/// `dev/session/isolate`: moves the shared session `session` into a worktree
+/// of its own, made from `tree` or the tree it runs in; its conversation goes
+/// on there with its next prompt. Refused while it is at work.
+pub async fn isolate(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    isolate: Isolate,
+) -> Result<Value, RpcError> {
+    isolation::isolable(&isolate.session)?;
+    let conversation = root.session(Some(&isolate.session))?;
+    let refused = |state: &crate::conversation::ConversationState| -> Result<(), RpcError> {
+        if state.saved.isolated.is_some() {
+            return Err(RpcError::new(format!(
+                "the session {} has its own worktree already",
+                state.name
+            )));
+        }
+        if let Some(busy) = state.at_work() {
+            return Err(RpcError::new(format!(
+                "{busy}: isolate it once it is done, or cancel it first"
+            )));
+        }
+        Ok(())
+    };
+    refused(&conversation.state())?;
+    let origin = isolation::origin(root, &conversation, isolate.tree.as_deref())?;
+    let made = isolation::make(daemon, root, &conversation, &origin).await?;
+    let session = {
+        let mut state = conversation.state();
+        state.saved.isolated = Some(made.isolated.clone());
+        state.save();
+        // A turn that started meanwhile ends where it is: the agent moves with the next one.
+        if state.busy() {
+            None
+        } else {
+            state.session.take()
+        }
+    };
+    drop(session);
+    conversation.push(made.note("moved into"));
+    let event = json!({
+        "kind": "isolated",
+        "session": conversation.name(),
+        "id": conversation.id(),
+        "tree": made.isolated.tree,
+        "branch": made.isolated.branch,
+    });
+    root.tell_sessions(Some(event));
+    poll::contexts_changed(daemon);
+    Ok(conversation.entry(false))
+}
+
+/// `dev/session/land`: see [`isolation::land`].
+pub async fn land(daemon: &Daemon, root: &Arc<Root>, land: Land) -> Result<Value, RpcError> {
+    let conversation = root.session(Some(&land.session))?;
+    isolation::land(daemon, root, &conversation, land.confirm).await
 }

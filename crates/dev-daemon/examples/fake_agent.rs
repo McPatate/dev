@@ -24,7 +24,9 @@
 //! would). A line `[edit <path>] <text>` writes it with an `Edit` tool call
 //! `edit-<turn>-<n>` of the main agent, `[subedit <path>] <text>` with one
 //! `subedit-<turn>-<n>` of the subagent (see below), `n` counting both in order;
-//! a line `[ask]` among them asks for a permission (`ask-<turn>`) and waits for it.
+//! a line `[ask]` among them asks for a permission (`ask-<turn>`) and waits for it,
+//! and a line `[perm <json>]` asks for the permission it describes (see [`ask`]),
+//! answering a `PERM:<id>:<option>` chunk.
 //!
 //! A prompt containing `[subagent]` runs a subagent as Claude Code's adapter
 //! reports one (an `Agent` call `task-<turn>`, its inner calls `sub-<turn>-<n>`
@@ -61,6 +63,15 @@
 //! `--commands` sends `available_commands_update` after each session setup,
 //! and again with one more command on a prompt containing `[commands]`.
 //!
+//! It keeps the MCP servers its last session request gave it: a prompt
+//! containing `[mcp-servers]` gets them back as an `MCP_SERVERS:<json>` chunk.
+//! It is also a client of the first stdio one: each prompt line
+//! `[tell <to>] <text>` (`[draft <to>] <text>` for draft mode) calls its
+//! `send_message`, `[list]` or `[list <workspace>]` its `list_sessions`, each
+//! through a fresh server process (initialize, `tools/list`, `tools/call`),
+//! before the permission; each answers a chunk `MCP_TOOLS:<names>` then
+//! `MCP:<tool>:<text>` (`MCP_ERROR:<tool>:<text>` for a tool error).
+//!
 //! Its flags are also read from `$FAKE_AGENT_FLAGS`, split on spaces. It exits
 //! once its stdin closes or its parent goes away.
 
@@ -72,16 +83,16 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
     CancelNotification, CompactionStatus, CompactionSummaryChunk, CompactionUpdate,
     ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, ForkSessionRequest, ForkSessionResponse,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
-    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
-    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectGroup, SessionConfigSelectOption,
-    SessionForkCapabilities, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UnstructuredCommandInput, UsageUpdate,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    Meta, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan,
+    PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SessionForkCapabilities, SessionId, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, UsageUpdate,
 };
 use agent_client_protocol::{
     Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
@@ -111,6 +122,8 @@ struct State {
     /// Its compactions fail (`--fail-compact`), or take a minute (`--slow-compact`).
     fail_compact: bool,
     slow_compact: bool,
+    /// The MCP servers the last session request gave.
+    mcp: Vec<McpServer>,
 }
 
 const EFFORTS: [(&str, &str); 4] = [
@@ -574,6 +587,22 @@ async fn run_turn(
         )))?;
     }
 
+    if prompt.contains("[mcp-servers]") {
+        let servers = serde_json::to_string(&state.lock().unwrap().mcp).unwrap_or_default();
+        send(chunk(format!("\nMCP_SERVERS:{servers}")))?;
+    }
+    for line in prompt.lines() {
+        let Some((tool, arguments)) = mcp_call(line) else {
+            continue;
+        };
+        let server = state.lock().unwrap().mcp.first().cloned();
+        let answer = tokio::task::spawn_blocking(move || mcp(server, &tool, arguments))
+            .await
+            .unwrap_or_else(|error| vec![format!("MCP_ERROR:{error}")]);
+        for text in answer {
+            send(chunk(format!("\n{text}")))?;
+        }
+    }
     if draft {
         std::fs::write(
             cwd.join("agent_draft.txt"),
@@ -650,6 +679,14 @@ async fn edit_calls(
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let mut n = 0;
     for line in prompt.lines() {
+        if let Some(spec) = line
+            .strip_prefix("[perm ")
+            .and_then(|r| r.strip_suffix(']'))
+        {
+            let answer = ask(cx, session, spec).await?;
+            send(chunk(format!("\nPERM:{answer}")))?;
+            continue;
+        }
         if line == "[ask]" {
             let ask = ToolCallUpdate::new(
                 format!("ask-{turn}"),
@@ -715,6 +752,173 @@ async fn edit_calls(
         ))?;
     }
     Ok(())
+}
+
+/// The MCP tool call a prompt line asks for, with its arguments.
+fn mcp_call(line: &str) -> Option<(String, serde_json::Value)> {
+    if line == "[list]" {
+        return Some(("list_sessions".into(), json!({})));
+    }
+    if let Some(workspace) = line
+        .strip_prefix("[list ")
+        .and_then(|r| r.strip_suffix(']'))
+    {
+        return Some(("list_sessions".into(), json!({ "workspace": workspace })));
+    }
+    for (prefix, mode) in [("[tell ", "queue"), ("[draft ", "draft")] {
+        if let Some((to, text)) = line.strip_prefix(prefix).and_then(|r| r.split_once("] ")) {
+            let arguments = json!({ "to": to, "message": text.replace("\\n", "\n"), "mode": mode });
+            return Some(("send_message".into(), arguments));
+        }
+    }
+    None
+}
+
+/// Calls `tool` of the stdio MCP `server` with `arguments` in a process of its
+/// own; the chunks telling what it answered.
+fn mcp(server: Option<McpServer>, tool: &str, arguments: serde_json::Value) -> Vec<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let Some(McpServer::Stdio(server)) = server else {
+        return vec![format!("MCP_ERROR:{tool}:no stdio MCP server")];
+    };
+    let child = std::process::Command::new(&server.command)
+        .args(&server.args)
+        .envs(server.env.iter().map(|e| (e.name.clone(), e.value.clone())))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => return vec![format!("MCP_ERROR:{tool}:{error}")],
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |message: serde_json::Value, answered: bool| {
+        writeln!(stdin, "{message}").ok()?;
+        if !answered {
+            return Some(serde_json::Value::Null);
+        }
+        let mut line = String::new();
+        stdout.read_line(&mut line).ok()?;
+        serde_json::from_str::<serde_json::Value>(&line).ok()
+    };
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "fake-agent", "version": "0" },
+        },
+    });
+    let mut chunks = Vec::new();
+    let initialized = exchange(initialize, true);
+    let version = initialized
+        .as_ref()
+        .and_then(|i| i["result"]["protocolVersion"].as_str().map(str::to_owned));
+    if version.is_none() {
+        chunks.push(format!(
+            "MCP_ERROR:{tool}:no initialize result: {initialized:?}"
+        ));
+    }
+    exchange(
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        false,
+    );
+    let listed = exchange(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        true,
+    );
+    let names: Vec<String> = listed
+        .as_ref()
+        .and_then(|l| l["result"]["tools"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    chunks.push(format!("MCP_TOOLS:{}", names.join(",")));
+    let call = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    let called = exchange(call, true).unwrap_or_default();
+    let result = &called["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    let tag = if result["isError"] == true {
+        "MCP_ERROR"
+    } else {
+        "MCP"
+    };
+    chunks.push(format!("{tag}:{tool}:{}", text.replace('\n', " | ")));
+    drop(stdin);
+    let _ = child.wait();
+    chunks
+}
+
+/// Asks for the permission a `[perm <json>]` line describes: `id`, `tool` (as
+/// Claude Code's adapter names it in `_meta`), `kind`, `input` (its raw
+/// input), `locations` and the kinds of its `options` (ids `once`, `always`,
+/// `reject`); answers `<id>:<option id or cancelled>`.
+async fn ask(cx: &ConnectionTo<Client>, session: &SessionId, spec: &str) -> Result<String> {
+    let spec: serde_json::Value =
+        serde_json::from_str(spec).map_err(agent_client_protocol::Error::into_internal_error)?;
+    let id = spec["id"].as_str().unwrap_or("perm").to_owned();
+    let mut fields = ToolCallUpdateFields::new().title(format!("Permission {id}"));
+    if let Some(input) = spec.get("input") {
+        fields = fields.raw_input(input.clone());
+    }
+    match spec["kind"].as_str() {
+        Some("execute") => fields = fields.kind(ToolKind::Execute),
+        Some("edit") => fields = fields.kind(ToolKind::Edit),
+        Some(_) => fields = fields.kind(ToolKind::Other),
+        None => {}
+    }
+    if let Some(locations) = spec["locations"].as_array() {
+        let locations: Vec<ToolCallLocation> = locations
+            .iter()
+            .filter_map(|l| l.as_str())
+            .map(ToolCallLocation::new)
+            .collect();
+        fields = fields.locations(locations);
+    }
+    let mut call = ToolCallUpdate::new(id.clone(), fields);
+    if let Some(tool) = spec["tool"].as_str() {
+        call = call.meta(claude_code(Some(tool), None));
+    }
+    let options = spec["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|kind| match kind.as_str()? {
+            "allow_once" => Some(PermissionOption::new(
+                "once",
+                "Allow",
+                PermissionOptionKind::AllowOnce,
+            )),
+            "allow_always" => Some(PermissionOption::new(
+                "always",
+                "Always allow",
+                PermissionOptionKind::AllowAlways,
+            )),
+            "reject_once" => Some(PermissionOption::new(
+                "reject",
+                "Reject",
+                PermissionOptionKind::RejectOnce,
+            )),
+            _ => None,
+        })
+        .collect();
+    let response = cx
+        .send_request(RequestPermissionRequest::new(
+            session.clone(),
+            call,
+            options,
+        ))
+        .block_task()
+        .await?;
+    let outcome = match response.outcome {
+        RequestPermissionOutcome::Selected(selected) => selected.option_id.0.to_string(),
+        _ => "cancelled".to_owned(),
+    };
+    Ok(format!("{id}:{outcome}"))
 }
 
 /// Makes the `[write …]` and `[remove …]` edits of `prompt` in `cwd`.
@@ -827,6 +1031,7 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        state.mcp = request.mcp_servers;
                         if state.dirs.is_some() {
                             state.dirs = Some(request.additional_directories);
                         }
@@ -853,6 +1058,7 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        state.mcp = request.mcp_servers;
                         if state.dirs.is_some() {
                             state.dirs = Some(request.additional_directories);
                         }
@@ -873,6 +1079,7 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        state.mcp = request.mcp_servers;
                         if state.dirs.is_some() {
                             state.dirs = Some(request.additional_directories);
                         }
@@ -902,6 +1109,7 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        state.mcp = request.mcp_servers;
                         if state.dirs.is_some() {
                             state.dirs = Some(request.additional_directories);
                         }

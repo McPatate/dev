@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::changes;
 use crate::contexts::{self, comments, poll, review as pr};
 use crate::conversation::Conversation;
+use crate::messages;
 use crate::session;
 use crate::sessions;
 use crate::snapshot::Repo;
@@ -106,6 +107,17 @@ struct SessionParams {
 struct PermissionReply {
     id: Value,
     option_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RuleId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct Confirm {
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -226,9 +238,15 @@ fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
     Ok(store::resolve(&path.components().collect::<PathBuf>()))
 }
 
-/// The workspace whose home or tree the `root` of the params is: its
-/// conversations are keyed by its home.
+/// The workspace whose home or tree the `root` of the params is, or which it
+/// names: its conversations are keyed by its home.
 fn workspace(daemon: &Daemon, params: &Value) -> Result<Arc<Root>, RpcError> {
+    let RootParams { root } = parse(params)?;
+    if !Path::new(&root).is_absolute()
+        && let Some(named) = daemon.workspaces.find(&root)
+    {
+        return Ok(daemon.root(&named.home));
+    }
     Ok(daemon.root(&daemon.home(&root_path(params)?)))
 }
 
@@ -312,7 +330,7 @@ async fn request(
 
 /// Returns `Ok(None)` when the handler already queued its own response.
 async fn handle(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     outbox: &Outbox,
     conn: u64,
     id: &Value,
@@ -405,7 +423,48 @@ async fn handle(
         "dev/session/open" => sessions::open(&*workspace(daemon, params)?, parse(params)?)?,
         "dev/session/delete" => {
             let root = workspace(daemon, params)?;
-            sessions::delete(daemon, &root, parse(params)?)?
+            sessions::delete(daemon, &root, parse(params)?).await?
+        }
+        "dev/session/isolate" => {
+            let root = workspace(daemon, params)?;
+            sessions::isolate(daemon, &root, parse(params)?).await?
+        }
+        "dev/session/land" => {
+            let root = workspace(daemon, params)?;
+            sessions::land(daemon, &root, parse(params)?).await?
+        }
+        "dev/session/tell" => messages::tell(daemon, parse(params)?).await?,
+        "dev/session/messages" => messages::messages(&*workspace(daemon, params)?, parse(params)?)?,
+        "dev/session/release" => {
+            let root = workspace(daemon, params)?;
+            messages::release(daemon, &root, parse(params)?).await?
+        }
+        "dev/session/drop" => messages::drop(&*workspace(daemon, params)?, parse(params)?)?,
+        "dev/session/takeDraft" => {
+            messages::take_draft(&*workspace(daemon, params)?, parse(params)?)?
+        }
+        "dev/sessions/all" => messages::all(daemon),
+        "dev/rules" => {
+            let root = workspace(daemon, params)?;
+            json!({ "root": root.path, "rules": daemon.rules.of(&root.path) })
+        }
+        "dev/rules/remove" => {
+            let root = workspace(daemon, params)?;
+            let RuleId { id } = parse(params)?;
+            if !daemon.rules.remove(&root.path, id) {
+                return Err(RpcError::new(format!("this workspace has no rule {id}")));
+            }
+            json!({})
+        }
+        "dev/rules/clear" => {
+            let root = workspace(daemon, params)?;
+            let Confirm { confirm } = parse(params)?;
+            if !confirm {
+                return Err(RpcError::new(
+                    "clearing the rules makes the agents ask again: ask the user, then send confirm: true",
+                ));
+            }
+            json!({ "removed": daemon.rules.clear(&root.path) })
         }
         "dev/review" => {
             let (tree, repo) = tree(daemon, params).await?;

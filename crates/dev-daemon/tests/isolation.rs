@@ -1,0 +1,532 @@
+//! Isolated sessions: a worktree and branch of their own, made at creation or
+//! by promoting a shared session, landed back into the tree they came from,
+//! and deleted only when that loses nothing.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+mod common;
+
+use common::*;
+
+fn create(client: &mut Client, root: &str, mut params: Value) -> Value {
+    params["root"] = root.into();
+    client.call("dev/session/create", params)
+}
+
+fn raw(root: &str, session: &str, note: &str) -> Value {
+    json!({ "root": root, "session": session, "raw": true, "note": note })
+}
+
+fn error(response: &Value) -> String {
+    response["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an error: {response}"))
+        .to_owned()
+}
+
+/// Runs a raw turn in `session`, allowing its permission; returns its updates.
+fn turn(fixture: &Fixture, session: &str, note: &str) -> Vec<Value> {
+    let (response, notifications) = fixture.client().turn(raw(fixture.root(), session, note));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    updates(&notifications)
+}
+
+fn chunks(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .filter(|u| u["kind"] == "message")
+        .filter_map(|u| u["text"].as_str())
+        .collect()
+}
+
+/// The cwd the fake agent (with `--dirs`) says it runs in.
+fn place(updates: &[Value]) -> String {
+    let text = chunks(updates);
+    let place = text
+        .lines()
+        .find_map(|line| line.strip_prefix("PLACE:"))
+        .unwrap_or_else(|| panic!("no PLACE in {text}"));
+    place.split(' ').next().unwrap().to_owned()
+}
+
+fn thought(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .find(|u| u["kind"] == "thought")
+        .and_then(|u| u["text"].as_str())
+        .expect("no thought")
+        .to_owned()
+}
+
+fn entry(client: &mut Client, root: &str, name: &str) -> Value {
+    let listed = client.call("dev/session/list", json!({ "root": root }));
+    listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no session {name} in {listed}"))
+}
+
+fn workspace(client: &mut Client, home: &str) -> Value {
+    let all = client.call("dev/workspaces", json!({}));
+    all["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["home"] == home)
+        .cloned()
+        .unwrap_or_else(|| panic!("no workspace at {home} in {all}"))
+}
+
+fn review(client: &mut Client, tree: &str) -> Vec<String> {
+    let review = client.call("dev/review", json!({ "root": tree }));
+    let mut files: Vec<String> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The origin of the first lines of `path` in the review of `tree`.
+fn origin(client: &mut Client, tree: &str, path: &str) -> Value {
+    let file = client.call(
+        "dev/reviewFile",
+        json!({ "root": tree, "path": path, "fresh": true }),
+    );
+    let index = file["lines"][0]["origin"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{file}")) as usize;
+    file["origins"][index].clone()
+}
+
+fn head(repo: &Path, name: &str) -> String {
+    git_out(repo, &["rev-parse", name]).trim().to_owned()
+}
+
+/// Commits `file` with `text` in the tree `dir`, without hooks or signing.
+fn commit(dir: &Path, file: &str, text: &str) -> String {
+    std::fs::write(dir.join(file), text).unwrap();
+    git_out(dir, &["add", file]);
+    git_out(
+        dir,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", file],
+    );
+    head(dir, "HEAD")
+}
+
+fn isolated_tree(entry: &Value) -> PathBuf {
+    PathBuf::from(entry["isolated"]["tree"].as_str().unwrap())
+}
+
+#[test]
+fn an_isolated_session_works_in_its_own_worktree_and_review() {
+    let mut fixture = Fixture::with_agent("i-create", " --dirs --resume");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let branch = git_out(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .trim()
+        .to_owned();
+    let commit = head(&repo, "HEAD");
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    assert_eq!(oak["isolated"]["branch"], "dev/oak");
+    assert_eq!(
+        oak["isolated"]["from"],
+        json!({ "tree": root, "branch": branch, "commit": commit })
+    );
+    assert!(
+        tree.starts_with(fixture.dir.join("data/workspaces/repo")),
+        "{tree:?}"
+    );
+    assert_eq!(
+        git_out(&tree, &["branch", "--show-current"]).trim(),
+        "dev/oak"
+    );
+    // The origin's uncommitted edit stays there.
+    assert_eq!(
+        std::fs::read_to_string(tree.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert!(
+        std::fs::read_to_string(repo.join("main.rs"))
+            .unwrap()
+            .contains("dev: print")
+    );
+    let events =
+        client.call("dev/subscribe", json!({ "root": root, "session": "oak" }))["events"].clone();
+    let note = &events[0];
+    assert_eq!(note["kind"], "note");
+    assert_eq!(note["isolated"]["dirty"], true);
+    let text = note["text"].as_str().unwrap();
+    assert!(
+        text.contains("its uncommitted changes were not carried over"),
+        "{text}"
+    );
+    assert!(text.contains(&commit[..12]), "{text}");
+
+    // The workspace was adopted to hold it; the tree says whose it is.
+    let listed = workspace(&mut client, &root);
+    assert_eq!(listed["name"], "repo");
+    let trees = listed["trees"].as_array().unwrap();
+    let held = trees.iter().find(|t| t["path"] == json!(tree)).unwrap();
+    assert_eq!(held["session"], json!({ "id": "1", "name": "oak" }));
+    assert_eq!(held["from"], json!({ "tree": root, "branch": branch }));
+    assert_eq!(
+        held["stack"][0],
+        json!({ "branch": "dev/oak", "base": branch })
+    );
+    assert_eq!(held["branch"], "dev/oak");
+
+    let updates = turn(&fixture, "oak", "[edit notes.txt] from oak");
+    assert_eq!(place(&updates), tree.to_str().unwrap());
+    assert!(tree.join("notes.txt").exists() && !repo.join("notes.txt").exists());
+    let mut files = review(&mut client, tree.to_str().unwrap());
+    files.retain(|f| f != "agent_output.txt");
+    assert_eq!(files, ["notes.txt"]);
+    assert!(!review(&mut client, &root).contains(&"notes.txt".to_owned()));
+    let main = turn(&fixture, "main", "hi");
+    assert_eq!(place(&main), root, "main stays in the origin");
+
+    // Kept across a restart, and the agent resumes where it was.
+    drop(client);
+    fixture.restart(false);
+    let mut client = fixture.client();
+    assert_eq!(isolated_tree(&entry(&mut client, &root, "oak")), tree);
+    let again = turn(&fixture, "oak", "again");
+    assert_eq!(place(&again), tree.to_str().unwrap());
+    assert!(
+        thought(&again).ends_with("(resumed)"),
+        "{}",
+        thought(&again)
+    );
+}
+
+#[test]
+fn shared_sessions_mix_their_edits_isolated_ones_do_not() {
+    let fixture = Fixture::with_agent("i-mix", " --no-steering");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "name": "shared" }),
+    );
+    turn(&fixture, "main", "[edit f.txt] from main");
+    turn(&fixture, "shared", "[edit f.txt] from shared");
+    // One file, last written by the other session: main's edit is gone.
+    let text = std::fs::read_to_string(fixture.repo.join("f.txt")).unwrap();
+    assert_eq!(text, "from shared");
+    assert_eq!(origin(&mut client, &root, "f.txt")["session"], "shared");
+
+    let own = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "name": "own", "isolated": true }),
+    );
+    let tree = isolated_tree(&own);
+    turn(&fixture, "main", "[edit g.txt] from main");
+    turn(&fixture, "own", "[edit g.txt] from own");
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("g.txt")).unwrap(),
+        "from main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("g.txt")).unwrap(),
+        "from own"
+    );
+    let mains = origin(&mut client, &root, "g.txt");
+    assert!(mains.get("session").is_none(), "{mains}");
+    let owns = origin(&mut client, tree.to_str().unwrap(), "g.txt");
+    assert_eq!(owns["session"], "own");
+    assert!(!review(&mut client, tree.to_str().unwrap()).contains(&"f.txt".to_owned()));
+}
+
+#[test]
+fn a_shared_session_is_promoted_and_goes_on_in_its_worktree() {
+    let fixture = Fixture::with_agent("i-promote", " --dirs --resume --no-steering");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    create(&mut client, &root, json!({ "mode": "blank" }));
+    let first = turn(&fixture, "oak", "first");
+    let session = thought(&first);
+    assert!(session.ends_with("(new)"), "{session}");
+    let session = session.trim_end_matches(" (new)").to_owned();
+
+    let mut busy = fixture.client();
+    let running = busy.send("dev/send", raw(&root, "oak", "slow"));
+    let permission = busy.permission();
+    let isolate = json!({ "root": root, "session": "oak" });
+    let refused = client.call_raw("dev/session/isolate", isolate.clone());
+    assert!(error(&refused).contains("a turn is running"), "{refused}");
+    busy.allow(&permission);
+    busy.response(running);
+
+    let refused = client.call_raw(
+        "dev/session/isolate",
+        json!({ "root": root, "session": "main" }),
+    );
+    assert!(
+        error(&refused).contains("the main session is not isolated"),
+        "{refused}"
+    );
+    let promoted = client.call("dev/session/isolate", isolate.clone());
+    let tree = isolated_tree(&promoted);
+    assert_eq!(promoted["isolated"]["branch"], "dev/oak");
+    let refused = client.call_raw("dev/session/isolate", isolate);
+    assert!(
+        error(&refused).contains("has its own worktree already"),
+        "{refused}"
+    );
+
+    let next = turn(&fixture, "oak", "where now");
+    assert_eq!(place(&next), tree.to_str().unwrap());
+    assert_eq!(
+        thought(&next),
+        format!("{session} (resumed)"),
+        "the same native session"
+    );
+    assert_eq!(echoed_prompt(&next).lines().last(), Some("where now"));
+    let events =
+        client.call("dev/subscribe", json!({ "root": root, "session": "oak" }))["events"].clone();
+    let notes: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "note")
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("moved into its own worktree")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.starts_with("the agent runs in")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_promoted_session_whose_agent_cannot_resume_is_handed_over() {
+    let fixture = Fixture::with_agent("i-handover", " --no-steering");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    create(&mut client, &root, json!({ "mode": "blank" }));
+    turn(&fixture, "oak", "remember the parser");
+    client.call(
+        "dev/session/isolate",
+        json!({ "root": root, "session": "oak" }),
+    );
+    let next = turn(&fixture, "oak", "go on");
+    let prompt = echoed_prompt(&next);
+    assert!(prompt.contains("remember the parser"), "{prompt}");
+    assert!(prompt.ends_with("go on"), "{prompt}");
+    let notes: Vec<&str> = next
+        .iter()
+        .filter(|u| u["kind"] == "note")
+        .map(|u| u["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("could not resume its session")),
+        "{notes:?}"
+    );
+    assert!(next.iter().all(|u| u["kind"] != "error"), "{next:?}");
+}
+
+#[test]
+fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
+    let fixture = Fixture::with_agent("i-land", " --no-steering");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let branch = git_out(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .trim()
+        .to_owned();
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let land = |client: &mut Client, confirm: bool| {
+        client.call_raw(
+            "dev/session/land",
+            json!({ "root": root, "session": "oak", "confirm": confirm }),
+        )
+    };
+    assert!(error(&land(&mut client, true)).contains("nothing to land"));
+
+    let tip = commit(&tree, "a.txt", "a\n");
+    assert!(error(&land(&mut client, false)).contains("send confirm: true"));
+    assert_eq!(head(&repo, "HEAD"), head(&repo, "HEAD"), "nothing moved");
+    let landed = land(&mut client, true)["result"].clone();
+    assert_eq!(landed["how"], "fast-forward", "{landed}");
+    assert_eq!(landed["commit"], tip);
+    assert_eq!(landed["into"], branch);
+    assert_eq!(head(&repo, "HEAD"), tip);
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\n");
+    let main_rs = std::fs::read_to_string(repo.join("main.rs")).unwrap();
+    assert!(
+        main_rs.contains("dev: print"),
+        "the origin's own edit stays"
+    );
+
+    // Both moved on: a clean merge.
+    commit(&tree, "b.txt", "b\n");
+    commit(&repo, "c.txt", "c\n");
+    let landed = land(&mut client, true)["result"].clone();
+    assert_eq!(landed["how"], "merge", "{landed}");
+    let parents = git_out(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
+
+    // A commit touching the file the origin has uncommitted changes to.
+    commit(&tree, "main.rs", "fn main() { println!(\"oak\"); }\n");
+    let refused = land(&mut client, true);
+    assert!(
+        error(&refused).contains("uncommitted changes in"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::read_to_string(repo.join("main.rs"))
+            .unwrap()
+            .contains("dev: print")
+    );
+    git_out(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // A conflict.
+    commit(&tree, "d.txt", "from oak\n");
+    commit(&repo, "d.txt", "from main\n");
+    let before = head(&repo, "HEAD");
+    let refused = land(&mut client, true);
+    let message = error(&refused);
+    assert!(message.contains("conflicts in d.txt"), "{message}");
+    assert!(message.contains("rebase dev/oak"), "{message}");
+    assert_eq!(head(&repo, "HEAD"), before);
+
+    // Uncommitted work in its worktree, and a turn of a session sharing the origin.
+    git_out(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
+    std::fs::write(tree.join("e.txt"), "e\n").unwrap();
+    assert!(error(&land(&mut client, true)).contains("uncommitted changes, which landing"));
+    std::fs::remove_file(tree.join("e.txt")).unwrap();
+    commit(&tree, "e.txt", "e\n");
+    let mut busy = fixture.client();
+    let running = busy.send("dev/send", raw(&root, "main", "busy"));
+    let permission = busy.permission();
+    assert!(error(&land(&mut client, true)).contains("a turn of the session main runs"));
+    busy.allow(&permission);
+    busy.response(running);
+    assert_eq!(land(&mut client, true)["result"]["how"], "merge");
+}
+
+#[test]
+fn deleting_an_isolated_session_never_loses_work_unless_forced() {
+    let fixture = Fixture::with_agent("i-delete", " --no-steering");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let delete = |client: &mut Client, session: &str, force: bool| {
+        client.call_raw(
+            "dev/session/delete",
+            json!({ "root": root, "session": session, "confirm": true, "force": force }),
+        )
+    };
+    let refused = client.call_raw("dev/workspace/removeTree", json!({ "path": tree }));
+    assert!(
+        error(&refused).contains("is the worktree of the session oak"),
+        "{refused}"
+    );
+
+    std::fs::write(tree.join("draft.txt"), "x\n").unwrap();
+    assert!(error(&delete(&mut client, "oak", false)).contains("has uncommitted changes"));
+    std::fs::remove_file(tree.join("draft.txt")).unwrap();
+    commit(&tree, "work.txt", "work\n");
+    let refused = delete(&mut client, "oak", false);
+    assert!(
+        error(&refused).contains("has 1 commit neither in"),
+        "{refused}"
+    );
+
+    // Closed, it keeps its worktree.
+    client.call(
+        "dev/session/close",
+        json!({ "root": root, "session": "oak" }),
+    );
+    assert!(tree.is_dir());
+    assert!(delete(&mut client, "oak", true).get("error").is_none());
+    assert!(!tree.exists());
+    assert_eq!(git_out(&repo, &["branch", "--list", "dev/oak"]), "");
+    assert!(!git_out(&repo, &["worktree", "list"]).contains(tree.to_str().unwrap()));
+    let listed = workspace(&mut client, &root);
+    assert!(
+        listed["trees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["path"] != json!(tree))
+    );
+
+    // A clean one goes without force.
+    let cedar = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true, "name": "cedar" }),
+    );
+    let tree = isolated_tree(&cedar);
+    assert!(delete(&mut client, "cedar", false).get("error").is_none());
+    assert!(!tree.exists());
+}
+
+#[test]
+fn a_fork_is_isolated_with_its_source_conversation() {
+    let fixture = Fixture::with_agent("i-fork", " --fork --resume --dirs");
+    let root = fixture.root().to_owned();
+    turn(&fixture, "main", "the parser is slow");
+    let mut client = fixture.client();
+    let oak = create(&mut client, &root, json!({ "isolated": true }));
+    assert_eq!(oak["origin"]["from"], "main");
+    let tree = isolated_tree(&oak);
+    let events =
+        client.call("dev/subscribe", json!({ "root": root, "session": "oak" }))["events"].clone();
+    assert!(
+        events[0]["isolated"].is_object(),
+        "the first note: {events}"
+    );
+    let side = turn(&fixture, "oak", "speed it up");
+    assert_eq!(place(&side), tree.to_str().unwrap());
+    let refused = client.call_raw(
+        "dev/session/create",
+        json!({ "root": root, "tree": "/elsewhere" }),
+    );
+    assert!(error(&refused).contains("give isolated: true"), "{refused}");
+    let refused = client.call_raw(
+        "dev/session/create",
+        json!({ "root": root, "isolated": true, "tree": tree }),
+    );
+    assert!(
+        error(&refused).contains("no tree of this workspace"),
+        "{refused}"
+    );
+}

@@ -34,6 +34,47 @@ pub struct SendParams {
     raw: bool,
     /// The editor's name for this send, echoed on the updates about it.
     client_id: Option<String>,
+    /// The message of another session this turn runs, which none sends on the wire.
+    #[serde(skip)]
+    message: Option<Incoming>,
+}
+
+/// A message of another session, run as a raw prompt that says whom it is from.
+pub struct Incoming {
+    /// Its id among the messages to its session.
+    pub id: u64,
+    /// The sender's name and id.
+    pub from: String,
+    pub from_id: String,
+    /// The sender's workspace, when it is another.
+    pub workspace: Option<String>,
+    pub text: String,
+    /// See [`ConversationState::hops`].
+    pub hops: u32,
+}
+
+impl Incoming {
+    /// The fields of the updates about it that tell whom it is from.
+    pub fn fields(&self, update: &mut Value) {
+        update["from"] = self.from.as_str().into();
+        update["from_id"] = self.from_id.as_str().into();
+        if let Some(workspace) = &self.workspace {
+            update["from_workspace"] = workspace.as_str().into();
+        }
+        update["message"] = self.id.into();
+    }
+
+    /// The prompt its agent gets.
+    fn prompt(&self) -> String {
+        let from = match &self.workspace {
+            Some(workspace) => format!(
+                "{} in {workspace} (a session of another workspace)",
+                self.from
+            ),
+            None => format!("{} (another session of this workspace)", self.from),
+        };
+        format!("message from {from}:\n\n{}", self.text)
+    }
 }
 
 struct Prepared {
@@ -53,11 +94,19 @@ struct Prepared {
     told: Option<Vec<PathBuf>>,
 }
 
-/// The git trees of `layout` that open, each with its repository.
-async fn open_trees(layout: &Layout) -> (Vec<(PathBuf, Repo)>, Option<anyhow::Error>) {
+/// The git trees of `layout` that open, each with its repository, but the
+/// own worktrees of other sessions than `session`.
+async fn open_trees(
+    layout: &Layout,
+    session: &str,
+) -> (Vec<(PathBuf, Repo)>, Option<anyhow::Error>) {
     let mut repos = Vec::new();
     let mut failed = None;
-    for tree in &layout.trees {
+    for tree in layout
+        .trees
+        .iter()
+        .filter(|tree| layout.records(tree, session))
+    {
         match Repo::open(tree).await {
             Ok(repo) => repos.push((tree.clone(), repo)),
             Err(error) => {
@@ -92,7 +141,7 @@ pub async fn send(
         return Err(RpcError::new("raw mode needs a note"));
     }
     let layout = root.layout();
-    let (repos, failed) = open_trees(&layout).await;
+    let (repos, failed) = open_trees(&layout, &root.id()).await;
     if !params.raw && repos.is_empty() {
         let error = match failed {
             Some(error) => format!("{error:#}"),
@@ -124,6 +173,82 @@ pub async fn send(
         with_client_id(queued, client_id.as_deref())
     });
     drop(gate);
+    run(daemon, context, root, params, note, &repos, epoch, entry).await
+}
+
+/// Runs `message` in `root`, a session of `context`, as [`send`] runs a raw
+/// prompt but never steered into a running turn: it waits behind it, with the
+/// sends queued before it. Pushes `received`, the update telling it arrived,
+/// if any, with its `delivery` (`started` or `queued`), just before; answers that
+/// delivery at once, the turn running on in the background.
+pub async fn deliver(
+    daemon: &Arc<Daemon>,
+    context: &Arc<Root>,
+    root: &Arc<Conversation>,
+    message: Incoming,
+    received: Option<Value>,
+) -> &'static str {
+    let gate = root.gate.lock().await;
+    let mut delivery = "started";
+    let mut queued = json!({ "kind": "queued", "mode": "raw", "note": message.text });
+    message.fields(&mut queued);
+    let (epoch, entry) = root.enter_announced(
+        None,
+        |busy| {
+            if busy {
+                delivery = "queued";
+            }
+            received.map(|mut received| {
+                received["delivery"] = delivery.into();
+                received
+            })
+        },
+        |id| {
+            queued["id"] = id.into();
+            queued
+        },
+    );
+    drop(gate);
+    let (daemon, context, root) = (daemon.clone(), context.clone(), root.clone());
+    tokio::spawn(async move {
+        let started = matches!(entry, Entry::Started(_));
+        let layout = root.layout();
+        let (repos, _) = open_trees(&layout, &root.id()).await;
+        let note = Some(message.text.clone());
+        let params = SendParams {
+            note: note.clone(),
+            diagnostics: None,
+            agent: None,
+            raw: true,
+            client_id: None,
+            message: Some(message),
+        };
+        let ran = run(&daemon, &context, &root, params, note, &repos, epoch, entry).await;
+        // A queued one that does not run says so with its `unqueued` update.
+        if let Err(error) = ran
+            && started
+        {
+            let text = format!("the message did not run: {}", error.message);
+            root.push(json!({ "kind": "error", "message": text }));
+        }
+    });
+    delivery
+}
+
+/// The rest of [`send`], once the send entered the session's queue.
+#[expect(clippy::too_many_arguments)]
+async fn run(
+    daemon: &Daemon,
+    context: &Arc<Root>,
+    root: &Arc<Conversation>,
+    params: SendParams,
+    note: Option<String>,
+    repos: &[(PathBuf, Repo)],
+    epoch: u64,
+    entry: Entry,
+) -> Result<Value, RpcError> {
+    let client_id = params.client_id.clone();
+    let hops = params.message.as_ref().map_or(0, |message| message.hops);
     let (held, queue_id) = match entry {
         Entry::Started(turn) => (turn, None),
         Entry::Queued { id, start } => {
@@ -134,7 +259,7 @@ pub async fn send(
         }
     };
 
-    let prepared = match prepare(daemon, root, params, note, &repos, epoch, queue_id).await {
+    let prepared = match prepare(daemon, root, params, note, repos, epoch, queue_id).await {
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(id) = queue_id {
@@ -157,13 +282,14 @@ pub async fn send(
         told,
     } = prepared;
     let (turn, session) = {
-        let state = root.state();
+        let mut state = root.state();
+        state.hops = hops;
         let main = state.name == dev_socket::MAIN_SESSION;
         (state.saved.turns + 1, (!main).then(|| state.name.clone()))
     };
     if !repos.is_empty() {
-        let others = context.running();
-        for (tree, repo) in &repos {
+        for (tree, repo) in repos {
+            let others = context.running_for(tree);
             let snapshot = snapshots
                 .iter()
                 .find(|(path, _)| path == tree)
@@ -202,11 +328,13 @@ pub async fn send(
     // A root forgotten meanwhile has nothing left to record in.
     if !repos.is_empty() && daemon.holds(context) {
         let ending = root.state().running.take();
-        let running: Vec<Running> = match ending {
-            Some(ending) => std::iter::once(ending).chain(context.running()).collect(),
-            None => Vec::new(),
-        };
-        for (tree, repo) in &repos {
+        for (tree, repo) in repos {
+            let running: Vec<Running> = match &ending {
+                Some(ending) => std::iter::once(ending.clone())
+                    .chain(context.running_for(tree))
+                    .collect(),
+                None => Vec::new(),
+            };
             let ended = changes::turn_ended(&daemon.tree(tree), repo, &running).await;
             if let Some(snapshot) = ended
                 && alive
@@ -390,8 +518,15 @@ async fn prepare(
     let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
     let (prompt, mut started, snapshots) = match note {
         Some(note) if params.raw => {
-            let started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
-            (note, started, Vec::new())
+            let mut started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
+            let prompt = match &params.message {
+                Some(message) => {
+                    message.fields(&mut started);
+                    message.prompt()
+                }
+                None => note,
+            };
+            (prompt, started, Vec::new())
         }
         note => {
             // Each tree's diff says which tree it is, unless the root is the only one.
@@ -488,16 +623,17 @@ fn tell(
     if !layout.told() || prompt.trim_start().starts_with('/') {
         return (prompt, None);
     }
-    let cwd = {
+    let (cwd, id, isolated) = {
         let state = conversation.state();
         if state.saved.told.as_ref() == Some(&layout.trees) {
             return (prompt, None);
         }
-        state
+        let cwd = state
             .saved
             .cwd
             .clone()
-            .unwrap_or_else(|| conversation.path.clone())
+            .unwrap_or_else(|| conversation.path.clone());
+        (cwd, state.id.clone(), state.saved.isolated.clone())
     };
     let named = daemon.workspaces.by_home(&layout.home);
     let mut note = format!(
@@ -523,7 +659,20 @@ fn tell(
         if !files.is_empty() && *tree != cwd {
             note.push_str(&format!("; its instructions: {}", files.join(", ")));
         }
+        match layout.owner(tree) {
+            Some(owner) if owner == id => note.push_str("; your own worktree"),
+            Some(_) => note.push_str("; another session's own worktree: leave it to that session"),
+            None => {}
+        }
         note.push('\n');
+    }
+    if let Some(isolated) = &isolated {
+        note.push_str(&format!(
+            "You work on the branch {} of your own worktree, made from {} of {}: the other sessions do not see your edits there until the user lands your commits into it or opens a PR of your branch.\n",
+            isolated.branch,
+            isolated.from.branch.as_deref().unwrap_or("a detached HEAD"),
+            isolated.from.tree.display()
+        ));
     }
     note.push_str(&format!(
         "Before working in a tree, read its instructions. A repository you clone for this work goes in {}.\n</workspace>",
@@ -532,12 +681,17 @@ fn tell(
     (format!("{note}\n\n{prompt}"), Some(layout.trees))
 }
 
-/// Where the agent of `conversation` runs: where its native session was made
-/// while that directory is still the workspace's, else where the workspace's
-/// agents start now; a session that moves hands the conversation over to a new
-/// native session.
-fn place(conversation: &Conversation, state: &mut ConversationState) -> Place {
-    let layout = conversation.layout();
+/// Where the agent of `conversation` is to run: its own worktree for an
+/// isolated session, else where its native session was made while that
+/// directory is still the workspace's (and no other session's own), else
+/// where the workspace's agents start now.
+fn wanted_cwd(conversation: &Conversation, state: &ConversationState, layout: &Layout) -> PathBuf {
+    if let Some(isolated) = &state.saved.isolated
+        && isolated.tree.is_dir()
+        && layout.trees.contains(&isolated.tree)
+    {
+        return isolated.tree.clone();
+    }
     let before = state.saved.cwd.clone().or_else(|| {
         state
             .saved
@@ -545,34 +699,53 @@ fn place(conversation: &Conversation, state: &mut ConversationState) -> Place {
             .as_ref()
             .map(|_| conversation.path.clone())
     });
-    let native = state.saved.session_id.is_some();
-    let kept = |dir: &PathBuf| dir.is_dir() && (*dir == layout.home || layout.trees.contains(dir));
-    let cwd = match before {
-        Some(before) if before == layout.cwd || (native && kept(&before)) => before,
-        Some(before) if native => {
-            state.saved.session_id = None;
-            state.saved.sessions.clear();
-            state.saved.handover = Some(0);
-            state.saved.told = None;
-            let text = format!(
-                "{} is no longer in the workspace: the agent runs in {} from now on, the conversation handed over with the next prompt",
-                before.display(),
-                layout.cwd.display()
-            );
-            state.push(&conversation.path, json!({ "kind": "note", "text": text }));
-            layout.cwd.clone()
-        }
-        _ => layout.cwd.clone(),
+    let kept = |dir: &PathBuf| {
+        dir.is_dir()
+            && (*dir == layout.home || layout.trees.contains(dir))
+            && layout.records(dir, &state.id)
     };
+    match before {
+        Some(before) if state.saved.session_id.is_some() && kept(&before) => before,
+        _ => layout.cwd.clone(),
+    }
+}
+
+/// Where the agent of `conversation` runs (see [`wanted_cwd`]), and whether
+/// its native session moves there from another directory: it is then resumed
+/// there if the agent can, else the conversation is handed over to a new one
+/// (see [`start`]).
+fn place(conversation: &Conversation, state: &mut ConversationState) -> (Place, bool) {
+    let layout = conversation.layout();
+    let cwd = wanted_cwd(conversation, state, &layout);
+    let before = state
+        .saved
+        .cwd
+        .clone()
+        .unwrap_or_else(|| conversation.path.clone());
+    let moved = state.saved.session_id.is_some() && before != cwd;
+    if moved {
+        // The other agents' native sessions were made in the old directory.
+        state.saved.sessions.clear();
+        state.saved.previous = None;
+        state.saved.told = None;
+        let text = format!(
+            "the agent runs in {} from now on, no longer in {}: its session is resumed there if it can be, else the conversation is handed over with the next prompt",
+            cwd.display(),
+            before.display()
+        );
+        state.push(&conversation.path, json!({ "kind": "note", "text": text }));
+    }
     let stored = (cwd != conversation.path).then(|| cwd.clone());
     if state.saved.cwd != stored {
         state.saved.cwd = stored;
         state.save();
     }
-    Place {
+    let place = Place {
         additional: layout.additional(&cwd),
+        mcp: crate::mcp::servers(&layout.home, &state.id),
         cwd,
-    }
+    };
+    (place, moved)
 }
 
 /// `prompt` with the conversation of the session it was forked from ahead of
@@ -714,6 +887,7 @@ async fn summarize(
         let cwd = state.saved.cwd.clone().unwrap_or_else(|| root.path.clone());
         Place {
             additional: root.layout().additional(&cwd),
+            mcp: Vec::new(),
             cwd,
         }
     };
@@ -781,12 +955,14 @@ pub async fn start(
         if let Some(session) = &state.session
             && let Some((cx, id)) = &session.conn
         {
-            let cwd = state.saved.cwd.clone().unwrap_or_else(|| root.path.clone());
-            let wanted = root.layout().additional(&cwd);
-            let stale = session
-                .additional
-                .as_ref()
-                .is_some_and(|given| *given != wanted);
+            let layout = root.layout();
+            let cwd = wanted_cwd(root, &state, &layout);
+            let wanted = layout.additional(&cwd);
+            let stale = session.cwd != cwd
+                || session
+                    .additional
+                    .as_ref()
+                    .is_some_and(|given| *given != wanted);
             if !stale {
                 return Ok(Live {
                     cx: cx.clone(),
@@ -800,7 +976,7 @@ pub async fn start(
             state.session = None;
         }
         let generation = session::next_generation();
-        let place = place(root, &mut state);
+        let (place, moved) = place(root, &mut state);
         let setup = match fork {
             Some(id) => Setup::Fork(id),
             None => match state.saved.session_id.clone() {
@@ -810,9 +986,9 @@ pub async fn start(
         };
         let (session, ready) = session::spawn(root, spec, generation, setup, None, place)?;
         state.session = Some(session);
-        (ready, generation)
+        (ready, generation, moved)
     };
-    let (ready, generation) = ready;
+    let (ready, generation, moved) = ready;
     let started = ready
         .await
         .unwrap_or_else(|_| Err("agent stopped while starting".into()));
@@ -833,6 +1009,16 @@ pub async fn start(
             let forked = forking && started.lost.is_none();
             if forking && let Some(reason) = &started.lost {
                 tracing::info!(root = %root.path.display(), session = state.name, "not forked: {reason}");
+            } else if moved && let Some(reason) = started.lost {
+                tracing::info!(root = %root.path.display(), session = state.name, "not resumed where it moved: {reason}");
+                state.saved.baseline = None;
+                state.saved.baselines.clear();
+                state.saved.handover = Some(0);
+                let text = format!(
+                    "{} could not resume its session in its new directory ({reason}): the conversation is handed over to a new one with the next prompt",
+                    spec.name
+                );
+                state.push(&root.path, json!({ "kind": "note", "text": text }));
             } else if let Some(reason) = started.lost {
                 tracing::warn!(root = %root.path.display(), session = state.name, "{reason}");
                 state.saved.baseline = None;

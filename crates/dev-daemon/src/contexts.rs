@@ -313,6 +313,20 @@ impl Context {
     }
 }
 
+/// Marks the worktree at `path`, made on `branch` for a session, as a branch
+/// context of `repo` built on `base`: its PR is then made and followed as any
+/// branch context's.
+pub async fn mark(path: &Path, repo: &str, base: Option<&str>, branch: &str) -> Result<()> {
+    let admin = Repo::open(path).await?.git_dir().to_path_buf();
+    let marker = Marker {
+        repo: Some(repo.to_owned()),
+        base: base.map(str::to_owned),
+        branch: Some(branch.to_owned()),
+        ..Marker::default()
+    };
+    marker.write(&admin)
+}
+
 /// The common git dir of the worktree whose own git dir is `admin`.
 fn common_dir(admin: &Path) -> PathBuf {
     admin

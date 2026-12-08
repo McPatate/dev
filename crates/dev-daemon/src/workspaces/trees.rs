@@ -278,6 +278,16 @@ pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> 
             "the home of a workspace is no tree to remove: delete the workspace instead",
         ));
     }
+    if let Some(session) = workspace.tree(&path).and_then(|t| t.session.as_ref()) {
+        let name = daemon
+            .loaded(&workspace.home)
+            .and_then(|root| root.name_of(&session.id))
+            .unwrap_or_else(|| session.id.clone());
+        return Err(RpcError::new(format!(
+            "the tree at {} is the worktree of the session {name}: delete that session (dev/session/delete) to remove it",
+            path.display()
+        )));
+    }
     if !remove.force
         && let Some(why) = unsafe_to_remove(daemon, &path).await
     {

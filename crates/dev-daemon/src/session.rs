@@ -9,11 +9,11 @@ use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommandInput, ClientCapabilities, ClientSessionCapabilities,
     CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, ForkSessionRequest,
-    InitializeRequest, LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
-    ToolCallStatus,
+    InitializeRequest, LoadSessionRequest, McpServer, Meta, NewSessionRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, ToolCallLocation, ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -25,7 +25,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Calls};
-use crate::conversation::{APPROVALS, Conversation};
+use crate::conversation::{APPROVALS, Conversation, Probe};
 use crate::registry::AgentSpec;
 use crate::state::Daemon;
 use crate::wire::RpcError;
@@ -46,6 +46,8 @@ pub struct Session {
     pub approvals: bool,
     /// The additional directories it was given, if it takes them.
     pub additional: Option<Vec<PathBuf>>,
+    /// Where it runs.
+    pub cwd: PathBuf,
     pid: Option<u32>,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -134,11 +136,13 @@ pub enum Setup {
 }
 
 /// Where an agent runs: its cwd, and the other directories of its workspace,
-/// given as ACP additional directories to an agent that takes them.
+/// given as ACP additional directories to an agent that takes them; and the
+/// MCP servers its sessions are given.
 #[derive(Clone)]
 pub struct Place {
     pub cwd: PathBuf,
     pub additional: Vec<PathBuf>,
+    pub mcp: Vec<McpServer>,
 }
 
 /// A generation no session had yet.
@@ -198,6 +202,7 @@ pub fn spawn(
 
     let (ready_tx, ready_rx) = oneshot::channel();
     let (kill_tx, kill_rx) = oneshot::channel();
+    let cwd = place.cwd.clone();
     tokio::spawn(drive(
         root.clone(),
         spec.id.clone(),
@@ -220,6 +225,7 @@ pub fn spawn(
         steering: false,
         approvals: spec.approvals,
         additional: None,
+        cwd,
         pid,
         kill: Some(kill_tx),
     };
@@ -264,7 +270,11 @@ async fn drive(
     tail: Arc<Mutex<VecDeque<String>>>,
 ) {
     let ready = Arc::new(Mutex::new(Some(ready)));
-    let Place { cwd, additional } = place;
+    let Place {
+        cwd,
+        additional,
+        mcp,
+    } = place;
     let replaying = Arc::new(AtomicBool::new(false));
     let connection = Client
         .v1()
@@ -338,7 +348,24 @@ async fn drive(
                         })
                         .collect();
                     let tool_call_id = request.tool_call.tool_call_id.0.to_string();
-                    root.add_permission(generation, title, tool_call_id, options, responder);
+                    let tool_name = request
+                        .tool_call
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("claudeCode")?.get("toolName")?.as_str())
+                        .map(str::to_owned);
+                    let probe = Probe {
+                        tool_name,
+                        kind: fields.kind.as_ref().and_then(|kind| snake(kind).as_str().map(str::to_owned)),
+                        input: fields.raw_input.clone(),
+                        locations: fields
+                            .locations
+                            .iter()
+                            .flatten()
+                            .map(|location| location.path.to_string_lossy().into_owned())
+                            .collect(),
+                    };
+                    root.add_permission(generation, title, tool_call_id, options, probe, responder);
                     Ok(())
                 }
             },
@@ -368,7 +395,7 @@ async fn drive(
                 let given = takes_dirs.then(|| additional.clone());
                 let (restored, lost) = match setup {
                     Setup::Restore(id) => {
-                        let place = (cwd.as_path(), additional.as_slice());
+                        let place = (cwd.as_path(), additional.as_slice(), mcp.as_slice());
                         match continue_session(&cx, capabilities, &id, place, &replaying).await {
                             Ok((method, options)) => {
                                 tracing::info!(root = %cwd.display(), session = %id, "{method} succeeded");
@@ -377,7 +404,7 @@ async fn drive(
                             Err(error) => (None, Some(error)),
                         }
                     }
-                    Setup::Fork(id) => match fork(&cx, capabilities, &id, &cwd, &additional).await {
+                    Setup::Fork(id) => match fork(&cx, capabilities, &id, (&cwd, &additional, &mcp)).await {
                         Ok((forked, options)) => {
                             tracing::info!(root = %cwd.display(), session = %id, "session/fork made {forked}");
                             (Some((forked, options)), None)
@@ -390,7 +417,11 @@ async fn drive(
                     Some(restored) => restored,
                     None => {
                         let created = cx
-                            .send_request(NewSessionRequest::new(cwd).additional_directories(additional))
+                            .send_request(
+                                NewSessionRequest::new(cwd)
+                                    .additional_directories(additional)
+                                    .mcp_servers(mcp),
+                            )
                             .block_task()
                             .await?;
                         (created.session_id, created.config_options)
@@ -490,12 +521,13 @@ async fn continue_session(
     cx: &ConnectionTo<Agent>,
     capabilities: &AgentCapabilities,
     id: &SessionId,
-    (cwd, additional): (&Path, &[PathBuf]),
+    (cwd, additional, mcp): (&Path, &[PathBuf], &[McpServer]),
     replaying: &AtomicBool,
 ) -> Result<(&'static str, Options), String> {
     if capabilities.session_capabilities.resume.is_some() {
-        let request =
-            ResumeSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec());
+        let request = ResumeSessionRequest::new(id.clone(), cwd)
+            .additional_directories(additional.to_vec())
+            .mcp_servers(mcp.to_vec());
         return cx
             .send_request(request)
             .block_task()
@@ -509,7 +541,9 @@ async fn continue_session(
     replaying.store(true, Ordering::Relaxed);
     let loaded = cx
         .send_request(
-            LoadSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec()),
+            LoadSessionRequest::new(id.clone(), cwd)
+                .additional_directories(additional.to_vec())
+                .mcp_servers(mcp.to_vec()),
         )
         .block_task()
         .await;
@@ -525,14 +559,14 @@ async fn fork(
     cx: &ConnectionTo<Agent>,
     capabilities: &AgentCapabilities,
     id: &SessionId,
-    cwd: &Path,
-    additional: &[PathBuf],
+    (cwd, additional, mcp): (&Path, &[PathBuf], &[McpServer]),
 ) -> Result<(SessionId, Options), String> {
     if capabilities.session_capabilities.fork.is_none() {
         return Err("the agent cannot fork sessions".into());
     }
-    let request =
-        ForkSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec());
+    let request = ForkSessionRequest::new(id.clone(), cwd)
+        .additional_directories(additional.to_vec())
+        .mcp_servers(mcp.to_vec());
     cx.send_request(request)
         .block_task()
         .await

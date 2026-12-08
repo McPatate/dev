@@ -50,14 +50,20 @@ pub fn fake_agent() -> &'static Path {
 }
 
 pub fn build_fake_agent() -> PathBuf {
+    build(&["--example", "fake_agent"], "fake_agent")
+}
+
+/// Builds `dev`, whose `dev mcp` the daemon gives its agents, once per test run.
+pub fn dev_cli() -> &'static Path {
+    static DEV: OnceLock<PathBuf> = OnceLock::new();
+    DEV.get_or_init(|| build(&["-p", "dev-cli", "--bin", "dev"], "dev"))
+}
+
+fn build(target: &[&str], name: &str) -> PathBuf {
     let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--example",
-            "fake_agent",
-            "--message-format=json",
-            "--manifest-path",
-        ])
+        .arg("build")
+        .args(target)
+        .args(["--message-format=json", "--manifest-path"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
         .stderr(Stdio::inherit())
         .output()
@@ -70,10 +76,10 @@ pub fn build_fake_agent() -> PathBuf {
         .find_map(|m| {
             m["executable"]
                 .as_str()
-                .filter(|e| e.ends_with("fake_agent"))
+                .filter(|e| Path::new(e).file_name().is_some_and(|f| f == name))
                 .map(PathBuf::from)
         })
-        .expect("cargo did not report the fake_agent executable")
+        .unwrap_or_else(|| panic!("cargo did not report the {name} executable"))
 }
 
 pub struct Client {
@@ -300,6 +306,8 @@ pub fn spawn_daemon(
         .env("DEV_SOCKET", socket)
         .env("DEV_DATA_DIR", socket.with_file_name("data"))
         .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
+        .env("DEV_MCP_COMMAND", dev_cli())
+        .env_remove("DEV_MESSAGE_HOPS")
         .env_remove("DEV_IDLE_STOP_SECS")
         .env_remove("DEV_AGENT_APPROVALS")
         .envs(env.iter().map(|(key, value)| (key, value)))

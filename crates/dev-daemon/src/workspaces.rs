@@ -68,6 +68,20 @@ pub struct TreeMeta {
     /// The local branches when last looked at, so that new ones stand out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known: Vec<String>,
+    /// It is the worktree of a session of the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionTree>,
+}
+
+/// What makes a tree a session's own worktree.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SessionTree {
+    /// The session's id.
+    pub id: String,
+    /// The tree it was made from, and its branch then.
+    pub from: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// A branch of a stack, and its PR once known.
@@ -130,18 +144,19 @@ impl Workspace {
         self.trees.iter_mut().find(|tree| tree.path == path)
     }
 
-    /// Where its agents work: its trees that exist, and the first of them for a
-    /// home of dev's own (the harnesses read a repository's instructions and
-    /// settings from their cwd alone), its home for an adopted one.
+    /// Where its agents work: its trees that exist, and the first of them that
+    /// is no session's own for a home of dev's own (the harnesses read a
+    /// repository's instructions and settings from their cwd alone), its home
+    /// for an adopted one.
     pub fn layout(&self) -> Layout {
-        let trees: Vec<PathBuf> = self
-            .trees
-            .iter()
-            .map(|tree| tree.path.clone())
-            .filter(|path| path.is_dir())
+        let existing = || self.trees.iter().filter(|tree| tree.path.is_dir());
+        let trees: Vec<PathBuf> = existing().map(|tree| tree.path.clone()).collect();
+        let owned: Vec<(PathBuf, String)> = existing()
+            .filter_map(|tree| Some((tree.path.clone(), tree.session.as_ref()?.id.clone())))
             .collect();
-        let cwd = match trees.first() {
-            Some(first) if self.made => first.clone(),
+        let first = existing().find(|tree| tree.session.is_none());
+        let cwd = match first {
+            Some(first) if self.made => first.path.clone(),
             _ => self.home.clone(),
         };
         Layout {
@@ -149,6 +164,7 @@ impl Workspace {
             trees,
             cwd,
             name: Some(self.name.clone()),
+            owned,
         }
     }
 
@@ -333,6 +349,13 @@ fn tree_entry(daemon: &Daemon, path: &Path, layout: &Layout) -> Value {
     entry
 }
 
+/// The session `id` of the workspace at `home`, as its tree's entry names it:
+/// `{id, name}`, the name `null` while its conversations are not loaded.
+fn session_of(daemon: &Daemon, home: &Path, id: &str) -> Value {
+    let name = daemon.loaded(home).and_then(|root| root.name_of(id));
+    json!({ "id": id, "name": name })
+}
+
 /// The named workspace `workspace` as listed.
 fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
     let layout = workspace.layout();
@@ -358,6 +381,10 @@ fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
             entry["stack"] = stack.iter().map(Link::entry).collect::<Vec<_>>().into();
             if tree.auto {
                 entry["auto"] = true.into();
+            }
+            if let Some(session) = &tree.session {
+                entry["session"] = session_of(daemon, &workspace.home, &session.id);
+                entry["from"] = json!({ "tree": session.from, "branch": session.base });
             }
             entry
         })
@@ -757,7 +784,14 @@ pub async fn delete(daemon: &Daemon, delete: Delete) -> Result<Value, RpcError> 
             }
         }
     }
-    for tree in workspace.trees.iter().filter(|t| t.path != home) {
+    for isolated in crate::isolation::owned(&workspace) {
+        crate::isolation::remove(daemon, &home, &isolated).await;
+    }
+    let shared = workspace
+        .trees
+        .iter()
+        .filter(|t| t.path != home && t.session.is_none());
+    for tree in shared {
         if let Err(error) = trees::drop_tree(daemon, &tree.path, true).await {
             tracing::warn!(
                 "cannot remove the tree {}: {}",

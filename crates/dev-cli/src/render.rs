@@ -288,6 +288,20 @@ impl<W: Write> Renderer<W> {
                 self.line(&self.paint(RED, &line))
             }
             "note" => self.line(&self.paint(DIM, &flatten(text("text")))),
+            "message_sent" | "message_received" => {
+                let line = message_line(update);
+                self.end_line()?;
+                self.line(&self.paint(CYAN, &line))
+            }
+            "message_released" | "message_dropped" | "draft_taken" => {
+                let what = match text("kind") {
+                    "message_released" => "released",
+                    "message_dropped" => "dropped",
+                    _ => "taken into the input",
+                };
+                let line = format!("◆ message #{} {what}", update["message"]);
+                self.line(&self.paint(DIM, &line))
+            }
             "turn_ended" => match text("stop_reason") {
                 "end_turn" => self.end_line(),
                 reason => self.line(&self.paint(YELLOW, &format!("turn ended: {reason}"))),
@@ -570,6 +584,31 @@ fn flatten(text: &str) -> String {
         .join(" ")
 }
 
+/// The line of a `message_sent` or `message_received` update: who to or from,
+/// what became of it, and its text on one line.
+fn message_line(update: &Value) -> String {
+    let text = |key: &str| update[key].as_str().unwrap_or_default();
+    let (peer, workspace) = if text("kind") == "message_sent" {
+        (format!("sent to {}", text("to")), text("to_workspace"))
+    } else {
+        (
+            format!("message from {}", text("from")),
+            text("from_workspace"),
+        )
+    };
+    let mut line = format!("◆ {peer}");
+    if !workspace.is_empty() {
+        line.push_str(&format!(" in {workspace}"));
+    }
+    match (text("delivery"), text("reason")) {
+        ("held", "hop_cap") => line.push_str(" (held: hop cap)"),
+        ("", _) => {}
+        (delivery, _) => line.push_str(&format!(" ({delivery})")),
+    }
+    line.push_str(&format!(": {}", flatten(text("text"))));
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -629,5 +668,25 @@ mod tests {
         call["name"] = format!("{name}-2").into();
         subagents.track(&call);
         assert_eq!(subagents.find(&format!("{name}-2")).unwrap(), "call-0");
+    }
+
+    #[test]
+    fn messages_read_as_one_line() {
+        let sent = serde_json::json!({
+            "kind": "message_sent", "to": "main", "text": "found it\nin parser.rs",
+            "delivery": "queued",
+        });
+        assert_eq!(
+            message_line(&sent),
+            "◆ sent to main (queued): found it in parser.rs"
+        );
+        let held = serde_json::json!({
+            "kind": "message_received", "from": "oak", "from_workspace": "other",
+            "text": "x", "delivery": "held", "reason": "hop_cap",
+        });
+        assert_eq!(
+            message_line(&held),
+            "◆ message from oak in other (held: hop cap): x"
+        );
     }
 }

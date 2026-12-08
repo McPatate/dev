@@ -1,5 +1,6 @@
 //! `dev`: watch what dev-daemon's agents are doing from a terminal.
 
+mod mcp;
 mod render;
 
 use std::ffi::OsString;
@@ -22,6 +23,7 @@ usage: dev ps
        dev top
        dev logs [NAME] [-p PATH] [-f|--follow]
        dev review [-p PATH]
+       dev mcp
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -44,6 +46,8 @@ commands:
   review  list the files of a git tree (found as for logs) that changed
           since the changes last approved, with their status and number of
           hunks
+  mcp     serve the MCP tools dev-daemon gives its agents (list_sessions,
+          send_message) on stdin and stdout; started by their harness
 
 A workspace has a main session, named main, and may have others, each named
 with one word (oak, cedar) or as the user renamed it. Each subagent gets a
@@ -70,6 +74,7 @@ enum Command {
     Review {
         project: Option<PathBuf>,
     },
+    Mcp,
 }
 
 fn main() -> ExitCode {
@@ -90,6 +95,7 @@ fn main() -> ExitCode {
             follow,
         } => logs(name, project, follow),
         Command::Review { project } => review(project),
+        Command::Mcp => mcp::serve(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -124,9 +130,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     match command.to_str() {
         Some("help") => Ok(Command::Help),
-        Some(name @ ("ps" | "top")) => match rest.first() {
+        Some(name @ ("ps" | "top" | "mcp")) => match rest.first() {
             Some(extra) => Err(format!("unexpected argument {}", extra.display())),
             None if name == "ps" => Ok(Command::Ps),
+            None if name == "mcp" => Ok(Command::Mcp),
             None => Ok(Command::Top),
         },
         Some("logs") => {
@@ -212,6 +219,8 @@ fn ps() -> Result<()> {
             let name = field(&session["name"]);
             rows.push(COLUMNS.map(|key| match key {
                 "root" | "review" => String::new(),
+                "name" => labelled(session),
+                "state" => state(session),
                 "task" => origin(session),
                 _ => field(&session[key]),
             }));
@@ -248,6 +257,25 @@ fn origin(session: &Value) -> String {
         (Some("blank"), _) => "session, blank".into(),
         (_, Some(from)) => format!("session, forked from {from}"),
         _ => "session".into(),
+    }
+}
+
+/// A session's NAME cell: its name, with the branch of its own worktree
+/// when it is isolated.
+fn labelled(session: &Value) -> String {
+    let name = field(&session["name"]);
+    match session["isolated"]["branch"].as_str() {
+        Some(branch) => format!("{name} [{branch}]"),
+        None => name,
+    }
+}
+
+/// A session's STATE cell: its state, with the messages held for the user.
+fn state(session: &Value) -> String {
+    let state = field(&session["state"]);
+    match session["held"].as_u64() {
+        Some(held) => format!("{state} ({held} held)"),
+        None => state,
     }
 }
 
@@ -350,8 +378,7 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
         };
         top_rows(&mut rows, root, path, MAIN, now);
         for session in others(root) {
-            let name = field(&session["name"]);
-            top_rows(&mut rows, session, String::new(), &name, now);
+            top_rows(&mut rows, session, String::new(), &labelled(session), now);
         }
     }
     aligned(&rows)
@@ -360,7 +387,7 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
 /// The `dev top` rows of `session`, the entry of a root (`main`) or of one of
 /// its other sessions, then its subagents'.
 fn top_rows(rows: &mut Vec<[String; 13]>, root: &Value, path: String, name: &str, now: u64) {
-    let mut state = field(&root["state"]);
+    let mut state = state(root);
     if let Some(queued) = root["queued"].as_u64().filter(|&n| n > 0) {
         state.push_str(&format!(" +{queued}"));
     }
@@ -403,10 +430,9 @@ fn top_rows(rows: &mut Vec<[String; 13]>, root: &Value, path: String, name: &str
         waiting(&root["review_files"]),
         activity,
     ]);
-    let prefix = if name == MAIN {
-        String::new()
-    } else {
-        format!("{name}/")
+    let prefix = match root["name"].as_str() {
+        Some(session) if session != MAIN => format!("{session}/"),
+        _ => String::new(),
     };
     for subagent in root["subagents"].as_array().into_iter().flatten() {
         let mut row: [String; 13] = Default::default();
