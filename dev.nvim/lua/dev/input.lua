@@ -172,8 +172,9 @@ function M.resize(win)
   end
   if lines <= M.MAX_HEIGHT then
     api.nvim_win_call(win, function()
-      -- `topfill` shows the virtual line above the first line.
-      vim.fn.winrestview({ topline = 1, topfill = 1 })
+      -- `topfill` shows the virtual line above the first line; none is drawn above a closed
+      -- fold, and a `topfill` with nothing to fill draws diff filler (`---`) instead.
+      vim.fn.winrestview({ topline = 1, topfill = vim.fn.foldclosed(1) == -1 and 1 or 0 })
     end)
   end
 end
@@ -318,6 +319,7 @@ local function set_text(key, lines)
   local buf = bufs[key]
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modified = false
+  pad(buf)
   refold(buf)
   resize_all(buf)
   M.hint(key)
@@ -513,7 +515,7 @@ function M.buf(key)
     end
   end
   for _, z in ipairs({ "za", "zA", "zo", "zO", "zc", "zC", "zv", "zx", "zX", "zm", "zM", "zr", "zR", "zn", "zN", "zi" }) do
-    vim.keymap.set("n", z, fold_key(z), { buf = buf })
+    vim.keymap.set("n", z, fold_key(z), { buf = buf, desc = "dev: fold " .. z })
   end
   vim.keymap.set("n", "<Tab>", fold_key("za"), { buf = buf, desc = "dev: open or close the attachment" })
   -- A move into a closed fold opens it.
@@ -564,22 +566,15 @@ local function render(chunks)
   return table.concat(out)
 end
 
---- What the other sessions of the context of `key` have for the user: `? oak waits for
---- permission`, `✓ cedar is done`; as bar chunks.
+--- How many other sessions of the context of `key` have something for the user, while the
+--- strip that marks each of them is closed: `  2 sessions need you`; as a bar chunk.
 local function attention(key, add)
-  local root = sessions.root_of(key)
-  local by = { waiting = {}, done = {} }
-  for _, a in ipairs(sessions.attention(root)) do
-    table.insert(by[a.what], a.name)
+  if require("dev.agents").shown() then
+    return
   end
-  if #by.waiting > 0 then
-    add(
-      "DevInputAttention",
-      ("  ? %s %s for permission"):format(table.concat(by.waiting, ", "), #by.waiting == 1 and "waits" or "wait")
-    )
-  end
-  if #by.done > 0 then
-    add("DevInputDone", ("  ✓ %s %s done"):format(table.concat(by.done, ", "), #by.done == 1 and "is" or "are"))
+  local n = #sessions.attention(sessions.root_of(key))
+  if n > 0 then
+    add("DevInputAttention", ("  %d session%s need%s you"):format(n, n == 1 and "" or "s", n == 1 and "s" or ""))
   end
 end
 
@@ -723,6 +718,9 @@ function M.setup_win(win)
     statuscolumn = "%#DevInputPrompt#%-2.2{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
     -- Whole lines: a line partly scrolled out shows `<<<` over its start.
     smoothscroll = false,
+    -- What is typed is what shows: markdown's conceal (the fence lines hidden whole) would hide
+    -- the fold of an attachment that starts on a fence, and the fences the user types.
+    conceallevel = 0,
     foldmethod = "expr",
     foldexpr = "v:lua.require'dev.input'.foldexpr()",
     foldtext = "v:lua.require'dev.input'.foldtext()",

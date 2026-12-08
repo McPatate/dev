@@ -343,6 +343,11 @@ local function daemon_says(method, params)
   assert(c:request_sync("test/notify", { method = method, params = params }, 2000))
 end
 
+--- Goes to the top editor window: the review tree may be on its left.
+local function to_editor()
+  api.nvim_set_current_win(panel.editor_win(api.nvim_tabpage_list_wins(0)[1]) or panel.new_editor_win())
+end
+
 local function edit(path)
   vim.cmd.edit(vim.fn.fnameescape(path))
   return api.nvim_get_current_buf()
@@ -510,7 +515,7 @@ test("choosing a PR opens its context and switches to it, the panel with it", fu
   local buf = edit(proj .. "/notes.md")
   dev.toggle()
   ok(panel.is_open(proj), "the panel is open on the folder")
-  vim.cmd.wincmd("t")
+  to_editor()
   answers["dev.pr"] = { "  acme/widget#12  Add the feature  alice  [review requested]" }
   vim.cmd("DevPR")
   wait(function()
@@ -532,7 +537,7 @@ end)
 
 test("switching back restores each session where it was left", function()
   close_floats()
-  vim.cmd.wincmd("t")
+  to_editor()
   edit(ctx12 .. "/src/a.lua")
   api.nvim_win_set_cursor(0, { 7, 0 })
   answers["dev.pr"] = { "  " .. tilde(proj) .. "  local · 3 turns  claude" }
@@ -542,7 +547,7 @@ test("switching back restores each session where it was left", function()
   end, "the switch to the folder")
   eq(proj .. "/notes.md", api.nvim_buf_get_name(0))
   ok(panel.is_open(proj), "the panel follows")
-  vim.cmd.wincmd("t")
+  to_editor()
   answers["dev.pr"] = { "  acme/widget#12  feature  Add the feature" }
   vim.cmd("DevPR")
   wait(function()
@@ -561,7 +566,7 @@ test("switching back restores each session where it was left", function()
 end)
 
 test("a switch is refused while a file buffer has unsaved changes", function()
-  vim.cmd.wincmd("t")
+  to_editor()
   local buf = edit(ctx12 .. "/src/a.lua")
   api.nvim_buf_set_lines(buf, 0, 0, false, { "unsaved" })
   local before = vim.uv.fs_stat(context.session_file(ctx12)).mtime.sec
@@ -576,7 +581,7 @@ end)
 local abuf, fetches
 
 test("dots on the lines with threads and pending comments, the old side mapped", function()
-  vim.cmd.wincmd("t")
+  to_editor()
   -- Each switch to the context fetched its threads.
   fetches = #received(ctx12, "dev/pr/threads")
   abuf = edit(ctx12 .. "/src/a.lua")
@@ -674,7 +679,7 @@ test("resolving asks first, then sends confirm", function()
 end)
 
 test("a pending reply is edited and discarded from the conversation", function()
-  vim.cmd.wincmd("t")
+  to_editor()
   api.nvim_set_current_buf(abuf)
   api.nvim_win_set_cursor(0, { 7, 0 })
   threads.open_at_cursor()
@@ -723,7 +728,7 @@ test("a pending reply is edited and discarded from the conversation", function()
 end)
 
 test("a comment on lines mapped back to HEAD", function()
-  vim.cmd.wincmd("t")
+  to_editor()
   api.nvim_set_current_buf(abuf)
   threads.comment(1, 1)
   wait(function()
@@ -912,7 +917,7 @@ test("a failed submit says nothing local is lost", function()
 end)
 
 test("the poller's news: threads drawn anew, a moved head told, the label follows the PR's state", function()
-  vim.cmd.wincmd("t")
+  to_editor()
   ok(context.switch(ctx12), "in PR #12")
   local buf = abuf
   api.nvim_buf_call(buf, function()
@@ -1362,6 +1367,265 @@ test("the PR list subscription follows its connection to another, and to the nex
   wait(function()
     return c.initialized and #received(proj, "dev/prs") == 1 and #received(proj, "dev/contexts") == 1
   end, "subscribed again, the contexts loaded again")
+end)
+
+local ws = require("dev.workspace")
+
+--- Changes the fake's state as the daemon keeps it, with `fn`.
+local function update_fake(fn)
+  local f = read_fake()
+  fn(f)
+  local tmp = vim.env.DEV_FAKE_PR .. ".test"
+  local h = assert(io.open(tmp, "w"))
+  h:write(vim.json.encode(f))
+  h:close()
+  assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
+end
+
+local function ws_loaded()
+  local done = false
+  ws.load(function()
+    done = true
+  end)
+  wait(function()
+    return done
+  end, "the workspaces")
+end
+
+test("an older daemon without workspaces: the picker of contexts, one line for a workspace action", function()
+  ws_loaded()
+  eq(false, ws.supported(), "none")
+  notifications = {}
+  picker.new_workspace()
+  ok(notified("this daemon has no workspaces: update it and :DevRestart"), "one line")
+  eq(0, #input_asked > 0 and #vim.tbl_filter(function(q)
+    return q.prompt:find("new workspace", 1, true) ~= nil
+  end, input_asked) or 0, "nothing asked")
+end)
+
+-- A workspace of two trees: a worktree of acme/widget whose stack has PR #12 (checked out) and
+-- PR #40 above it, and a clone of acme/gadget.
+local homes = base .. "/data/workspaces"
+local home = homes .. "/demo"
+local tree_a, tree_b = home .. "/widget", home .. "/gadget"
+local checkout40 = base .. "/data/checkouts/widget/pr-40"
+vim.fn.mkdir(home, "p")
+vim.fn.mkdir(checkout40, "p")
+git(clone, "branch", "-q", "stack1", "feature")
+git(clone, "worktree", "add", "-q", tree_a, "stack1")
+vim.fn.mkdir(tree_b, "p")
+git(tree_b, "init", "-q", "-b", "main")
+vim.fn.writefile({ "g" }, tree_b .. "/g.lua")
+local demo = {
+  name = "demo",
+  home = home,
+  kind = "made",
+  cwd = tree_a,
+  sessions = { count = 1, working = 0, stored = 1 },
+  trees = {
+    {
+      path = tree_a,
+      kind = "worktree",
+      repo = "acme/widget",
+      cwd = true,
+      review = 2,
+      review_files = 1,
+      branch = "stack1",
+      dirty = true,
+      ahead = 1,
+      behind = 0,
+      stack = {
+        { branch = "stack1", base = "main", pr = 12, state = "OPEN" },
+        { branch = "stack2", base = "stack1", pr = 40, state = "OPEN", draft = true },
+      },
+    },
+    {
+      path = tree_b,
+      kind = "clone",
+      repo = "acme/gadget",
+      review = 0,
+      review_files = 0,
+      branch = "main",
+      dirty = false,
+      ahead = 0,
+      behind = 0,
+      stack = {},
+    },
+  },
+}
+
+test("the picker by workspace: its trees and their PRs nested, the PRs attached nowhere, the entries", function()
+  update_fake(function(f)
+    f.workspaces, f.homes = { demo }, homes
+    f.add_tree = { tree = tree_b, attached = false }
+    f.checkout = { path = checkout40, checkout = true }
+  end)
+  ws_loaded()
+  eq(true, ws.supported())
+  eq(home, conn.home(tree_a), "a tree's conversation is its workspace's")
+  asked = {}
+  vim.cmd("DevPR")
+  wait(function()
+    return last_asked("dev.pr") ~= nil
+  end, "the picker")
+  local q = last_asked("dev.pr")
+  eq("dev workspace> ", q.prompt)
+  local function at(text)
+    for i, t in ipairs(q.items) do
+      if t == text then
+        return i
+      end
+    end
+    fail(("no %q in %s"):format(text, vim.inspect(q.items)))
+  end
+  local w = at("  demo  2 trees  1 file to review")
+  local a = at(("    acme/widget  stack1  %s  [dirty]  [↑1]  1 file to review"):format(tilde(tree_a)))
+  local pr12 = at("      #12  stack1  Add the feature")
+  local pr40 = at("      #40 draft  stack2")
+  local b = at(("    acme/gadget  main  %s"):format(tilde(tree_b)))
+  local free = at("  acme/gadget#15  Draft thing  me  [yours]  [assigned]  [draft]")
+  local new = at("+ new workspace…")
+  ok(w < a and a < pr12 and pr12 < pr40 and pr40 < b and b < free and free < new, "in order")
+  ok(not vim.iter(q.items):any(function(t)
+    return t:find("acme/widget#12", 1, true) ~= nil
+  end), "#12 is in the workspace, not among the free PRs")
+  ok(vim.tbl_contains(q.items, picker.MANAGE), "the manage entry")
+end)
+
+local conv_buf, subscribes
+
+test("in a workspace the conversation is the home's; another tree swaps the files, not the conversation", function()
+  answers["dev.pr"] = { ("    acme/widget  stack1  %s  [dirty]  [↑1]  1 file to review"):format(tilde(tree_a)) }
+  vim.cmd("DevPR")
+  wait(function()
+    return vim.fn.getcwd() == tree_a
+  end, "in tree A")
+  to_editor()
+  local buf = edit(tree_a .. "/src/a.lua")
+  eq(home, conn.root(buf), "its conversation: the workspace's")
+  eq(tree_a, conn.tree(buf), "its tree")
+  if not panel.is_open(home) then
+    dev.toggle()
+  end
+  ok(panel.is_open(home), "the panel on the workspace")
+  conv_buf = api.nvim_win_get_buf(panel.conv_of(panel.input_win()))
+  wait(function()
+    return #vim.tbl_filter(function(p)
+      return p.root == home
+    end, received_any("dev/subscribe")) > 0
+  end, "subscribed")
+  vim.wait(50)
+  subscribes = #received_any("dev/subscribe")
+  to_editor()
+  answers["dev.pr"] = { ("    acme/gadget  main  %s"):format(tilde(tree_b)) }
+  vim.cmd("DevPR")
+  wait(function()
+    return vim.fn.getcwd() == tree_b
+  end, "in tree B")
+  ok(not api.nvim_buf_is_loaded(buf), "tree A's files closed")
+  ok(panel.is_open(home), "the panel still on the workspace")
+  eq(home, panel.key(), "the same session")
+  eq(conv_buf, api.nvim_win_get_buf(panel.conv_of(panel.input_win())), "the same conversation")
+  vim.wait(50)
+  eq(subscribes, #received_any("dev/subscribe"), "nothing subscribed again")
+  eq(tree_b, ws.focus(home), "looking at tree B")
+end)
+
+test("a PR not in the workspace: asked once whether it joins it", function()
+  to_editor()
+  answers["dev.pr"] = { "  acme/gadget#15  Draft thing  me  [yours]  [assigned]  [draft]" }
+  answers["dev.pr.add"] = { "yes" }
+  vim.cmd("DevPR")
+  wait(function()
+    return got_any("dev/context/open", { repo = "acme/gadget", number = 15, workspace = "demo" })
+  end, "added to the workspace")
+  eq("dev: add acme/gadget#15 to workspace demo? (y/n)", last_asked("dev.pr.add").prompt)
+  eq({ "yes", "no" }, last_asked("dev.pr.add").items)
+  wait(function()
+    return notified("acme/gadget#15 is a tree of the workspace demo")
+  end, "said")
+  eq(home, panel.root(), "the conversation stays")
+end)
+
+test("the review tree lists every review of the workspace; a PR's files are fetched once opened", function()
+  local tree = require("dev.tree")
+  if not tree.is_open() then
+    tree.open()
+  end
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function shown()
+    return api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  wait(function()
+    return #shown() >= 4
+  end, "the reviews: " .. vim.inspect(shown()))
+  ok(shown()[1]:match("^ ▸ widget · %d files? left$"), "tree A's changes: " .. shown()[1])
+  eq(" ▸ #12", shown()[2], "its PR")
+  eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
+  ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
+  local function pr_reviews(root)
+    return #vim.tbl_filter(function(p)
+      return p.root == root
+    end, received_any("dev/pr/review"))
+  end
+  eq(0, pr_reviews(checkout40), "nothing fetched for #40")
+  eq(0, #received_any("dev/pr/checkout"), "nor checked out")
+  api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
+  api.nvim_win_set_cursor(0, { 3, 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return got_any("dev/pr/checkout", { repo = "acme/widget", number = 40 })
+  end, "checked out for its review")
+  wait(function()
+    return pr_reviews(checkout40) > 0
+  end, "its files asked for, at the checkout")
+  eq(home, conn.home(checkout40), "the checkout's conversation: the workspace's")
+  tree.close()
+end)
+
+test("the review tree shows by itself with the panel, and stays closed once the user closed it", function()
+  local tree = require("dev.tree")
+  panel.close()
+  to_editor()
+  dev.toggle()
+  ok(panel.is_open(home), "the panel")
+  ok(not tree.is_open(), "closed by the user in the test before")
+  vim.cmd("DevReviewTree")
+  ok(tree.is_open(), "toggled open")
+  to_editor()
+  panel.close()
+  dev.toggle()
+  wait(function()
+    return tree.is_open()
+  end, "with the panel again")
+  ok(panel.owns(api.nvim_get_current_win()) == false, "without the cursor")
+  eq(vim.o.columns, api.nvim_win_get_width(panel.input_win()), "the panel the whole width")
+end)
+
+test("manage: rename a workspace, and a delete names what goes and asks first", function()
+  answers["dev.workspace.manage"] = { 1 }
+  answers["dev.workspace.action"] = { "rename demo" }
+  inputs = { "demo2" }
+  picker.manage()
+  wait(function()
+    return got_any("dev/workspace/rename", { workspace = "demo", name = "demo2" })
+  end, "renamed")
+  wait(function()
+    return ws.get(home) and ws.get(home).name == "demo2"
+  end, "the list follows")
+  answers["dev.workspace.manage"] = { 1 }
+  answers["dev.workspace.action"] = { "delete demo2" }
+  answers["dev.confirm"] = { "cancel" }
+  picker.manage()
+  wait(function()
+    return last_asked("dev.confirm") and last_asked("dev.confirm").prompt:find("demo2", 1, true)
+  end, "asked")
+  eq(
+    ("dev: delete the workspace demo2? its sessions and its trees %s, %s go"):format(tilde(tree_a), tilde(tree_b)),
+    last_asked("dev.confirm").prompt
+  )
+  vim.wait(50)
+  eq(0, #received_any("dev/workspace/delete"), "cancelled: nothing sent")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

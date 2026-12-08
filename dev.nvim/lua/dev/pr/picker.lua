@@ -4,10 +4,14 @@ local context = require("dev.pr.context")
 
 local val = conn.val
 
---- One picker for every context, wherever the editor runs: the open contexts, the user's PRs
---- across GitHub, then the folders with a conversation; and entries to open a PR by reference
---- and to start a branch.
+--- One picker for every workspace, wherever the editor runs: the workspaces (named first) with
+--- their trees and the PRs of their stacks, then the user's PRs across GitHub attached nowhere;
+--- and entries to make a workspace, add to the current one, open a PR by reference, and manage
+--- the workspaces. Against a daemon without workspaces: the contexts, the PRs, the folders.
 local M = {}
+
+M.NEW_WORKSPACE = "+ new workspace…"
+M.MANAGE = "  rename or delete a workspace, remove a tree…"
 
 M.REF = "+ open a PR by reference (owner/name#123 or its URL)…"
 M.NEW = "+ new branch context…"
@@ -106,6 +110,109 @@ function M.entries(listed, prs, prs_error, at)
   return out
 end
 
+local function tree_line(t)
+  local w = require("dev.workspace")
+  local parts = { "    " .. (t.repo or vim.fs.basename(t.path)), t.branch or "", util.tilde(t.path) }
+  vim.list_extend(parts, w.marks(t))
+  local left = tonumber(t.review_files) or 0
+  if left > 0 then
+    parts[#parts + 1] = ("%d file%s to review"):format(left, left == 1 and "" or "s")
+  end
+  return parts
+end
+
+--- Whether `pr` is in a stack of `list`'s trees (or is a context's).
+local function attached(list, pr)
+  for _, w in ipairs(list) do
+    for _, t in ipairs(w.trees) do
+      for _, l in ipairs(t.stack or {}) do
+        if l.pr == pr.number and t.repo and t.repo:lower() == pr.repo:lower() then
+          return w
+        end
+      end
+    end
+  end
+end
+
+--- The entries of the picker from the workspaces (`list`), the PR list (`prs`, nil while
+--- unknown) and its error; `current` the home of the editor's workspace.
+function M.workspace_entries(list, prs, prs_error, current)
+  local ws = require("dev.workspace")
+  local out = {}
+  local function add(e, parts)
+    e.text = table.concat(
+      vim.tbl_filter(function(p)
+        return p ~= ""
+      end, parts),
+      "  "
+    )
+    out[#out + 1] = e
+  end
+  local titles = {}
+  for _, pr in ipairs(prs and val(prs.prs) or {}) do
+    titles[pr.repo:lower() .. "#" .. pr.number] = pr
+  end
+  local cur = ws.get(current)
+  for _, w in ipairs(list or {}) do
+    local dot = w.home == current and "●" or " "
+    local files = 0
+    for _, t in ipairs(w.trees) do
+      files = files + (tonumber(t.review_files) or 0)
+    end
+    local parts = { ("%s %s"):format(dot, w.name) }
+    if ws.named(w) then
+      parts[#parts + 1] = ("%d tree%s"):format(#w.trees, #w.trees == 1 and "" or "s")
+    else
+      parts[#parts + 1] = w.kind == "folder" and util.tilde(w.home) or ""
+    end
+    local count = tonumber(w.sessions.count) or 0
+    if count > 1 then
+      parts[#parts + 1] = ("%d sessions"):format(count)
+    end
+    if files > 0 then
+      parts[#parts + 1] = ("%d file%s to review"):format(files, files == 1 and "" or "s")
+    end
+    if w.missing then
+      parts[#parts + 1] = "[missing]"
+    end
+    add({ kind = "workspace", workspace = w, path = w.home }, parts)
+    if ws.named(w) or #w.trees > 1 or #(w.trees[1] and w.trees[1].stack or {}) > 1 then
+      for _, t in ipairs(w.trees) do
+        add({ kind = "tree", workspace = w, tree = t, path = t.path }, tree_line(t))
+        for _, l in ipairs(t.stack or {}) do
+          local pr = l.pr and t.repo and titles[t.repo:lower() .. "#" .. l.pr]
+          add({ kind = "link", workspace = w, tree = t, link = l, pr = pr, path = t.path }, {
+            "      " .. ws.link_label(l),
+            l.pr and l.branch or "",
+            pr and pr.title or not l.pr and "no PR yet" or "",
+          })
+        end
+      end
+    end
+  end
+  if prs then
+    for _, pr in ipairs(val(prs.prs) or {}) do
+      if not attached(list or {}, pr) then
+        local parts = { ("  %s#%d"):format(pr.repo, pr.number), pr.title, pr.author }
+        vim.list_extend(parts, roles_of(pr))
+        add({ kind = "pr", pr = pr }, parts)
+      end
+    end
+  elseif prs_error then
+    add({ kind = "error" }, { "  PRs: " .. util.first_line(prs_error, 80) })
+  else
+    add({ kind = "loading" }, { M.LOADING })
+  end
+  add({ kind = "new_workspace" }, { M.NEW_WORKSPACE })
+  if cur and ws.named(cur) then
+    add({ kind = "add_branch", workspace = cur }, { ("+ add a repository or branch to %s…"):format(cur.name) })
+    add({ kind = "add_pr", workspace = cur }, { ("+ add a PR to %s…"):format(cur.name) })
+  end
+  add({ kind = "ref" }, { M.REF })
+  add({ kind = "manage" }, { M.MANAGE })
+  return out
+end
+
 --- The preview of entry `e`: the PR's metadata, and the state of a work tree.
 function M.preview(e)
   local lines = {}
@@ -126,7 +233,8 @@ function M.preview(e)
     end
     return lines
   end
-  lines[#lines + 1] = (e.kind == "local" and "folder " or "context ") .. util.tilde(e.path)
+  local what = ({ ["local"] = "folder ", workspace = "workspace ", tree = "tree ", link = "tree " })[e.kind]
+  lines[#lines + 1] = (what or "context ") .. util.tilde(e.path)
   local r = vim.system({ "git", "-C", e.path, "status", "--short", "--branch" }, { text = true }):wait(2000)
   if r.code == 0 then
     vim.list_extend(lines, util.lines(r.stdout))
@@ -170,6 +278,313 @@ function M.by_reference()
   end)
 end
 
+local function ws()
+  return require("dev.workspace")
+end
+
+--- The home of the editor's workspace.
+local function current_home()
+  return conn.home(context.here())
+end
+
+--- The named workspace the editor is in, if any.
+local function current_named()
+  local w = ws().get(current_home())
+  return w and ws().named(w) and w or nil
+end
+
+--- Where the editor goes for workspace `w`: the tree it looked at last, else its agents' tree,
+--- else its first tree, else its home.
+function M.landing_of(w)
+  local focus = ws().focus(w.home)
+  local t = ws().tree_at(w, focus)
+  if (t and t.path == focus) or #w.trees == 0 then
+    return t and focus or w.home
+  end
+  local first = vim.iter(w.trees):find(function(t)
+    return t.cwd and not t.missing
+  end) or w.trees[1]
+  return first.path
+end
+
+--- Goes to the tree at `path`; with `link`, a PR or branch of its stack, makes its review the
+--- one in use.
+local function go_tree(w, path, link)
+  if path ~= context.here() and not context.switch(path) then
+    return
+  end
+  if link then
+    for _, node in ipairs(require("dev.review").nodes(w.home)) do
+      if node.link and node.tree.path == path and node.link.branch == link.branch then
+        return require("dev.review").select_node(node)
+      end
+    end
+  end
+end
+
+--- Opens `spec` (a PR or branch); asks once whether it joins the named workspace the editor is
+--- in, when it is in one.
+local function open_asking(spec, what)
+  local cur = current_named()
+  if not cur then
+    return context.open(spec)
+  end
+  require("dev.permission").select({ "yes", "no" }, {
+    prompt = ("dev: add %s to workspace %s? (y/n)"):format(what, cur.name),
+    kind = "dev.pr.add",
+  }, function(choice)
+    if choice == "yes" then
+      spec.workspace = cur.name
+      context.open(spec)
+    elseif choice == "no" then
+      context.open(spec)
+    end
+  end)
+end
+
+local function switch_to(path)
+  context.switch(path)
+end
+
+function M.new_workspace()
+  if not ws().can() then
+    return
+  end
+  input("dev new workspace: name> ", nil, function(name)
+    if not name then
+      return
+    end
+    local kinds = {
+      { "empty", "empty, trees added later" },
+      { "branch", "with a repository's branch…" },
+      { "pr", "with a PR…" },
+      { "adopt", "adopting a folder…" },
+    }
+    require("dev.sessions").choose(kinds, {
+      prompt = ("dev new workspace %s> "):format(name),
+      kind = "dev.workspace.new",
+      format_item = function(k)
+        return k[2]
+      end,
+    }, function(k)
+      if not k then
+        return
+      end
+      local function create(params)
+        params.name = name
+        util.notify(("making the workspace %s…"):format(name))
+        context.request("dev/workspace/create", params, function(err, r)
+          if err or not r then
+            return util.notify(
+              ("cannot make the workspace %s: %s"):format(name, err and err.message or "no answer"),
+              vim.log.levels.ERROR
+            )
+          end
+          ws().load(function()
+            local w = ws().get(vim.fs.normalize(r.home))
+            if w then
+              switch_to(M.landing_of(w))
+            end
+          end)
+        end, true)
+      end
+      if k[1] == "empty" then
+        return create({})
+      elseif k[1] == "adopt" then
+        return input("dev adopt folder> ", context.here(), function(dir)
+          if dir then
+            create({ adopt = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "") })
+          end
+        end)
+      elseif k[1] == "pr" then
+        return input("dev first PR (owner/name#123 or URL)> ", nil, function(ref)
+          if ref then
+            create({ ref = ref })
+          end
+        end)
+      end
+      input("dev first tree: repository (owner/name)> ", nil, function(repo)
+        if not repo then
+          return
+        end
+        input("dev first tree: branch> ", nil, function(branch)
+          if not branch then
+            return
+          end
+          input("dev first tree: base (empty: the default branch)> ", nil, function(base)
+            create({ repo = repo, branch = branch, base = base })
+          end)
+        end)
+      end)
+    end)
+  end)
+end
+
+--- Asks a repository, a branch and its base, and adds that branch to workspace `w`.
+local function add_branch(w)
+  local c = context.current()
+  input(("dev add to %s: repository (owner/name)> "):format(w.name), c and c.repo, function(repo)
+    if not repo then
+      return
+    end
+    input(("dev add to %s: branch> "):format(w.name), nil, function(branch)
+      if not branch then
+        return
+      end
+      input(("dev add to %s: base (empty: the default branch)> "):format(w.name), nil, function(base)
+        context.open({ repo = repo, branch = branch, base = base, workspace = w.name })
+      end)
+    end)
+  end)
+end
+
+local function add_pr(w)
+  input(("dev add to %s: PR (owner/name#123 or URL)> "):format(w.name), nil, function(ref)
+    if ref then
+      context.open({ ref = ref, workspace = w.name })
+    end
+  end)
+end
+
+--- Sends `method` with `params`; a refusal that says `force` is shown and can be overridden
+--- with two more answers, the second naming `name` and what goes. `done()` once it went.
+local function forcing(method, params, name, what, done)
+  context.request(method, params, function(err)
+    if not err then
+      return done()
+    end
+    local message = err.message or vim.inspect(err)
+    if params.force or not message:find("force", 1, true) then
+      return util.notify(message, vim.log.levels.ERROR)
+    end
+    util.notify(message, vim.log.levels.WARN)
+    local why = message:gsub("; [%w ]*with force.*$", "")
+    util.confirm(("dev: %s. Go on anyway?"):format(why), "go on anyway", function()
+      util.confirm(("dev: really lose %s of %s? It cannot be undone"):format(what, name), "yes, lose it", function()
+        params.force = true
+        forcing(method, params, name, what, done)
+      end)
+    end)
+  end, true)
+end
+
+--- Leaves the directories under `gone` if the editor is in one: to the home directory.
+local function leave(gone)
+  for _, dir in ipairs(gone) do
+    local here = context.here()
+    if here == dir or conn.under(dir, here) then
+      return context.switch(vim.fs.normalize(vim.uv.os_homedir()), here)
+    end
+  end
+end
+
+local function rename(w)
+  input(("dev rename %s to> "):format(w.name), w.name, function(name)
+    if not name or name == w.name then
+      return
+    end
+    context.request(
+      "dev/workspace/rename",
+      { workspace = ws().named(w) and w.name or w.home, name = name },
+      function(err)
+        if err then
+          return util.notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+        end
+        util.notify(("%s is named %s now"):format(w.name, name))
+        ws().load()
+      end,
+      true
+    )
+  end)
+end
+
+local function delete(w)
+  local made = vim.tbl_filter(function(t)
+    return t.path ~= w.home
+  end, w.trees)
+  local goes = { "its sessions" }
+  if #made > 0 then
+    goes[#goes + 1] = ("its trees %s"):format(table.concat(
+      vim.tbl_map(function(t)
+        return util.tilde(t.path)
+      end, made),
+      ", "
+    ))
+  end
+  local stays = w.kind == "adopted" and (" (%s stays)"):format(util.tilde(w.home)) or ""
+  local question = ("dev: delete the workspace %s? %s go%s"):format(w.name, table.concat(goes, " and "), stays)
+  util.confirm(question, "delete", function()
+    local params = { workspace = ws().named(w) and w.name or w.home, confirm = true }
+    forcing("dev/workspace/delete", params, w.name, table.concat(goes, " and "), function()
+      local gone = vim.tbl_map(function(t)
+        return t.path
+      end, made)
+      if w.kind ~= "adopted" then
+        gone[#gone + 1] = w.home
+      end
+      leave(gone)
+      util.notify("deleted the workspace " .. w.name)
+      ws().load()
+      context.load()
+    end)
+  end)
+end
+
+local function remove_tree(w, t)
+  local question = ("dev: remove the tree %s from %s? It goes from disk if dev made it"):format(
+    util.tilde(t.path),
+    w.name
+  )
+  util.confirm(question, "remove", function()
+    forcing("dev/workspace/removeTree", { path = t.path }, util.tilde(t.path), "its work", function()
+      leave({ t.path })
+      util.notify(("removed the tree %s from %s"):format(util.tilde(t.path), w.name))
+      ws().load()
+    end)
+  end)
+end
+
+--- Asks which workspace to change, then what to do with it: rename, delete, remove a tree.
+function M.manage()
+  if not ws().can() then
+    return
+  end
+  local sessions = require("dev.sessions")
+  sessions.choose(ws().list() or {}, {
+    prompt = "dev workspace to change> ",
+    kind = "dev.workspace.manage",
+    format_item = function(w)
+      return ("%s  %s"):format(w.name, util.tilde(w.home))
+    end,
+  }, function(w)
+    if not w then
+      return
+    end
+    local actions = { { ("rename %s"):format(w.name), rename }, { ("delete %s"):format(w.name), delete } }
+    for _, t in ipairs(ws().named(w) and w.trees or {}) do
+      if t.path ~= w.home then
+        actions[#actions + 1] = {
+          ("remove the tree %s"):format(util.tilde(t.path)),
+          function()
+            remove_tree(w, t)
+          end,
+        }
+      end
+    end
+    sessions.choose(actions, {
+      prompt = ("dev workspace %s> "):format(w.name),
+      kind = "dev.workspace.action",
+      format_item = function(a)
+        return a[1]
+      end,
+    }, function(a)
+      if a then
+        a[2](w)
+      end
+    end)
+  end)
+end
+
 local function choose(e)
   if not e then
     return
@@ -178,9 +593,35 @@ local function choose(e)
     return M.by_reference()
   elseif e.kind == "new" then
     return M.new_branch()
+  elseif e.kind == "new_workspace" then
+    return M.new_workspace()
+  elseif e.kind == "add_branch" then
+    return add_branch(e.workspace)
+  elseif e.kind == "add_pr" then
+    return add_pr(e.workspace)
+  elseif e.kind == "manage" then
+    return M.manage()
   elseif e.kind == "loading" then
     return M.pick()
+  elseif e.kind == "workspace" then
+    local w = e.workspace
+    if w.missing then
+      return util.notify(util.tilde(w.home) .. " is gone", vim.log.levels.WARN)
+    end
+    local cur = current_named()
+    local l = w.kind == "context" and w.trees[1] and w.trees[1].stack[1]
+    if l and cur and cur.home ~= w.home then
+      return open_asking({ repo = w.trees[1].repo, number = l.pr, branch = not l.pr and l.branch or nil }, w.name)
+    end
+    return switch_to(M.landing_of(w))
+  elseif e.kind == "tree" then
+    return go_tree(e.workspace, e.path)
+  elseif e.kind == "link" then
+    return go_tree(e.workspace, e.path, e.link)
   elseif e.kind == "pr" then
+    if ws().supported() then
+      return open_asking({ repo = e.pr.repo, number = e.pr.number }, ("%s#%d"):format(e.pr.repo, e.pr.number))
+    end
     if e.path then
       return context.switch(e.path)
     end
@@ -251,7 +692,7 @@ local function fzf_pick(fzf, entries, prompt, make)
       default = function(selected, o)
         local ref = context.reference(o and o.last_query)
         if ref then
-          return context.open({ ref = ref })
+          return open_asking({ ref = ref }, ref)
         end
         choose(selected and picked[selected[1]])
       end,
@@ -268,23 +709,26 @@ end
 --- once what is known; the PR list comes from the daemon's cache, which a first call fills.
 function M.pick(arg)
   if arg and vim.trim(arg) ~= "" then
-    return context.open({ ref = vim.trim(arg) })
+    return open_asking({ ref = vim.trim(arg) }, vim.trim(arg))
   end
   local function make()
     local listed, prs, err = context.lists()
+    if ws().supported() then
+      return M.workspace_entries(ws().list(), prs, err, current_home())
+    end
     return M.entries(listed, prs, err, context.here())
   end
-  local listed, prs = context.lists()
-  local prompt = "dev PR> "
   local ok, fzf = pcall(require, "fzf-lua")
   local show
   function show()
+    local prompt = ws().supported() == false and "dev PR> " or "dev workspace> "
     if ok and type(fzf) == "table" and fzf.fzf_exec then
-      context.on_list = function()
+      local function reload()
         if M.reloading then
           M.reloading()
         end
       end
+      context.on_list, ws().on_list = reload, reload
       return fzf_pick(fzf, make(), prompt, make)
     end
     if not select(2, context.lists()) and not select(3, context.lists()) then
@@ -299,17 +743,31 @@ function M.pick(arg)
       end,
     }, choose)
   end
+  local _, prs = context.lists()
   if not prs and not context.prs_asking() then
     context.fetch_prs(false, function() end)
   end
-  if listed then
-    -- Its state may have changed since: the open list follows.
+  local listed = context.lists()
+  if listed and (ws().supported() == false or ws().list()) then
+    -- Their state may have changed since: an open fzf-lua list follows.
     context.load()
+    if ws().supported() then
+      ws().load()
+    end
     return show()
   end
-  context.load(function()
-    show()
-  end)
+  local waiting = 2
+  local function ready()
+    waiting = waiting - 1
+    if waiting == 0 then
+      show()
+    end
+  end
+  context.load(ready)
+  if ws().supported() == false then
+    return ready()
+  end
+  ws().load(ready)
 end
 
 return M

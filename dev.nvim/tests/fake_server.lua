@@ -57,9 +57,11 @@ end
 local others = {}
 local sessions_on = true
 
+-- A session is named by its name or its id.
+local next_session_id = 0
 local function other(name)
   for i, o in ipairs(others) do
-    if o.name == name then
+    if o.name == name or o.id == name then
       return o, i
     end
   end
@@ -67,6 +69,7 @@ end
 
 local function session_list()
   local main = {
+    id = "main",
     name = "main",
     agent = #retained > 0 and "opencode" or vim.NIL,
     state = busy and "working" or "idle",
@@ -77,6 +80,7 @@ local function session_list()
   local list = { main }
   for _, o in ipairs(others) do
     list[#list + 1] = {
+      id = o.id,
       name = o.name,
       agent = o.agent,
       state = o.closed and "closed" or next(o.waiters) and "waiting" or o.busy and "working" or "idle",
@@ -385,15 +389,36 @@ local function approve(files, params)
   for _, f in ipairs(files) do
     if params.all then
       f.skipped = nil
+      f.approved_from = f.before
       f.before = f.after
     end
     for _, a in ipairs(params.files or {}) do
       if a.path == f.path then
+        f.approved_from = f.before
         f.before = a.content
       end
     end
   end
   return { hunks = hunks_left(files), files = #list(files).files }
+end
+
+-- Each file goes back to what it was before its last approval.
+local function unapprove(files, params, never)
+  local back, unchanged = {}, {}
+  for _, path in ipairs(params.files) do
+    local f = vim.iter(files):find(function(x)
+      return x.path == path
+    end)
+    if not (f and f.approved_from ~= nil) then
+      unchanged[#unchanged + 1] = { path = path, why = never }
+    elseif f.before == f.approved_from then
+      unchanged[#unchanged + 1] = { path = path, why = "already_back" }
+    else
+      f.before = f.approved_from
+      back[#back + 1] = path
+    end
+  end
+  return { hunks = hunks_left(files), files = #list(files).files, unapproved = back, unchanged = unchanged }
 end
 
 -- The GitHub diff of the root: its files against what was marked viewed (`before`), the commits
@@ -429,6 +454,12 @@ local requests = {
   end,
   ["dev/pr/approve"] = function(params)
     return approve(pr_of(params.root).files, params)
+  end,
+  ["dev/unapprove"] = function(params)
+    return unapprove(reviewed, params, "not_approved")
+  end,
+  ["dev/pr/unapprove"] = function(params)
+    return unapprove(pr_of(params.root).files, params, "not_viewed")
   end,
   ["test/pr"] = function(params)
     pr = params
@@ -668,7 +699,9 @@ local function session_requests()
       local from = params.source or "main"
       local origin = params.mode == "blank" and { how = "blank" }
         or { from = from, how = "as_is", chars = 40, tokens = 10, cut = false }
+      next_session_id = next_session_id + 1
       local o = {
+        id = tostring(next_session_id),
         name = name,
         agent = params.agent or "opencode",
         turns = 0,
@@ -759,7 +792,10 @@ local function session_requests()
       local o, i = other(params.session)
       if params.kind == "renamed" then
         o.name = params.name
-        sessions_changed(params.root, { kind = "renamed", session = params.name, from = params.session })
+        -- Told to no one: as while the editor was not connected.
+        if not params.quiet then
+          sessions_changed(params.root, { kind = "renamed", session = params.name, from = params.session })
+        end
       elseif params.kind == "deleted" then
         table.remove(others, i)
         sessions_changed(params.root, { kind = "deleted", session = params.session })

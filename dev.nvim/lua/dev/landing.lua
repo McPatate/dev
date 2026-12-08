@@ -1,7 +1,7 @@
 local api = vim.api
 
 --- The page nvim opens on without a file: the dad in the door asking, the keys to start from
---- (the PR picker, the panel, a new branch), and the contexts the editor was in last. It goes
+--- (the workspace picker, a new workspace, the panel), and the workspaces the editor was in last. It goes
 --- as soon as a buffer is opened; it is in neither the buffer list nor the jump list.
 local M = {}
 
@@ -104,9 +104,9 @@ local DADS = {
 
 --- The keys the page offers, with the global key that does the same.
 local KEYS = {
-  { "p", "pick a PR or a context", "<leader>aP" },
+  { "p", "pick a workspace or PR", "<leader>aP" },
+  { "w", "new workspace", nil },
   { "a", "ask in the panel", "<leader>aa" },
-  { "b", "new branch context", nil },
   { "q", "quit", nil },
 }
 
@@ -286,12 +286,54 @@ function M.is_open()
   return page ~= nil and api.nvim_buf_is_valid(page.buf)
 end
 
+local function plural(n, word)
+  return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
+end
+
+--- The workspaces the editor was in last, newest first, from the daemon's list and the sessions
+--- this editor saved when leaving their trees: `name · 2 trees · 4 files to review`.
+local function recent_workspaces(list)
+  local context = require("dev.pr.context")
+  local out = {}
+  for _, w in ipairs(list) do
+    if not w.missing then
+      local at, files = 0, 0
+      for _, t in ipairs(#w.trees > 0 and w.trees or { { path = w.home } }) do
+        local stat = vim.uv.fs_stat(context.session_file(t.path))
+        at = math.max(at, stat and stat.mtime.sec or 0)
+        files = files + (tonumber(t.review_files) or 0)
+      end
+      local parts = { w.name }
+      if #w.trees > 1 or require("dev.workspace").named(w) then
+        parts[#parts + 1] = plural(#w.trees, "tree")
+      end
+      if files > 0 then
+        parts[#parts + 1] = plural(files, "file") .. " to review"
+      end
+      out[#out + 1] = { workspace = w, label = table.concat(parts, " · "), at = at }
+    end
+  end
+  table.sort(out, function(a, b)
+    return a.at > b.at
+  end)
+  return vim.list_slice(out, 1, 5)
+end
+
 --- The contexts of PRs and branches the editor was in last, newest first, from the daemon's
---- local list and the sessions this editor saved when leaving them.
+--- local list and the sessions this editor saved when leaving them; the workspaces with a
+--- daemon that has them.
 local function load_recent()
+  local ws = require("dev.workspace")
+  ws.load(function(list)
+    if not page or ws.supported() == false then
+      return
+    end
+    page.recent = recent_workspaces(list or {})
+    redraw()
+  end)
   local context = require("dev.pr.context")
   context.load(function(listed)
-    if not page then
+    if not page or ws.supported() ~= false then
       return
     end
     local out = {}
@@ -315,21 +357,23 @@ local function actions(buf)
   end
   map("p", function()
     vim.cmd("DevPR")
-  end, "pick a PR or a context")
+  end, "pick a workspace or PR")
+  map("w", function()
+    require("dev.pr.picker").new_workspace()
+  end, "new workspace")
   map("a", function()
     require("dev").ask()
   end, "ask in the panel")
-  map("b", function()
-    require("dev.pr.picker").new_branch()
-  end, "new branch context")
   map("q", "<Cmd>qa<CR>", "quit")
   for i = 1, 5 do
     map(tostring(i), function()
       local r = page and page.recent and page.recent[i]
-      if r then
+      if r and r.workspace then
+        require("dev.pr.context").switch(require("dev.pr.picker").landing_of(r.workspace))
+      elseif r then
         require("dev.pr.context").switch(r.path)
       end
-    end, "go to recent context " .. i)
+    end, "go to recent workspace " .. i)
   end
 end
 

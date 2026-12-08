@@ -114,7 +114,86 @@ local function clone(s, repo, notify)
   notify("dev/clone/progress", { repo = repo, done = true })
 end
 
+-- The workspaces (`s.workspaces`, the entries `dev/workspaces` answers): without them the fake is
+-- a daemon of before workspaces. `s.add_tree` is what adding a PR or branch to one answers
+-- (`{ tree, attached }`), `s.checkout` what `dev/pr/checkout` does (`{ path, checkout }`).
+local function workspaces_changed(s, notify)
+  notify("dev/workspaces/changed", { workspaces = s.workspaces })
+end
+
+local function workspace(s, key)
+  return find(s.workspaces, function(w)
+    return w.name == key or w.home == key
+  end)
+end
+
+handlers["dev/workspaces"] = function(s)
+  if not s.workspaces then
+    return nil, "unknown method dev/workspaces"
+  end
+  return { workspaces = s.workspaces }
+end
+
+handlers["dev/workspace/create"] = function(s, p, notify)
+  if workspace(s, p.name) then
+    return nil, ("a workspace is named %s already"):format(p.name)
+  end
+  local home = s.homes .. "/" .. p.name
+  vim.fn.mkdir(home, "p")
+  local w = { name = p.name, home = home, kind = "made", cwd = home, sessions = { count = 0 }, trees = {} }
+  table.insert(s.workspaces, 1, w)
+  workspaces_changed(s, notify)
+  return w
+end
+
+handlers["dev/workspace/rename"] = function(s, p, notify)
+  local w = workspace(s, p.workspace)
+  w.name, w.kind = p.name, w.kind == "made" and "made" or "adopted"
+  workspaces_changed(s, notify)
+  return w
+end
+
+handlers["dev/workspace/delete"] = function(s, p, notify)
+  if not p.confirm then
+    return nil, "deleting the workspace loses its sessions: ask the user, then send confirm: true"
+  end
+  local _, i = workspace(s, p.workspace)
+  if s.delete_refusal and not p.force then
+    return nil, s.delete_refusal
+  end
+  table.remove(s.workspaces, i)
+  workspaces_changed(s, notify)
+  return vim.empty_dict()
+end
+
+handlers["dev/workspace/removeTree"] = function(s, p, notify)
+  for _, w in ipairs(s.workspaces) do
+    local _, i = find(w.trees, by_path(p.path))
+    if i then
+      table.remove(w.trees, i)
+      workspaces_changed(s, notify)
+      return vim.empty_dict()
+    end
+  end
+  return nil, p.path .. " is no tree of a named workspace"
+end
+
+handlers["dev/pr/checkout"] = function(s)
+  return s.checkout
+end
+
+handlers["dev/pr/release"] = function()
+  return vim.empty_dict()
+end
+
 handlers["dev/context/open"] = function(s, p, notify)
+  if p.workspace then
+    local w = workspace(s, p.workspace)
+    if not w then
+      return nil, "there is no workspace " .. p.workspace
+    end
+    return { workspace = w.home, tree = s.add_tree.tree, attached = s.add_tree.attached }
+  end
   local repo, number = p.repo, p.number
   if p.ref then
     repo, number = p.ref:match("^([^#]+)#(%d+)$")
@@ -321,6 +400,8 @@ return function(requests, notify)
       if not s then
         if method == "dev/contexts" then
           return { contexts = {} }
+        elseif method == "dev/workspaces" then
+          return nil, "unknown method dev/workspaces"
         end
         return nil, "no fake GitHub here"
       end

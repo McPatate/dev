@@ -85,14 +85,26 @@ local function cwd()
   return cwd_cache.root
 end
 
---- Workspace root of `buf` (default: current buffer): nearest `.git` ancestor, else cwd; resolved.
-function M.root(buf)
+--- The home of the workspace of each tree of a named workspace (and of each review checkout
+--- looked at from one), by resolved path; set by `dev.workspace`.
+---@type table<string, string>
+M.homes = {}
+
+--- The home of the workspace whose tree (or home) `path` is: `path` itself for a tree that is
+--- its own workspace.
+function M.home(path)
+  return M.homes[path] or path
+end
+
+--- The git tree of `buf` (default: current buffer): nearest `.git` ancestor, else cwd;
+--- resolved. For a buffer of dev's own, the tree its workspace looks at.
+function M.tree(buf)
   if buf == nil or buf == 0 then
     buf = api.nvim_get_current_buf()
   end
   local fixed = vim.b[buf].dev_root
   if fixed then
-    return fixed
+    return require("dev.workspace").focus(fixed)
   end
   local name = api.nvim_buf_get_name(buf)
   local cached = root_cache[buf]
@@ -107,6 +119,19 @@ function M.root(buf)
   -- Cached because status() calls this on every statusline redraw.
   root_cache[buf] = { name = name, root = root }
   return root
+end
+
+--- The conversation root of `buf` (default: current buffer): the home of the workspace of its
+--- tree.
+function M.root(buf)
+  if buf == nil or buf == 0 then
+    buf = api.nvim_get_current_buf()
+  end
+  local fixed = vim.b[buf].dev_root
+  if fixed then
+    return fixed
+  end
+  return M.home(M.tree(buf))
 end
 
 --- Whether `path` lies under `root`.
@@ -225,7 +250,10 @@ function M.subscribe(key, done)
     return
   end
   sessions.set_subscribed(key, true)
-  M.request(root, "dev/subscribe", sessions.params(key, {}), function(err, result)
+  local params = sessions.params(key, {})
+  -- By its id when known: renamed while this editor did not hear it, it is still the same.
+  params.session = name ~= sessions.MAIN and sessions.id(key) or params.session
+  M.request(root, "dev/subscribe", params, function(err, result)
     if err or not result then
       if name == sessions.MAIN then
         return
@@ -316,6 +344,7 @@ local function on_init(client)
   end
   -- For the labels: which roots are contexts; and the PR list subscription, if its connection went.
   require("dev.pr.context").client_ready(client)
+  require("dev.workspace").ensure_loaded()
 end
 
 local warned = false
@@ -350,6 +379,9 @@ function M.config()
       end,
       ["dev/prs/changed"] = function(_, params)
         require("dev.pr.context").prs_changed(params)
+      end,
+      ["dev/workspaces/changed"] = function(_, params)
+        require("dev.workspace").changed(params)
       end,
       ["dev/contexts/changed"] = function(_, params)
         require("dev.pr.context").contexts_changed(params)

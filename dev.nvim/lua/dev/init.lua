@@ -147,7 +147,7 @@ local function write_buffers(root)
     if
       conn.is_file_buf(buf)
       and vim.bo[buf].modified
-      and conn.under(root, vim.fs.normalize(api.nvim_buf_get_name(buf)))
+      and require("dev.workspace").holds(root, vim.fs.normalize(api.nvim_buf_get_name(buf)))
     then
       local ok, err = pcall(api.nvim_buf_call, buf, function()
         vim.cmd("silent update")
@@ -170,8 +170,8 @@ local function collect_diagnostics(root)
   local items = {}
   for _, d in ipairs(vim.diagnostic.get(nil, { severity = { min = vim.diagnostic.severity.WARN } })) do
     local path = api.nvim_buf_is_valid(d.bufnr) and vim.fs.normalize(api.nvim_buf_get_name(d.bufnr))
-    if path and not own[d.namespace] and conn.under(root, path) then
-      items[#items + 1] = { path = path:sub(#root + 2), d = d }
+    if path and not own[d.namespace] and require("dev.workspace").holds(root, path) then
+      items[#items + 1] = { path = require("dev.workspace").agent_path(root, path), d = d }
     end
   end
   table.sort(items, function(a, b)
@@ -512,6 +512,11 @@ conn.on_roots = function(entry)
   local count, files = tonumber(conn.val(entry.review)), tonumber(conn.val(entry.review_files))
   if count ~= st.review or files ~= st.files then
     st.review, st.files = count, files
+    local w = require("dev.workspace").get(entry.root)
+    if w and #w.trees > 1 then
+      -- The counts of its trees, which `dev/roots` sums up.
+      require("dev.workspace").load()
+    end
     review.refresh(entry.root)
     vim.cmd.redrawstatus()
   end
@@ -616,14 +621,15 @@ local function selection(root)
   vim.cmd("normal! \27")
   local buf = api.nvim_get_current_buf()
   local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
-  if not (conn.is_file_buf(buf) and conn.under(root, path)) then
+  if not (conn.is_file_buf(buf) and require("dev.workspace").holds(root, path)) then
     return vim.tbl_map(function(l)
       return l == "" and ">" or "> " .. l
     end, lines)
   end
   local block = fenced(lines, vim.bo[buf].filetype)
   local first, last = math.min(from[2], to[2]), math.max(from[2], to[2])
-  table.insert(block, 1, ("%s:%d-%d"):format(path:sub(#root + 2), first, last))
+  local name = require("dev.workspace").agent_path(root, path)
+  table.insert(block, 1, ("%s:%d-%d"):format(name, first, last))
   return block
 end
 
@@ -1172,15 +1178,7 @@ local function commands()
   cmd("DevReviewList", review.list, { desc = "dev: pick a file to review" })
   cmd("DevReviewRestart", review.restart, { desc = "dev: number the files of the review again" })
   cmd("DevReviewOrigin", review.origin, { desc = "dev: the edit that made the review hunk, in the transcript" })
-  cmd("DevReviewWalk", function(o)
-    review.use_walk(o.args ~= "" and o.args or nil)
-  end, {
-    nargs = "?",
-    complete = function()
-      return { "agent", "github" }
-    end,
-    desc = "dev: the walk the review keys drive: the agent's changes or the GitHub diff, without an argument the other one",
-  })
+  cmd("DevReviewUnapprove", review.unapprove_file, { desc = "dev: take back the approval of the file" })
 end
 
 local function keymaps()
@@ -1199,69 +1197,89 @@ local function keymaps()
   end, "dev: send sketch with a note")
   vim.keymap.set({ "n", "x" }, "<leader>aa", function()
     M.ask()
-  end, { desc = "dev: ask in the panel, about the selection or review hunk" })
+  end, { desc = "dev: ask (selection or hunk attached)" })
   vim.keymap.set({ "n", "x" }, "<leader>ai", function()
     M.ask_in()
-  end, { desc = "dev: add the selection or review hunk to the prompt of a session picked" })
+  end, { desc = "dev: add selection or hunk to a session's prompt" })
   map("<leader>an", function()
     sessions.create(conn.root())
-  end, "dev: new session, a fork of the current one")
+  end, "dev: new session (fork)")
   map("<leader>aN", function()
     sessions.new_with_agent(conn.root())
-  end, "dev: new session, fork or blank, with the agent picked")
+  end, "dev: new session, choose agent")
   map("<leader>ab", function()
     sessions.pick(conn.root())
-  end, "dev: pick a session to show, make, rename, close, reopen or delete")
+  end, "dev: sessions")
   map("<leader>a]", function()
     sessions.cycle(conn.root(), 1)
   end, "dev: next session")
   map("<leader>a[", function()
     sessions.cycle(conn.root(), -1)
   end, "dev: previous session")
-  map("<leader>ac", M.cancel, "dev: cancel")
+  map("<leader>ac", M.cancel, "dev: cancel the turn")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
-  map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the waiting permission")
-  map("<leader>am", M.model, "dev: choose the model")
-  map("<leader>ae", M.effort, "dev: choose the effort")
-  map("<leader>aM", M.mode, "dev: choose the permission mode")
-  map("<leader>aA", M.select_agent, "dev: switch the agent (Claude Code, opencode, pi, ...)")
+  map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the permission")
+  map("<leader>am", M.model, "dev: model")
+  map("<leader>ae", M.effort, "dev: effort")
+  map("<leader>aM", M.mode, "dev: permission mode")
+  map("<leader>aA", M.select_agent, "dev: switch agent")
   map("<leader>n", function()
     review.go(1, vim.v.count)
-  end, "dev: next file to review, or file number {count}")
+  end, "dev: next file to review")
   map("<leader>N", function()
     review.go(-1)
   end, "dev: previous file to review")
   map("<leader>ah", function()
     review.hunk(1)
-  end, "dev: next hunk of the file to review")
+  end, "dev: next review hunk")
   map("<leader>aH", function()
     review.hunk(-1)
-  end, "dev: previous hunk of the file to review")
-  map("<leader>at", top.toggle, "dev: what every agent is doing")
-  map("<leader>ag", agents.toggle, "dev: show or hide the sessions strip")
+  end, "dev: previous review hunk")
+  map("<leader>at", top.toggle, "dev: all agents (top)")
+  map("<leader>ag", agents.toggle, "dev: sessions strip")
   map("<leader>af", function()
     require("dev.tree").toggle()
-  end, "dev: toggle the tree of the files of the review")
+  end, "dev: review tree")
   map("<leader>ad", function()
     review.toggle_diff()
-  end, "dev: toggle the inline diff of the review hunk")
+  end, "dev: inline diff of the hunk")
   map("<leader>aD", function()
     review.toggle_diff(true)
-  end, "dev: toggle the inline diffs of every review hunk of the file")
-  map("<leader>ay", review.approve_file, "dev: approve the file, then on to the next one")
+  end, "dev: inline diffs of the file")
+  map("<leader>ay", review.approve_file, "dev: approve the file")
   map("<leader>aY", function()
     review.approve()
-  end, "dev: approve the review hunk under the cursor")
+  end, "dev: approve the hunk")
   vim.keymap.set("x", "<leader>aY", function()
     local first, last = vim.fn.line("v"), vim.fn.line(".")
     vim.cmd("normal! \27")
     review.approve(math.min(first, last), math.max(first, last))
-  end, { desc = "dev: approve the review hunks of the selection" })
-  map("<leader>al", review.list, "dev: pick a file to review")
-  map("<leader>aj", review.origin, "dev: the edit that made the review hunk, in the transcript")
-  map("<leader>av", function()
-    review.use_walk()
-  end, "dev: switch the review keys between the agent's changes and the GitHub diff")
+  end, { desc = "dev: approve the selected hunks" })
+  map("<leader>ax", review.unapprove_file, "dev: take back the file's approval")
+  map("<leader>al", review.list, "dev: files to review")
+  map("<leader>aj", review.origin, "dev: origin of the hunk")
+end
+
+--- Labels the `<leader>a` prefix in which-key, when it is installed.
+function M.which_key()
+  local ok, wk = pcall(require, "which-key")
+  if ok and type(wk) == "table" and wk.add then
+    wk.add({ { "<leader>a", group = "dev", mode = { "n", "x" } } })
+  end
+end
+
+--- `M.which_key` once the UI is up: a plugin manager may load which-key late.
+local function key_group()
+  local add = M.which_key
+  if vim.v.vim_did_enter == 1 then
+    return vim.schedule(add)
+  end
+  api.nvim_create_autocmd("UIEnter", {
+    once = true,
+    callback = function()
+      vim.schedule(add)
+    end,
+  })
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -1337,6 +1355,7 @@ function M.setup(opts)
   commands()
   if M.opts.keys then
     keymaps()
+    key_group()
   end
 end
 

@@ -19,6 +19,9 @@ M.SESSION_OPTIONS = "buffers,curdir,folds,tabpages,winsize"
 --- ahead?, behind?, error?, turns?, agent?, missing?, legacy? }`. `state` and `draft` are what the
 --- daemon last saw of the PR, kept with the context.
 local known = {}
+--- The trees of named workspaces and the review checkouts, as entries of the same shape, by
+--- path; set by `dev.workspace`, which the daemon lists them in.
+local extra = {}
 --- Those entries in the daemon's order; nil before the first answer.
 local listed
 --- Calls waiting for the `dev/contexts` in flight.
@@ -76,12 +79,16 @@ end
 
 --- The entry of `path`, if the daemon listed it.
 function M.get(path)
-  return path and known[path]
+  return path and (known[path] or extra[path])
+end
+
+function M.set_extra(entries)
+  extra = entries
 end
 
 --- The PR or branch context at `root`, if it is one.
 function M.github(root)
-  local c = root and known[root]
+  local c = M.get(root)
   return c and c.kind ~= "local" and c or nil
 end
 
@@ -93,9 +100,11 @@ end
 
 --- The PR or branch context whose worktree holds the file `path`.
 function M.of_file(path)
-  for p, c in pairs(known) do
-    if c.kind ~= "local" and path:sub(1, #p + 1) == p .. "/" then
-      return c
+  for _, t in ipairs({ known, extra }) do
+    for p, c in pairs(t) do
+      if c.kind ~= "local" and path:sub(1, #p + 1) == p .. "/" then
+        return c
+      end
     end
   end
 end
@@ -103,7 +112,7 @@ end
 --- The context PR commands act on: the one the editor switched to, else that of the file of
 --- the current buffer.
 function M.current()
-  local c = M.github(here)
+  local c = here and (M.github(require("dev.workspace").focus(conn.home(here))) or M.github(here))
   if c then
     return c
   end
@@ -543,7 +552,14 @@ function M.switch(target, from)
   end
   local panel = require("dev.panel")
   local had_panel = panel.is_open()
+  -- Within a workspace the conversation stays as it is: its view comes back where it was.
+  local home = conn.home(target)
+  local kept = had_panel and panel.root() == home and panel.key()
+  if kept then
+    require("dev.activity").leave(kept, panel.conv_of(panel.input_win()))
+  end
   panel.close()
+  require("dev.tree").hide()
   for _, w in ipairs(api.nvim_list_wins()) do
     if api.nvim_win_get_config(w).relative ~= "" then
       pcall(api.nvim_win_close, w, false)
@@ -576,6 +592,7 @@ function M.switch(target, from)
     end
   end
   here, previous = target, from
+  require("dev.workspace").set_focus(home, target)
   local file = M.session_file(target)
   local restored = false
   if vim.uv.fs_stat(file) then
@@ -598,9 +615,10 @@ function M.switch(target, from)
     end
   end
   if had_panel then
-    conn.ensure(target)
-    panel.open(target)
+    conn.ensure(home)
+    panel.open(home, kept and true)
   end
+  require("dev.review").focus_changed(home)
   redraw()
   local message = ("now in %s · %s"):format(describe(target), restored and "session restored" or "new session")
   vim.schedule(function()
@@ -630,7 +648,8 @@ end
 
 --- Opens the context of `spec` (`{ ref }`, `{ repo, number }` or `{ repo, branch, base? }`),
 --- which the daemon makes unless it exists (cloning the repository first if needed), then
---- switches to it; `cb(context?)` after.
+--- switches to it; with `workspace` (a name), adds it to that workspace instead, as a tree or
+--- to a tree's stack, and switches to that tree. `cb(context?)` after.
 function M.open(spec, cb)
   cb = cb or function() end
   local name = spec_name(spec)
@@ -642,6 +661,21 @@ function M.open(spec, cb)
     if err or not r then
       util.notify(("cannot open %s: %s"):format(name, err and err.message or "no answer"), vim.log.levels.ERROR)
       return cb()
+    end
+    if spec.workspace then
+      -- A tree of the workspace, made or found: the list says what it is.
+      local tree = vim.fs.normalize(r.tree)
+      return require("dev.workspace").load(function()
+        util.notify(
+          ("%s %s the workspace %s"):format(
+            name,
+            val(r.attached) and "joins a tree of" or "is a tree of",
+            spec.workspace
+          )
+        )
+        M.switch(tree)
+        cb(M.get(tree))
+      end)
     end
     local c = take(r)
     if listed and not vim.tbl_contains(listed, c) then

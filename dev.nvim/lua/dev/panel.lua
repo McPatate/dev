@@ -274,7 +274,7 @@ local function close_strip(p)
 end
 
 local function open_strip(p, buf, width)
-  local win = api.nvim_open_win(buf, false, { split = "right", win = p.conv, width = width })
+  local win = api.nvim_open_win(buf, false, { split = "left", win = p.conv, width = width })
   wo(win, STRIP_OPTIONS)
   M.own(win)
   p.strip, p.strip_width = win, width
@@ -291,7 +291,7 @@ local function open_strip(p, buf, width)
   })
 end
 
---- Shows `buf` in a strip `width` columns wide right of the conversation window of the current
+--- Shows `buf` in a strip `width` columns wide left of the conversation window of the current
 --- tabpage's panel, as high as it, the input staying under both; closes the strip when `buf` is
 --- nil. Takes no width while closed, and leaves the view of the conversation as it is.
 function M.strip(buf, width)
@@ -351,8 +351,9 @@ function M.fit()
 end
 
 --- Opens the panel of `root` at the bottom of the current tabpage without focusing it, on the
---- current session of `root`; a panel showing another root is replaced.
-function M.open(root)
+--- current session of `root`; a panel showing another root is replaced. With `keep`, the
+--- conversation comes back where `dev.activity.leave` left it, else at its end.
+function M.open(root, keep)
   local p, tab = current()
   local key = require("dev.sessions").current(root)
   if p and p.root == root then
@@ -391,9 +392,13 @@ function M.open(root)
   -- At the end, after the splits: with 'splitkeep' "screen" a split keeps the top line of the
   -- window and pulls the cursor up into view, away from the last line it must stay on to follow
   -- the stream.
-  api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
-  require("dev.activity").align(conv, true)
-  require("dev.activity").update_follow(key)
+  if keep then
+    require("dev.activity").enter(key, conv)
+  else
+    api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
+    require("dev.activity").align(conv, true)
+    require("dev.activity").update_follow(key)
+  end
   local pattern = vim.tbl_map(tostring, panel_wins(p))
   local closed = api.nvim_create_autocmd("WinClosed", {
     pattern = pattern,
@@ -433,6 +438,7 @@ function M.open(root)
   })
   p.autocmds = { closed, entered }
   require("dev.agents").refresh()
+  require("dev.tree").auto()
 end
 
 --- The editor window the cursor was last in, by tabpage.

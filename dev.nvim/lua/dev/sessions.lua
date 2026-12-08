@@ -12,16 +12,17 @@ local M = {}
 
 M.MAIN = "main"
 
---- By root: `{ list, current, supported?, keys, subscribed, attention }`. `list` holds the
+--- By root: `{ list, current, supported?, keys, ids, subscribed, attention }`. `list` holds the
 --- session entries as the daemon last told them (`main` first); `supported` is false for a
---- daemon without sessions, nil until known; `keys` maps names to conversation keys;
+--- daemon without sessions, nil until known; `keys` maps names to conversation keys, `ids` the
+--- daemon's stable session ids (kept across renames) to them;
 --- `subscribed` the keys this editor subscribed to; `attention` what a session the user is
 --- not looking at has for them, by name (`"done"`).
 ---@type table<string, table>
 local ctx = {}
 
---- The root and name of each conversation key but `main`'s.
----@type table<string, { root: string, name: string }>
+--- The root, name and id (once the daemon told it) of each conversation key but `main`'s.
+---@type table<string, { root: string, name: string, id: string? }>
 local info = {}
 
 local made = 0
@@ -29,7 +30,7 @@ local made = 0
 local function of(root)
   local c = ctx[root]
   if not c then
-    c = { list = {}, current = M.MAIN, keys = {}, subscribed = {}, attention = {} }
+    c = { list = {}, current = M.MAIN, keys = {}, ids = {}, subscribed = {}, attention = {} }
     ctx[root] = c
   end
   return c
@@ -101,6 +102,13 @@ function M.params(key, t)
     t.session = name or ""
   end
   return t
+end
+
+--- The daemon's stable id of the session of `key`, if it told one: a request naming it by its
+--- id reaches it after a rename this editor did not hear.
+function M.id(key)
+  local i = info[key]
+  return i and i.id
 end
 
 --- Whether the daemon of `root` has sessions: nil until its first subscribe answered.
@@ -249,6 +257,25 @@ local function subagents_of(root, list)
   end
 end
 
+local renamed
+
+--- Follows the sessions by their ids: one known under another name was renamed.
+local function follow_ids(root, list)
+  local c = of(root)
+  for _, e in ipairs(list) do
+    local id = conn.val(e.id)
+    if id and e.name ~= M.MAIN then
+      local key = c.ids[id]
+      if key and info[key] and info[key].name ~= e.name then
+        renamed(root, info[key].name, e.name)
+      elseif not key and c.keys[e.name] then
+        key = c.keys[e.name]
+        c.ids[id], info[key].id = key, id
+      end
+    end
+  end
+end
+
 --- Takes the sessions of `root` as the daemon tells them; a turn that ended in a session the
 --- user does not look at, nor gets the updates of, is marked for them.
 function M.set_list(root, list)
@@ -258,6 +285,7 @@ function M.set_list(root, list)
   end
   local c = of(root)
   c.supported = true
+  follow_ids(root, list)
   local before = {}
   for _, e in ipairs(c.list) do
     before[e.name] = conn.val(e.state)
@@ -320,6 +348,9 @@ local function forget(key)
   end
   local shown = c.current == name
   c.keys[name], c.subscribed[key], c.attention[name] = nil, nil, nil
+  if info[key].id then
+    c.ids[info[key].id] = nil
+  end
   require("dev.permission").forget(key)
   if shown then
     -- Before its buffers go: the panel's windows keep theirs.
@@ -348,7 +379,7 @@ M.forget = forget
 
 --- Follows the rename of session `from` of `root` to `to`: its key stays, its draft and
 --- buffers take the new name.
-local function renamed(root, from, to)
+function renamed(root, from, to)
   local c = ctx[root]
   local key = c and c.keys[from]
   if not key or from == to then

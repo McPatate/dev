@@ -874,7 +874,7 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(math.max(10, math.floor(vim.o.lines * 0.4)), vim.api.nvim_win_get_height(conv), "conversation height")
   eq(3, vim.fn.winheight(inp), "input text height")
   eq(vim.o.columns, vim.api.nvim_win_get_width(inp), "full width")
-  eq(vim.o.columns - require("dev.agents").WIDTH - 1, vim.api.nvim_win_get_width(conv), "beside the strip")
+  eq(vim.o.columns - require("dev.agents").width() - 1, vim.api.nvim_win_get_width(conv), "beside the strip")
   eq(screen_row(conv) + vim.api.nvim_win_get_height(conv) + 1, screen_row(inp), "input under the conversation")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(inp) + vim.api.nvim_win_get_height(inp), "input at the bottom")
   ok(vim.wo[inp].winfixheight, "input winfixheight")
@@ -1502,9 +1502,11 @@ test("the agents strip is open beside the conversation with the panel, <leader>a
     vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false),
     "main and its state"
   )
-  eq(agents.WIDTH, width(w), "its width")
+  eq(agents.width(), width(w), "its width")
+  eq(agents.NARROW_WIDTH, agents.width(), "narrower in an editor of 80 columns")
   eq(vim.api.nvim_win_get_height(conv), vim.api.nvim_win_get_height(w), "as high as the conversation")
   eq(vim.api.nvim_win_get_position(conv)[1], vim.api.nvim_win_get_position(w)[1], "beside it")
+  eq(0, vim.api.nvim_win_get_position(w)[2], "on its left")
   eq(vim.o.columns, width(input_win), "the input under both, the whole width")
   eq(vim.o.columns, width(conv) + 1 + width(w), "the conversation gave it its width")
 
@@ -3731,6 +3733,30 @@ local function requests(path)
   }
 end
 
+test("an edit made while several sessions' turns ran names them all", function()
+  vim.api.nvim_set_current_win(main_win)
+  local after = "e1\nE2\ne3\ne4\ne5\ne6\n"
+  local several = {
+    author = "agent",
+    agent = "Claude Code",
+    one_of = { { author = "agent", agent = "Claude Code", session = "oak" }, { author = "agent", agent = "OpenCode" } },
+  }
+  new_review({
+    {
+      path = "src/e.lua",
+      status = "M",
+      before = "e1\ne2\ne3\ne4\ne5\ne6\n",
+      after = after,
+      origins = { several },
+      lines = { { start = 2, count = 1, origin = 0 } },
+    },
+  }, e_file, after)
+  review_step("1DevReviewNext", "review 1/1 · hunk 1/1 · one of: oak, main")
+  notifications = {}
+  vim.cmd("DevReviewOrigin")
+  eq({ "dev: review: made while several turns ran, by one of: oak, main" }, messages(), "no transcript to go to")
+end)
+
 test("a hunk the agent made after the review was fetched gets its origin, the latest of them", function()
   vim.api.nvim_set_current_win(main_win)
   local before = "e1\ne2\ne3\ne4\ne5\ne6\n"
@@ -3899,7 +3925,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
   set_review(3, 3)
   panel.open(root)
   local conv = panel.conv_of(panel.input_win())
-  local beside = vim.o.columns - require("dev.agents").WIDTH - 1
+  local beside = vim.o.columns - require("dev.agents").width() - 1
   ok(not tree.is_open(), "closed by the user in an earlier test")
   vim.cmd("DevReviewTree")
   local win = vim.api.nvim_get_current_win()
@@ -3912,13 +3938,13 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
     return shown()[1]:find("left", 1, true) ~= nil
   end, "the walk")
   eq({
-    " agent's changes · 3 of 3 left",
-    " ▾ src/",
-    "   ▾ deep/only/",
-    "     ○ 2 g.lua",
-    "   ○ 1 f1.lua",
-    " ○ 3 top.lua",
-  }, shown(), "directories first, a chain of them on one line, the walk's numbers")
+    " ▾ ● proj · 3 files left",
+    "   ▾ src/",
+    "     ▾ deep/only/",
+    "       ○ 2 g.lua",
+    "     ○ 1 f1.lua",
+    "   ○ 3 top.lua",
+  }, shown(), "the review in use, open: directories first, a chain of them on one line, the walk's numbers")
   eq(0, vim.api.nvim_win_get_position(win)[1], "at the top")
   eq(0, vim.api.nvim_win_get_position(win)[2], "on the left")
   eq(tree.WIDTH, vim.api.nvim_win_get_width(win), "its width")
@@ -3943,24 +3969,24 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
       end
     end
   end
-  eq(" ○ 3 top.lua", marked(), "the current file marked")
+  eq("   ○ 3 top.lua", marked(), "the current file marked")
   review_step("1DevReviewNext", "review 1/3 · hunk 1/1 · Claude Code")
-  eq("   ○ 1 f1.lua", marked(), "the tree follows the walk")
+  eq("     ○ 1 f1.lua", marked(), "the tree follows the walk")
   eq(5, vim.api.nvim_win_get_cursor(win)[1], "its cursor too")
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
   wait(function()
-    return shown()[5] == "   ✓ 1 f1.lua"
+    return shown()[5] == "     ✓ 1 f1.lua"
   end, "approved")
-  eq(" agent's changes · 2 of 3 left", shown()[1], "the count")
+  eq(" ▾ ● proj · 2 files left", shown()[1], "the count")
   wait(function()
-    return marked() == "     ○ 2 g.lua"
+    return marked() == "       ○ 2 g.lua"
   end, "on to the next file")
 
   vim.api.nvim_set_current_win(win)
   vim.api.nvim_win_set_cursor(win, { 3, 0 })
   vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   eq(
-    { " agent's changes · 2 of 3 left", " ▾ src/", "   ▸ deep/only/", "   ✓ 1 f1.lua", " ○ 3 top.lua" },
+    { " ▾ ● proj · 2 files left", "   ▾ src/", "     ▸ deep/only/", "     ✓ 1 f1.lua", "   ○ 3 top.lua" },
     shown(),
     "closed"
   )
@@ -4374,16 +4400,44 @@ local function as_context(...)
   end, "the contexts")
 end
 
-test("outside a PR or branch context only the agent walk exists", function()
+--- Makes the review of `source` (`changes` or `pr`) of the root the one in use, as `<CR>` in the
+--- review tree does.
+local function pick(source)
+  local r = require("dev.review")
+  for _, node in ipairs(r.nodes(root)) do
+    if node.source == source then
+      return r.select_node(node)
+    end
+  end
+  error("no review " .. source)
+end
+
+--- The line of the review tree of the review in use, nil while the tree is closed.
+local function active_line()
+  local buf = vim.fn.bufnr("dev://review-tree")
+  if buf < 0 or #vim.fn.win_findbuf(buf) == 0 then
+    return nil
+  end
+  for _, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if l:find("●", 1, true) then
+      return l
+    end
+  end
+end
+
+test("outside a PR or branch context the review tree lists the agent's changes alone", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(e_file)
-  notifications = {}
   local before = #received("dev/pr/review")
-  vim.cmd("DevReviewWalk github")
-  eq({ "dev: only the agent walk here: the GitHub walk is in PR and branch contexts" }, messages(), "said")
-  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+  eq(
+    { "changes" },
+    vim.tbl_map(function(n)
+      return n.source
+    end, require("dev.review").nodes(root))
+  )
   eq(before, #received("dev/pr/review"), "nothing asked")
   ok(not dev.status():find("PR", 1, true), "the changes: " .. dev.status())
+  eq("", vim.fn.maparg("<leader>av", "n"), "no walk toggle")
 end)
 
 test("in a PR context the keys walk the agent's changes when it has some, else the PR's diff, until a pick", function()
@@ -4422,15 +4476,11 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
   -- A new editor session for the tree: it opens with the GitHub walk too.
   require("dev.tree").close()
   package.loaded["dev.tree"] = nil
-  local function tree_title()
-    local buf = vim.fn.bufnr("dev://review-tree")
-    return buf > 0 and #vim.fn.win_findbuf(buf) > 0 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or nil
-  end
   review_step("DevReviewNext", "PR #12 · 1/2 · hunk 1/2 · a1b2c3d fix the parser")
   eq(p1, vim.api.nvim_buf_get_name(0), "the PR's first file")
   wait(function()
-    return tree_title() == " PR #12 · 2 of 2 left"
-  end, "the tree opened on the PR's walk")
+    return active_line() == " ▾ ● #12 · 0 of 2 viewed"
+  end, "the tree opened on the PR's walk: " .. tostring(active_line()))
   eq("", vim.bo.buftype, "the cursor stays in the file")
 
   -- The agent changed something: its walk.
@@ -4449,11 +4499,11 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
   new_review(changes, e_file, after)
   review_step("1DevReviewNext", "review 1/1 · hunk 1/2 · Claude Code")
   wait(function()
-    return tree_title() == " agent's changes · 1 of 1 left"
-  end, "the tree follows: " .. tostring(tree_title()))
+    return active_line() == " ▾ ● proj · 1 file left"
+  end, "the tree follows: " .. tostring(active_line()))
 
   -- A pick sticks, whatever the agent has.
-  vim.cmd("DevReviewWalk github")
+  pick("pr")
   review.refresh(root)
   wait(function()
     return dev.status():find("PR #12", 1, true) ~= nil
@@ -4467,10 +4517,13 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
     return #messages() > 0
   end, "the message")
   wait(function()
-    return vim.tbl_contains(messages(), "dev: PR #12: nothing to review · 1 file in the agent's changes (<leader>av)")
+    return vim.tbl_contains(
+      messages(),
+      "dev: PR #12: nothing to review · 1 file in the agent's changes (pick it in the review tree, <leader>af)"
+    )
   end, "the other walk named: " .. table.concat(messages(), " | "))
 
-  vim.cmd("DevReviewWalk agent")
+  pick("changes")
   assert(client():request_sync("test/pr", { number = 12, files = pr_files }, 2000))
   assert(client():request_sync("test/review", { files = {} }, 2000))
   set_review(0)
@@ -4482,7 +4535,11 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
   wait(function()
     return #messages() > 0
   end, "the message")
-  eq({ "dev: nothing to review · 2 files in PR #12 (<leader>av)" }, messages(), "and the reverse")
+  eq(
+    { "dev: nothing to review · 2 files in PR #12 (pick it in the review tree, <leader>af)" },
+    messages(),
+    "and the reverse"
+  )
   require("dev.tree").close()
   vim.cmd.edit(main)
 end)
@@ -4525,9 +4582,7 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
     },
   }
   assert(client():request_sync("test/pr", { number = 12, files = files }, 2000))
-  notifications = {}
-  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
-  eq({ "dev: walking the GitHub diff of PR #12" }, messages(), "toggled, and said which")
+  pick("pr")
   local pr_reviews = #received("dev/pr/review")
   review_step("1DevReviewNext", "PR #12 · 1/2 · hunk 1/2 · a1b2c3d fix the parser")
   eq(p1, vim.api.nvim_buf_get_name(0), "p1")
@@ -4592,41 +4647,50 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
   eq({ "dev: mark all 1 file of PR #12 viewed?", { "yes", "no" } }, selects.confirm_shown, "asked, in its words")
 
   -- Each source keeps its walk.
-  notifications = {}
-  vim.cmd("DevReviewWalk agent")
-  eq({ "dev: walking the agent's changes" }, messages(), "said")
+  pick("changes")
   eq(nil, review_header(), "the PR's header gone")
   vim.cmd.edit(e_file)
   eq("OpenCode idle · review 1/1", dev.status(), "the changes' walk")
   review_step("DevReviewHunk", "review 1/1 · hunk 2/2 · Claude Code")
-  vim.cmd("DevReviewWalk github")
+  pick("pr")
   vim.cmd.edit(p2)
   eq("OpenCode idle · PR #12 · 2/2", dev.status(), "the PR's walk, where it was")
   review_step("1DevReviewNext", "PR #12 · 1/2 · viewed")
 end)
 
-test("the bar and the tree say which walk the keys drive, and follow a toggle", function()
+test("the review tree lists every review, marks the one in use and makes another one in use", function()
   local tree = require("dev.tree")
   vim.cmd.edit(e_file)
-  vim.cmd("DevReviewWalk github")
+  pick("pr")
   tree.open()
-  local function title()
-    local buf = vim.fn.bufnr("dev://review-tree")
-    return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function shown()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end
   wait(function()
-    return title() == " PR #12 · 1 of 2 left"
-  end, "the GitHub walk in the tree")
-  vim.cmd.wincmd("p")
-  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+    return active_line() == " ▾ ● #12 · 1 of 2 viewed"
+  end, "the GitHub walk in use: " .. vim.inspect(shown()))
+  eq(" ▸ proj · 1 file left", shown()[1], "the agent's changes, closed")
+  -- <CR> on a file of the agent's changes: their walk is the one in use.
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   wait(function()
-    return title() == " agent's changes · 1 of 1 left"
-  end, "the agent walk in the tree")
-  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+    return shown()[2] == "   ○ 1 e.lua" or shown()[3] == "     ○ 1 e.lua"
+  end, "its files: " .. vim.inspect(shown()))
+  local row
+  for i, l in ipairs(shown()) do
+    if l:find("e.lua", 1, true) then
+      row = i
+    end
+  end
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   wait(function()
-    return title() == " PR #12 · 1 of 2 left"
-  end, "back")
+    return active_line() ~= nil and active_line():find("proj", 1, true) ~= nil
+  end, "the agent walk in use: " .. vim.inspect(shown()))
+  eq(e_file, vim.api.nvim_buf_get_name(0), "the file")
   tree.close()
+  pick("pr")
   -- Everything viewed: the bar still names the walk.
   assert(client():request_sync("test/pr", { number = 12, files = {} }, 2000))
   vim.cmd("DevReviewRestart")
@@ -4643,6 +4707,195 @@ test("the bar and the tree say which walk the keys drive, and follow a toggle", 
   wait(function()
     return not dev.status():find("PR", 1, true)
   end, "the agent walk: " .. dev.status())
+end)
+
+test("the review tree approves the files of a line or a selection, and takes an approval back", function()
+  local tree = require("dev.tree")
+  vim.api.nvim_set_current_win(main_win)
+  local files = {}
+  for i, path in ipairs({ "src/t1.lua", "src/t2.lua", "top2.lua" }) do
+    vim.fn.writefile({ "a", "B" .. i }, root .. "/" .. path)
+    files[i] = {
+      path = path,
+      status = "M",
+      before = "a\nb\n",
+      after = ("a\nB%d\n"):format(i),
+      origins = { rework },
+      lines = { { start = 2, count = 1, origin = 0 } },
+    }
+  end
+  new_review(files, root .. "/src/t1.lua", "a\nB1\n")
+  set_review(3, 3)
+  tree.open()
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_win_get_buf(win)
+  local function shown()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  local function row(text)
+    for i, l in ipairs(shown()) do
+      if l:find(text, 1, true) then
+        return i
+      end
+    end
+  end
+  wait(function()
+    return row("top2.lua") ~= nil
+  end, "the files: " .. vim.inspect(shown()))
+  eq("dev: approve the file, directory or review on the line", vim.fn.maparg("a", "n", false, true).desc, "a")
+  eq(
+    "dev: take back the approval of the file, directory or review on the line",
+    vim.fn.maparg("u", "n", false, true).desc,
+    "u"
+  )
+  local approvals = #received("dev/approve")
+  notifications = {}
+  vim.api.nvim_win_set_cursor(win, { row("src/"), 0 })
+  vim.api.nvim_feedkeys("a", "x", false)
+  wait(function()
+    return #received("dev/approve") == approvals + 1
+  end, "one request")
+  eq({
+    { path = "src/t1.lua", content = "a\nB1\n" },
+    { path = "src/t2.lua", content = "a\nB2\n" },
+  }, received("dev/approve")[approvals + 1].params.files, "the files of the directory")
+  eq({ "dev: approved 2 files" }, messages(), "said in one line")
+  wait(function()
+    return shown()[row("t1.lua")]:find("✓", 1, true) ~= nil
+  end, "checked, still listed")
+  -- A selection of lines.
+  vim.api.nvim_win_set_cursor(win, { row("t1.lua"), 0 })
+  notifications = {}
+  vim.api.nvim_feedkeys("Vju", "x", false)
+  wait(function()
+    return #received("dev/unapprove") > 0
+  end, "taken back")
+  eq({ "src/t1.lua", "src/t2.lua" }, received("dev/unapprove")[1].params.files, "both, in one request")
+  wait(function()
+    return #messages() > 0
+  end, "said")
+  eq({ "dev: took back the approval of 2 files" }, messages(), "in one line")
+  wait(function()
+    return shown()[row("t1.lua")]:find("○", 1, true) ~= nil
+  end, "waiting again, under its number: " .. vim.inspect(shown()))
+  -- From a walk: <leader>ax on the file.
+  review_step("1DevReviewNext", "review 1/3 · hunk 1/1 · Claude Code")
+  vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
+  wait(function()
+    return #received("dev/approve") == approvals + 2
+  end, "approved in the walk")
+  vim.cmd.edit(root .. "/src/t1.lua")
+  notifications = {}
+  vim.api.nvim_feedkeys(vim.keycode("\\ax"), "x", false)
+  wait(function()
+    return #received("dev/unapprove") == 2
+  end, "<leader>ax")
+  eq({ "src/t1.lua" }, received("dev/unapprove")[2].params.files, "the file")
+  tree.close()
+  set_review(0)
+end)
+
+test("opening and closing the review tree leaves the panel as it is, the strip and a side window open", function()
+  local tree = require("dev.tree")
+  vim.api.nvim_set_current_win(main_win)
+  panel.open(root)
+  require("dev.agents").set(true)
+  local function layout()
+    local p = {}
+    for _, w in ipairs({ panel.conv_of(panel.input_win()), panel.input_win() }) do
+      p[#p + 1] = { w, vim.api.nvim_win_get_width(w), vim.api.nvim_win_get_height(w) }
+    end
+    return p
+  end
+  local before = layout()
+  for _ = 1, 2 do
+    vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
+    ok(tree.is_open(), "open")
+    eq(before, layout(), "the panel as it was, open")
+    vim.cmd.wincmd("p")
+    vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
+    ok(not tree.is_open(), "closed")
+    eq(before, layout(), "the panel as it was, closed")
+  end
+  -- A window on the left of everything, as neo-tree's.
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("topleft 20vsplit")
+  local side = vim.api.nvim_get_current_win()
+  vim.api.nvim_exec_autocmds("WinResized", {})
+  vim.api.nvim_set_current_win(main_win)
+  before = layout()
+  vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
+  ok(tree.is_open() and panel.is_open(root), "open, the panel too")
+  vim.cmd.wincmd("p")
+  vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
+  ok(panel.is_open(root), "the panel stays")
+  eq(vim.o.columns, vim.api.nvim_win_get_width(panel.input_win()), "the whole width")
+  vim.api.nvim_win_close(side, true)
+end)
+
+test("the folded attachment shows at once, under markdown's conceal, with no filler row", function()
+  vim.o.conceallevel = 2
+  vim.api.nvim_set_current_win(main_win)
+  panel.open(root)
+  local buf = input.buf(root)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  local block = { "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -8,7 +8,7 @@" }
+  for i = 1, 8 do
+    block[#block + 1] = "+line " .. i
+  end
+  block[#block + 1] = "```"
+  local win = panel.input_win()
+  vim.treesitter.start(buf, "markdown")
+  vim.api.nvim_set_current_win(win)
+  local last = input.append(root, block)
+  vim.api.nvim_win_set_cursor(win, { last, 0 })
+  vim.cmd.redraw()
+  eq(0, vim.wo[win].conceallevel, "nothing concealed in the input")
+  local pos = vim.fn.win_screenpos(win)
+  local rows = {}
+  for r = pos[1], pos[1] + vim.api.nvim_win_get_height(win) - 1 do
+    local line = {}
+    for c = pos[2], pos[2] + 30 do
+      line[#line + 1] = vim.fn.screenstring(r, c)
+    end
+    rows[#rows + 1] = vim.trim(table.concat(line))
+  end
+  ok(vim.tbl_contains(rows, "❯ [a.lua hunk L8-14]"), "the fold line at once: " .. vim.inspect(rows))
+  ok(not vim.iter(rows):any(function(r)
+    return r:match("^%-%-%-") ~= nil
+  end), "no filler row: " .. vim.inspect(rows))
+  eq({ last, 0 }, vim.api.nvim_win_get_cursor(win), "the cursor on the line after")
+  vim.treesitter.stop(buf)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  vim.o.conceallevel = 0
+  vim.api.nvim_set_current_win(main_win)
+end)
+
+test("every dev key says what it does; <leader>a is a group in which-key when it is installed", function()
+  for _, mode in ipairs({ "n", "x" }) do
+    for _, m in ipairs(vim.api.nvim_get_keymap(mode)) do
+      if (m.desc or ""):match("^dev") or m.lhs:match("^\\a") then
+        ok((m.desc or ""):match("^dev: %S"), ("%s %s has a desc: %s"):format(mode, m.lhs, tostring(m.desc)))
+      end
+    end
+  end
+  local bufs = { input.buf(root), activity.buf(root), vim.fn.bufnr("dev://review-tree") }
+  for _, b in ipairs(bufs) do
+    if b > 0 then
+      for _, m in ipairs(vim.api.nvim_buf_get_keymap(b, "n")) do
+        ok((m.desc or ""):match("^dev: %S"), ("%s in %s has a desc"):format(m.lhs, vim.api.nvim_buf_get_name(b)))
+      end
+    end
+  end
+  local added
+  package.loaded["which-key"] = {
+    add = function(spec)
+      added = spec
+    end,
+  }
+  dev.which_key()
+  eq({ { "<leader>a", group = "dev", mode = { "n", "x" } } }, added)
+  package.loaded["which-key"] = nil
 end)
 
 test("the landing page: centred, what fits, out of the buffer and jump lists, gone once a buffer opens", function()
@@ -4677,7 +4930,7 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
   ok(text:find("acme/widget#12", 1, true), "large: the recent contexts")
   local first, last = find(big, "/_\\"), find(big, "|___/  ( )")
   eq(math.floor((48 - 5) / 2), first - 1, "the big title dead centre, vertically")
-  ok(find(big, "(_)=u") < first and find(big, "pick a PR") > last, "the dad above it, the keys under it")
+  ok(find(big, "(_)=u") < first and find(big, "pick a workspace") > last, "the dad above it, the keys under it")
   local _, dad_col = centre(big, "|     (_)=u")
   local _, title_col = centre(big, "/_/ \\_\\")
   eq(title_col, dad_col, "the dad at its left")
@@ -4687,11 +4940,11 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
   local small = landing.render(80, 23, nil)
   local row, col = centre(small, landing.TITLE)
   eq({ 11, 30 }, { row, col }, "80x23: the title as text, dead centre")
-  ok(find(small, "(_)=u") < row and find(small, "pick a PR") > row, "80x23: the small dad above, the keys under")
+  ok(find(small, "(_)=u") < row and find(small, "pick a workspace") > row, "80x23: the small dad above, the keys under")
   local short = landing.render(80, 16, nil)
-  ok(not find(short, "(_)=u") and find(short, "pick a PR"), "80x16: the dad goes first")
+  ok(not find(short, "(_)=u") and find(short, "pick a workspace"), "80x16: the dad goes first")
   local tiny = landing.render(60, 5, nil)
-  ok(not find(tiny, "pick a PR") and find(tiny, landing.TITLE), "60x5: the title alone")
+  ok(not find(tiny, "pick a workspace") and find(tiny, landing.TITLE), "60x5: the title alone")
 
   vim.cmd("tabnew")
   local win, empty = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
@@ -5093,9 +5346,9 @@ test("sessions: <leader>an forks the current session and shows it, subscribed to
     return vim.tbl_contains(conv_lines("oak"), note)
   end, "the note of the fork")
   local subs = vim.tbl_filter(function(m)
-    return m.params.session == "oak"
+    return m.params.session == sessions.id(key_of("oak"))
   end, sreceived("dev/subscribe"))
-  eq(1, #subs, "subscribed to oak once")
+  eq(1, #subs, "subscribed to oak once, by its id")
   wait(function()
     return strip_lines()[3] == "○ oak"
   end, "oak in the strip")
@@ -5196,7 +5449,10 @@ test("sessions: two stream at once, only the one shown drawn live; each keeps it
   wait(function()
     return (strip_lines()[1] or ""):match("^✓ main") ~= nil
   end, "main done while oak is shown")
-  ok(input_bar():find("✓ main is done", 1, true), "the bar says so: " .. input_bar())
+  ok(not input_bar():find("done", 1, true), "the strip alone says so: " .. input_bar())
+  require("dev.agents").set(false)
+  ok(input_bar():find("1 session needs you", 1, true), "the strip closed: a count in the bar: " .. input_bar())
+  require("dev.agents").set(true)
   sessions.cycle(sroot, 1)
   wait(function()
     return (strip_lines()[1] or ""):match("^○ main") ~= nil
@@ -5242,7 +5498,7 @@ test("sessions: a permission in a session not shown waits, marked in the strip a
   end, "oak marked")
   vim.wait(require("dev.permission").PAUSE + 100)
   eq(asked, #selects.permission, "not asked while main is shown")
-  ok(input_bar():find("? oak waits for permission", 1, true), "the bar says so: " .. input_bar())
+  ok(not input_bar():find("permission", 1, true), "the strip alone says so: " .. input_bar())
   eq(before, #notifications, "no notification")
   ok(vim.tbl_contains(conv_lines("oak"), "? permission: Edit in oak"), "its line in oak")
   vim.api.nvim_feedkeys(vim.keycode("\\ap"), "x", false)
@@ -5265,7 +5521,7 @@ test("sessions: a permission in a session not shown waits, marked in the strip a
   wait(function()
     return (strip_lines()[3] or ""):match("^✓ oak") ~= nil
   end, "oak done")
-  ok(input_bar():find("✓ oak is done", 1, true), "the bar says so: " .. input_bar())
+  ok(not input_bar():find("done", 1, true), "the strip alone says so: " .. input_bar())
   eq(before, #notifications, "still no notification")
 end)
 
@@ -5306,6 +5562,34 @@ test("sessions: renamed elsewhere while shown it is followed; deleted, back to m
   eq(-1, vim.fn.bufnr("dev://input" .. sroot .. "#elm"), "its input gone")
   eq({ "○ main", "  idle" }, strip_lines(), "main alone again")
   vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, {})
+end)
+
+test("sessions: one renamed while the editor did not hear it is followed by its id", function()
+  sessions.create(sroot, { blank = true, name = "ash" })
+  wait(function()
+    return sessions.current_name(sroot) == "ash"
+  end, "ash shown")
+  local ash = key_of("ash")
+  wait(function()
+    return sessions.id(ash) ~= nil
+  end, "its id")
+  local id = sessions.id(ash)
+  srequest("test/sessionEvent", { session = "ash", kind = "renamed", name = "fir", quiet = true })
+  local before = #notifications
+  dev_client.subscribe(ash)
+  wait(function()
+    return sessions.current_name(sroot) == "fir"
+  end, "the rename followed")
+  local subs = sreceived("dev/subscribe")
+  eq(id, subs[#subs].params.session, "asked for by its id")
+  eq(ash, key_of("fir"), "the same key")
+  eq(ash, panel.key(), "the same view")
+  eq(before, #notifications, "not taken for a deletion")
+  sessions.go(sroot, sessions.MAIN)
+  srequest("test/sessionEvent", { session = "fir", kind = "deleted" })
+  wait(function()
+    return sessions.id(ash) == nil
+  end, "gone")
 end)
 
 test("sessions: the picker makes, closes, reopens and deletes; delete confirms", function()
@@ -5359,6 +5643,7 @@ test("sessions: a restart subscribes again to the sessions looked at; one gone f
   wait(function()
     return panel.key() == key_of("birch")
   end, "birch shown")
+  local names = { [sessions.id(key_of("birch")) or "birch"] = "birch" }
   local old = sclient()
   old:stop()
   wait(function()
@@ -5373,10 +5658,10 @@ test("sessions: a restart subscribes again to the sessions looked at; one gone f
     return panel.key() == sroot
   end, "back to main")
   local subs = vim.tbl_map(function(m)
-    return m.params.session or "main"
+    return names[m.params.session] or m.params.session or "main"
   end, sreceived("dev/subscribe"))
   table.sort(subs)
-  eq({ "birch", "main" }, subs, "both subscribed to again")
+  eq({ "birch", "main" }, subs, "both subscribed to again, birch by its id")
   eq("dev: session birch was deleted, back to main", messages()[#messages()], "the new daemon has no birch")
 end)
 
@@ -5457,6 +5742,156 @@ test(":DevTop lists the sessions of a context under it, their subagents indented
   ok(rows[5]:match("^%s+cedar%s+%-%s+%-%s+closed") ~= nil, "cedar: " .. rows[5])
   vim.cmd("DevTop")
   set_top({})
+end)
+
+test("permission options: always allow offered, labelled, ordered allow once / always allow / reject", function()
+  local permission = require("dev.permission")
+  local real, asked = vim.ui.select, {}
+  vim.ui.select = function(items, opts, cb)
+    asked[#asked + 1] = { items = items, opts = opts, cb = cb }
+  end
+  local replies = #received("dev/permissionReply")
+  -- As Claude Code's adapter names them, the rejection first (its `defaultToNo` order).
+  local options = {
+    { id = "reject", name = "No", kind = "reject_once" },
+    { id = "allow-with-updates", name = "Yes, and don't ask again for git commands", kind = "allow_always" },
+    { id = "allow-once", name = "Yes", kind = "allow_once" },
+    { id = "never", name = "Reject always", kind = "reject_always" },
+  }
+  permission.push({ root = root, id = "pal", title = "git push", options = options })
+  vim.cmd("DevPermission")
+  wait(function()
+    return #asked == 1
+  end, "prompted")
+  eq("dev: git push", asked[1].opts.prompt, "prompt")
+  eq(
+    { "allow-once", "allow-with-updates", "reject", "never" },
+    vim.tbl_map(function(o)
+      return o.id
+    end, asked[1].items),
+    "order"
+  )
+  eq(
+    { "allow once", "always allow  don't ask again for git commands", "reject", "always reject" },
+    vim.tbl_map(asked[1].opts.format_item, asked[1].items),
+    "labels"
+  )
+  asked[1].cb(asked[1].items[2])
+  wait(function()
+    return #received("dev/permissionReply") == replies + 1
+  end, "answered")
+  eq(
+    { root = root, id = "pal", option_id = "allow-with-updates" },
+    received("dev/permissionReply")[replies + 1].params,
+    "always allow replied"
+  )
+  ok(has_line("✓ permission: Yes, and don't ask again for git commands")(), "its line says so")
+
+  -- Names of other agents that say only their kind; one without a kind as the agent names it.
+  options = {
+    { id = "r", name = "Reject", kind = "reject_once" },
+    { id = "a", name = "Always allow", kind = "allow_always" },
+    { id = "o", name = "Allow once", kind = "allow_once" },
+    { id = "x", name = "Something else" },
+  }
+  permission.push({ root = root, id = "pom", title = "edit", options = options })
+  vim.cmd("DevPermission")
+  wait(function()
+    return #asked == 2
+  end, "prompted again")
+  eq(
+    { "allow once", "always allow", "Something else", "reject" },
+    vim.tbl_map(asked[2].opts.format_item, asked[2].items),
+    "bare names"
+  )
+  asked[2].cb(asked[2].items[1])
+  vim.ui.select = real
+end)
+
+test("permission prompt in fzf-lua: sized to its text, a long command wrapped, a tall one in a preview", function()
+  local permission = require("dev.permission")
+  local shown = {}
+  package.loaded["fzf-lua"] = {
+    fzf_exec = function(items, opts)
+      shown[#shown + 1] = { items = items, opts = opts }
+    end,
+    actions = {
+      act = function(selected, opts)
+        opts.actions.default(selected)
+      end,
+    },
+  }
+  local columns, rows = vim.o.columns, vim.o.lines
+  vim.o.columns, vim.o.lines = 100, 30
+  local options = {
+    { id = "reject", name = "No", kind = "reject_once" },
+    { id = "always", name = "Yes, and don't ask again for git commands", kind = "allow_always" },
+    { id = "once", name = "Yes", kind = "allow_once" },
+  }
+  local replies = #received("dev/permissionReply")
+  local function ask(id, title)
+    permission.push({ root = root, id = id, title = title, options = options })
+    local n = #shown
+    vim.cmd("DevPermission")
+    wait(function()
+      return #shown == n + 1
+    end, "prompted: " .. id)
+    return shown[#shown]
+  end
+  local function answer(s, i)
+    local n = #received("dev/permissionReply")
+    s.opts.fn_selected(i and { s.items[i] }, s.opts)
+    wait(function()
+      return #received("dev/permissionReply") == n + 1
+    end, "answered")
+    return received("dev/permissionReply")[n + 1].params.option_id
+  end
+  local always = "always allow  don't ask again for git commands"
+
+  local s = ask("fs", "git status")
+  eq({ "1 allow once", "2 " .. always, "3 reject" }, s.items, "options, labelled and ordered")
+  eq("git status", s.opts.fzf_opts["--header"], "the title as the header")
+  eq(#always + 5, s.opts.winopts.width, "as wide as the longest line, plus fzf's columns")
+  eq(4 + 1 + 3, s.opts.winopts.height, "border, prompt, separator, one header line, three options")
+  eq("always", answer(s, 2), "always allow answered")
+
+  local long = ("word "):rep(40):sub(1, -2)
+  s = ask("fl", "cat > f <<'EOF'\n" .. long .. "\nEOF")
+  local header = vim.split(s.opts.fzf_opts["--header"], "\n")
+  local room = vim.o.columns - 2 - 5
+  local widest = 0
+  for _, line in ipairs(header) do
+    ok(vim.api.nvim_strwidth(line) <= room, "fits: " .. line)
+    widest = math.max(widest, vim.api.nvim_strwidth(line))
+  end
+  eq(widest + 5, s.opts.winopts.width, "as wide as its widest wrapped line")
+  ok(s.opts.winopts.width <= vim.o.columns - 2, "within the editor")
+  eq("cat > f <<'EOF'", header[1], "first line")
+  eq("EOF", header[#header], "last line")
+  ok(#header > 3, "the long line wrapped")
+  eq(long, table.concat(vim.list_slice(header, 2, #header - 1), " "), "nothing lost")
+  eq(4 + #header + 3, s.opts.winopts.height, "as tall as its lines")
+  eq("once", answer(s, 1), "allow once answered")
+
+  local tall = {}
+  for i = 1, 40 do
+    tall[i] = "echo " .. i
+  end
+  s = ask("ft", table.concat(tall, "\n"))
+  eq(nil, s.opts.fzf_opts["--header"], "no header")
+  eq(vim.o.lines - vim.o.cmdheight - 2, s.opts.winopts.height, "as tall as the editor allows")
+  local file = s.opts.preview:match("^cat '(.*)'$")
+  eq(tall, vim.fn.readfile(file), "the whole command in the preview")
+  s.opts.fn_selected(nil, s.opts)
+  wait(function()
+    return permission.unprompted(root)
+  end, "dismissed")
+  eq(0, vim.fn.filereadable(file), "its file removed")
+  eq("reject", answer(ask("ft"), 3), "asked again, rejected")
+  eq(replies + 3, #received("dev/permissionReply"), "one reply each")
+
+  vim.o.columns, vim.o.lines = columns, rows
+  package.loaded["fzf-lua"] = nil
 end)
 
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do

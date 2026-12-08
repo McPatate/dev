@@ -2,13 +2,26 @@ local api = vim.api
 local conn = require("dev.client")
 local sessions = require("dev.sessions")
 
---- A strip right of the conversation window listing the sessions of its context, each with its
+--- A strip left of the conversation window listing the sessions of its context, each with its
 --- state and its live subagents under it, two lines each: the current session highlighted, the
 --- closed ones dimmed at the end; `<CR>` on a session shows it. Open with the panel unless the
---- user closed it, which holds for the editor session.
+--- user closed it, which holds for the editor session; narrower in a narrow editor, and hidden
+--- when the conversation would be left too little.
 local M = {}
 
-M.WIDTH = 24
+M.WIDTH = 32
+--- Editor widths under which the strip narrows, then hides.
+M.NARROW, M.HIDDEN = 110, 80
+M.NARROW_WIDTH = 24
+
+--- The width of the strip in the editor as it is now; 0 when it hides.
+function M.width()
+  local columns = vim.o.columns
+  if columns >= M.NARROW then
+    return M.WIDTH
+  end
+  return columns >= M.HIDDEN and M.NARROW_WIDTH or 0
+end
 
 --- Whether the strip shows with the panel.
 M.open = true
@@ -89,13 +102,14 @@ end
 --- Two lines for an agent, indented by `indent` columns: `icon name … elapsed`, then `detail`;
 --- and their highlights, the name's in `name_group` when given.
 local function entry(out, hls, indent, icon, group, name, time, detail, name_group)
+  local width = math.max(M.width(), M.NARROW_WIDTH)
   local pad0 = (" "):rep(indent)
-  local room = M.WIDTH - indent - api.nvim_strwidth(icon) - 1
+  local room = width - indent - api.nvim_strwidth(icon) - 1
   local head = cut(name, room - (time ~= "" and #time + 1 or 0))
   local pad = room - api.nvim_strwidth(head) - #time
   local row = #out
   out[row + 1] = ("%s%s %s%s"):format(pad0, icon, head, time ~= "" and (" "):rep(math.max(1, pad)) .. time or "")
-  out[row + 2] = pad0 .. "  " .. cut(detail, M.WIDTH - indent - 2)
+  out[row + 2] = pad0 .. "  " .. cut(detail, width - indent - 2)
   hls[#hls + 1] = { row, indent, indent + #icon, group }
   if name_group then
     hls[#hls + 1] = { row, indent + #icon + 1, indent + #icon + 1 + #head, name_group }
@@ -230,7 +244,8 @@ function M.refresh()
     return
   end
   local buf
-  if M.open then
+  local width = M.width()
+  if M.open and width > 0 then
     buf = buffer(root)
     local live = {}
     local lines, hls, at = render(root, live)
@@ -242,7 +257,7 @@ function M.refresh()
     draw(buf, lines, hls, at)
   end
   -- Not while an autocmd forbids changing the layout: once it is done, once.
-  if not pcall(panel.strip, buf, M.WIDTH) and not retrying then
+  if not pcall(panel.strip, buf, width) and not retrying then
     retrying = true
     vim.schedule(function()
       M.refresh()
@@ -251,10 +266,16 @@ function M.refresh()
   end
 end
 
+--- Whether the strip shows beside the conversation.
+function M.shown()
+  return M.open and M.width() > 0 and require("dev.panel").is_open()
+end
+
 --- Shows the strip with the panel, or not.
 function M.set(open)
   M.open = open
-  M.refresh()
+  -- The bar counts the sessions that need the user while the strip is closed.
+  require("dev.input").refresh()
 end
 
 function M.toggle()
@@ -267,7 +288,7 @@ function M.closed()
 end
 
 function M.setup(group)
-  api.nvim_create_autocmd("TabEnter", { group = group, callback = M.refresh })
+  api.nvim_create_autocmd({ "TabEnter", "VimResized" }, { group = group, callback = M.refresh })
 end
 
 return M

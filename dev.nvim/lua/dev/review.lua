@@ -45,6 +45,8 @@ local no_pr_for = {}
 --- The files left in the PR of the roots whose PR review is not loaded: `{ files?, number?,
 --- stale?, asking? }`, asked again at the next redraw once stale.
 local pr_left = {}
+--- The root of the review in use in each workspace, by home: a tree's, or a review checkout's.
+local active = {}
 
 --- The header shown by the last jump: `{ buf, row, text, autocmds }`; the inline diffs:
 --- `{ buf, entry, anchor, above, lines, rows, mark, tick }[]`, `mark` following the hunk's place
@@ -96,6 +98,18 @@ end
 --- What `root` reviews: outside a PR or branch context the agent's changes; in one, the walk
 --- the user picked in this editor session, else the agent's changes while they hold something
 --- and the GitHub diff when they do not.
+--- What waits for review of the agents' changes in the tree at `root`: hunks, files; from the
+--- daemon's count of its workspace when it is the workspace's one tree, else from the list of
+--- the workspaces.
+local function waiting(root)
+  local st = conn.home(root) == root and conn.states[root]
+  if st and st.review then
+    return tonumber(st.review) or 0, tonumber(st.files)
+  end
+  local hunks, files = require("dev.workspace").tree_review(root)
+  return hunks or 0, files
+end
+
 local function source_of(root)
   local c = require("dev.pr.context").github(root)
   if not c then
@@ -107,8 +121,10 @@ local function source_of(root)
   if chosen[root] then
     return chosen[root]
   end
-  local st = conn.states[root]
-  if no_pr[root] or st and (tonumber(st.review) or 0) > 0 then
+  if c.checkout then
+    return "pr"
+  end
+  if no_pr[root] or waiting(root) > 0 then
     return "changes"
   end
   return "pr"
@@ -118,9 +134,19 @@ local function pr_name(root)
   return require("dev.pr.context").walk_name(root)
 end
 
---- What the messages call review `r`: `review`, or `PR #12`.
+--- Whether the workspace of `root` has several trees: the reviews then say which one.
+local function several(root)
+  local w = require("dev.workspace").of(root)
+  return w ~= nil and #w.trees > 1
+end
+
+--- What the messages call review `r`: `review` (`safetensors review` in a workspace of several
+--- trees), or `PR #12`.
 local function name(r)
-  return r.source == "pr" and pr_name(r.root) or "review"
+  if r.source == "pr" then
+    return pr_name(r.root)
+  end
+  return several(r.root) and require("dev.workspace").tree_name(r.root) .. " review" or "review"
 end
 
 --- File `n` of the walk of `r`: `review 3/12`, or `PR #12 · 3/12`.
@@ -135,7 +161,12 @@ local function say_nothing(r)
   local root = r.root
   local function say(n, where)
     if n and n > 0 then
-      text = ("%s · %d file%s in %s (<leader>av)"):format(text, n, n == 1 and "" or "s", where)
+      text = ("%s · %d file%s in %s (pick it in the review tree, <leader>af)"):format(
+        text,
+        n,
+        n == 1 and "" or "s",
+        where
+      )
     end
     notify(text)
   end
@@ -143,9 +174,9 @@ local function say_nothing(r)
     return notify(text)
   end
   if r.source == "pr" then
-    local st = conn.states[root]
+    local hunks, files = waiting(root)
     local c = reviews[root] and reviews[root].changes
-    local n = st and (tonumber(st.review) or 0) > 0 and (c and c.files and not c.stale and c.left or st.files)
+    local n = hunks > 0 and (c and c.files and not c.stale and c.left or files)
     return say(n, "the agent's changes")
   end
   local other = reviews[root] and reviews[root].pr
@@ -253,6 +284,8 @@ end
 
 --- Ends the walk of `r`: the next one numbers the hunks as they are then.
 local function end_walk(r)
+  -- The review tree goes on showing its files, those done checked, until a walk starts again.
+  r.ended = r.walk or r.ended
   r.walk, r.n = nil, nil
   if r ~= review then
     return
@@ -433,6 +466,7 @@ local function start_walk(r)
     return
   end
   entries_of(r)
+  r.ended = nil
   r.walk = { slots = {}, by_path = {}, total = 0, unseen = 0 }
   for _, f in ipairs(changed_files(r)) do
     local slot = { n = r.walk.total + 1, path = f.path }
@@ -556,9 +590,30 @@ local function session_of(o)
   return session ~= "main" and session or nil
 end
 
+--- An edit made outside a tool call while several sessions' turns ran: `one of: oak, main`;
+--- nil for an origin known for sure.
+local function one_of(o)
+  local list = conn.val(o.one_of)
+  if type(list) ~= "table" or #list == 0 then
+    return nil
+  end
+  local names, seen = {}, {}
+  for _, x in ipairs(list) do
+    local who = session_of(x) or "main"
+    if not seen[who] then
+      seen[who], names[#names + 1] = true, who
+    end
+  end
+  return "one of: " .. table.concat(names, ", ")
+end
+
 local function origin_label(o, room)
   if o.author == "user" then
     return "you"
+  end
+  local several = one_of(o)
+  if several then
+    return several
   end
   if o.author == "commit" then
     return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, room)
@@ -792,8 +847,12 @@ local function load(r, fs, cb)
         f.loads[#f.loads + 1] = done
       else
         f.loads = { done }
+        local gen = r.gen
         conn.request(r.root, SOURCES[r.source].file, { root = r.root, path = f.path }, function(err, res)
-          if err or not res then
+          if gen ~= r.gen then
+            -- Approved or given back meanwhile: what came may be from before; asked again at
+            -- the next need.
+          elseif err or not res then
             f.skipped = err and err.message or "unavailable"
           elseif conn.val(res.skipped) then
             f.skipped = res.skipped
@@ -964,15 +1023,21 @@ function step(dir, from)
   end
 end
 
---- The review of `root` from its source, which becomes the one in use.
-local function state(root)
+--- The review of `root` from `source`, made empty if there is none yet.
+local function get(root, source)
   reviews[root] = reviews[root] or {}
-  local source = source_of(root)
   local r = reviews[root][source]
   if not r then
     r = { root = root, source = source, gen = 0, total = 0, cbs = {} }
     reviews[root][source] = r
   end
+  return r
+end
+
+--- The review of `root` from its source, which becomes the one in use in its workspace.
+local function state(root)
+  local r = get(root, source_of(root))
+  active[conn.home(root)] = root
   if review ~= r then
     clear_header()
     clear_diff()
@@ -992,7 +1057,7 @@ local function fetched(r, files)
     return fetch(r)
   end
   if files then
-    r.files, r.entries, r.inside = files, nil, nil
+    r.files, r.entries, r.inside, r.back = files, nil, nil, nil
   elseif not r.files then
     r.cbs = {}
     return
@@ -1113,8 +1178,23 @@ end
 --- Runs `cb` once the review of the current root is loaded, loading it if needed; at once on
 --- the list there is while it is fetched again. With `here`, once the content of the file of
 --- the current buffer is in too.
+--- The root of the review the keys act on: that of the review in use in the current
+--- workspace; with `here`, that of the tree of the current file when the review in use is not
+--- its.
+local function current_root(here)
+  local home = conn.root()
+  local buf = api.nvim_get_current_buf()
+  if here and conn.is_file_buf(buf) and not (review and review.root == active[home] and M.in_review(buf)) then
+    local tree = conn.tree(buf)
+    if conn.home(tree) == home then
+      return tree
+    end
+  end
+  return active[home] or require("dev.workspace").focus(home)
+end
+
 local function with_review(cb, here, root)
-  local r = state(root or conn.root())
+  local r = state(root or current_root(here))
   local function go()
     if review ~= r then
       return with_review(cb, here, root)
@@ -1130,7 +1210,7 @@ local function with_review(cb, here, root)
     end
     cb()
   end
-  if r.files and not r.stale then
+  if r.files and not r.stale and not r.back then
     return go()
   end
   r.cbs[#r.cbs + 1] = go
@@ -1152,18 +1232,39 @@ local function refetch(r)
   end
 end
 
---- Fetches the reviews of `root` again if they were loaded: its turn ended, a file was saved,
---- something was approved, or the daemon's count changed.
+--- Fetches the reviews of the workspace of `root` again if they were loaded: a turn ended, a
+--- file was saved, something was approved, or the daemon's count changed.
 function M.refresh(root)
-  if pr_left[root] then
-    pr_left[root].stale = true
+  local home = conn.home(root)
+  for at, c in pairs(pr_left) do
+    if conn.home(at) == home then
+      c.stale = true
+    end
   end
-  for _, r in pairs(reviews[root] or {}) do
-    refetch(r)
+  for at, rs in pairs(reviews) do
+    if conn.home(at) == home then
+      for _, r in pairs(rs) do
+        refetch(r)
+      end
+    end
   end
   -- The walk in use follows what the agent has, unless the user picked one.
-  if review and review.root == root and review.source ~= source_of(root) then
-    with_review(redraw_indicator, nil, root)
+  if review and conn.home(review.root) == home and review.source ~= source_of(review.root) then
+    with_review(redraw_indicator, nil, review.root)
+  end
+  tree_changed()
+end
+
+--- The editor looks at another tree of the workspace at `home`: its review is the one in use.
+function M.focus_changed(home)
+  local root = require("dev.workspace").focus(home)
+  if active[home] ~= root then
+    active[home] = root
+    if review and conn.home(review.root) == home then
+      clear_header()
+      clear_diff()
+    end
+    redraw_indicator()
   end
 end
 
@@ -1176,7 +1277,8 @@ function M.go(dir, nth)
       end_walk(review)
       return say_nothing(review)
     end
-    local fresh = not review.walk
+    -- A walk the review tree numbered was not walked yet.
+    local fresh = not (review.walk and review.n)
     start_walk(review)
     if nth and nth > 0 then
       return land(review.walk.slots[math.min(nth, review.walk.total)])
@@ -1394,7 +1496,6 @@ end
 --- it is loaded, else for the changes the daemon's count, for a PR from a list request once
 --- stale (on entering the root, after an approval, a save, a turn).
 local function files_left(root)
-  local st = conn.states[root]
   local source = source_of(root)
   local r = reviews[root] and reviews[root][source]
   if source == "pr" then
@@ -1418,13 +1519,14 @@ local function files_left(root)
     end
     return c.files
   end
-  if not (st and st.review and st.review > 0) then
+  local hunks, files = waiting(root)
+  if hunks == 0 then
     return nil
   end
   if r and r.files then
     return r.left
   end
-  return st.files
+  return files
 end
 
 --- Sends `params` to the approval request of the source of `r`, then fetches it again.
@@ -1435,7 +1537,7 @@ local function send_approval(r, params)
   conn.request(r.root, SOURCES[r.source].approve, params, function(err, res)
     local left = not err and res and tonumber(conn.val(res.hunks))
     -- Answers may come in another order than the approvals: the count is the last one's.
-    if r.source == "changes" and left and gen == r.gen then
+    if r.source == "changes" and left and gen == r.gen and conn.home(r.root) == r.root then
       local st = conn.state(r.root)
       st.review, st.files = left, tonumber(conn.val(res.files))
       redraw_indicator()
@@ -1560,7 +1662,7 @@ end
 --- Approves the whole working tree of the current root (marks the whole PR viewed), once
 --- confirmed.
 function M.approve_all()
-  local root = conn.root()
+  local root = current_root()
   local n = files_left(root)
   local files = n and count_text(n):gsub(" to review$", "")
   local question
@@ -1588,6 +1690,9 @@ end
 local function origin_name(o)
   if o.author == "commit" then
     return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, TASK_MIN)
+  end
+  if one_of(o) then
+    return one_of(o)
   end
   local sub, session = conn.val(o.subagent), session_of(o)
   return o.author == "user" and "you"
@@ -1790,8 +1895,13 @@ function M.origin()
   if o.author == "commit" then
     return show_commit(root, o, e.file.path)
   end
+  if one_of(o) then
+    return notify(("review: made while several turns ran, by %s"):format(one_of(o)))
+  end
   local sessions = require("dev.sessions")
   local session = conn.val(o.session) or sessions.MAIN
+  -- The transcripts are the workspace's.
+  root = conn.home(root)
   local known = vim.iter(sessions.list(root)):any(function(s)
     return s.name == session
   end)
@@ -1854,36 +1964,10 @@ function M.restart()
     clear_header()
     end_walk(review)
   end
+  if review then
+    review.ended = nil
+  end
   notify(("%s: numbered again at the next move"):format(review and name(review) or "review"))
-end
-
---- Makes `which` (`agent` or `github`, else the other one than now) the walk the review keys
---- drive in the current root; each keeps its place. The GitHub walk exists in PR and branch
---- contexts only.
-function M.use_walk(which)
-  local root = conn.root()
-  local source = which == "agent" and "changes" or which == "github" and "pr" or nil
-  if which and not source then
-    return notify(("no walk %s: agent or github"):format(which))
-  end
-  source = source or (source_of(root) == "pr" and "changes" or "pr")
-  if source == "pr" then
-    if not require("dev.pr.context").github(root) then
-      return notify("only the agent walk here: the GitHub walk is in PR and branch contexts")
-    end
-    no_pr[root] = nil
-  end
-  chosen[root] = source
-  state(root)
-  notify(source == "pr" and "walking the GitHub diff of " .. pr_name(root) or "walking the agent's changes")
-  redraw_indicator()
-  local tree = package.loaded["dev.tree"]
-  if tree and tree.is_open() then
-    M.walk_start(root)
-  elseif source == "pr" then
-    -- Tells now whether there is something to walk.
-    with_review(function() end, nil, root)
-  end
 end
 
 --- The context at `root` changed what it is (a branch whose PR now exists): its GitHub walk is
@@ -1899,7 +1983,8 @@ end
 
 --- What the bar and the statusline say about the review of `root`: the place in the walk, else
 --- the number of files waiting; nil when none waits.
-function M.indicator(root)
+function M.indicator(home)
+  local root = active[home] or require("dev.workspace").focus(home)
   local r = reviews[root] and reviews[root][source_of(root)]
   local path = r and r.walk and inside(r, api.nvim_get_current_buf())
   local slot = path and r.walk.by_path[path]
@@ -1916,7 +2001,7 @@ function M.indicator(root)
   if not (n and n > 0) then
     return nil
   end
-  return count_text(n)
+  return several(root) and ("%s: %s"):format(require("dev.workspace").tree_name(root), count_text(n)) or count_text(n)
 end
 
 --- `entry` as a unified diff with up to 3 lines of context that stay clear of its neighbours.
@@ -1975,7 +2060,7 @@ function M.setup(group)
     group = group,
     callback = function(ev)
       -- What is left of a PR is asked again on entering its root (after a context switch too).
-      local root = conn.is_file_buf(ev.buf) and conn.root(ev.buf)
+      local root = conn.is_file_buf(ev.buf) and conn.tree(ev.buf)
       if root and root ~= entered then
         entered = root
         if pr_left[root] then
@@ -2012,8 +2097,8 @@ function M.setup(group)
           return
         end
         local path = vim.fs.normalize(vim.fn.fnamemodify(ev.match, ":p"))
-        local root = conn.root(ev.buf)
-        if not (conn.under(root, path) and working(root)) then
+        local root = conn.tree(ev.buf)
+        if not (conn.under(root, path) and working(conn.home(root))) then
           return
         end
         local stat = vim.uv.fs_stat(path)
@@ -2043,6 +2128,324 @@ function M.setup(group)
       end
     end,
   })
+end
+
+-- The review tree's side: every review of a workspace, each a node.
+
+--- The reviews of the workspace at `home`, in order: per tree its agent's changes, then the
+--- GitHub diff of each PR (or branch) of its stack. A node: `{ key, source, home, tree, root?,
+--- link?, repo? }`, `root` being where it is reviewed: the tree for its own checked-out branch,
+--- a review checkout once asked for, nil before.
+function M.nodes(home)
+  local ws, context = require("dev.workspace"), require("dev.pr.context")
+  local out = {}
+  for _, t in ipairs(ws.trees(home)) do
+    out[#out + 1] = { key = "changes\0" .. t.path, source = "changes", home = home, tree = t, root = t.path }
+    local stack, here = t.stack or {}, ws.checked_out(t)
+    local c = context.github(t.path)
+    if #stack == 0 and c then
+      here = { branch = c.branch, base = c.base, pr = c.number, state = c.state, draft = c.draft }
+      stack = { here }
+    end
+    local repo = t.repo or c and c.repo
+    for _, l in ipairs(stack) do
+      local root = l == here and t.path or l.pr and repo and ws.checkout_of(repo, l.pr) or nil
+      out[#out + 1] = {
+        key = l.pr and repo and ("pr\0%s#%d"):format(repo:lower(), l.pr) or ("branch\0%s\0%s"):format(t.path, l.branch),
+        source = "pr",
+        home = home,
+        tree = t,
+        root = root,
+        link = l,
+        repo = repo,
+      }
+    end
+  end
+  return out
+end
+
+--- The review of `node`, if it was loaded.
+function M.of_node(node)
+  return node.root and reviews[node.root] and reviews[node.root][node.source]
+end
+
+--- Whether `node` is the review in use in its workspace.
+function M.is_active(node)
+  local root = active[node.home] or require("dev.workspace").focus(node.home)
+  return node.root == root and source_of(root) == node.source
+end
+
+--- How many files of `node` are left, and how many it has, as far as known.
+function M.node_counts(node)
+  local r = M.of_node(node)
+  local w = r and (r.walk or r.ended)
+  if w and not r.stale then
+    local left = 0
+    for _, slot in ipairs(w.slots) do
+      left = left + ((w.by_path[slot.path] == slot and not slot.done) and 1 or 0)
+    end
+    return left, vim.tbl_count(w.by_path)
+  end
+  if r and r.files and not r.stale then
+    return r.left or #r.files, nil
+  end
+  if node.source == "changes" then
+    local hunks, files = waiting(node.root)
+    return hunks > 0 and files or 0, nil
+  end
+  local c = node.root and pr_left[node.root]
+  return c and c.files, nil
+end
+
+--- The walk of `node` to show: its slots, the place it is at; nil when there is none.
+function M.node_walk(node)
+  local r = M.of_node(node)
+  local w = r and (r.walk or r.ended)
+  return w
+    and {
+      slots = w.slots,
+      by_path = w.by_path,
+      n = r.walk and r == review and r.n or nil,
+      done = SOURCES[node.source].done,
+    }
+end
+
+--- Calls `cb(root)` with where `node` is reviewed, asking the daemon for a review checkout of
+--- its PR first when its head is checked out nowhere it knows.
+local function resolve(node, cb)
+  if node.root then
+    return cb(node.root)
+  end
+  local l = node.link
+  if not (l and l.pr and node.repo) then
+    return notify(("%s is not checked out anywhere: nothing to review yet"):format(l and l.branch or "?"))
+  end
+  notify(("checking out %s#%d for its review…"):format(node.repo, l.pr))
+  require("dev.pr.context").request("dev/pr/checkout", { repo = node.repo, number = l.pr }, function(err, res)
+    if err or not res then
+      return notify(("no review of %s#%d: %s"):format(node.repo, l.pr, err and err.message or "no answer"))
+    end
+    local path = vim.fs.normalize(res.path)
+    if conn.val(res.checkout) then
+      require("dev.workspace").add_checkout(path, node.home, node.repo, l.pr)
+    end
+    node.root = path
+    cb(path)
+  end, true)
+end
+
+--- Runs `cb(r)` once review `r` of `root` from `source` is loaded and walked (numbered), without
+--- making it the one in use.
+local function loaded(root, source, cb)
+  local r = get(root, source)
+  local function go()
+    if r.files and not r.walk then
+      start_walk(r)
+    end
+    cb(r)
+  end
+  if r.files and not r.stale then
+    return go()
+  end
+  r.cbs[#r.cbs + 1] = go
+  if not r.loading then
+    fetch(r)
+  end
+end
+
+--- Loads the files of `node` (its PR checked out for review first if needed), then `cb()`.
+function M.expand(node, cb)
+  resolve(node, function(root)
+    loaded(root, node.source, function()
+      tree_changed()
+      if cb then
+        cb()
+      end
+    end)
+  end)
+end
+
+--- Makes the review of `node` the one in use in its workspace, and what the PR commands act on.
+local function use(node, root)
+  -- A choice only where there is one.
+  if require("dev.pr.context").github(root) then
+    chosen[root] = node.source
+  end
+  if node.source == "pr" then
+    no_pr[root] = nil
+    if root ~= node.tree.path then
+      require("dev.pr.threads").fetch(root, false)
+    end
+  end
+  require("dev.workspace").set_focus(node.home, root)
+end
+
+--- Makes `node` the review in use in its workspace, without going anywhere.
+function M.select_node(node)
+  resolve(node, function(root)
+    use(node, root)
+    with_review(redraw_indicator, nil, root)
+  end)
+end
+
+--- Makes `node` the review in use in its workspace and goes to its file `path` (to its first
+--- file left without one).
+function M.open_node(node, path)
+  resolve(node, function(root)
+    use(node, root)
+    with_review(function()
+      entries_of(review)
+      start_walk(review)
+      local slot = path and review.walk.by_path[path]
+      if not slot then
+        if review.total == 0 then
+          return say_nothing(review)
+        end
+        return step(1, 0)
+      end
+      land(slot)
+    end, nil, root)
+  end)
+end
+
+--- The paths of `paths` that `r` reviews; approved or viewed (`done`) ones included.
+local function known_paths(r, paths)
+  local w = r.walk or r.ended
+  return vim.tbl_filter(function(p)
+    return file_of(r, p) ~= nil or (w and w.by_path[p] ~= nil)
+  end, paths)
+end
+
+--- Approves (marks viewed) the files `paths` of `r` as the work tree has them, in one request.
+local function approve_paths(r, paths, tries)
+  local function wanted()
+    return vim.tbl_filter(function(f)
+      return vim.tbl_contains(paths, f.path) and not f.skipped
+    end, r.files or {})
+  end
+  local fs = wanted()
+  if #fs == 0 then
+    return notify("nothing to approve there")
+  end
+  load(r, fs, function()
+    -- A fetch that came in meanwhile has the files without their content: fetched again.
+    fs = wanted()
+    if (tries or 0) < 3 and vim.iter(fs):any(function(f)
+      return not (f.before or f.skipped)
+    end) then
+      return approve_paths(r, paths, (tries or 0) + 1)
+    end
+    entries_of(r)
+    local files = {}
+    for _, f in ipairs(fs) do
+      if f.before and f.cur and #f.hunks > 0 then
+        local gone = #f.cur == 0 and not vim.uv.fs_stat(r.root .. "/" .. f.path)
+        files[#files + 1] = { path = f.path, content = gone and vim.NIL or content(f.cur, f.cur_nl) }
+        f.before, f.before_nl, f.hunks = f.cur, f.cur_nl, nil
+        local slot = r.walk and r.walk.by_path[f.path]
+        if slot then
+          slot.done = "approved"
+        end
+      end
+    end
+    if #files == 0 then
+      return notify("nothing to approve there")
+    end
+    r.entries = nil
+    entries_of(r)
+    if r == review then
+      clear_header()
+      sync_diffs()
+    end
+    send_approval(r, { files = files })
+    notify(
+      ("%s %d file%s"):format(r.source == "pr" and "marked viewed" or "approved", #files, #files == 1 and "" or "s")
+    )
+    redraw_indicator()
+  end)
+end
+
+local UNAPPROVE = { changes = "dev/unapprove", pr = "dev/pr/unapprove" }
+
+--- Takes back the approval (the viewed mark) of the files `paths` of `r`: their changes wait
+--- for review again, under the numbers they had.
+local function unapprove_paths(r, paths)
+  conn.request(r.root, UNAPPROVE[r.source], { root = r.root, files = paths }, function(err, res)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        return notify("this daemon cannot take an approval back: update it and :DevRestart")
+      end
+      return notify(message)
+    end
+    local back = conn.val(res and res.unapproved) or {}
+    if #back == 0 then
+      return notify(r.source == "pr" and "none of them was viewed" or "none of them was approved")
+    end
+    if not r.walk and r.ended then
+      r.walk, r.ended = r.ended, nil
+    end
+    for _, p in ipairs(back) do
+      local f = file_of(r, type(p) == "table" and p.path or p)
+      if f then
+        f.before, f.hunks = nil, nil
+      end
+    end
+    -- Its files are those of before until the list comes again.
+    r.entries, r.back = nil, true
+    for _, p in ipairs(back) do
+      local slot = r.walk and r.walk.by_path[type(p) == "table" and p.path or p]
+      if slot and slot.done then
+        slot.done, slot.new = nil, nil
+      end
+    end
+    if r.source == "changes" and conn.home(r.root) == r.root and tonumber(conn.val(res.hunks)) then
+      local st = conn.state(r.root)
+      st.review, st.files = tonumber(conn.val(res.hunks)), tonumber(conn.val(res.files))
+    end
+    r.gen = r.gen + 1
+    if r.loading then
+      r.again = true
+    else
+      fetch(r)
+    end
+    notify(
+      ("%s %d file%s"):format(
+        r.source == "pr" and "marked not viewed" or "took back the approval of",
+        #back,
+        #back == 1 and "" or "s"
+      )
+    )
+    redraw_indicator()
+  end, true)
+end
+
+--- Approves (`approve`) the files `paths` of `node`, or takes their approval back.
+function M.mark(node, paths, approve)
+  resolve(node, function(root)
+    loaded(root, node.source, function(r)
+      paths = known_paths(r, paths)
+      if #paths == 0 then
+        return notify("no file of that review there")
+      end
+      if approve then
+        approve_paths(r, paths)
+      else
+        unapprove_paths(r, paths)
+      end
+    end)
+  end)
+end
+
+--- Takes back the approval of the file of the current buffer in the review in use.
+function M.unapprove_file()
+  with_review(function()
+    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+    if not conn.under(review.root, path) then
+      return notify("this file is not in the review")
+    end
+    unapprove_paths(review, { path:sub(#review.root + 2) })
+  end, true)
 end
 
 return M

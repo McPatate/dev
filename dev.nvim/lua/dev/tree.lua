@@ -1,27 +1,32 @@
 local api = vim.api
 
---- A tree of the files of the walk in use (the agent's changes, or the GitHub diff), on the left
---- of the editor windows: each file with its number in the walk and its state, the file the walk
---- is at marked, the walk named on top. It follows the walk, and never narrows the panel, which
---- keeps the whole width under it. It opens by itself, without the cursor, when a walk goes
---- to a file, unless the user closed it in this editor session.
+--- The review tree, on the left of the editor windows: every review of the current workspace
+--- (per tree its agent's changes, and the GitHub diff of each PR of its stack), each opening on
+--- its files as a directory tree, those done checked; the review in use marked, with the file
+--- its walk is at. It never takes the panel's width: the panel keeps the whole width under it.
+--- It shows by itself with the panel while the workspace has something to review or a PR,
+--- without the cursor, unless the user closed it in this editor session.
 local M = {}
 
 M.WIDTH = 32
 
 local ns = api.nvim_create_namespace("dev.tree")
 
---- The tree: `{ buf?, win?, lines?, rows?, collapsed, n? }`. `rows` holds what each line is
---- (`{ dir = path }` or `{ slot }`), `collapsed` the directories closed by the user, `n` the file
---- the walk was at when last drawn.
-local view = { collapsed = {} }
+--- The tree: `{ buf?, win?, lines?, rows?, home?, collapsed, open, n? }`. `rows` holds what each
+--- line is (`{ node }`, `{ node, dir = path }` or `{ node, slot }`), `collapsed` the directories
+--- closed by the user (by node key and path), `open` whether each node is open (by key; nil
+--- for its default), `asked` the nodes whose files it asked for, `n` the file the walk was at
+--- when last drawn.
+local view = { collapsed = {}, open = {}, asked = {} }
 
---- The user closed the tree: a walk does not open it again until a toggle does.
+--- The user closed the tree: it does not open by itself until a toggle opens it.
 local dismissed = false
 
 function M.highlights()
   local links = {
     DevTreeTitle = "Comment",
+    DevTreeReview = "Title",
+    DevTreeActive = "Special",
     DevTreeDir = "Directory",
     DevTreeTodo = "DiagnosticWarn",
     DevTreeDone = "DiagnosticOk",
@@ -41,21 +46,28 @@ local function is_open()
 end
 M.is_open = is_open
 
+--- The workspace the tree shows: the panel's, else the current buffer's.
+local function home()
+  return require("dev.panel").root() or require("dev.client").root()
+end
+
 --- The directory tree of `slots`: `{ dirs = { [name] = node }, files = { { name, slot } } }`.
-local function build(slots)
+local function build(slots, by_path)
   local top = { dirs = {}, files = {} }
   for _, slot in ipairs(slots) do
-    local parts = vim.split(slot.path, "/", { plain = true })
-    local node = top
-    for i = 1, #parts - 1 do
-      local d = node.dirs[parts[i]]
-      if not d then
-        d = { dirs = {}, files = {} }
-        node.dirs[parts[i]] = d
+    if by_path[slot.path] == slot then
+      local parts = vim.split(slot.path, "/", { plain = true })
+      local node = top
+      for i = 1, #parts - 1 do
+        local d = node.dirs[parts[i]]
+        if not d then
+          d = { dirs = {}, files = {} }
+          node.dirs[parts[i]] = d
+        end
+        node = d
       end
-      node = d
+      node.files[#node.files + 1] = { name = parts[#parts], slot = slot }
     end
-    node.files[#node.files + 1] = { name = parts[#parts], slot = slot }
   end
   return top
 end
@@ -68,76 +80,149 @@ end
 
 local STATES = {
   approved = { "✓", "DevTreeDone" },
+  viewed = { "✓", "DevTreeDone" },
   gone = { "–", "DevTreeGone" },
 }
 local TODO = { "○", "DevTreeTodo" }
 
---- The lines of the tree of walk `w`, what each one is, and their highlights. Directories come
---- first, a chain of directories with nothing else in them on one line.
-local function layout(w)
-  local width = #tostring(#w.slots)
-  local left = 0
-  for _, slot in ipairs(w.slots) do
-    left = left + (slot.done and 0 or 1)
-  end
-  local lines = { (" %s · %d of %d left"):format(w.name, left, #w.slots) }
-  local rows = { {} }
-  local hls = { { 0, 0, #lines[1], "DevTreeTitle" } }
-  local function walk(node, prefix, depth)
-    for _, name in ipairs(sorted_keys(node.dirs)) do
-      local d, label, path = node.dirs[name], name, prefix .. name
-      while next(d.files) == nil and vim.tbl_count(d.dirs) == 1 do
-        local only = next(d.dirs)
-        label, path, d = label .. "/" .. only, path .. "/" .. only, d.dirs[only]
-      end
-      local closed = view.collapsed[path]
-      local indent = ("  "):rep(depth)
-      local line = ("%s %s %s/"):format(indent, closed and "▸" or "▾", label)
-      lines[#lines + 1], rows[#lines + 1] = line, { dir = path }
-      hls[#hls + 1] = { #lines - 1, #indent + 1, #line, "DevTreeDir" }
-      if not closed then
-        walk(d, path .. "/", depth + 1)
-      end
+local function plural(n, word)
+  return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
+end
+
+--- The line of `node`: `safetensors · 4 files left`, `#412 · 3 of 9 viewed`; and whether
+--- nothing is left in it.
+local function node_text(node)
+  local review = require("dev.review")
+  local left, total = review.node_counts(node)
+  local name
+  if node.source == "changes" then
+    name = require("dev.workspace").tree_name(node.tree.path)
+    if left == 0 then
+      return name .. " · nothing to review", true
     end
-    table.sort(node.files, function(a, b)
-      return a.name < b.name
-    end)
-    for _, f in ipairs(node.files) do
-      local slot = f.slot
-      local state = STATES[slot.done] or TODO
-      local indent = ("  "):rep(depth)
-      local number = ("%" .. width .. "d"):format(slot.n)
-      local line = ("%s %s %s %s"):format(indent, state[1], number, f.name)
-      local row = #lines
-      lines[row + 1], rows[row + 1] = line, { slot = slot }
-      local icon = #indent + 1
-      hls[#hls + 1] = { row, icon, icon + #state[1], state[2] }
-      hls[#hls + 1] = { row, icon + #state[1] + 1, icon + #state[1] + 1 + #number, "DevTreeNumber" }
-      if slot.n == w.n then
-        hls[#hls + 1] = { row, icon + #state[1] + 2 + #number, #line, "DevTreeCurrent" }
-      elseif slot.done then
-        hls[#hls + 1] = { row, icon + #state[1] + 2 + #number, #line, "DevTreeGone" }
-      end
+    return left and ("%s · %s left"):format(name, plural(left, "file")) or name, false
+  end
+  name = require("dev.workspace").link_label(node.link)
+  if total then
+    return ("%s · %d of %d viewed"):format(name, total - left, total), left == 0
+  end
+  if left then
+    return ("%s · %s left"):format(name, plural(left, "file")), left == 0
+  end
+  return node.root and name or name .. " · not checked out", false
+end
+
+--- The lines of the tree, what each one is, and their highlights.
+local function layout(h)
+  local review = require("dev.review")
+  local ws = require("dev.workspace")
+  local nodes = review.nodes(h)
+  local keep = {}
+  for _, node in ipairs(nodes) do
+    if node.root and node.root ~= node.tree.path then
+      keep[node.root] = true
     end
   end
-  walk(build(w.slots), "", 0)
+  ws.release_checkouts(h, keep)
+  local lines, rows, hls = {}, {}, {}
+  local function add(line, row, ...)
+    lines[#lines + 1], rows[#lines + 1] = line, row
+    for i = 1, select("#", ...) do
+      local hl = select(i, ...)
+      if hl then
+        hls[#hls + 1] = { #lines - 1, hl[1], hl[2] or #line, hl[3] }
+      end
+    end
+  end
+  for _, node in ipairs(nodes) do
+    local text, done = node_text(node)
+    local active = review.is_active(node)
+    local open = view.open[node.key]
+    if open == nil then
+      open = active and not done
+    end
+    local arrow = open and "▾" or "▸"
+    local mark = active and "● " or ""
+    local line = (" %s %s%s"):format(arrow, mark, text)
+    local at = 2 + #arrow
+    add(
+      line,
+      { node = node },
+      { 1, at - 1, "DevTreeDir" },
+      active and { at, at + #mark - 1, "DevTreeActive" } or nil,
+      { at + #mark, #line, done and "DevTreeGone" or "DevTreeReview" }
+    )
+    local walk = open and review.node_walk(node)
+    if walk then
+      local key = node.key .. "\0"
+      local width = #tostring(#walk.slots)
+      local function walk_dir(d, prefix, depth)
+        for _, name in ipairs(sorted_keys(d.dirs)) do
+          local sub, label, path = d.dirs[name], name, prefix .. name
+          while next(sub.files) == nil and vim.tbl_count(sub.dirs) == 1 do
+            local only = next(sub.dirs)
+            label, path, sub = label .. "/" .. only, path .. "/" .. only, sub.dirs[only]
+          end
+          local closed = view.collapsed[key .. path]
+          local indent = ("  "):rep(depth)
+          local l = ("%s %s %s/"):format(indent, closed and "▸" or "▾", label)
+          add(l, { node = node, dir = path }, { #indent + 1, nil, "DevTreeDir" })
+          if not closed then
+            walk_dir(sub, path .. "/", depth + 1)
+          end
+        end
+        table.sort(d.files, function(a, b)
+          return a.name < b.name
+        end)
+        for _, f in ipairs(d.files) do
+          local slot = f.slot
+          local state = STATES[slot.done] or TODO
+          local indent = ("  "):rep(depth)
+          local number = ("%" .. width .. "d"):format(slot.n)
+          local l = ("%s %s %s %s"):format(indent, state[1], number, f.name)
+          local icon = #indent + 1
+          local name_hl = slot.n == walk.n and "DevTreeCurrent" or slot.done and "DevTreeGone" or nil
+          add(
+            l,
+            { node = node, slot = slot },
+            { icon, icon + #state[1], state[2] },
+            { icon + #state[1] + 1, icon + #state[1] + 1 + #number, "DevTreeNumber" },
+            name_hl and { icon + #state[1] + 2 + #number, nil, name_hl } or nil
+          )
+        end
+      end
+      walk_dir(build(walk.slots, walk.by_path), "", 1)
+      if vim.tbl_isempty(walk.by_path) then
+        add("   nothing to review", { node = node }, { 0, nil, "DevTreeGone" })
+      end
+    elseif open then
+      add("   …", { node = node }, { 0, nil, "DevTreeGone" })
+      -- Open by default (the review in use): its files are asked for once.
+      if not view.asked[node.key] then
+        view.asked[node.key] = true
+        vim.schedule(function()
+          review.expand(node)
+        end)
+      end
+    end
+  end
   return lines, rows, hls
 end
 
---- The line of file `n`, nil when it is in a closed directory.
+--- The line of file `n` of the review in use, nil when it is not shown.
 local function row_of(n)
   for i, r in ipairs(view.rows or {}) do
-    if r.slot and r.slot.n == n then
+    if r.slot and r.slot.n == n and require("dev.review").is_active(r.node) then
       return i
     end
   end
 end
 
---- Opens the directories above `path`.
-local function reveal(path)
+--- Opens the directories above `path` in node `key`.
+local function reveal(key, path)
   local dir = vim.fs.dirname(path)
   while dir ~= "." and dir ~= "" and dir ~= "/" do
-    view.collapsed[dir] = nil
+    view.collapsed[key .. "\0" .. dir] = nil
     dir = vim.fs.dirname(dir)
   end
 end
@@ -146,18 +231,17 @@ end
 --- is in the tree.
 local function draw(focus)
   local buf = view.buf
-  local w, why, root = require("dev.review").walk()
-  view.root = w and w.root or root
-  local lines, rows, hls
-  if w then
-    local current = w.n and w.slots[w.n]
-    if current and current.n ~= view.n then
-      reveal(current.path)
+  view.home = home()
+  local w = require("dev.review").walk()
+  local n = w and w.n
+  if n and n ~= view.n and w.slots[n] then
+    for _, node in ipairs(require("dev.review").nodes(view.home)) do
+      if require("dev.review").is_active(node) then
+        reveal(node.key, w.slots[n].path)
+      end
     end
-    lines, rows, hls = layout(w)
-  else
-    lines, rows, hls = { " " .. why }, { { start = true } }, { { 0, 0, #why + 1, "DevTreeGone" } }
   end
+  local lines, rows, hls = layout(view.home)
   view.rows = rows
   if not vim.deep_equal(lines, view.lines) then
     view.lines = lines
@@ -169,7 +253,6 @@ local function draw(focus)
   for _, h in ipairs(hls) do
     api.nvim_buf_set_extmark(buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
   end
-  local n = w and w.n
   -- The cursor follows the walk, unless the user is in the tree.
   if n ~= view.n or focus then
     view.n = n
@@ -180,28 +263,117 @@ local function draw(focus)
   end
 end
 
---- Redraws the tree, if it is open; on every change of the review and of its walk.
-function M.refresh()
-  if is_open() and api.nvim_buf_is_valid(view.buf) then
-    draw()
+--- Whether the workspace at `h` has something to show: files left to review, or a PR.
+local function wanted(h)
+  local files, prs = require("dev.workspace").summary(h)
+  return files > 0 or prs
+end
+
+local open
+
+--- Shows the tree by itself with the panel when the workspace has something to review, unless
+--- the user closed it.
+function M.auto()
+  if dismissed or is_open() or not require("dev.panel").is_open() then
+    return
+  end
+  local h = home()
+  if h and wanted(h) and not pcall(open, false) then
+    -- Not while an autocmd forbids changing the layout.
+    vim.schedule(function()
+      if not (dismissed or is_open()) and require("dev.panel").is_open() then
+        pcall(open, false)
+      end
+    end)
   end
 end
 
---- Goes to the file on the cursor line, or opens or closes the directory there.
+--- Redraws the tree, if it is open; on every change of the reviews and of the workspaces.
+function M.refresh()
+  if is_open() and api.nvim_buf_is_valid(view.buf) then
+    draw()
+  else
+    M.auto()
+  end
+end
+
+--- The files of the lines `first`..`last`, by node: `{ node, paths?, all? }[]`, `all` for a
+--- node's own line (every file of its review).
+local function selected(first, last)
+  local out, by = {}, {}
+  for i = first, last do
+    local r = view.rows and view.rows[i]
+    if r and r.node then
+      local e = by[r.node.key]
+      if not e then
+        e = { node = r.node, paths = {} }
+        by[r.node.key] = e
+        out[#out + 1] = e
+      end
+      if r.slot then
+        e.paths[#e.paths + 1] = r.slot.path
+      elseif r.dir then
+        local w = require("dev.review").node_walk(r.node)
+        for path in pairs(w and w.by_path or {}) do
+          if vim.startswith(path, r.dir .. "/") then
+            e.paths[#e.paths + 1] = path
+          end
+        end
+      else
+        e.all = true
+      end
+    end
+  end
+  return out
+end
+
+--- Approves (`approve`) the files of lines `first`..`last`, or takes their approval back.
+local function mark(first, last, approve)
+  local review = require("dev.review")
+  for _, e in ipairs(selected(first, last)) do
+    if e.all then
+      review.expand(e.node, function()
+        local w = review.node_walk(e.node)
+        review.mark(e.node, vim.tbl_keys(w and w.by_path or {}), approve)
+      end)
+    elseif #e.paths > 0 then
+      review.mark(e.node, e.paths, approve)
+    end
+  end
+end
+
+local function lines_of_selection()
+  local first, last = vim.fn.line("v"), vim.fn.line(".")
+  vim.cmd("normal! \27")
+  return math.min(first, last), math.max(first, last)
+end
+
+--- Goes to the file on the cursor line, or opens or closes the review or directory there.
 local function enter()
   local r = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
-  if not r then
+  if not (r and r.node) then
     return
   end
+  local review = require("dev.review")
+  if r.slot then
+    return review.open_node(r.node, r.slot.path)
+  end
   if r.dir then
-    view.collapsed[r.dir] = not view.collapsed[r.dir] or nil
+    local key = r.node.key .. "\0" .. r.dir
+    view.collapsed[key] = not view.collapsed[key] or nil
     return draw()
   end
-  if r.slot then
-    require("dev.review").visit(r.slot.n)
-  elseif r.start then
-    require("dev.review").walk_start(view.root)
+  local key = r.node.key
+  local now = view.open[key]
+  if now == nil then
+    local _, done = node_text(r.node)
+    now = review.is_active(r.node) and not done
   end
+  view.open[key] = not now
+  if not now then
+    review.expand(r.node)
+  end
+  draw()
 end
 
 local function buffer()
@@ -216,13 +388,29 @@ local function buffer()
   vim.bo[buf].modifiable = false
   vim.bo[buf].filetype = "dev-tree"
   vim.b[buf].dev_panel = true
-  local function map(lhs, fn, desc)
-    vim.keymap.set("n", lhs, fn, { buf = buf, desc = "dev: " .. desc })
+  local function map(mode, lhs, fn, desc)
+    vim.keymap.set(mode, lhs, fn, { buf = buf, nowait = true, desc = "dev: " .. desc })
   end
-  map("<CR>", enter, "go to the file, or open or close the directory")
-  map("q", M.close, "close the review tree")
+  map("n", "<CR>", enter, "go to the file; open or close the review or directory")
+  map("n", "a", function()
+    local row = api.nvim_win_get_cursor(0)[1]
+    mark(row, row, true)
+  end, "approve the file, directory or review on the line")
+  map("x", "a", function()
+    local first, last = lines_of_selection()
+    mark(first, last, true)
+  end, "approve the selected files")
+  map("n", "u", function()
+    local row = api.nvim_win_get_cursor(0)[1]
+    mark(row, row, false)
+  end, "take back the approval of the file, directory or review on the line")
+  map("x", "u", function()
+    local first, last = lines_of_selection()
+    mark(first, last, false)
+  end, "take back the approval of the selected files")
+  map("n", "q", M.close, "close the review tree")
   -- Its window has a jump list of its own, that leads nowhere else.
-  map("<C-o>", function()
+  map("n", "<C-o>", function()
     require("dev.panel").back()
   end, "back to the editor window")
   api.nvim_create_autocmd("BufWipeout", {
@@ -252,17 +440,47 @@ function M.close()
   close()
 end
 
---- Opens the tree on the left of the editor windows; with `focus`, moves the cursor there and
---- starts the walk of the review of the current root unless one runs.
-local function open(focus)
+--- Closes the tree as the editor switches elsewhere: it comes back with the panel there.
+function M.hide()
+  close(true)
+end
+
+--- The editor window to open the tree left of, so that it takes the width of the editor windows
+--- alone: the leftmost of the editor windows above the panel when they are one window or one
+--- row of windows; nil when they are laid out otherwise.
+local function anchor()
+  local panel = require("dev.panel")
+  local layout = vim.fn.winlayout()
+  if layout[1] ~= "col" then
+    return nil
+  end
+  local top = layout[2][1]
+  local leaves = top[1] == "leaf" and { top } or top[1] == "row" and top[2] or {}
+  for _, l in ipairs(leaves) do
+    if l[1] ~= "leaf" then
+      return nil
+    end
+    local win = l[2]
+    if panel.owns(win) then
+      return nil
+    end
+    if vim.bo[api.nvim_win_get_buf(win)].buftype == "" then
+      return win
+    end
+  end
+end
+
+--- Opens the tree on the left of the editor windows; with `focus`, moves the cursor there.
+function open(focus)
   close(true)
   if focus then
-    -- The review of the root of the current buffer, before the cursor leaves it.
+    -- The review in use, numbered before the cursor leaves the file it is about.
     require("dev.review").walk_start()
   end
   local panel = require("dev.panel")
   local buf = buffer()
-  local win = api.nvim_open_win(buf, focus, { split = "left", win = -1, width = M.WIDTH })
+  local at = anchor()
+  local win = api.nvim_open_win(buf, focus, { split = "left", win = at or -1, width = M.WIDTH })
   for name, value in pairs({
     winfixwidth = true,
     number = false,
@@ -291,11 +509,13 @@ local function open(focus)
       end
     end,
   })
-  panel.fit()
+  if not at then
+    panel.fit()
+  end
   draw(focus)
 end
 
---- Opens the tree and moves the cursor there; the walk opens it by itself again.
+--- Opens the tree and moves the cursor there; it opens by itself again.
 function M.open()
   dismissed = false
   if is_open() then

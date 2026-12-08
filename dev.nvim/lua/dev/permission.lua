@@ -69,17 +69,172 @@ end
 
 local ask
 
+-- Rank and label of the ACP option kinds; another kind ranks between allows and rejections.
+local KINDS = {
+  allow_once = { 1, "allow once" },
+  allow_always = { 2, "always allow" },
+  reject_once = { 4, "reject" },
+  reject_always = { 5, "always reject" },
+}
+
+--- The options of a request in the order they are offered: allow once, always allow, rejections
+--- last; the agent's order otherwise.
+local function ordered(options)
+  local list, rank = {}, {}
+  for i, o in ipairs(options or {}) do
+    list[i] = o
+    rank[o] = (KINDS[o.kind] or { 3 })[1] * 1e6 + i
+  end
+  table.sort(list, function(a, b)
+    return rank[a] < rank[b]
+  end)
+  return list
+end
+
+-- Names that say no more than their kind.
+local BARE = {
+  [""] = true,
+  allow = true,
+  ["allow once"] = true,
+  ["always allow"] = true,
+  ["allow always"] = true,
+  reject = true,
+  ["reject once"] = true,
+  ["always reject"] = true,
+  ["reject always"] = true,
+  deny = true,
+}
+
+--- An option as offered: its kind, then what the agent's name adds to it (Claude's
+--- "Yes, and don't ask again for git commands" is "always allow  don't ask again for git commands").
+local function label(o)
+  local kind = KINDS[o.kind]
+  local name = vim.trim(o.name or "")
+  if not kind then
+    return name
+  end
+  local rest = name:gsub("^[Yy]es%f[%A],?%s*", ""):gsub("^[Nn]o%f[%A],?%s*", ""):gsub("^and%s+", "")
+  return BARE[rest:lower()] and kind[2] or ("%-12s  %s"):format(kind[2], rest)
+end
+
+--- `line` cut into lines of at most `width` cells, at a space when there is one late enough.
+local function wrap(line, width, out)
+  local chars = vim.fn.split(line, "\\zs")
+  local start, cells, space = 1, 0, nil
+  for i, c in ipairs(chars) do
+    local w = vim.api.nvim_strwidth(c)
+    if cells + w > width then
+      local stop = (space and space - start >= width / 2) and space or i - 1
+      out[#out + 1] = table.concat(chars, "", start, stop):gsub("%s+$", "")
+      start, space = stop + 1, nil
+      cells = vim.api.nvim_strwidth(table.concat(chars, "", start, i - 1))
+    end
+    cells = cells + w
+    if c == " " then
+      space = i
+    end
+  end
+  out[#out + 1] = table.concat(chars, "", start)
+  return out
+end
+
+-- Columns fzf adds around the text: the border, the pointer and marker, a right margin.
+local FZF_COLS = 5
+-- Rows it adds: the border, the prompt line, the separator under it.
+local FZF_ROWS = 4
+
+--- Asks `p` in fzf-lua, its window sized to its text: the title (the command, for a shell) as
+--- the header, wrapped to the editor; one too tall for the editor shows whole in a scrolling
+--- preview above the options instead.
+local function fzf_pick(fzf, p, items, on_choice)
+  local lines, picked, width = {}, {}, 0
+  for i, o in ipairs(items) do
+    local text = label(o)
+    lines[i] = ("%d %s"):format(i, text)
+    picked[lines[i]] = o
+    width = math.max(width, vim.api.nvim_strwidth(text))
+  end
+  local prompt = "dev permission> "
+  -- The prompt, a query and the inline match count.
+  width = math.max(width, #prompt + 16)
+  local room = vim.o.columns - 2 - FZF_COLS
+  local title = {}
+  for _, line in ipairs(vim.split(vim.trim(p.title or "permission"), "\n")) do
+    line = line:gsub("\t", "  ")
+    if vim.api.nvim_strwidth(line) > room then
+      wrap(line, room, title)
+    else
+      title[#title + 1] = line
+    end
+  end
+  for _, line in ipairs(title) do
+    width = math.max(width, vim.api.nvim_strwidth(line))
+  end
+  local most = vim.o.lines - vim.o.cmdheight - 2
+  local fits = FZF_ROWS + #title + #items <= most
+  local opts = {
+    prompt = prompt,
+    winopts = {
+      width = math.min(width, room) + FZF_COLS,
+      height = math.min(FZF_ROWS + #items + #title, most),
+      title = " dev: permission ",
+    },
+    fzf_opts = {
+      ["--with-nth"] = "2..",
+      ["--tiebreak"] = "index",
+      ["--multi"] = false,
+      ["--info"] = "inline-right",
+      ["--header"] = fits and table.concat(title, "\n") or nil,
+    },
+  }
+  local chosen
+  opts.actions = {
+    default = function(selected)
+      chosen = selected and picked[selected[1]]
+    end,
+  }
+  local file
+  if not fits then
+    file = vim.fn.tempname()
+    vim.fn.writefile(vim.split(p.title, "\n"), file)
+    opts.preview = "cat " .. vim.fn.shellescape(file)
+    opts.winopts.preview = {
+      hidden = false,
+      layout = "vertical",
+      vertical = ("up:%d"):format(math.max(1, most - FZF_ROWS - #items - 2)),
+      wrap = true,
+      title = false,
+    }
+  end
+  opts.fn_selected = vim.schedule_wrap(function(selected, o)
+    if file then
+      os.remove(file)
+    end
+    fzf.actions.act(selected, o)
+    on_choice(chosen)
+  end)
+  fzf.fzf_exec(lines, opts)
+end
+
+--- Asks for one of `items` of request `p`: with fzf-lua when installed, sized to the request,
+--- else with `vim.ui.select`.
+local function pick(p, items, on_choice)
+  local ok, fzf = pcall(require, "fzf-lua")
+  if ok and type(fzf) == "table" and fzf.fzf_exec then
+    return fzf_pick(fzf, p, items, on_choice)
+  end
+  vim.ui.select(items, {
+    prompt = "dev: " .. (p.title or "permission"),
+    kind = "dev.permission",
+    format_item = label,
+  }, on_choice)
+end
+
 local function prompt(p)
   p.asked = (p.asked or 0) + 1
   local asked = p.asked
   shown = true
-  vim.ui.select(p.options or {}, {
-    prompt = "dev: " .. (p.title or "permission"),
-    kind = "dev.permission",
-    format_item = function(o)
-      return o.name
-    end,
-  }, function(choice)
+  pick(p, ordered(p.options), function(choice)
     -- A prompt another picker replaced may never answer, or answer after it was asked again.
     if active ~= p or p.asked ~= asked then
       return
