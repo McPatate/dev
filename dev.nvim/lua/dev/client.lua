@@ -377,6 +377,9 @@ function M.config()
       ["dev/sessions/changed"] = function(_, params)
         require("dev.sessions").changed(params)
       end,
+      ["dev/session/draft"] = function(_, params)
+        require("dev.sessions").draft(params)
+      end,
       ["dev/prs/changed"] = function(_, params)
         require("dev.pr.context").prs_changed(params)
       end,

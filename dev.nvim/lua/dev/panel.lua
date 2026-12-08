@@ -46,9 +46,16 @@ local CONV_OPTIONS = {
   smoothscroll = false,
 }
 
-local function panel_wins(p)
+--- The windows the panel is made of: closing one closes the panel. The strip is not one of
+--- them: it comes and goes on its own (`M.strip`, `M.fit`).
+local function core_wins(p)
   local wins = { p.conv, p.input }
   wins[#wins + 1] = p.status and p.status.win
+  return wins
+end
+
+local function panel_wins(p)
+  local wins = core_wins(p)
   wins[#wins + 1] = p.strip
   return wins
 end
@@ -274,7 +281,7 @@ local function close_strip(p)
 end
 
 local function open_strip(p, buf, width)
-  local win = api.nvim_open_win(buf, false, { split = "left", win = p.conv, width = width })
+  local win = api.nvim_open_win(buf, false, { split = "right", win = p.conv, width = width })
   wo(win, STRIP_OPTIONS)
   M.own(win)
   p.strip, p.strip_width = win, width
@@ -291,7 +298,7 @@ local function open_strip(p, buf, width)
   })
 end
 
---- Shows `buf` in a strip `width` columns wide left of the conversation window of the current
+--- Shows `buf` in a strip `width` columns wide right of the conversation window of the current
 --- tabpage's panel, as high as it, the input staying under both; closes the strip when `buf` is
 --- nil. Takes no width while closed, and leaves the view of the conversation as it is.
 function M.strip(buf, width)
@@ -307,7 +314,9 @@ function M.strip(buf, width)
   if buf and open and api.nvim_win_get_buf(p.strip) == buf then
     p.strip_width = width
     if api.nvim_win_get_width(p.strip) ~= width then
-      api.nvim_win_set_width(p.strip, width)
+      keep_view(p, function()
+        api.nvim_win_set_width(p.strip, width)
+      end)
     end
     return
   end
@@ -399,10 +408,14 @@ function M.open(root, keep)
     require("dev.activity").align(conv, true)
     require("dev.activity").update_follow(key)
   end
-  local pattern = vim.tbl_map(tostring, panel_wins(p))
+  -- The windows the panel is made of when one closes, not when it opened: the strip may be open
+  -- already (a bar refresh during the open shows it) and `fit` closes it to lay the panel out
+  -- again; the status pane comes and goes with the harness of the session shown.
   local closed = api.nvim_create_autocmd("WinClosed", {
-    pattern = pattern,
-    callback = function()
+    callback = function(ev)
+      if not vim.tbl_contains(core_wins(p), tonumber(ev.match)) then
+        return
+      end
       -- Closing windows is not allowed while one is being closed.
       vim.schedule(function()
         if panels[tab] == p then
@@ -439,6 +452,43 @@ function M.open(root, keep)
   p.autocmds = { closed, entered }
   require("dev.agents").refresh()
   require("dev.tree").auto()
+end
+
+--- Opens or closes the status pane of panel `p` as the harness of the session shown wants it.
+local function restatus(p)
+  local statusline = require("dev.statusline")
+  local wanted = statusline.wanted(p.root)
+  if wanted and not p.status then
+    keep_view(p, function()
+      local status = statusline.open(p.input, p.root)
+      if status then
+        M.own(status.win)
+        p.status = status
+        p.bufs[status.win] = api.nvim_win_get_buf(status.win)
+        api.nvim_win_set_height(status.win, 1)
+        require("dev.input").resize(p.input)
+      end
+    end)
+  elseif not wanted and p.status then
+    local status = p.status
+    p.status, p.bufs[status.win] = nil, nil
+    status.stop()
+    keep_view(p, function()
+      pcall(api.nvim_win_close, status.win, true)
+    end)
+  end
+end
+
+--- Brings the status pane of the current tabpage's panel up to date with the session shown:
+--- there or not, and run again when what it is told changed. With the bars of the input.
+function M.check_status()
+  local p = current()
+  if not p then
+    return
+  end
+  -- Not while an autocmd forbids changing the layout: the next bar update does it.
+  pcall(restatus, p)
+  require("dev.statusline").check(p.root)
 end
 
 --- The editor window the cursor was last in, by tabpage.

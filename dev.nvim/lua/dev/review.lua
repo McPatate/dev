@@ -102,12 +102,16 @@ end
 --- daemon's count of its workspace when it is the workspace's one tree, else from the list of
 --- the workspaces.
 local function waiting(root)
+  -- The tree's own count first: a home that is one of several trees has the sum of them all.
+  local hunks, files = require("dev.workspace").tree_review(root)
+  if hunks then
+    return hunks, files
+  end
   local st = conn.home(root) == root and conn.states[root]
   if st and st.review then
     return tonumber(st.review) or 0, tonumber(st.files)
   end
-  local hunks, files = require("dev.workspace").tree_review(root)
-  return hunks or 0, files
+  return 0, nil
 end
 
 local function source_of(root)

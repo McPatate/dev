@@ -262,6 +262,11 @@ function M.focus(home)
   return first and first.path or home
 end
 
+--- The tree the editor switched to in the workspace at `home`, if it did.
+function M.focused(home)
+  return focus[home]
+end
+
 function M.set_focus(home, path)
   focus[home] = path
 end
@@ -280,6 +285,35 @@ function M.tree_review(path)
       end
     end
   end
+end
+
+--- Takes the review counts of the trees of the workspace at `home` from its `dev/roots` entry:
+--- `trees` (`{ path, review, review_files }[]`) for a workspace of several trees, else its
+--- `review` and `review_files`; a workspace absent from `dev/roots` has 0 everywhere. Whether a
+--- count changed.
+function M.set_counts(home, trees, review, files)
+  local w = by_home[home]
+  if not w then
+    return false
+  end
+  local by = {}
+  for _, t in ipairs(trees or {}) do
+    by[norm(val(t.path))] = t
+  end
+  local changed = false
+  for _, t in ipairs(w.trees) do
+    local c = by[t.path]
+    local r, f = 0, 0
+    if c then
+      r, f = tonumber(val(c.review)) or 0, tonumber(val(c.review_files)) or 0
+    elseif not trees and t.path == home then
+      r, f = review or 0, files or 0
+    end
+    if r ~= tonumber(t.review) or f ~= tonumber(t.review_files) then
+      t.review, t.review_files, changed = r, f, true
+    end
+  end
+  return changed
 end
 
 --- Remembers the review checkout at `path` of PR `repo#number`, reviewed from `home`.

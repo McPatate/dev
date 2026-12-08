@@ -143,7 +143,24 @@ handlers["dev/workspace/create"] = function(s, p, notify)
   local w = { name = p.name, home = home, kind = "made", cwd = home, sessions = { count = 0 }, trees = {} }
   table.insert(s.workspaces, 1, w)
   workspaces_changed(s, notify)
+  if p.adopt_children then
+    return vim.tbl_extend(
+      "force",
+      w,
+      { skipped = { { path = p.adopt .. "/notes", reason = "not a git working tree" } } }
+    )
+  end
   return w
+end
+
+handlers["dev/workspace/addTree"] = function(s, p, notify)
+  local w = workspace(s, p.workspace)
+  if not w then
+    return nil, "there is no workspace " .. p.workspace
+  end
+  w.trees[#w.trees + 1] = { path = p.path, kind = "clone", linked = true, review = 0, review_files = 0, stack = {} }
+  workspaces_changed(s, notify)
+  return { workspace = w.home, tree = p.path, attached = true }
 end
 
 handlers["dev/workspace/rename"] = function(s, p, notify)

@@ -77,7 +77,7 @@ end
 local selects = { agent = 0, permission = {} }
 local open_selects, overlapped = 0, false
 vim.ui.select = function(items, opts, cb)
-  if opts.kind and opts.kind:match("^dev%.session") then
+  if opts.kind and (opts.kind:match("^dev%.session") or opts.kind == "dev.rules") then
     -- Answers what `selects.session(items, opts)` returns, the items shown in `selects.session_shown`.
     selects.session_shown = { prompt = opts.prompt, items = vim.tbl_map(opts.format_item or tostring, items) }
     cb(selects.session and selects.session(items, opts))
@@ -1503,10 +1503,10 @@ test("the agents strip is open beside the conversation with the panel, <leader>a
     "main and its state"
   )
   eq(agents.width(), width(w), "its width")
-  eq(agents.NARROW_WIDTH, agents.width(), "narrower in an editor of 80 columns")
+  eq(agents.MIN_WIDTH, agents.width(), "its narrowest in an editor of 80 columns")
   eq(vim.api.nvim_win_get_height(conv), vim.api.nvim_win_get_height(w), "as high as the conversation")
   eq(vim.api.nvim_win_get_position(conv)[1], vim.api.nvim_win_get_position(w)[1], "beside it")
-  eq(0, vim.api.nvim_win_get_position(w)[2], "on its left")
+  eq(width(conv) + 1, vim.api.nvim_win_get_position(w)[2], "on its right")
   eq(vim.o.columns, width(input_win), "the input under both, the whole width")
   eq(vim.o.columns, width(conv) + 1 + width(w), "the conversation gave it its width")
 
@@ -1516,8 +1516,8 @@ test("the agents strip is open beside the conversation with the panel, <leader>a
   eq({
     "○ main",
     "  idle",
-    "  ● brave-otter       0s",
-    "    3 tools · map the r…",
+    "  ● brave-otter           0s",
+    "    3 tools · map the revie…",
   }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), "main first, then its subagents under it")
   -- The daemon says when a subagent started: its time counts from then, not from when it was seen.
   roots_with({ { id = "a1", name = "brave-otter", task = "map the review code", tools = 3, since = os.time() - 3725 } })
@@ -1557,6 +1557,56 @@ test("the agents strip is open beside the conversation with the panel, <leader>a
   eq(nil, strip(), "closed with the panel")
   panel.open(root)
   ok(strip(), "back with the panel")
+end)
+
+test("the strip is a share of the editor's width, within bounds, hidden when too narrow", function()
+  local agents = require("dev.agents")
+  local columns = vim.o.columns
+  local function widths(list)
+    local out = {}
+    for _, c in ipairs(list) do
+      vim.o.columns = c
+      out[#out + 1] = agents.width()
+    end
+    vim.o.columns = columns
+    return out
+  end
+  eq({ 56, 50, 35, 28, 28, 0 }, widths({ 300, 200, 140, 100, 79, 78 }), "a quarter by default")
+  agents.opts.width = 30
+  eq({ 30, 30, 0 }, widths({ 200, 81, 80 }), "a number of columns")
+  agents.opts.width = 0.25
+end)
+
+test("a window opened beside the panel right after it opened leaves it open, its strip too", function()
+  local agents = require("dev.agents")
+  agents.set(true)
+  panel.open(root)
+  -- Left scrolled up: the open that follows the end again refreshes the bars, which opens the
+  -- strip before the panel is done, as the first open of an editor does.
+  local conv = conv_win()
+  vim.api.nvim_win_set_cursor(conv, { 1, 0 })
+  vim.api.nvim_win_call(conv, function()
+    vim.fn.winrestview({ topline = 1 })
+  end)
+  activity.update_follow(root)
+  eq(false, (activity.follow(root)), "scrolled up")
+  panel.close()
+  panel.open(root)
+  local function strip()
+    return vim.fn.bufwinid("dev://agents" .. root) ~= -1
+  end
+  ok(strip(), "the strip opened with the panel")
+  -- What the review tree does when it opens with the panel: a window on the left of everything,
+  -- after which the panel is laid out again across the whole width, its strip closed and opened.
+  vim.cmd("topleft vsplit")
+  local side = vim.api.nvim_get_current_win()
+  panel.fit()
+  vim.wait(100)
+  local open, input_width = panel.is_open(root), panel.input_win() and vim.api.nvim_win_get_width(panel.input_win())
+  vim.api.nvim_win_close(side, true)
+  ok(open, "the panel stays open")
+  ok(strip(), "its strip too")
+  eq(vim.o.columns, input_width, "the panel the whole width again")
 end)
 
 test("subagent lines: stopped when their turn ends, running while the subagent lives", function()
@@ -2194,7 +2244,8 @@ test("a long tool call description is cut until the cursor is on it", function()
   eq("✓ execute  " .. title, line(), "still full after an update")
   vim.api.nvim_win_set_cursor(win, { 4, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  eq("✓ execute  " .. ("x"):rep(59) .. "…", line(), "cut again when the cursor leaves")
+  local cols = vim.fn.getwininfo(win)[1].width - vim.fn.getwininfo(win)[1].textoff
+  eq("✓ execute  " .. ("x"):rep(cols - 12) .. "…", line(), "cut again when the cursor leaves, to the window")
   ok(not vim.bo[buf].modifiable, "buffer left unmodifiable")
   vim.api.nvim_set_current_win(back)
   panel.close()
@@ -2664,6 +2715,97 @@ test("status pane renders the command's coloured output under the input", functi
   end, "closing the pane closes the panel")
   sl.opts.command = nil
   vim.cmd("DevActivity")
+end)
+
+test("the status command is told the session shown: its harness, model, session, workspace", function()
+  local st = dev_client.state(root)
+  local config = st.config
+  st.config = {
+    {
+      id = "model",
+      name = "Model",
+      category = "model",
+      value = "opus-id",
+      options = { { value = "sonnet-id", name = "Sonnet" }, { value = "opus-id", name = "Opus 4" } },
+    },
+    { id = "effort", name = "Effort", value = "high", options = { { value = "high", name = "High" } } },
+  }
+  local c = dev.status_context(root)
+  st.config = config
+  eq({ id = "opus-id", display_name = "Opus 4" }, c.model, "the model as Claude Code tells it")
+  eq("Status", c.hook_event_name, "Claude Code's shape")
+  eq(root, c.workspace.project_dir, "the workspace's home")
+  eq("opencode", c.dev.agent.id, "the harness")
+  eq("main", c.dev.session.name, "the session")
+  eq(root, c.dev.workspace.home, "dev's workspace")
+  eq("High", c.dev.effort, "the effort")
+  ok(c.dev.state, "the state")
+end)
+
+test("the status command is set per harness, the default Claude Code's statusLine", function()
+  local dir = base .. "/claude-config"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile(
+    { vim.json.encode({ statusLine = { type = "command", command = "claude-line", refreshInterval = 2 } }) },
+    dir .. "/settings.json"
+  )
+  local env = vim.env.CLAUDE_CONFIG_DIR
+  vim.env.CLAUDE_CONFIG_DIR = dir
+  local function resolved(opt)
+    return { dev.status_resolver(opt)(root) }
+  end
+  eq({ "claude-line", 2 }, resolved(nil), "nothing set: Claude Code's for every harness")
+  eq({ "mine", 2 }, resolved({ command = "mine" }), "one for every harness")
+  eq({}, resolved({ opencode = false, default = { command = "other" } }), "none for this harness")
+  eq({ "oc", 5 }, resolved({ opencode = { command = "oc", interval = 5 } }), "this harness's own")
+  eq({ "other", 1 }, resolved({ claude = false, default = { command = "other", interval = 1 } }), "the default")
+  eq({ "claude-line", 2 }, resolved({ claude = { command = "x" } }), "another's set: Claude Code's for this one")
+  vim.env.CLAUDE_CONFIG_DIR = env
+
+  -- The pane comes and goes with what the harness of the session shown wants, the panel stays.
+  local sl = require("dev.statusline")
+  local runs = base .. "/status-runs"
+  local want = true
+  sl.opts = {
+    interval = 1,
+    resolve = function()
+      return want and ("cat >> %s; echo >> %s; echo pane"):format(runs, runs) or nil
+    end,
+    context = function()
+      return { model = { id = want and "a" or "b" } }
+    end,
+  }
+  panel.close()
+  panel.open(root)
+  local function pane()
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, 1, false)[1] == "pane" then
+        return w
+      end
+    end
+  end
+  wait(pane, "the pane")
+  want = false
+  input.refresh()
+  wait(function()
+    return not pane()
+  end, "the pane gone for a harness without one")
+  vim.wait(50)
+  ok(panel.is_open(root), "the panel stays")
+  want = true
+  input.refresh()
+  wait(pane, "the pane back")
+  eq(vim.o.lines - vim.o.cmdheight, screen_row(pane()) + vim.api.nvim_win_get_height(pane()), "at the bottom")
+  local n = #vim.fn.readfile(runs)
+  input.refresh()
+  vim.wait(200)
+  eq(n, #vim.fn.readfile(runs), "not run again while what it is told is the same")
+  sl.opts = { interval = 1, context = sl.opts.context }
+  input.refresh()
+  wait(function()
+    return not pane()
+  end, "no pane without a command")
+  ok(panel.is_open(root), "the panel stays")
 end)
 
 test("restart stops the daemon and resubscribes with a new client, the hint keeping the settings", function()
@@ -5469,7 +5611,11 @@ test("sessions: <leader>ai adds the selection to the draft of a session picked, 
   local before = #notifications
   vim.api.nvim_feedkeys("V" .. vim.keycode("\\ai"), "x", false)
   eq("dev add to session> ", selects.session_shown.prompt, "the picker")
-  eq({ "▸ ○ main  idle", "  ○ oak  idle" }, selects.session_shown.items, "the sessions, main marked")
+  eq(
+    { "▸ ○ main  idle", "  ○ oak  idle", "◆ send to oak now, as a message from main" },
+    selects.session_shown.items,
+    "the sessions, main marked, then sending at once"
+  )
   eq(sroot, panel.key(), "main still shown")
   eq(w, vim.api.nvim_get_current_win(), "the cursor stays")
   eq("n", vim.fn.mode(), "visual mode ended")
@@ -5665,6 +5811,327 @@ test("sessions: a restart subscribes again to the sessions looked at; one gone f
   eq("dev: session birch was deleted, back to main", messages()[#messages()], "the new daemon has no birch")
 end)
 
+test(
+  "sessions: one in its own worktree: its branch in the strip, the tree follows it, landed once confirmed",
+  function()
+    local ws = require("dev.workspace")
+    editor_win()
+    vim.cmd.edit(sfile)
+    choose(item("isolated", true))
+    vim.cmd("DevSession")
+    wait(function()
+      local e = sessions.entry(panel.key())
+      return e and sessions.worktree(e) ~= nil
+    end, "an isolated session shown")
+    local name = sessions.current_name(sroot)
+    local creates = sreceived("dev/session/create")
+    eq(true, creates[#creates].params.isolated, "made isolated")
+    local tree = sroot .. "-" .. name
+    eq(tree, ws.focus(sroot), "the editor looks at its worktree")
+    wait(function()
+      return vim.iter(strip_lines()):any(function(l)
+        return l:find(name .. " ⎇ dev/" .. name, 1, true) ~= nil
+      end)
+    end, "its branch in the strip")
+    sessions.switch(sroot, "main")
+    eq(nil, ws.focused(sroot), "back on main, the focus as it was")
+    sessions.switch(sroot, name)
+    eq(tree, ws.focus(sroot), "and back to the worktree")
+
+    selects.confirm = "yes"
+    local before = #notifications
+    vim.cmd("DevSessionLand")
+    wait(function()
+      return #notifications > before
+    end, "landed")
+    eq(
+      ("dev: land dev/%s into main of %s? a fast-forward, else a merge commit"):format(
+        name,
+        vim.fn.fnamemodify(sroot, ":~")
+      ),
+      selects.confirm_shown[1],
+      "the question names the branch, where and how"
+    )
+    eq(
+      ("dev: landed dev/%s into main of %s (merge, fedcba987654)"):format(name, vim.fn.fnamemodify(sroot, ":~")),
+      messages()[#messages()],
+      "what happened"
+    )
+    local refusal = "the worktree has uncommitted changes, which landing would leave behind: commit them first"
+    srequest("test/kept", { session = name, refuse_land = refusal })
+    before = #notifications
+    vim.cmd("DevSessionLand")
+    wait(function()
+      return #notifications > before
+    end, "refused")
+    eq("dev: " .. refusal, messages()[#messages()], "the refusal as the daemon says it")
+
+    srequest("test/kept", { session = name, dirty = true })
+    sessions.delete(sroot, name)
+    wait(function()
+      local d = sreceived("dev/session/delete")
+      return #d > 0 and d[#d].params.force == true
+    end, "deleted with force once confirmed")
+    ok(
+      selects.confirm_shown[1]:find("its worktree " .. tree .. " has uncommitted changes; land it", 1, true),
+      "what would be lost, asked first: " .. selects.confirm_shown[1]
+    )
+    wait(function()
+      return sessions.current_name(sroot) == "main"
+    end, "back to main")
+    eq(nil, ws.focused(sroot), "the focus as it was")
+    selects.confirm = nil
+  end
+)
+
+test("sessions: messages between sessions in the transcripts, a held one released with <CR> on it", function()
+  editor_win()
+  choose(item("new", "fork"))
+  vim.cmd("DevSession")
+  wait(function()
+    return sessions.current_name(sroot) ~= "main"
+  end, "a session")
+  local name = sessions.current_name(sroot)
+  local long = { "first line" }
+  for i = 2, 9 do
+    long[i] = "line " .. i
+  end
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = {
+      kind = "message_sent",
+      message = 2,
+      to = "main",
+      to_id = "main",
+      text = "done, see the diff",
+      mode = "queue",
+      delivery = "started",
+    },
+  })
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = {
+      kind = "message_received",
+      message = 3,
+      from = "cedar",
+      from_id = "9",
+      from_workspace = "other",
+      text = table.concat(long, "\n"),
+      mode = "queue",
+      hops = 4,
+      delivery = "held",
+      reason = "hop_cap",
+    },
+  })
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = { kind = "turn_started", mode = "raw", note = "please review", from = "cedar", from_id = "9", message = 4 },
+  })
+  srequest(
+    "test/kept",
+    { session = name, held = { { id = 3, from = "cedar", from_id = "9", text = "first line", at = 1 } } }
+  )
+  local held_line = "◆ message from cedar in other · held: hop cap"
+  wait(function()
+    return vim.tbl_contains(conv_lines(name), held_line)
+  end, "the held message")
+  local lines = conv_lines(name)
+  ok(vim.tbl_contains(lines, "◆ sent to main · started"), "the message sent")
+  ok(vim.tbl_contains(lines, "  done, see the diff"), "its text under it")
+  ok(vim.tbl_contains(lines, "  line 9"), "its whole text")
+  ok(vim.tbl_contains(lines, "◆ message from cedar"), "a turn of a message: its band names the sender")
+  ok(vim.tbl_contains(lines, "  please review"), "and its text")
+  ok(not vim.tbl_contains(lines, "❯ please review"), "not as if the user typed it")
+  wait(function()
+    return input_bar():find("1 message held", 1, true) ~= nil
+  end, "the bar says what to do: " .. input_bar())
+
+  local conv = panel.conv_of(panel.input_win())
+  vim.api.nvim_set_current_win(conv)
+  for i, l in ipairs(conv_lines(name)) do
+    if l == held_line then
+      vim.api.nvim_win_set_cursor(conv, { i, 0 })
+    end
+  end
+  choose(function()
+    return "release"
+  end)
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return #sreceived("dev/session/release") > 0
+  end, "released")
+  eq({ root = sroot, session = name, id = 3 }, sreceived("dev/session/release")[1].params, "that message")
+  wait(function()
+    return vim.tbl_contains(conv_lines(name), "◆ message from cedar in other · released")
+  end, "its line says so")
+  eq("dev: released the held message: started", messages()[#messages()], "one line")
+
+  -- In a narrow editor, beside the strip: a tool line is cut to the window, the text of a
+  -- message is wrapped prose under a short line.
+  eq(80, vim.o.columns, "a narrow editor")
+  ok(require("dev.agents").shown(), "the strip open")
+  local cols = vim.fn.getwininfo(conv)[1].width - vim.fn.getwininfo(conv)[1].textoff
+  local args = ('{"to":"main","message":"%s"}'):format(("please look at the review of the parser "):rep(4))
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = {
+      kind = "tool_call",
+      id = "mcp1",
+      tool_kind = "other",
+      title = "mcp__dev__send_message " .. args,
+      status = "in_progress",
+    },
+  })
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = {
+      kind = "message_sent",
+      message = 5,
+      to = "main",
+      to_id = "main",
+      text = args,
+      mode = "queue",
+      delivery = "queued",
+    },
+  })
+  wait(function()
+    return vim.tbl_contains(conv_lines(name), "◆ sent to main · queued")
+  end, "the message")
+  for _, l in ipairs(conv_lines(name)) do
+    if l:find("mcp__dev__send_message", 1, true) then
+      ok(vim.fn.strdisplaywidth(l) <= cols, ("the tool line fits %d columns: %s"):format(cols, l))
+      ok(l:find("…", 1, true), "cut")
+    end
+  end
+  ok(vim.tbl_contains(conv_lines(name), "  " .. args), "the text whole, under it")
+  ok(vim.wo[conv].wrap and vim.wo[conv].linebreak, "wrapped as prose")
+  editor_win()
+end)
+
+test("sessions: a draft goes into the input of its session once, labelled with its sender", function()
+  local name = sessions.current_name(sroot)
+  ok(name ~= "main", "in a session")
+  srequest(
+    "test/kept",
+    { session = name, drafts = { { id = 7, from = "cedar", from_id = "9", text = "look at this\nline 2", at = 1 } } }
+  )
+  wait(function()
+    return vim.tbl_contains(input_lines_of(key_of(name)), "> line 2")
+  end, "the draft in the input")
+  local lines = input_lines_of(key_of(name))
+  local n = 0
+  for i, l in ipairs(lines) do
+    if l == "message from cedar:" then
+      n = n + 1
+      eq("> look at this", lines[i + 1], "quoted")
+    end
+  end
+  eq(1, n, "once")
+  srequest(
+    "test/draftNotify",
+    { session = name, id = "x", draft = { id = 7, from = "cedar", text = "look at this\nline 2" } }
+  )
+  vim.wait(200)
+  local again = 0
+  for _, l in ipairs(input_lines_of(key_of(name))) do
+    again = again + (l == "message from cedar:" and 1 or 0)
+  end
+  eq(1, again, "told again (another editor took it): not twice")
+  ok(history.draft(sroot .. "@" .. name):find("look at this", 1, true), "on disk at once")
+  vim.api.nvim_buf_set_lines(input.buf(key_of(name)), 0, -1, false, {})
+end)
+
+test("sessions: rules: the daemon's always-allow told apart, its notes collapsed, :DevRules removes", function()
+  local permission = require("dev.permission")
+  eq(
+    "always allow this exact command (dev rule)",
+    permission.label({
+      id = "dev:always",
+      kind = "allow_always",
+      name = "Always allow Bash: cargo test",
+      dev_rule = { tool = "Bash", command = "cargo test" },
+    }),
+    "the daemon's"
+  )
+  eq("always allow", permission.label({ id = "always", kind = "allow_always", name = "Always allow" }), "an agent's")
+  eq(
+    "$ cargo test --all\nRun the tests\n\n--- /r/a.rs\n@@ -1 +1 @@\n-old\n+new",
+    permission.text({
+      title = "Bash",
+      command = "cargo test --all",
+      description = "Run the tests",
+      content = { { type = "diff", path = "/r/a.rs", oldText = "old", newText = "new" } },
+    }),
+    "the command, its description, the diff"
+  )
+  eq(
+    "Edit /r/a.rs\nedit the file",
+    permission.text({ title = "Edit", tool_name = "Edit", path = "/r/a.rs", input = { toolSummary = "edit the file" } }),
+    "agy's summary"
+  )
+
+  local name = sessions.current_name(sroot)
+  for _ = 1, 3 do
+    srequest("test/sessionUpdate", {
+      session = name,
+      update = {
+        kind = "note",
+        text = "allowed by rule: Bash: cargo test",
+        rule = 1,
+        description = "Bash: cargo test",
+      },
+    })
+  end
+  srequest("test/sessionUpdate", {
+    session = name,
+    update = { kind = "note", text = "allowed by rule: Read: /r/b", rule = 2, description = "Read: /r/b" },
+  })
+  wait(function()
+    return vim.tbl_contains(conv_lines(name), "· allowed by rule: Read: /r/b")
+  end, "the notes")
+  ok(vim.tbl_contains(conv_lines(name), "· allowed by rule: Bash: cargo test ×3"), "consecutive ones on one line")
+
+  srequest("test/rules", {
+    rules = {
+      {
+        id = 1,
+        home = sroot,
+        agent = "opencode",
+        tool = "Bash",
+        command = "cargo test",
+        created = 0,
+        description = "Bash: cargo test",
+      },
+      {
+        id = 2,
+        home = sroot,
+        agent = "opencode",
+        tool = "Read",
+        path = "/r/b",
+        created = 0,
+        description = "Read: /r/b",
+      },
+    },
+  })
+  selects.confirm = "yes"
+  choose(function(items)
+    return items[2]
+  end)
+  dev.rules(sroot)
+  wait(function()
+    return #sreceived("dev/rules/remove") > 0
+  end, "removed")
+  eq(2, sreceived("dev/rules/remove")[1].params.id, "the rule picked")
+  ok(selects.session_shown.items[1]:find("Bash: cargo test", 1, true), "listed by what they allow")
+  choose(item("clear", true))
+  dev.rules(sroot)
+  wait(function()
+    return #sreceived("dev/rules/clear") > 0
+  end, "cleared")
+  eq(true, sreceived("dev/rules/clear")[1].params.confirm, "once confirmed")
+  selects.confirm = nil
+end)
+
 test("sessions: an older daemon without sessions works as before, with main alone", function()
   local oroot = base .. "/old"
   vim.fn.mkdir(oroot .. "/.git", "p")
@@ -5703,6 +6170,16 @@ test("sessions: an older daemon without sessions works as before, with main alon
   for _, l in ipairs(vim.api.nvim_buf_get_lines(activity.buf(oroot), 0, -1, false)) do
     ok(not l:find("error", 1, true) or l == "✗ error: something went wrong", "no session error: " .. l)
   end
+  before = #notifications
+  sessions.isolate(oroot, "oak")
+  dev.tell(oroot, "oak", "hi")
+  wait(function()
+    return #notifications >= before + 2
+  end, "said")
+  eq({
+    "dev: this daemon cannot isolate sessions: update it and :DevRestart",
+    "dev: this daemon cannot send messages between sessions: update it and :DevRestart",
+  }, vim.list_slice(messages(), before + 1), "one line each")
 end)
 
 test(":DevTop lists the sessions of a context under it, their subagents indented", function()

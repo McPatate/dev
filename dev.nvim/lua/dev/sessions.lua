@@ -212,6 +212,8 @@ function M.attention(root)
       local state = M.state(M.key(root, e.name))
       if state == "waiting" then
         out[#out + 1] = { name = e.name, what = "waiting" }
+      elseif (tonumber(conn.val(e.held)) or 0) > 0 then
+        out[#out + 1] = { name = e.name, what = "held" }
       elseif c.attention[e.name] and not busy(state) then
         out[#out + 1] = { name = e.name, what = c.attention[e.name] }
       end
@@ -303,6 +305,11 @@ function M.set_list(root, list)
   end
   c.list = list
   subagents_of(root, list)
+  for _, e in ipairs(list) do
+    if (tonumber(conn.val(e.drafts)) or 0) > 0 then
+      M.take_drafts(root, e.name)
+    end
+  end
 end
 
 --- A daemon without sessions: its contexts have `main` alone.
@@ -319,6 +326,7 @@ function M.switch(root, name, done)
   local c = of(root)
   local key = M.key(root, name)
   c.current = name
+  M.follow_tree(root)
   c.attention[name] = nil
   if not c.subscribed[key] then
     conn.subscribe(key, done)
@@ -414,6 +422,7 @@ function M.changed(params)
     renamed(root, event.from, event.session)
   end
   M.set_list(root, params.sessions)
+  M.follow_tree(root)
   if event and event.kind == "deleted" then
     local key = ctx[root] and ctx[root].keys[event.session]
     if key then
@@ -441,6 +450,39 @@ end
 function M.bufname(prefix, key)
   local root, name = M.split(key)
   return name == M.MAIN and prefix .. root or ("%s%s#%s"):format(prefix, root, name)
+end
+
+--- The worktree of the isolated session `e` (a list entry), nil for a shared one.
+function M.worktree(e)
+  local isolated = e and conn.val(e.isolated)
+  return isolated and vim.fs.normalize(isolated.tree) or nil
+end
+
+--- The focus of each workspace before the editor went to an isolated session's worktree.
+local focus_before = {}
+
+--- The tree the editor looks at follows the session shown: the worktree of an isolated one
+--- (its review, walk and files), the tree looked at before once back on a shared one.
+function M.follow_tree(root)
+  local ws = require("dev.workspace")
+  local tree = M.worktree(M.entry(M.current(root)))
+  local was = ws.focus(root)
+  if tree then
+    if focus_before[root] == nil then
+      focus_before[root] = ws.focused(root) or false
+    end
+    ws.set_focus(root, tree)
+  elseif focus_before[root] ~= nil then
+    ws.set_focus(root, focus_before[root] or nil)
+    focus_before[root] = nil
+  end
+  if ws.focus(root) ~= was then
+    require("dev.review").focus_changed(root)
+    local tree_view = package.loaded["dev.tree"]
+    if tree_view then
+      tree_view.refresh()
+    end
+  end
 end
 
 -- User actions.
@@ -474,6 +516,29 @@ local function request(root, method, params, cb)
     cb(result)
   end, true)
 end
+
+--- Sends `method`, which daemons before isolated sessions, messages and rules do not have:
+--- such a daemon gets one line saying it cannot `what`. `cb(err, result)`; the daemon's refusals
+--- are said as it words them, unless `cb` takes them (returns true).
+local function call(root, method, params, what, cb)
+  params.root = root
+  conn.request(root, method, params, function(err, result)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        return notify(("this daemon cannot %s: update it and :DevRestart"):format(what), vim.log.levels.WARN)
+      end
+      if not (cb and cb(err, nil)) then
+        conn.notify_error(message)
+      end
+      return
+    end
+    if cb then
+      cb(nil, result)
+    end
+  end, true)
+end
+M.call = call
 
 --- Picks one of `items`, with fzf-lua when installed, else `vim.ui.select`: `opts` as
 --- `vim.ui.select`'s, `prompt` ending in `> `.
@@ -525,7 +590,13 @@ function M.create(root, opts)
   if not opts.blank and M.current_name(root) ~= M.MAIN then
     params.source = M.current_name(root)
   end
+  if opts.isolated then
+    params.isolated, params.tree = true, opts.tree
+  end
   request(root, "dev/session/create", params, function(entry)
+    if opts.isolated and not conn.val(entry.isolated) then
+      notify(("this daemon cannot isolate sessions: %s shares the workspace's trees"):format(entry.name))
+    end
     local c = of(root)
     if not vim.iter(c.list):any(function(e)
       return e.name == entry.name
@@ -615,11 +686,227 @@ function M.delete(root, name)
     name,
     working and ", its running turn cut" or ""
   )
+  local function delete(force)
+    call(root, "dev/session/delete", { session = name, confirm = true, force = force or nil }, "delete", function(err)
+      local kept = err and (err.message or ""):match("is kept: (.*)$")
+      if kept then
+        -- What would be lost, as the daemon says it, before losing it.
+        confirm(("dev: %s; delete it anyway and lose that?"):format(kept), function()
+          delete(true)
+        end)
+        return true
+      end
+      if not err then
+        forget(key)
+      end
+    end)
+  end
+  local isolated = M.worktree(M.entry(key))
+  if isolated then
+    question = question .. (", and its worktree %s with its branch"):format(vim.fn.fnamemodify(isolated, ":~"))
+  end
   confirm(question, function()
-    request(root, "dev/session/delete", { session = name, confirm = true, force = working or nil }, function()
-      forget(key)
+    delete(working)
+  end)
+end
+
+--- The trees of the workspace of `root` a session can get a worktree from: not a session's.
+local function origins(root)
+  return vim.tbl_filter(function(t)
+    return not conn.val(t.session)
+  end, require("dev.workspace").trees(root))
+end
+
+--- Asks which tree an isolated session's worktree is made from when the workspace has several;
+--- `cb(path?)`, nil for the daemon's choice (the tree the session runs in).
+local function pick_origin(root, cb)
+  local trees = origins(root)
+  if #trees < 2 then
+    return cb(nil)
+  end
+  M.choose(trees, {
+    prompt = "dev worktree from> ",
+    kind = "dev.session.tree",
+    format_item = function(t)
+      local branch = conn.val(t.branch)
+      local name = require("dev.workspace").tree_name(t.path)
+      return branch and ("%s  %s"):format(name, branch) or name
+    end,
+  }, function(t)
+    if t then
+      cb(t.path)
+    end
+  end)
+end
+
+--- Makes a session (see `M.create`); one `isolated` asks first which tree its worktree is made
+--- from, when there is a choice.
+function M.new(root, opts)
+  if not opts.isolated then
+    return M.create(root, opts)
+  end
+  pick_origin(root, function(tree)
+    opts.tree = tree
+    M.create(root, opts)
+  end)
+end
+
+--- Moves session `name` of `root` into a worktree of its own.
+function M.isolate(root, name)
+  pick_origin(root, function(tree)
+    call(root, "dev/session/isolate", { session = name, tree = tree }, "isolate sessions", function(err, entry)
+      if err then
+        return
+      end
+      M.set_entry(root, entry)
+      local isolated = conn.val(entry.isolated) or {}
+      notify(
+        ("%s works in its own worktree %s now, on %s"):format(
+          name,
+          vim.fn.fnamemodify(isolated.tree or "", ":~"),
+          isolated.branch or "its branch"
+        )
+      )
+      if name == M.current_name(root) then
+        M.follow_tree(root)
+      end
+      redraw(root)
     end)
   end)
+end
+
+--- Lands the branch of the isolated session `name` of `root` in the branch of the tree it was
+--- made from, once confirmed.
+function M.land(root, name)
+  local e = M.entry(M.key(root, name))
+  local isolated = e and conn.val(e.isolated)
+  if not isolated then
+    return notify(("%s is not isolated: its edits are in the workspace's trees already"):format(name))
+  end
+  local from = conn.val(isolated.from) or {}
+  local into = conn.val(from.branch)
+  local where = vim.fn.fnamemodify(from.tree or "", ":~")
+  local question = into
+      and ("dev: land %s into %s of %s? a fast-forward, else a merge commit"):format(isolated.branch, into, where)
+    or ("dev: land %s into %s?"):format(isolated.branch, where)
+  confirm(question, function()
+    call(root, "dev/session/land", { session = name, confirm = true }, "land sessions", function(err, r)
+      if err then
+        return
+      end
+      notify(
+        ("landed %s into %s of %s (%s, %s)"):format(
+          r.branch,
+          r.into,
+          vim.fn.fnamemodify(r.tree or "", ":~"),
+          r.how,
+          tostring(r.commit or ""):sub(1, 12)
+        )
+      )
+    end)
+  end)
+end
+
+--- Releases (runs) or drops the held message `id` of the session of `key`, as the user picks.
+function M.held_action(key, id, message)
+  local root, name = M.split(key)
+  local from = message and conn.val(message.from)
+  local what = from and ("the message from %s"):format(from) or "the held message"
+  M.choose({ "release", "drop" }, {
+    prompt = ("dev %s> "):format(what),
+    kind = "dev.session.held",
+    format_item = function(a)
+      return a == "release" and ("release %s: it runs in %s"):format(what, name) or ("drop %s"):format(what)
+    end,
+  }, function(a)
+    if not a then
+      return
+    end
+    local method = a == "release" and "dev/session/release" or "dev/session/drop"
+    call(root, method, { session = name, id = id }, a .. " messages", function(err, r)
+      if err then
+        return
+      end
+      local how = r and conn.val(r.delivery)
+      notify(
+        a == "release" and ("released %s%s"):format(what, how and ": " .. how or "") or ("dropped %s"):format(what)
+      )
+    end)
+  end)
+end
+
+--- Asks which held message of session `name` of `root` to release or drop.
+function M.held(root, name)
+  local key = M.key(root, name)
+  call(root, "dev/session/messages", { session = name }, "hold messages", function(err, r)
+    local held = not err and r and conn.val(r.held) or {}
+    if #held == 0 then
+      return notify(("no message is held in %s"):format(name))
+    end
+    M.choose(held, {
+      prompt = ("dev held in %s> "):format(name),
+      kind = "dev.session.held",
+      format_item = function(m)
+        return ("from %s: %s"):format(m.from, vim.split(vim.trim(m.text or ""), "\n")[1])
+      end,
+    }, function(m)
+      if m then
+        M.held_action(key, m.id, m)
+      end
+    end)
+  end)
+end
+
+--- The drafts being taken, by conversation key and draft id.
+local taking = {}
+
+--- Puts draft `d` (a kept message) into the input of `key`: after what is there, as a quote
+--- labelled with its sender.
+local function place_draft(key, d)
+  local lines = { ("message from %s:"):format(d.from or "?") }
+  for _, l in ipairs(vim.split(vim.trim(d.text or ""), "\n", { plain = true })) do
+    lines[#lines + 1] = l == "" and ">" or "> " .. l
+  end
+  local input = require("dev.input")
+  input.append(key, lines)
+  -- On disk at once: the daemon no longer keeps it.
+  input.save_draft(key)
+  notify(("a draft from %s is in the input of %s"):format(d.from or "?", M.name_of(key)))
+end
+
+--- Takes draft `id` of session `name` of `root` from the daemon and puts it in its input. The
+--- take comes first: of two editors, or of an editor told twice, one gets it, once.
+function M.take_draft(root, name, id)
+  local key = M.key(root, name)
+  taking[key] = taking[key] or {}
+  if taking[key][id] then
+    return
+  end
+  taking[key][id] = true
+  conn.request(root, "dev/session/takeDraft", { root = root, session = name, id = id }, function(err, r)
+    taking[key][id] = nil
+    local d = not err and r and conn.val(r.draft)
+    if d then
+      place_draft(key, d)
+    end
+  end, true)
+end
+
+--- Takes every draft the daemon keeps for session `name` of `root`.
+function M.take_drafts(root, name)
+  conn.request(root, "dev/session/messages", { root = root, session = name }, function(err, r)
+    for _, d in ipairs(not err and r and conn.val(r.drafts) or {}) do
+      M.take_draft(root, name, d.id)
+    end
+  end, true)
+end
+
+--- `dev/session/draft`: a draft for a session's input.
+function M.draft(params)
+  local d = conn.val(params.draft)
+  if d then
+    M.take_draft(params.root, params.session or M.MAIN, d.id)
+  end
 end
 
 local MARKS = { working = "●", waiting = "?", compacting = "◇", idle = "○", closed = "◌" }
@@ -659,12 +946,25 @@ end
 
 --- Asks what to do with session `name` of `root`: rename, close or reopen, delete.
 local function manage(root, name)
-  local closed = M.state(M.key(root, name)) == "closed"
-  local actions = {
-    { "rename", M.rename },
-    closed and { "reopen", M.go } or { "close", M.close },
-    { "delete", M.delete },
-  }
+  local key = M.key(root, name)
+  local e = M.entry(key)
+  local actions = {}
+  if (tonumber(conn.val(e and e.held)) or 0) > 0 then
+    actions[#actions + 1] = { "release or drop a held message of", M.held }
+  end
+  if name ~= M.MAIN then
+    local closed = M.state(key) == "closed"
+    vim.list_extend(actions, {
+      { "rename", M.rename },
+      closed and { "reopen", M.go } or { "close", M.close },
+    })
+    if M.worktree(e) then
+      actions[#actions + 1] = { "land", M.land }
+    else
+      actions[#actions + 1] = { "move into its own worktree:", M.isolate }
+    end
+    actions[#actions + 1] = { "delete", M.delete }
+  end
   M.choose(actions, {
     prompt = ("dev session %s> "):format(name),
     kind = "dev.session.action",
@@ -691,11 +991,12 @@ function M.pick(root)
   local from = M.current_name(root)
   vim.list_extend(items, {
     { new = "fork", text = ("+ new session, a fork of %s"):format(from) },
+    { new = "fork", isolated = true, text = ("+ new session in its own worktree, a fork of %s"):format(from) },
     { new = "blank", text = "+ new blank session" },
     { new = "agent", text = "+ new session with another agent…" },
   })
   if M.several(root) then
-    items[#items + 1] = { manage = true, text = "  rename, close, reopen or delete a session…" }
+    items[#items + 1] = { manage = true, text = "  rename, close, isolate, land or delete a session…" }
   end
   M.choose(items, {
     prompt = "dev session> ",
@@ -711,12 +1012,12 @@ function M.pick(root)
     elseif item.new == "agent" then
       M.new_with_agent(root)
     elseif item.new then
-      M.create(root, { blank = item.new == "blank" })
+      M.new(root, { blank = item.new == "blank", isolated = item.isolated })
     elseif item.manage then
       M.pick_session(root, "dev session to change> ", function(name)
         manage(root, name)
       end, function(e)
-        return e.name ~= M.MAIN
+        return e.name ~= M.MAIN or (tonumber(conn.val(e.held)) or 0) > 0
       end)
     end
   end)
@@ -728,15 +1029,22 @@ function M.new_with_agent(root)
     return
   end
   require("dev").pick_agent_for(root, function(agent)
-    M.choose({ "fork", "blank" }, {
+    local modes = {
+      { blank = false },
+      { blank = false, isolated = true },
+      { blank = true },
+      { blank = true, isolated = true },
+    }
+    M.choose(modes, {
       prompt = "dev new session> ",
       kind = "dev.session.mode",
-      format_item = function(mode)
-        return mode == "fork" and ("a fork of %s"):format(M.current_name(root)) or "blank"
+      format_item = function(m)
+        local text = m.blank and "blank" or ("a fork of %s"):format(M.current_name(root))
+        return m.isolated and text .. ", in its own worktree" or text
       end,
-    }, function(mode)
-      if mode then
-        M.create(root, { blank = mode == "blank", agent = agent })
+    }, function(m)
+      if m then
+        M.new(root, { blank = m.blank, isolated = m.isolated, agent = agent })
       end
     end)
   end)

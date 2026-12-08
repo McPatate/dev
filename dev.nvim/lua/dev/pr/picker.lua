@@ -207,6 +207,7 @@ function M.workspace_entries(list, prs, prs_error, current)
   if cur and ws.named(cur) then
     add({ kind = "add_branch", workspace = cur }, { ("+ add a repository or branch to %s…"):format(cur.name) })
     add({ kind = "add_pr", workspace = cur }, { ("+ add a PR to %s…"):format(cur.name) })
+    add({ kind = "add_clone", workspace = cur }, { ("+ add a local clone to %s…"):format(cur.name) })
   end
   add({ kind = "ref" }, { M.REF })
   add({ kind = "manage" }, { M.MANAGE })
@@ -359,6 +360,7 @@ function M.new_workspace()
       { "branch", "with a repository's branch…" },
       { "pr", "with a PR…" },
       { "adopt", "adopting a folder…" },
+      { "adopt_children", "adopting a folder of clones, each a tree…" },
     }
     require("dev.sessions").choose(kinds, {
       prompt = ("dev new workspace %s> "):format(name),
@@ -380,6 +382,9 @@ function M.new_workspace()
               vim.log.levels.ERROR
             )
           end
+          for _, skip in ipairs(val(r.skipped) or {}) do
+            util.notify(("skipped %s: %s"):format(util.tilde(skip.path), skip.reason), vim.log.levels.WARN)
+          end
           ws().load(function()
             local w = ws().get(vim.fs.normalize(r.home))
             if w then
@@ -390,10 +395,11 @@ function M.new_workspace()
       end
       if k[1] == "empty" then
         return create({})
-      elseif k[1] == "adopt" then
+      elseif k[1] == "adopt" or k[1] == "adopt_children" then
         return input("dev adopt folder> ", context.here(), function(dir)
           if dir then
-            create({ adopt = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "") })
+            local path = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "")
+            create({ adopt = path, adopt_children = k[1] == "adopt_children" or nil })
           end
         end)
       elseif k[1] == "pr" then
@@ -435,6 +441,27 @@ local function add_branch(w)
         context.open({ repo = repo, branch = branch, base = base, workspace = w.name })
       end)
     end)
+  end)
+end
+
+--- Asks for a local git working tree and links it to workspace `w` where it is.
+local function add_clone(w)
+  input(("dev add to %s: local clone (path)> "):format(w.name), context.here(), function(dir)
+    if not dir then
+      return
+    end
+    local path = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "")
+    context.request("dev/workspace/addTree", { workspace = w.name, path = path }, function(err, r)
+      if err or not r then
+        local message = err and err.message or "no answer"
+        if message:find("unknown method", 1, true) or message:find("unknown field", 1, true) then
+          message = "this daemon cannot link a local clone: update it and :DevRestart"
+        end
+        return util.notify(("cannot add %s: %s"):format(util.tilde(path), message), vim.log.levels.ERROR)
+      end
+      util.notify(("%s is a tree of %s now"):format(util.tilde(val(r.tree) or path), w.name))
+      ws().load()
+    end, true)
   end)
 end
 
@@ -531,14 +558,14 @@ local function delete(w)
 end
 
 local function remove_tree(w, t)
-  local question = ("dev: remove the tree %s from %s? It goes from disk if dev made it"):format(
-    util.tilde(t.path),
-    w.name
-  )
+  -- A clone linked where it was stays on disk: only the link goes.
+  local question = t.linked
+      and ("dev: unlink the tree %s from %s? It stays on disk as it is"):format(util.tilde(t.path), w.name)
+    or ("dev: remove the tree %s from %s? It goes from disk if dev made it"):format(util.tilde(t.path), w.name)
   util.confirm(question, "remove", function()
     forcing("dev/workspace/removeTree", { path = t.path }, util.tilde(t.path), "its work", function()
       leave({ t.path })
-      util.notify(("removed the tree %s from %s"):format(util.tilde(t.path), w.name))
+      util.notify(("%s the tree %s from %s"):format(t.linked and "unlinked" or "removed", util.tilde(t.path), w.name))
       ws().load()
     end)
   end)
@@ -564,7 +591,7 @@ function M.manage()
     for _, t in ipairs(ws().named(w) and w.trees or {}) do
       if t.path ~= w.home then
         actions[#actions + 1] = {
-          ("remove the tree %s"):format(util.tilde(t.path)),
+          ("%s the tree %s"):format(t.linked and "unlink" or "remove", util.tilde(t.path)),
           function()
             remove_tree(w, t)
           end,
@@ -599,6 +626,8 @@ local function choose(e)
     return add_branch(e.workspace)
   elseif e.kind == "add_pr" then
     return add_pr(e.workspace)
+  elseif e.kind == "add_clone" then
+    return add_clone(e.workspace)
   elseif e.kind == "manage" then
     return M.manage()
   elseif e.kind == "loading" then

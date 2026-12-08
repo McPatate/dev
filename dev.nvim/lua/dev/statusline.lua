@@ -2,8 +2,22 @@ local api = vim.api
 
 local M = {}
 
----@type { command: string?, interval: number, context: fun(root: string): table, working: (fun(root: string): boolean)? }
+--- `resolve(root)` gives the command and interval for the session `root` shows (its harness's),
+--- nil for no pane; without it, `command` and `interval` hold for every session.
+---@type { command: string?, interval: number, resolve: (fun(root: string): string?, number?)?, context: fun(root: string): table, working: (fun(root: string): boolean)? }
 M.opts = { interval = 1 }
+
+local function command_of(root)
+  if M.opts.resolve then
+    return M.opts.resolve(root)
+  end
+  return M.opts.command, M.opts.interval
+end
+
+--- Whether the session `root` shows gets a status pane.
+function M.wanted(root)
+  return command_of(root) ~= nil
+end
 
 --- The open panes.
 ---@type table<table, true>
@@ -121,14 +135,16 @@ local function render(pane, out)
 end
 
 local function refresh(pane)
-  if pane.running then
+  local command = command_of(pane.root)
+  -- One run at a time: a slow command is not started again until it is done (or timed out).
+  if pane.running or not command then
     return
   end
   pane.running = true
   local input = vim.json.encode(M.opts.context(pane.root))
   local started = pcall(
     vim.system,
-    { "sh", "-c", M.opts.command },
+    { "sh", "-c", command },
     { stdin = input, text = true, timeout = 5000 },
     function(res)
       pane.running = false
@@ -144,13 +160,29 @@ local function refresh(pane)
   end
 end
 
+--- What the command of the panes of `root` was last told, but the usage, which changes with
+--- every turn and is told at the next run anyway.
+local told = {}
+
+local function told_key(root)
+  local context = M.opts.context(root)
+  if context.dev then
+    context.dev.usage = nil
+  end
+  return vim.json.encode(context)
+end
+
 --- Runs the command of the panes of `root` now, then every `opts.interval` seconds while
 --- its agent works.
 function M.update(root)
-  local working = M.opts.working and M.opts.working(root)
-  local every = math.max(1, M.opts.interval) * 1000
+  local working, every
   for pane in pairs(panes) do
     if pane.root == root then
+      if not every then
+        told[root] = told_key(root)
+        working = M.opts.working and M.opts.working(root)
+        every = math.max(1, select(2, command_of(root)) or M.opts.interval or 1) * 1000
+      end
       refresh(pane)
       if not working then
         pane.timer:stop()
@@ -167,13 +199,26 @@ function M.update(root)
   end
 end
 
+--- Runs the command of the panes of `root` again when what it would be told changed: another
+--- session shown, its harness, model, effort, mode or state.
+function M.check(root)
+  for pane in pairs(panes) do
+    if pane.root == root then
+      if told[root] ~= told_key(root) then
+        M.update(root)
+      end
+      return
+    end
+  end
+end
+
 --- Shows the output of `opts.command` in a pane under window `win`, refreshed when the agent
 --- of `root` starts or ends a turn, and every `opts.interval` seconds while it works. The
 --- command gets a JSON object on stdin, shaped like the one Claude Code gives its `statusLine`
 --- command. Returns nil without a command, else `{ win, stop }`: the caller owns the pane's
 --- window and calls `stop()` when it closes.
 function M.open(win, root)
-  if not M.opts.command then
+  if not command_of(root) then
     return nil
   end
   local buf = api.nvim_create_buf(false, true)

@@ -96,7 +96,9 @@ local function node_text(node)
   local left, total = review.node_counts(node)
   local name
   if node.source == "changes" then
-    name = require("dev.workspace").tree_name(node.tree.path)
+    -- A session's worktree goes by the session.
+    local session = node.tree.session
+    name = type(session) == "table" and session.name or require("dev.workspace").tree_name(node.tree.path)
     if left == 0 then
       return name .. " · nothing to review", true
     end

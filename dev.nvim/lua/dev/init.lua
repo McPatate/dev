@@ -21,11 +21,18 @@ local defaults = {
   keys = true,
   ---@type number height of the conversation window, as a fraction of the editor height
   height = 0.4,
-  ---@type false|{ command: string?, interval: number? }|nil status pane under the input box;
-  --- nil = Claude Code's `statusLine` command when one is configured, false = none
+  ---@type false|{ command: string?, interval: number? }|table<string, false|{ command: string?, interval: number? }>|nil
+  --- status pane under the input box: one `{ command, interval }` for every harness, or one per
+  --- harness by agent id (`{ claude = {...}, opencode = false, default = {...} }`, false hiding
+  --- the pane for it); nil = Claude Code's `statusLine` command when one is configured, for
+  --- every harness; false = none. The command gets a JSON object on stdin shaped like the one
+  --- Claude Code gives its `statusLine` command, with dev's own fields under `dev`.
   statusline = nil,
   --- Show the landing page when nvim starts with no file, unless another start screen is set up.
   landing = true,
+  --- The sessions strip right of the conversation: `width` a share of the editor's columns
+  --- (kept within 28..56), or a number of columns.
+  strip = { width = 0.25 },
 }
 
 M.opts = vim.deepcopy(defaults)
@@ -501,7 +508,10 @@ end
 
 input.review = review.indicator
 input.follow = activity.follow
-input.on_bars = agents.refresh
+input.on_bars = function()
+  agents.refresh()
+  panel.check_status()
+end
 
 conn.on_roots = function(entry)
   input.hint(entry.root)
@@ -512,13 +522,12 @@ conn.on_roots = function(entry)
   local count, files = tonumber(conn.val(entry.review)), tonumber(conn.val(entry.review_files))
   if count ~= st.review or files ~= st.files then
     st.review, st.files = count, files
-    local w = require("dev.workspace").get(entry.root)
-    if w and #w.trees > 1 then
-      -- The counts of its trees, which `dev/roots` sums up.
-      require("dev.workspace").load()
-    end
     review.refresh(entry.root)
     vim.cmd.redrawstatus()
+  end
+  if require("dev.workspace").set_counts(entry.root, conn.val(entry.trees), count, files) then
+    require("dev.tree").refresh()
+    input.refresh()
   end
   local live = {}
   for _, a in ipairs(conn.val(entry.subagents) or {}) do
@@ -681,8 +690,33 @@ function M.ask_in()
   if sessions.supported(root) == false then
     return focus_input(root, block)
   end
-  sessions.pick_session(root, "dev add to session> ", function(name)
-    if name == sessions.current_name(root) then
+  local current = sessions.current_name(root)
+  local items = vim.tbl_map(function(e)
+    return { session = e }
+  end, sessions.list(root))
+  -- With something to send, it can also go at once to another session, as a message from this one.
+  if block then
+    for _, e in ipairs(sessions.list(root)) do
+      if e.name ~= current and e.state ~= "closed" then
+        items[#items + 1] = { tell = e.name }
+      end
+    end
+  end
+  sessions.choose(items, {
+    prompt = "dev add to session> ",
+    kind = "dev.session",
+    format_item = function(item)
+      return item.session and sessions.describe(root, item.session)
+        or ("◆ send to %s now, as a message from %s"):format(item.tell, current)
+    end,
+  }, function(item)
+    if not item then
+      return
+    elseif item.tell then
+      return M.tell(root, item.tell, table.concat(block, "\n"))
+    end
+    local name = item.session.name
+    if name == current then
       return focus_input(root, block)
     elseif not block then
       return sessions.go(root, name, function()
@@ -691,6 +725,71 @@ function M.ask_in()
     end
     input.append(sessions.key(root, name), block)
     vim.notify(("dev: added to the prompt of %s"):format(name))
+  end)
+end
+
+--- Sends `text` to session `to` of `root` at once, as a message from the current session: it
+--- runs there now, or after the running turn.
+function M.tell(root, to, text)
+  local from = sessions.current(root)
+  local params = { session = to, from = sessions.id(from) or sessions.name_of(from), message = text }
+  sessions.call(root, "dev/session/tell", params, "send messages between sessions", function(err, r)
+    if not err then
+      vim.notify("dev: " .. (r and conn.val(r.text) or ("sent to " .. to)))
+    end
+  end)
+end
+
+--- The always-allow rules of the workspace of `root`: one to remove, or all of them to clear,
+--- once confirmed.
+function M.rules(root)
+  root = root or conn.root()
+  sessions.call(root, "dev/rules", {}, "keep always-allow rules", function(err, r)
+    if err then
+      return
+    end
+    local rules = conn.val(r.rules) or {}
+    if #rules == 0 then
+      return vim.notify("dev: no always-allow rule in this workspace")
+    end
+    local items = vim.list_extend({}, rules)
+    items[#items + 1] = { clear = true }
+    sessions.choose(items, {
+      prompt = "dev rule to remove> ",
+      kind = "dev.rules",
+      format_item = function(rule)
+        if rule.clear then
+          return #rules == 1 and "✗ clear the one rule of this workspace…"
+            or ("✗ clear all %d rules of this workspace…"):format(#rules)
+        end
+        local agent = conn.agents[rule.agent]
+        return ("%s  · %s · %s"):format(
+          rule.description,
+          agent and agent.name or rule.agent,
+          os.date("%Y-%m-%d", tonumber(rule.created) or 0)
+        )
+      end,
+    }, function(rule)
+      if not rule then
+        return
+      end
+      local question = rule.clear and ("dev: clear all %d always-allow rules of this workspace?"):format(#rules)
+        or ("dev: remove the rule %s?"):format(rule.description)
+      permission.select({ "yes", "no" }, { prompt = question, kind = "dev.confirm" }, function(choice)
+        if choice ~= "yes" then
+          return
+        end
+        local method, params = "dev/rules/remove", { id = rule.id }
+        if rule.clear then
+          method, params = "dev/rules/clear", { confirm = true }
+        end
+        sessions.call(root, method, params, "keep always-allow rules", function(e)
+          if not e then
+            vim.notify(rule.clear and "dev: every rule of this workspace cleared" or "dev: rule removed")
+          end
+        end)
+      end)
+    end)
   end)
 end
 
@@ -963,6 +1062,15 @@ conn.on_roots_changed = function(roots)
   for _, r in ipairs(roots) do
     listed[r.root] = true
   end
+  local recounted = false
+  for _, w in ipairs(require("dev.workspace").list() or {}) do
+    if not listed[w.home] and require("dev.workspace").set_counts(w.home, {}) then
+      recounted = true
+    end
+  end
+  if recounted then
+    require("dev.tree").refresh()
+  end
   for key, st in pairs(conn.states) do
     local root = sessions.root_of(key)
     if not listed[root] then
@@ -1138,8 +1246,40 @@ local function commands()
     desc = "dev: show session {name}, or pick a session to show, make, rename, close, reopen or delete",
   })
   cmd("DevSessionNew", function(o)
-    sessions.create(conn.root(), { blank = o.bang, name = o.args ~= "" and o.args or nil })
-  end, { nargs = "?", bang = true, desc = "dev: new session [name], a fork of the current one; with ! blank" })
+    local isolated = vim.tbl_contains(o.fargs, "++worktree")
+    local name = vim.tbl_filter(function(a)
+      return a ~= "++worktree"
+    end, o.fargs)[1]
+    sessions.new(conn.root(), { blank = o.bang, name = name, isolated = isolated })
+  end, {
+    nargs = "*",
+    bang = true,
+    complete = function()
+      return { "++worktree" }
+    end,
+    desc = "dev: new session [name], a fork of the current one; with ! blank; ++worktree in its own worktree",
+  })
+  local function session_arg(o)
+    return o.args ~= "" and o.args or sessions.current_name(conn.root())
+  end
+  local function complete_sessions()
+    return vim.tbl_map(function(e)
+      return e.name
+    end, sessions.list(conn.root()))
+  end
+  cmd("DevSessionIsolate", function(o)
+    sessions.isolate(conn.root(), session_arg(o))
+  end, { nargs = "?", complete = complete_sessions, desc = "dev: move session [name] into its own worktree" })
+  cmd("DevSessionLand", function(o)
+    sessions.land(conn.root(), session_arg(o))
+  end, {
+    nargs = "?",
+    complete = complete_sessions,
+    desc = "dev: land the branch of isolated session [name] where it was made from",
+  })
+  cmd("DevRules", function()
+    M.rules()
+  end, { desc = "dev: the always-allow rules of this workspace: remove one, or clear them" })
   cmd("DevSessionNext", function()
     sessions.cycle(conn.root(), 1)
   end, { desc = "dev: show the next session" })
@@ -1297,26 +1437,100 @@ local function claude_statusline()
   end
 end
 
+--- The harness the session `key` runs, or the one its next prompt goes to.
+local function harness(key)
+  return current_agent(key) or picked or M.opts.agent or saved_agent()
+end
+
+--- What the status command of the session `root` shows is told on stdin: Claude Code's
+--- `statusLine` shape, with dev's own under `dev`.
 local function status_context(root)
-  local st = conn.state(sessions.current(root))
-  local id = st.session and st.session.agent or st.agent
+  local key = sessions.current(root)
+  local st = conn.state(key)
+  local id = harness(key)
+  local agent = id and conn.agents[id]
+  local entry = sessions.entry(key) or {}
+  local option = config_option(key, "model", "model")
+  local model_name, effort, mode = model_effort(key)
+  local model
+  if option then
+    model = { id = option.value, display_name = chosen(option) or option.value }
+  elseif model_name then
+    model = { id = model_name, display_name = model_name }
+  elseif id then
+    model = { id = id, display_name = agent and agent.name or id }
+  end
+  local cwd = conn.val(entry.cwd) or require("dev.workspace").focus(root)
+  local w = require("dev.workspace").get(root)
+  local usage = st.usage
+    and { used = conn.val(st.usage.used), size = conn.val(st.usage.size), cost = conn.val(st.usage.cost) }
   return {
     hook_event_name = "Status",
-    cwd = root,
-    workspace = { current_dir = root, project_dir = root },
-    model = id and { id = id, display_name = id } or nil,
+    cwd = cwd,
+    workspace = { current_dir = cwd, project_dir = root },
+    model = model,
+    dev = {
+      agent = id and { id = id, name = agent and agent.name or id } or nil,
+      session = { name = sessions.name_of(key), id = sessions.id(key) or conn.val(entry.id) },
+      workspace = { name = w and w.name or vim.fs.basename(root), home = root },
+      tree = cwd,
+      effort = effort,
+      mode = mode,
+      usage = usage,
+      state = sessions.state(key),
+    },
   }
 end
+
+M.status_context = status_context
+
+local STATUS_KEYS = { command = true, interval = true }
+
+--- The status pane setting `opt` (see `defaults.statusline`) as a function of the session's
+--- harness: its command and interval, nil for no pane.
+local function status_resolver(opt)
+  local claude, claude_interval = claude_statusline()
+  local function entry(e)
+    if e == false then
+      return nil
+    end
+    e = e or {}
+    local command = e.command or claude
+    return command and { command = command, interval = e.interval or claude_interval or 1 }
+  end
+  local per = {}
+  local default
+  if opt == nil or vim.iter(opt):all(function(k)
+    return STATUS_KEYS[k]
+  end) then
+    default = entry(opt)
+  else
+    for k, v in pairs(opt) do
+      per[k] = v
+    end
+    default = entry(per.default)
+  end
+  return function(root)
+    local id = harness(sessions.current(root))
+    local e = default
+    if id and per[id] ~= nil then
+      e = entry(per[id])
+    end
+    if e then
+      return e.command, e.interval
+    end
+  end
+end
+M.status_resolver = status_resolver
 
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
   panel.opts.height = M.opts.height
+  agents.opts.width = M.opts.strip.width
   if M.opts.statusline ~= false then
-    local own = M.opts.statusline or {}
-    local command, interval = claude_statusline()
     statusline.opts = {
-      command = own.command or command,
-      interval = own.interval or interval or 1,
+      interval = 1,
+      resolve = status_resolver(M.opts.statusline),
       context = status_context,
       working = sessions.busy,
     }

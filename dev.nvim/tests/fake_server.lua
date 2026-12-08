@@ -59,6 +59,8 @@ local sessions_on = true
 
 -- A session is named by its name or its id.
 local next_session_id = 0
+-- The always-allow rules `dev/rules` lists.
+local rules = {}
 local function other(name)
   for i, o in ipairs(others) do
     if o.name == name or o.id == name then
@@ -90,6 +92,10 @@ local function session_list()
       subagents = o.subagents or {},
       created = o.created,
       origin = o.origin,
+      isolated = o.isolated,
+      held = o.held and #o.held > 0 and #o.held or nil,
+      attention = o.held and #o.held > 0 and "held" or nil,
+      drafts = o.drafts and #o.drafts > 0 and #o.drafts or nil,
     }
   end
   return list
@@ -503,6 +509,30 @@ local requests = {
   shutdown = function()
     return vim.NIL
   end,
+  ["dev/rules"] = function(params)
+    return { root = params.root, rules = rules }
+  end,
+  ["dev/rules/remove"] = function(params)
+    for i, r in ipairs(rules) do
+      if r.id == params.id then
+        table.remove(rules, i)
+        return { removed = true }
+      end
+    end
+    return nil, "no rule " .. params.id
+  end,
+  ["dev/rules/clear"] = function(params)
+    if not params.confirm then
+      return nil, "ask the user, then send confirm: true"
+    end
+    local n = #rules
+    rules = {}
+    return { cleared = n }
+  end,
+  ["test/rules"] = function(params)
+    rules = params.rules
+    return vim.empty_dict()
+  end,
   ["test/received"] = function()
     return received
   end,
@@ -712,6 +742,13 @@ local function session_requests()
         waiters = {},
         perms = {},
       }
+      if params.isolated then
+        o.isolated = {
+          tree = (params.tree or params.root) .. "-" .. name,
+          branch = "dev/" .. name,
+          from = { tree = params.tree or params.root, branch = "main", commit = "abc123" },
+        }
+      end
       others[#others + 1] = o
       if params.mode ~= "blank" then
         session_update(params.root, o, {
@@ -778,9 +815,111 @@ local function session_requests()
       if o.busy and not params.force then
         return nil, "a turn is running: cancel it first, or give force: true"
       end
+      if o.dirty and not params.force then
+        return nil,
+          ("the session %s is kept: its worktree %s has uncommitted changes; land it, push it or commit it, or delete with force: true to lose that"):format(
+            o.name,
+            o.isolated and o.isolated.tree or "?"
+          )
+      end
       table.remove(others, i)
       sessions_changed(params.root, { kind = "deleted", session = o.name })
       return vim.empty_dict()
+    end,
+    ["dev/session/isolate"] = function(params)
+      local refused = refuse_main(params.session, "isolated")
+      if refused then
+        return nil, refused
+      end
+      local o = assert(other(params.session))
+      if o.isolated then
+        return nil, ("the session %s has its own worktree already"):format(o.name)
+      end
+      o.isolated = {
+        tree = (params.tree or params.root) .. "-" .. o.name,
+        branch = "dev/" .. o.name,
+        from = { tree = params.tree or params.root, branch = "main", commit = "abc123" },
+      }
+      sessions_changed(params.root, { kind = "isolated", session = o.name })
+      return entry(o)
+    end,
+    ["dev/session/land"] = function(params)
+      local o = assert(other(params.session))
+      if not params.confirm then
+        return nil, "landing moves main: ask the user, then send confirm: true"
+      end
+      if o.refuse_land then
+        return nil, o.refuse_land
+      end
+      local i = o.isolated
+      return {
+        landed = true,
+        branch = i.branch,
+        into = "main",
+        tree = i.from.tree,
+        how = "merge",
+        commit = "fedcba9876543210",
+      }
+    end,
+    -- Keeps messages in session `session`: `held`, `drafts` (lists of messages), `dirty` (a
+    -- worktree a delete without force refuses), `refuse_land`.
+    ["test/kept"] = function(params)
+      local o = assert(other(params.session))
+      for _, k in ipairs({ "held", "drafts", "dirty", "refuse_land" }) do
+        if params[k] ~= nil then
+          o[k] = params[k]
+        end
+      end
+      sessions_changed(params.root, { kind = "held", session = o.name })
+      return vim.empty_dict()
+    end,
+    ["test/draftNotify"] = function(params)
+      notify("dev/session/draft", params)
+      return vim.empty_dict()
+    end,
+    ["dev/session/messages"] = function(params)
+      local o = other(params.session)
+      return { held = o and o.held or {}, drafts = o and o.drafts or {} }
+    end,
+    ["dev/session/release"] = function(params)
+      local o = assert(other(params.session))
+      for i, m in ipairs(o.held or {}) do
+        if m.id == params.id then
+          table.remove(o.held, i)
+          session_update(params.root, o, { kind = "message_released", message = m.id })
+          sessions_changed(params.root, { kind = "released", session = o.name, message = m.id })
+          return { delivery = "started" }
+        end
+      end
+      return nil, ("the session %s has no held message %s"):format(o.name, params.id)
+    end,
+    ["dev/session/drop"] = function(params)
+      local o = assert(other(params.session))
+      for i, m in ipairs(o.held or {}) do
+        if m.id == params.id then
+          table.remove(o.held, i)
+          session_update(params.root, o, { kind = "message_dropped", message = m.id })
+          sessions_changed(params.root, { kind = "dropped", session = o.name, message = m.id })
+          return vim.empty_dict()
+        end
+      end
+      return nil, ("the session %s has no held or drafted message %s"):format(o.name, params.id)
+    end,
+    ["dev/session/takeDraft"] = function(params)
+      local o = assert(other(params.session))
+      for i, m in ipairs(o.drafts or {}) do
+        if m.id == params.id then
+          table.remove(o.drafts, i)
+          session_update(params.root, o, { kind = "draft_taken", message = m.id })
+          sessions_changed(params.root, { kind = "draft_taken", session = o.name, message = m.id })
+          return { draft = m }
+        end
+      end
+      return nil, ("the session %s has no drafted message %s"):format(o.name, params.id)
+    end,
+    ["dev/session/tell"] = function(params)
+      local o = assert(other(params.session))
+      return { delivery = "queued", message = 1, text = ("queued in %s, which is at work"):format(o.name) }
     end,
     -- An update in session `session`, kept for its replays.
     ["test/sessionUpdate"] = function(params)

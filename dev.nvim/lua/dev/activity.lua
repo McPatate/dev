@@ -206,6 +206,9 @@ function M.highlights()
     DevCompaction = "DiagnosticHint",
     DevFollowOn = "DiagnosticOk",
     DevFollowOff = "DiagnosticWarn",
+    DevMessage = "Special",
+    DevMessageText = "Normal",
+    DevMessageHint = "Comment",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -248,6 +251,8 @@ local function reset(v)
   v.compactions = {}
   -- The attachments of the prompts that fold: `{ mark, last, label, prefix, fold?, folded? }`.
   v.attachments = {}
+  -- The lines of the messages other sessions sent here, by message id: `{ mark, delivery }`.
+  v.messages = {}
 end
 
 local function done(t)
@@ -402,6 +407,9 @@ function M.foldtext()
     return vim.fn.foldtext()
   end
   local a = fold.attach
+  if a and a.plain then
+    return { { a.prefix .. a.label, "DevFooter" } }
+  end
   if a then
     -- In the band of the prompt, across the window.
     local pad = api.nvim_win_get_width(0) - api.nvim_strwidth(a.prefix .. a.label)
@@ -539,7 +547,10 @@ local function view(key)
   vim.b[buf].dev_root = root
   vim.b[buf].dev_conv = key
   vim.keymap.set("n", "<CR>", function()
-    if vim.fn.foldclosed(".") ~= -1 then
+    local held = M.held_at(key, api.nvim_win_get_cursor(0)[1] - 1)
+    if held then
+      require("dev.sessions").held_action(key, held)
+    elseif vim.fn.foldclosed(".") ~= -1 then
       vim.cmd("normal! zo")
     else
       open_location(v)
@@ -1023,7 +1034,7 @@ end
 
 --- Line of tool call `t`, the byte length of its icon and the icon's highlight group. The
 --- description is cut at TOOL_WIDTH unless `full`; `t.long` tells whether there is more.
-local function tool_text(root, t, full)
+local function tool_text(root, t, full, room)
   -- A subagent run in the background has its call completed at once.
   local status = t.live and "in_progress" or t.status
   local icon = tool_icons[status] or "●"
@@ -1045,11 +1056,14 @@ local function tool_text(root, t, full)
     what = t.title or ""
   end
   what = oneline(what)
-  t.long = vim.fn.strdisplaywidth(what) > TOOL_WIDTH
+  local head = ("%s %s  "):format(icon, t.agent and "agent" or t.tool_kind or "tool")
+  local tail = (status and status ~= "completed") and 2 + #status or 0
+  local width = math.max(10, math.min(TOOL_WIDTH, (room or math.huge) - vim.fn.strdisplaywidth(head) - tail))
+  t.long = vim.fn.strdisplaywidth(what) > width
   if t.long and not full then
-    what = vim.fn.strcharpart(what, 0, TOOL_WIDTH - 1) .. "…"
+    what = vim.fn.strcharpart(what, 0, width - 1) .. "…"
   end
-  local line = ("%s %s  %s"):format(icon, t.agent and "agent" or t.tool_kind or "tool", what)
+  local line = head .. what
   if t.settings then
     line = ("%s (%s)"):format(line, t.settings)
   end
@@ -1062,8 +1076,19 @@ local function tool_text(root, t, full)
   return line, #icon, tool_hl[status] or "DevRunning"
 end
 
+--- The columns of text of the narrowest window showing the conversation of `v`; nil without one.
+local function text_width(v)
+  local width
+  for _, w in ipairs(vim.fn.win_findbuf(v.buf)) do
+    local info = vim.fn.getwininfo(w)[1]
+    local cols = info and info.width - info.textoff
+    width = cols and math.min(width or cols, cols) or width
+  end
+  return width
+end
+
 local function put_tool(v, t)
-  local line, icon_len, group = tool_text(v.root, t, v.expanded == t)
+  local line, icon_len, group = tool_text(v.root, t, v.expanded == t, text_width(v))
   local row
   if t.mark then
     row = api.nvim_buf_get_extmark_by_id(v.buf, ns, t.mark, {})[1]
@@ -1291,13 +1316,24 @@ local function plan(v, entries)
 end
 
 --- Lines of a prompt block: `❯ ` before the first line of `text`, two spaces before the others.
-local function prompt_lines(text)
+local function prompt_lines(text, mark)
   local lines = {}
   for i, l in ipairs(vim.split(text, "\n", { plain = true })) do
     -- An empty line stays empty: two trailing spaces are a markdown hard break.
-    lines[i] = i == 1 and "❯ " .. l or l == "" and "" or "  " .. l
+    lines[i] = i == 1 and (mark or "❯ ") .. l or l == "" and "" or "  " .. l
   end
   return lines
+end
+
+--- Who sent the message a turn or a queued prompt runs: `oak`, `oak in safetensors`; nil for
+--- the user's own.
+local function sender(u)
+  local from = val(u.from)
+  if not from then
+    return nil
+  end
+  local workspace = val(u.from_workspace)
+  return workspace and ("%s in %s"):format(from, workspace) or from
 end
 
 --- Text of the prompt of a send with `note` and `mode`.
@@ -1320,7 +1356,9 @@ function draw_pending(v)
     local virt = {}
     for _, p in ipairs(v.pending) do
       virt[#virt + 1] = { { "", "DevPendingPrompt" } }
-      local lines = prompt_lines(prompt_text(p.note, p.mode))
+      local from = p.from
+      local lines = from and prompt_lines("message from " .. from .. "\n" .. prompt_text(p.note, p.mode), "◆ ")
+        or prompt_lines(prompt_text(p.note, p.mode))
       for i = 1, math.min(#lines, PENDING_LINES) do
         virt[#virt + 1] = { { lines[i], "DevPendingPrompt" } }
       end
@@ -1340,7 +1378,13 @@ end
 
 local function prompt(v, u)
   local text = prompt_text(val(u.note), u.mode)
-  local lines = prompt_lines(text)
+  -- A message of another session: the band says who sent it, not the user's mark.
+  local from = sender(u)
+  local mark = from and "◆ " or "❯ "
+  if from then
+    text = ("message from %s\n%s"):format(from, text)
+  end
+  local lines = prompt_lines(text, mark)
   close_stream(v)
   block_end(v)
   v.work_above = nil
@@ -1366,10 +1410,10 @@ local function prompt(v, u)
       mark = api.nvim_buf_set_extmark(v.buf, ns, row + b[1] - 1, 0, {}),
       last = api.nvim_buf_set_extmark(v.buf, ns, row + b[2] - 1, 0, {}),
       label = b[3],
-      prefix = b[1] == 1 and "❯ " or "  ",
+      prefix = b[1] == 1 and mark or "  ",
     }
   end
-  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #"❯", hl_group = "DevPromptMark" })
+  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #vim.trim(mark), hl_group = "DevPromptMark" })
   local stat = val(u.diff_stat)
   if stat then
     stat = type(stat) == "string" and stat or vim.json.encode(stat)
@@ -1383,6 +1427,120 @@ local function footer(v, text, group)
   close_stream(v)
   block_end(v)
   line_hl(v, append(v, { text }), group)
+end
+
+--- How a message went: `queued`, `started`, `held: hop cap`, `drafted`.
+local function delivery_text(u)
+  local d = val(u.delivery) or ""
+  local reason = val(u.reason)
+  if d == "held" and reason then
+    return ("held: %s"):format((reason:gsub("_", " ")))
+  end
+  return d
+end
+
+local HELD_HINT = "· <CR> to release or drop it"
+
+--- A message sent to (`message_sent`) or received from (`message_received`) another session:
+--- one line saying who and how it went, with its first line; the rest under it, folded when
+--- long. The text of one that runs here is in the prompt of its turn: its first line alone.
+local function message(v, u)
+  local sent = u.kind == "message_sent"
+  local who = val(sent and u.to or u.from) or "?"
+  local workspace = val(sent and u.to_workspace or u.from_workspace)
+  if workspace then
+    who = ("%s in %s"):format(who, workspace)
+  end
+  local delivery = delivery_text(u)
+  local head = sent and ("◆ sent to %s"):format(who) or ("◆ message from %s"):format(who)
+  if delivery ~= "" then
+    head = ("%s · %s"):format(head, delivery)
+  end
+  local text = vim.split(vim.trim(val(u.text) or ""), "\n", { plain = true })
+  close_stream(v)
+  block_end(v)
+  local row = append(v, { head })
+  api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #head, hl_group = "DevMessage" })
+  -- Prose under it, wrapped by the window; one that runs here is in its turn's prompt: its
+  -- first line alone.
+  if not sent and (delivery == "started" or delivery == "queued") then
+    text = { text[1] .. (#text > 1 and " …" or "") }
+  end
+  local lines = vim.tbl_map(function(l)
+    return l == "" and "" or "  " .. l
+  end, text)
+  local first = append(v, lines)
+  local keep = require("dev.attach").MAX_LINES
+  if #lines > keep + 1 then
+    v.attachments[#v.attachments + 1] = {
+      mark = api.nvim_buf_set_extmark(v.buf, ns, first + keep, 0, {}),
+      last = api.nvim_buf_set_extmark(v.buf, ns, first + #lines - 1, 0, {}),
+      label = ("  … %d more lines"):format(#lines - keep),
+      prefix = "",
+      plain = true,
+    }
+  end
+  local id = val(u.message)
+  if not sent and id then
+    local m = { mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {}), delivery = delivery }
+    v.messages[id] = m
+    if delivery:match("^held") then
+      m.hint = api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, {
+        virt_text = { { HELD_HINT, "DevMessageHint" } },
+        virt_text_pos = "eol",
+      })
+    end
+  end
+end
+
+--- The message `id` received here went on as `word` (`released`, `dropped`, `in the input`):
+--- its line says so instead of how it was kept.
+local function message_done(v, id, word)
+  local m = v.messages[id]
+  if not m then
+    return
+  end
+  local row = mark_row(v, m.mark)
+  local line = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
+  local from, to = line:find(" · " .. m.delivery, 1, true)
+  if from then
+    api.nvim_buf_set_text(v.buf, row, from - 1, row, to, { " · " .. word })
+  end
+  if m.hint then
+    api.nvim_buf_del_extmark(v.buf, hl_ns, m.hint)
+    m.hint = nil
+  end
+  m.delivery = word
+end
+
+--- The id of the held message on line `row` (0-based) of `key`'s conversation, if any.
+function M.held_at(key, row)
+  local v = views[key]
+  for id, m in pairs(v and v.messages or {}) do
+    if m.delivery:match("^held") and mark_row(v, m.mark) == row then
+      return id
+    end
+  end
+end
+
+--- A note of the daemon's rules (`allowed by rule: …`): one dim line; consecutive ones of the
+--- same rule are one line with a count.
+local function rule_note(v, u)
+  local rule = val(u.rule)
+  local text = "· " .. oneline(val(u.description) and ("allowed by rule: " .. u.description) or u.text or "")
+  local last = api.nvim_buf_line_count(v.buf) - 1
+  local run = v.rule_run
+  if run and run.rule == rule and not v.empty and mark_row(v, run.mark) == last and not v.block then
+    run.count = run.count + 1
+    local old = api.nvim_buf_get_lines(v.buf, last, last + 1, false)[1]
+    api.nvim_buf_set_text(v.buf, last, 0, last, #old, { ("%s ×%d"):format(run.text, run.count) })
+    return
+  end
+  close_stream(v)
+  block_end(v)
+  local row = append(v, { text })
+  line_hl(v, row, "DevFooter")
+  v.rule_run = { rule = rule, text = text, count = 1, mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {}) }
 end
 
 local function show(v, u, live)
@@ -1407,7 +1565,7 @@ local function show(v, u, live)
       pending_seq = pending_seq + 1
       p = { seq = pending_seq, client_id = client_id }
     end
-    p.id, p.note, p.mode = u.id, val(u.note), u.mode
+    p.id, p.note, p.mode, p.from = u.id, val(u.note), u.mode, sender(u)
     -- In the order of the queue, before the sends not answered yet.
     local at = #v.pending + 1
     while at > 1 and v.pending[at - 1].id == nil do
@@ -1444,8 +1602,18 @@ local function show(v, u, live)
     end
   elseif kind == "error" then
     footer(v, "✗ error: " .. oneline(u.message or ""), "DevError")
+  elseif kind == "note" and val(u.rule) and (u.text or ""):match("^allowed by rule") then
+    rule_note(v, u)
   elseif kind == "note" then
     footer(v, "· " .. oneline(u.text or ""), "DevFooter")
+  elseif kind == "message_sent" or kind == "message_received" then
+    message(v, u)
+  elseif kind == "message_released" then
+    message_done(v, val(u.message), "released")
+  elseif kind == "message_dropped" then
+    message_done(v, val(u.message), "dropped")
+  elseif kind == "draft_taken" then
+    message_done(v, val(u.message), "in the input")
   end
   -- A session the user does not look at stays in the background.
   if live and kind == "turn_started" and require("dev.sessions").is_current(v.key) then
@@ -1669,7 +1837,7 @@ function M.permission(key, p)
   end
   flush(v)
   edit(v, function()
-    range_hl(v, permission_line(v, p.id, "? permission: " .. oneline(p.title or "")), 1, "DevPermission")
+    range_hl(v, permission_line(v, p.id, "? permission: " .. require("dev.permission").subject(p)), 1, "DevPermission")
   end)
   return true
 end

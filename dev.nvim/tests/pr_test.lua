@@ -1628,6 +1628,76 @@ test("manage: rename a workspace, and a delete names what goes and asks first", 
   eq(0, #received_any("dev/workspace/delete"), "cancelled: nothing sent")
 end)
 
+test("a local clone linked to a workspace, unlinked with its own words; a folder of clones adopted", function()
+  local clone = base .. "/clones/thing"
+  vim.fn.mkdir(clone .. "/.git", "p")
+  answers["dev.pr"] = { "+ add a local clone to demo2…" }
+  inputs = { clone }
+  to_editor()
+  vim.cmd("DevPR")
+  wait(function()
+    return got_any("dev/workspace/addTree", { workspace = "demo2", path = clone })
+  end, "linked")
+  wait(function()
+    return ws.get(home)
+      and vim.iter(ws.get(home).trees):any(function(t)
+        return t.path == clone and t.linked
+      end)
+  end, "the list follows")
+  answers["dev.workspace.manage"] = { 1 }
+  answers["dev.workspace.action"] = { "unlink the tree " .. tilde(clone) }
+  answers["dev.confirm"] = { "cancel" }
+  picker.manage()
+  wait(function()
+    return last_asked("dev.confirm") and last_asked("dev.confirm").prompt:find(tilde(clone), 1, true)
+  end, "asked")
+  eq(
+    ("dev: unlink the tree %s from demo2? It stays on disk as it is"):format(tilde(clone)),
+    last_asked("dev.confirm").prompt
+  )
+
+  answers["dev.workspace.new"] = { "adopting a folder of clones, each a tree…" }
+  inputs = { "clones", base .. "/clones" }
+  notifications = {}
+  picker.new_workspace()
+  wait(function()
+    return #received_any("dev/workspace/create") > 0
+      and received_any("dev/workspace/create")[#received_any("dev/workspace/create")].name == "clones"
+  end, "made")
+  local params = received_any("dev/workspace/create")[#received_any("dev/workspace/create")]
+  eq(true, params.adopt_children, "with its clones")
+  wait(function()
+    return notified(("skipped %s: not a git working tree"):format(tilde(base .. "/clones/notes")))
+  end, "what was skipped said")
+end)
+
+test("dev/roots carries the counts of each tree: the workspace list is not asked again", function()
+  local before = #received_any("dev/workspaces")
+  daemon_says("dev/roots", {
+    roots = {
+      {
+        root = home,
+        state = "idle",
+        turns = 0,
+        queued = 0,
+        review = 9,
+        review_files = 4,
+        trees = { { path = tree_a, review = 5, review_files = 3 }, { path = tree_b, review = 4, review_files = 1 } },
+      },
+    },
+  })
+  wait(function()
+    return ws.tree_review(tree_b) == 4
+  end, "the counts of the trees")
+  eq({ 5, 3 }, { ws.tree_review(tree_a) }, "each its own")
+  daemon_says("dev/roots", { roots = {} })
+  wait(function()
+    return select(2, ws.tree_review(tree_a)) == 0
+  end, "absent: nothing to review")
+  vim.wait(100)
+  eq(before, #received_any("dev/workspaces"), "no new dev/workspaces")
+end)
+
 for _, c in ipairs(vim.lsp.get_clients()) do
   c:stop(true)
 end

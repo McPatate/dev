@@ -2,25 +2,27 @@ local api = vim.api
 local conn = require("dev.client")
 local sessions = require("dev.sessions")
 
---- A strip left of the conversation window listing the sessions of its context, each with its
+--- A strip right of the conversation window listing the sessions of its context, each with its
 --- state and its live subagents under it, two lines each: the current session highlighted, the
 --- closed ones dimmed at the end; `<CR>` on a session shows it. Open with the panel unless the
---- user closed it, which holds for the editor session; narrower in a narrow editor, and hidden
+--- user closed it, which holds for the editor session; a share of the editor's width, hidden
 --- when the conversation would be left too little.
 local M = {}
 
-M.WIDTH = 32
---- Editor widths under which the strip narrows, then hides.
-M.NARROW, M.HIDDEN = 110, 80
-M.NARROW_WIDTH = 24
+--- `width`: a share of the editor's columns (under 1), else a number of columns.
+M.opts = { width = 0.25 }
+--- The bounds of a width given as a share, and the columns the conversation keeps beside the
+--- strip, under which the strip hides.
+M.MIN_WIDTH, M.MAX_WIDTH, M.MIN_CONVERSATION = 28, 56, 50
 
 --- The width of the strip in the editor as it is now; 0 when it hides.
 function M.width()
-  local columns = vim.o.columns
-  if columns >= M.NARROW then
-    return M.WIDTH
+  local columns, w = vim.o.columns, M.opts.width
+  if w < 1 then
+    w = math.min(M.MAX_WIDTH, math.max(M.MIN_WIDTH, math.floor(columns * w + 0.5)))
   end
-  return columns >= M.HIDDEN and M.NARROW_WIDTH or 0
+  w = math.floor(w)
+  return columns - w - 1 >= M.MIN_CONVERSATION and w or 0
 end
 
 --- Whether the strip shows with the panel.
@@ -102,7 +104,7 @@ end
 --- Two lines for an agent, indented by `indent` columns: `icon name … elapsed`, then `detail`;
 --- and their highlights, the name's in `name_group` when given.
 local function entry(out, hls, indent, icon, group, name, time, detail, name_group)
-  local width = math.max(M.width(), M.NARROW_WIDTH)
+  local width = math.max(M.width(), M.MIN_WIDTH)
   local pad0 = (" "):rep(indent)
   local room = width - indent - api.nvim_strwidth(icon) - 1
   local head = cut(name, room - (time ~= "" and #time + 1 or 0))
@@ -169,7 +171,10 @@ local function render(root, live)
       and vim.iter(sessions.attention(root)):any(function(a)
         return a.name == e.name
       end)
-    if attention then
+    local held = tonumber(conn.val(e.held)) or 0
+    if held > 0 then
+      icon, group, word = "◆", "DevMessage", ("%d message%s held"):format(held, held == 1 and "" or "s")
+    elseif attention then
       icon, group, word = "✓", "DevDone", "done"
     end
     local working = state == "working" or state == "waiting" or state == "compacting"
@@ -186,7 +191,9 @@ local function render(root, live)
         or ""
     end
     local first = #out
-    entry(out, hls, 0, icon, group, e.name, time, detail, several and "DevAgentsSession" or nil)
+    local isolated = conn.val(e.isolated)
+    local name = isolated and ("%s ⎇ %s"):format(e.name, isolated.branch) or e.name
+    entry(out, hls, 0, icon, group, name, time, detail, several and "DevAgentsSession" or nil)
     for _, a in ipairs(state == "closed" and {} or subagents_of(key, e, live)) do
       local tools = math.max(tonumber(conn.val(a.tools)) or 0, activity.tool_calls(key, a.id))
       local task = conn.val(a.task)

@@ -271,7 +271,7 @@ function M.save_draft(key)
     timer:stop()
   end
   local buf = bufs[key]
-  if buf and api.nvim_buf_is_valid(buf) then
+  if buf and api.nvim_buf_is_loaded(buf) then
     history.save_draft(sessions.draft_id(key), text_of(buf))
   end
 end
@@ -548,6 +548,11 @@ end
 
 --- Writes every unsent text to disk; for when the editor exits.
 function M.save_drafts()
+  -- Killed by a signal (the terminal closed), nvim has dropped the buffers' lines already: the
+  -- drafts on disk, written as they changed, are the right ones.
+  if vim.v.dying > 0 then
+    return
+  end
   for key in pairs(bufs) do
     M.save_draft(key)
   end
@@ -633,6 +638,14 @@ local function bar(key)
     add("DevInputQueue", ("  ⧗ %d"):format(queued))
   end
   attention(key, add)
+  local entry = sessions.entry(key)
+  local held = tonumber(entry and entry.held ~= vim.NIL and entry.held) or 0
+  if held > 0 then
+    add(
+      "DevInputAttention",
+      ("  ◆ %d message%s held: <CR> on it to release or drop"):format(held, held == 1 and "" or "s")
+    )
+  end
   if review then
     add("DevInputReview", "  " .. review)
   end

@@ -149,6 +149,10 @@ local function complete(root, params, callback)
   -- Matching is done here, on every keystroke: the same filter text on every item keeps the
   -- client from filtering them again by prefix.
   local filter = "@" .. query
+  -- An isolated session's agent works in its worktree: its files, relative to it.
+  local sessions = require("dev.sessions")
+  local key = vim.b[buf].dev_conv
+  root = key and sessions.worktree(sessions.entry(key)) or root
   list_files(root, function(list)
     local paths = query == "" and list or vim.fn.matchfuzzy(list, query)
     list_symbols(root, query, function(symbols)

@@ -105,9 +105,23 @@ local BARE = {
   deny = true,
 }
 
+--- The daemon's own "always allow" (`dev:always`), told from an agent's: it covers this exact
+--- command or file alone, in this workspace, for this agent.
+local function rule_label(o)
+  local rule = o.dev_rule ~= vim.NIL and o.dev_rule or {}
+  local what = rule.command and "this exact command"
+    or rule.path and "this exact file"
+    or rule.tool and ("every %s call"):format(rule.tool)
+    or "this exact call"
+  return ("always allow %s (dev rule)"):format(what)
+end
+
 --- An option as offered: its kind, then what the agent's name adds to it (Claude's
 --- "Yes, and don't ask again for git commands" is "always allow  don't ask again for git commands").
 local function label(o)
+  if o.id == "dev:always" then
+    return rule_label(o)
+  end
   local kind = KINDS[o.kind]
   local name = vim.trim(o.name or "")
   if not kind then
@@ -116,6 +130,7 @@ local function label(o)
   local rest = name:gsub("^[Yy]es%f[%A],?%s*", ""):gsub("^[Nn]o%f[%A],?%s*", ""):gsub("^and%s+", "")
   return BARE[rest:lower()] and kind[2] or ("%-12s  %s"):format(kind[2], rest)
 end
+M.label = label
 
 --- `line` cut into lines of at most `width` cells, at a space when there is one late enough.
 local function wrap(line, width, out)
@@ -136,6 +151,70 @@ local function wrap(line, width, out)
   end
   out[#out + 1] = table.concat(chars, "", start)
   return out
+end
+
+local function val(x)
+  return x ~= vim.NIL and x or nil
+end
+
+--- The first line of `text`, its spaces squeezed.
+local function line_of(text)
+  return vim.trim((tostring(text):gsub("%s+", " ")))
+end
+
+--- What request `p` is about in one line: the command for a shell call, the file for a file
+--- call, else the agent's summary or its title.
+function M.subject(p)
+  local input = val(p.input)
+  local summary = type(input) == "table" and val(input.toolSummary)
+  if val(p.command) then
+    return "$ " .. line_of(p.command)
+  elseif val(p.path) then
+    local tool = val(p.tool_name) or val(p.kind)
+    return tool and ("%s %s"):format(tool, p.path) or p.path
+  end
+  return line_of(summary or p.title or "permission")
+end
+
+--- The text of request `p` as the picker shows it: the subject, the description under it, then
+--- what the call holds (a diff, a text) when told.
+function M.text(p)
+  local input = val(p.input)
+  local summary = type(input) == "table" and val(input.toolSummary)
+  local description = val(p.description) or summary
+  local lines
+  if val(p.command) then
+    lines = vim.split("$ " .. vim.trim(p.command), "\n", { plain = true })
+  elseif val(p.path) then
+    lines = { M.subject(p) }
+  else
+    lines = vim.split(vim.trim(p.title or "permission"), "\n", { plain = true })
+  end
+  if description and line_of(description) ~= line_of(lines[1]) then
+    vim.list_extend(lines, vim.split(vim.trim(description), "\n", { plain = true }))
+  end
+  for _, c in ipairs(type(val(p.content)) == "table" and p.content or {}) do
+    if c.type == "diff" then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = ("--- %s"):format(val(c.path) or "")
+      local function ended(t)
+        return t == "" and t or t:gsub("\n?$", "\n")
+      end
+      local old, new = val(c.oldText) or "", val(c.newText) or ""
+      local diff = old == "" and new:gsub("[^\n]+", "+%0") or vim.text.diff(ended(old), ended(new), {})
+      vim.list_extend(lines, vim.split(vim.trim(diff), "\n", { plain = true }))
+    else
+      local block = c.type == "content" and val(c.content) or c
+      if type(block) == "table" and val(block.text) then
+        lines[#lines + 1] = ""
+        vim.list_extend(lines, vim.split(vim.trim(block.text), "\n", { plain = true }))
+      end
+    end
+  end
+  if val(p.truncated) then
+    lines[#lines + 1] = "… (cut)"
+  end
+  return table.concat(lines, "\n")
 end
 
 -- Columns fzf adds around the text: the border, the pointer and marker, a right margin.
@@ -159,7 +238,8 @@ local function fzf_pick(fzf, p, items, on_choice)
   width = math.max(width, #prompt + 16)
   local room = vim.o.columns - 2 - FZF_COLS
   local title = {}
-  for _, line in ipairs(vim.split(vim.trim(p.title or "permission"), "\n")) do
+  local text = M.text(p)
+  for _, line in ipairs(vim.split(text, "\n")) do
     line = line:gsub("\t", "  ")
     if vim.api.nvim_strwidth(line) > room then
       wrap(line, room, title)
@@ -196,7 +276,7 @@ local function fzf_pick(fzf, p, items, on_choice)
   local file
   if not fits then
     file = vim.fn.tempname()
-    vim.fn.writefile(vim.split(p.title, "\n"), file)
+    vim.fn.writefile(vim.split(text, "\n"), file)
     opts.preview = "cat " .. vim.fn.shellescape(file)
     opts.winopts.preview = {
       hidden = false,
@@ -224,7 +304,7 @@ local function pick(p, items, on_choice)
     return fzf_pick(fzf, p, items, on_choice)
   end
   vim.ui.select(items, {
-    prompt = "dev: " .. (p.title or "permission"),
+    prompt = "dev: " .. M.text(p),
     kind = "dev.permission",
     format_item = label,
   }, on_choice)
