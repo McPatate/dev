@@ -5,6 +5,7 @@ mod handover;
 mod isolation;
 mod mcp;
 mod messages;
+mod plugins;
 mod registry;
 mod replay;
 mod root;

@@ -121,6 +121,14 @@ struct Confirm {
 }
 
 #[derive(Deserialize)]
+struct PluginHarness {
+    plugin: String,
+    harness: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
 struct Unqueue {
     id: Value,
 }
@@ -599,6 +607,30 @@ async fn handle(
             } = parse(params)?;
             let root = github_pr_path(daemon, params).await?;
             comments::resolve(&root, &thread, resolved, confirm).await?
+        }
+        "dev/plugins" => {
+            let Threads { refresh } = parse(params)?;
+            daemon.plugins.list(conn, outbox, refresh).await
+        }
+        "dev/plugin/connect" => {
+            let PluginHarness {
+                plugin,
+                harness,
+                confirm,
+            } = parse(params)?;
+            daemon.plugins.connect(&plugin, &harness, confirm).await?
+        }
+        "dev/plugin/decline" => {
+            let PluginHarness {
+                plugin, harness, ..
+            } = parse(params)?;
+            daemon.plugins.decline(&plugin, &harness)?
+        }
+        "dev/plugin/forget" => {
+            let PluginHarness {
+                plugin, harness, ..
+            } = parse(params)?;
+            daemon.plugins.forget(&plugin, &harness)?
         }
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),

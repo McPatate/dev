@@ -378,6 +378,7 @@ impl Hub {
         let child = Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
             .env("DEV_SOCKET", &self.socket)
             .env("DEV_DATA_DIR", &self.data)
+            .env("DEV_CONFIG", self.dir.join("config.toml"))
             .env("DEV_PRS_POLL_SECS", self.polls.0.to_string())
             .env("DEV_PR_POLL_SECS", self.polls.1.to_string())
             .env("DEV_AGENT_CMD", fake_agent())

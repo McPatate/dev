@@ -87,6 +87,11 @@ impl Registry {
         self.agents.iter().find(|agent| agent.id == id)
     }
 
+    /// The ids of its agents: the harnesses.
+    pub fn ids(&self) -> Vec<String> {
+        self.agents.iter().map(|agent| agent.id.clone()).collect()
+    }
+
     pub fn default_id(&self) -> Option<&str> {
         if self.custom {
             return Some("custom");

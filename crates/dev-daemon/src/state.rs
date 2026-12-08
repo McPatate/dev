@@ -11,6 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::changes::{Review, Running};
 use crate::contexts::poll::GitHub;
+use crate::plugins::Plugins;
 use crate::registry::Registry;
 use crate::root::Layout;
 pub use crate::root::Root;
@@ -40,6 +41,7 @@ pub struct Daemon {
     pub github: GitHub,
     pub workspaces: Workspaces,
     pub rules: Arc<Rules>,
+    pub plugins: Arc<Plugins>,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
@@ -61,6 +63,10 @@ impl Daemon {
         let state = sessions.parent().unwrap_or(&sessions);
         let workspaces = Workspaces::load(state);
         let rules = Arc::new(Rules::load(state));
+        let config = dev_socket::config_path()
+            .inspect_err(|error| tracing::warn!("dev's config file: {error}"))
+            .ok();
+        let plugins = Arc::new(Plugins::load(config, state, registry.ids()));
         Self {
             registry,
             sessions,
@@ -68,6 +74,7 @@ impl Daemon {
             github: GitHub::from_env(),
             workspaces,
             rules,
+            plugins,
             roots: Mutex::default(),
             trees: Mutex::default(),
             shutdown: Notify::new(),
@@ -365,6 +372,7 @@ impl Daemon {
     pub fn disconnect(&self, conn: u64) {
         lock(&self.watchers).remove(&conn);
         self.github.disconnect(conn);
+        self.plugins.disconnect(conn);
         for root in self.roots() {
             root.disconnect(conn);
         }

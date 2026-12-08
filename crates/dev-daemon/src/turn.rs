@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::changes::{self, Running};
 use crate::conversation::{Conversation, ConversationState, Entry, Plan, UNQUEUED, with_client_id};
 use crate::handover::{self, How};
+use crate::plugins::Plugins;
 use crate::registry::{self, AgentSpec};
 use crate::root::Layout;
 use crate::session::{self, Place, Setup};
@@ -584,7 +585,7 @@ async fn prepare(
     }
     started["agent"] = spec.id.as_str().into();
     let started = with_client_id(started, params.client_id.as_deref());
-    let live = start(root, spec, epoch, None).await?;
+    let live = start(&daemon.plugins, root, spec, epoch, None).await?;
     let (prompt, handover) = hand_over(daemon, root, spec, prompt).await?;
     let (prompt, seeded) = seed(root, prompt);
     let (prompt, told) = tell(daemon, root, prompt);
@@ -944,6 +945,7 @@ pub struct Live {
 /// native session of that agent, if given and the agent can, else continuing
 /// the stored session; fails if the conversation was reset since `epoch`.
 pub async fn start(
+    plugins: &Arc<Plugins>,
     root: &Arc<Conversation>,
     spec: &AgentSpec,
     epoch: u64,
@@ -958,12 +960,13 @@ pub async fn start(
             let layout = root.layout();
             let cwd = wanted_cwd(root, &state, &layout);
             let wanted = layout.additional(&cwd);
-            let stale = session.cwd != cwd
+            let moved = session.cwd != cwd
                 || session
                     .additional
                     .as_ref()
                     .is_some_and(|given| *given != wanted);
-            if !stale {
+            let connected = plugins.connected_since(&session.agent, session.plugins);
+            if !moved && connected.is_empty() {
                 return Ok(Live {
                     cx: cx.clone(),
                     session_id: id.clone(),
@@ -971,10 +974,23 @@ pub async fn start(
                     forked: false,
                 });
             }
-            // The workspace's directories changed: its session goes on with them.
-            tracing::info!(root = %root.path.display(), session = state.name, "restarting the agent for the workspace's directories");
+            if moved {
+                // The workspace's directories changed: its session goes on with them.
+                tracing::info!(root = %root.path.display(), session = state.name, "restarting the agent for the workspace's directories");
+            }
+            if !connected.is_empty() {
+                // A harness loads its plugins when it starts.
+                let text = format!(
+                    "{} restarted to load {}",
+                    session.name,
+                    connected.join(", ")
+                );
+                tracing::info!(root = %root.path.display(), session = state.name, "{text}");
+                state.push(&root.path, json!({ "kind": "note", "text": text }));
+            }
             state.session = None;
         }
+        let connects = plugins.connects();
         let generation = session::next_generation();
         let (place, moved) = place(root, &mut state);
         let setup = match fork {
@@ -984,8 +1000,10 @@ pub async fn start(
                 None => Setup::New,
             },
         };
-        let (session, ready) = session::spawn(root, spec, generation, setup, None, place)?;
+        let (mut session, ready) = session::spawn(root, spec, generation, setup, None, place)?;
+        session.plugins = connects;
         state.session = Some(session);
+        plugins.agent_started(&spec.id, root);
         (ready, generation, moved)
     };
     let (ready, generation, moved) = ready;

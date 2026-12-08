@@ -48,6 +48,8 @@ pub struct Session {
     pub additional: Option<Vec<PathBuf>>,
     /// Where it runs.
     pub cwd: PathBuf,
+    /// [`crate::plugins::Plugins::connects`] when it started.
+    pub plugins: u64,
     pid: Option<u32>,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -101,7 +103,7 @@ pub async fn group_usage(groups: &[u32]) -> Option<HashMap<u32, (f64, u64)>> {
     Some(usage)
 }
 
-fn kill_group(pid: u32) {
+pub fn kill_group(pid: u32) {
     let _ = std::process::Command::new("kill")
         .args(["-s", "KILL", "--", &format!("-{pid}")])
         .stdout(Stdio::null())
@@ -226,6 +228,7 @@ pub fn spawn(
         approvals: spec.approvals,
         additional: None,
         cwd,
+        plugins: 0,
         pid,
         kill: Some(kill_tx),
     };

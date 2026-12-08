@@ -1,6 +1,7 @@
 //! `dev`: watch what dev-daemon's agents are doing from a terminal.
 
 mod mcp;
+mod plugins;
 mod render;
 
 use std::ffi::OsString;
@@ -24,6 +25,13 @@ usage: dev ps
        dev logs [NAME] [-p PATH] [-f|--follow]
        dev review [-p PATH]
        dev mcp
+       dev plugins [-r|--refresh]
+       dev plugins add NAME --list CMD --connect CMD [--statusline CMD]
+                           [--statusline-env KEY=VALUE]... [--env KEY=VALUE]...
+                           [--connect-arg HARNESS=ARG]... [--harness-name HARNESS=NAME]...
+       dev plugins remove NAME
+       dev plugins connect NAME HARNESS
+       dev plugins forget NAME HARNESS
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -48,6 +56,21 @@ commands:
           hunks
   mcp     serve the MCP tools dev-daemon gives its agents (list_sessions,
           send_message) on stdin and stdout; started by their harness
+  plugins list the plugins declared in dev's config file and, per harness,
+          whether each is connected, not connected, unsupported or unknown
+          (its list command failed); with -r, after reading the config file
+          and running the list commands again. add declares a plugin (or
+          replaces it) and remove forgets it, in the config file, which a
+          running daemon then reads again. CMD is split on whitespace, with
+          '…' and \"…\" keeping theirs, and run without a shell; {harness}
+          in it is the harness's name. --connect-arg adds ARG to connect's
+          arguments for HARNESS, --harness-name gives the plugin's name of a
+          harness of dev's, --env is set for list and connect,
+          --statusline-env for the status line editors run. connect runs
+          the plugin's connect command for HARNESS (it edits that harness's
+          config files) and restarts that harness's agents before their next
+          prompt; forget makes a declined offer, or the line saying the
+          plugin is unsupported, come again
 
 A workspace has a main session, named main, and may have others, each named
 with one word (oak, cedar) or as the user renamed it. Each subagent gets a
@@ -59,7 +82,10 @@ NAME, a session's name wins over a subagent's of main, which main/NAME
 always names; a subagent is also found by the start of its name, else of
 its task.
 
-dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
+dev's config file is $DEV_CONFIG, else $XDG_CONFIG_HOME/dev/config.toml
+(default ~/.config/dev/config.toml).
+
+dev never starts the daemon (plugins add and remove need none). It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
 
 enum Command {
@@ -75,6 +101,7 @@ enum Command {
         project: Option<PathBuf>,
     },
     Mcp,
+    Plugins(plugins::Plugins),
 }
 
 fn main() -> ExitCode {
@@ -96,6 +123,7 @@ fn main() -> ExitCode {
         } => logs(name, project, follow),
         Command::Review { project } => review(project),
         Command::Mcp => mcp::serve(),
+        Command::Plugins(command) => plugins::run(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -159,6 +187,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 follow,
             })
         }
+        Some("plugins") => plugins::parse(rest).map(Command::Plugins),
         Some("review") => {
             let mut project = None;
             let mut rest = rest.into_iter();

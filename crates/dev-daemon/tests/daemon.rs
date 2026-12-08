@@ -817,6 +817,7 @@ fn a_conversation_whose_agent_is_gone_goes_on_with_the_default_one() {
     command
         .env("DEV_SOCKET", &fixture.socket)
         .env("DEV_DATA_DIR", fixture.dir.join("data"))
+        .env("DEV_CONFIG", fixture.socket.with_file_name("config.toml"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env_remove("DEV_AGENT_CMD")
         .env_remove("DEV_IDLE_STOP_SECS")

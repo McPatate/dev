@@ -190,6 +190,7 @@ impl Fixture {
         let daemon = Command::new(daemon)
             .env("DEV_SOCKET", &socket)
             .env("DEV_DATA_DIR", dir.join("data"))
+            .env("DEV_CONFIG", dir.join("config.toml"))
             .env("DEV_AGENT_CMD", format!("{}{args}", agent.display()))
             .stdin(Stdio::null())
             .spawn()
@@ -230,6 +231,7 @@ fn dev(socket: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("DEV_SOCKET", socket)
         .env("DEV_DATA_DIR", socket.with_file_name("data"))
+        .env("DEV_CONFIG", socket.with_file_name("config.toml"))
         .stdin(Stdio::null());
     command
 }
@@ -895,4 +897,157 @@ fn sessions_in_ps_top_and_logs() {
     let (output, _, stderr) = run(fixture.dev(&["logs", "fir/x", "-p", root]));
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.contains("no session named fir"), "{stderr}");
+}
+
+/// Knows the harness `fake` (dev's `custom` when told so), connected once
+/// `connect fake` ran.
+const PLUGIN: &str = r#"#!/bin/sh
+d="$(dirname "$0")"
+case "$1" in
+list)
+  if [ -e "$d/connected" ]; then c=true; else c=false; fi
+  printf '{"ok":true,"harnesses":[{"harness":"fake","connected":%s}]}\n' "$c"
+  ;;
+connect)
+  if [ "$2" != fake ]; then
+    echo '{"ok":false,"error":"no such harness","hint":"try fake"}'
+    exit 1
+  fi
+  touch "$d/connected"
+  echo '{"ok":true,"changed":["fake.json"]}'
+  ;;
+esac
+"#;
+
+#[test]
+fn plugins_are_declared_in_the_config_file() {
+    let dir = temp_dir("plugins");
+    let socket = dir.join("d.sock");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "# mine\n[editor]\nkeep = 1\n").unwrap();
+    let hippo = [
+        "plugins",
+        "add",
+        "hippo",
+        "--list",
+        "hippo --agent connect --list",
+        "--connect",
+        "hippo --agent connect {harness}",
+        "--statusline",
+        "hippo statusline",
+        "--statusline-env",
+        "HIPPO_PIXEL=1",
+        "--connect-arg",
+        "claude=--no-statusline",
+    ];
+    let (output, stdout, stderr) = run(dev(&socket, &hippo));
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("dev-daemon is not running: it reads the config file when it starts"),
+        "{stdout}"
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with("# mine\n[editor]\nkeep = 1\n"), "{text}");
+    for line in [
+        "[plugins.hippo]",
+        "list = \"hippo --agent connect --list\"",
+        "connect = \"hippo --agent connect {harness}\"",
+        "statusline = \"hippo statusline\"",
+        "statusline_env = { HIPPO_PIXEL = \"1\" }",
+        "connect_args = { claude = [\"--no-statusline\"] }",
+    ] {
+        assert!(text.contains(line), "{line} in {text}");
+    }
+    for args in [
+        &["plugins", "add", "x", "--list", "a"][..],
+        &["plugins", "add", "x", "--list", "'a", "--connect", "b"],
+        &["plugins", "add", "x y", "--list", "a", "--connect", "b"],
+        &[
+            "plugins",
+            "add",
+            "x",
+            "--list",
+            "a",
+            "--connect",
+            "b",
+            "--env",
+            "X",
+        ],
+        &["plugins", "connect", "x"],
+        &["plugins", "bogus"],
+    ] {
+        let (output, _, stderr) = run(dev(&socket, args));
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+    }
+    let (output, _, stderr) = run(dev(&socket, &["plugins", "remove", "nope"]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("no plugin nope is declared"), "{stderr}");
+    let (output, _, _) = run(dev(&socket, &["plugins", "remove", "hippo"]));
+    assert!(output.status.success());
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        !text.contains("hippo") && text.contains("keep = 1"),
+        "{text}"
+    );
+    let (output, _, stderr) = run(dev(&socket, &["plugins"]));
+    assert!(!output.status.success());
+    assert!(stderr.contains("dev-daemon is not running"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = Fixture::new("plugins-daemon");
+    let script = fixture.dir.join("plugin");
+    std::fs::write(&script, PLUGIN).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (output, stdout, _) = run(fixture.dev(&["plugins"]));
+    assert!(output.status.success());
+    assert!(stdout.starts_with("no plugins declared in "), "{stdout}");
+    let list = format!("{} list", script.display());
+    let connect = format!("{} connect {{harness}}", script.display());
+    let (output, stdout, stderr) = run(fixture.dev(&[
+        "plugins",
+        "add",
+        "fake",
+        "--list",
+        &list,
+        "--connect",
+        &connect,
+        "--harness-name",
+        "custom=fake",
+    ]));
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.starts_with("declared fake in "), "{stdout}");
+    assert!(stdout.contains("\nfake\n"), "{stdout}");
+    let state = |stdout: &str, harness: &str| {
+        stdout
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(harness))
+            .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| panic!("no {harness} in {stdout}"))
+    };
+    assert_eq!(state(&stdout, "custom"), "not connected");
+    assert_eq!(state(&stdout, "opencode"), "unsupported");
+
+    let (output, stdout, stderr) = run(fixture.dev(&["plugins", "connect", "fake", "custom"]));
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.starts_with("fake connected to custom; its agents restart"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  changed: [\"fake.json\"]"), "{stdout}");
+    let (_, stdout, _) = run(fixture.dev(&["plugins"]));
+    assert_eq!(state(&stdout, "custom"), "connected");
+    let (output, _, stderr) = run(fixture.dev(&["plugins", "connect", "fake", "claude"]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("cannot connect fake to claude: no such harness\nhint: try fake"),
+        "{stderr}"
+    );
+    let (output, _, stderr) = run(fixture.dev(&["plugins", "forget", "fake", "custom"]));
+    assert!(output.status.success(), "{stderr}");
+
+    let (output, _, _) = run(fixture.dev(&["plugins", "remove", "fake"]));
+    assert!(output.status.success());
+    let (_, stdout, _) = run(fixture.dev(&["plugins"]));
+    assert!(stdout.starts_with("no plugins declared in "), "{stdout}");
 }

@@ -20,6 +20,48 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(state.join("dev/daemon.sock"))
 }
 
+/// dev's config file: `$DEV_CONFIG` if set, else `dev/config.toml` under
+/// `$XDG_CONFIG_HOME` (default `~/.config`).
+pub fn config_path() -> io::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("DEV_CONFIG").filter(|p| !p.is_empty()) {
+        return Ok(path.into());
+    }
+    let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?,
+        )
+        .join(".config"),
+    };
+    Ok(config.join("dev/config.toml"))
+}
+
+/// A command line of the config split into its arguments, with no shell:
+/// on whitespace, where a `'…'` or `"…"` span keeps its whitespace and loses
+/// its quotes. Nothing is escaped or expanded. `None` for an unclosed quote.
+pub fn split_command(line: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut arg: Option<String> = None;
+    let mut quote = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => arg.get_or_insert_default().push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                arg.get_or_insert_default();
+            }
+            None if c.is_whitespace() => args.extend(arg.take()),
+            None => arg.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    args.extend(arg);
+    Some(args)
+}
+
 const ADJECTIVES: [&str; 32] = [
     "amber", "bold", "brave", "bright", "calm", "clever", "cosmic", "curious", "eager", "fancy",
     "gentle", "glad", "golden", "happy", "humble", "jolly", "keen", "kind", "lively", "lucky",
@@ -134,5 +176,21 @@ mod tests {
         for bad in ["", "main", "a b", "a/b", "..", "12", &"x".repeat(33)] {
             assert!(invalid_session_name(bad).is_some(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn commands_split_without_a_shell() {
+        let split = |line| split_command(line).unwrap();
+        assert_eq!(
+            split("hippo --agent  connect {harness}"),
+            ["hippo", "--agent", "connect", "{harness}"]
+        );
+        assert_eq!(
+            split(r#"a "b c" 'd "e"' f"g h"i ''"#),
+            ["a", "b c", "d \"e\"", "fg hi", ""]
+        );
+        assert_eq!(split("$HOME/x \\y"), ["$HOME/x", "\\y"]);
+        assert!(split("  ").is_empty());
+        assert!(split_command("a 'b").is_none());
     }
 }

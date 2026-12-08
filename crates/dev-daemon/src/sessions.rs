@@ -213,7 +213,13 @@ async fn fork(
         .filter(|spec| registry::is_available(&spec.command[0]));
     if let (Some(session_id), Some(spec)) = (native, spec) {
         let epoch = conversation.state().epoch;
-        let started = turn::start(&conversation, spec, epoch, Some(SessionId::new(session_id)));
+        let started = turn::start(
+            &daemon.plugins,
+            &conversation,
+            spec,
+            epoch,
+            Some(SessionId::new(session_id)),
+        );
         match started.await {
             Ok(live) if live.forked => {
                 let origin = json!({ "from": from, "how": "native" });

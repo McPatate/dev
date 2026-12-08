@@ -305,6 +305,8 @@ pub fn spawn_daemon(
     command
         .env("DEV_SOCKET", socket)
         .env("DEV_DATA_DIR", socket.with_file_name("data"))
+        .env("DEV_CONFIG", socket.with_file_name("config.toml"))
+        .env_remove("DEV_PLUGIN_TIMEOUT_MS")
         .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
         .env("DEV_MCP_COMMAND", dev_cli())
         .env_remove("DEV_MESSAGE_HOPS")
