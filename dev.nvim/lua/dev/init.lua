@@ -332,15 +332,15 @@ function input.status(root)
 end
 
 --- The idle bar: who answers here and how far the conversation is, or a welcome before the
---- first prompt of the root.
+--- first prompt of the root; after the context it is, `PR #12` or `main`, if any.
 function input.idle(root)
   local name = input.agent_name(root)
   local session = conn.states[root] and conn.states[root].session
   local turns = session and session.agent and session.turns or 0
-  if turns == 0 then
-    return ("welcome · %s starts with your first prompt"):format(name)
-  end
-  return ("%s is idle · %d turn%s"):format(name, turns, turns == 1 and "" or "s")
+  local text = turns == 0 and ("welcome · %s starts with your first prompt"):format(name)
+    or ("%s is idle · %d turn%s"):format(name, turns, turns == 1 and "" or "s")
+  local where = require("dev.pr").label(root)
+  return where and ("%s · %s"):format(where, text) or text
 end
 
 function input.usage(root)
@@ -867,6 +867,15 @@ local function commands()
   cmd("DevReviewList", review.list, { desc = "dev: pick a file to review" })
   cmd("DevReviewRestart", review.restart, { desc = "dev: number the files of the review again" })
   cmd("DevReviewOrigin", review.origin, { desc = "dev: the edit that made the review hunk, in the transcript" })
+  cmd("DevReviewSource", function(o)
+    review.source(o.args ~= "" and o.args or nil)
+  end, {
+    nargs = "?",
+    complete = function()
+      return { "changes", "pr" }
+    end,
+    desc = "dev: review the changes or the PR, without an argument the other one",
+  })
 end
 
 local function keymaps()

@@ -2885,6 +2885,10 @@ test("<leader>aY approves the hunk under the cursor or the selection, <leader>ay
     end, received("dev/approve"))
   end
   vim.api.nvim_win_set_cursor(0, { 8, 0 })
+  -- The content of a file is fetched once the file is needed.
+  wait(function()
+    return require("dev.review").hunk_at_cursor() ~= nil
+  end, "the hunk under the cursor")
   vim.api.nvim_feedkeys(vim.keycode("\\aY"), "x", false)
   eq({
     {
@@ -3190,10 +3194,15 @@ test("files keep their numbers while walking: approved, reverted and new ones", 
   new_review(files, f(1), "a\nB\n")
   review_step("1DevReviewNext", "review 1/3 · hunk 1/1 · Claude Code")
   review_step("DevReviewNext", "review 2/3 · hunk 1/1 · Claude Code")
+  local lists = #received("dev/review")
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
   wait(function()
     return review_header() == "review 3/3 · hunk 1/1 · Claude Code"
   end, "approved: the next file")
+  -- The files the approval fetches again are those before the edits below.
+  wait(function()
+    return #received("dev/review") > lists
+  end, "the review fetched again")
 
   -- f1 back as it was; f4 starts changing, f2 changes again.
   vim.fn.writefile({ "a", "b" }, f(1))
@@ -3207,14 +3216,21 @@ test("files keep their numbers while walking: approved, reverted and new ones", 
   }
   assert(client():request_sync("test/reviewEdit", new, 2000))
   vim.fn.writefile({ "n" }, f(4))
+  set_review(8)
+  wait(function()
+    return dev.status() == "OpenCode idle · review 3/4 · 1 new"
+  end, "the new one counted")
   assert(client():request_sync("test/reviewEdit", vim.tbl_extend("force", files[2], { after = "a\nC\n" }), 2000))
   vim.fn.writefile({ "a", "C" }, f(2))
   set_review(9)
   wait(function()
     return dev.status() == "OpenCode idle · review 3/5 · 2 new"
   end, "the new ones counted")
-  selects.review = 1
+  selects.review, selects.review_shown = 1, nil
   vim.cmd("DevReviewList")
+  wait(function()
+    return selects.review_shown ~= nil
+  end, "the list, once the content of the files is in")
   eq({
     "✓ 1  src/f1.lua  no longer changed",
     "✓ 2  src/f2.lua  approved",
@@ -3251,6 +3267,36 @@ test("hunks start where git's do, that the daemon attributes", function()
     },
   }, e_file, after)
   eq(2, review_step("1DevReviewNext", "review 1/1 · hunk 1/1 · Claude Code"), "git's line")
+end)
+
+test("the count after approvals is the last one's, whatever order their answers come in", function()
+  vim.api.nvim_set_current_win(main_win)
+  local after = "e1\nE2\ne3\ne4\ne5\nE6\n"
+  new_review({
+    {
+      path = "src/e.lua",
+      status = "M",
+      before = "e1\ne2\ne3\ne4\ne5\ne6\n",
+      after = after,
+      origins = { rework },
+      lines = { { start = 2, count = 1, origin = 0 }, { start = 6, count = 1, origin = 0 } },
+    },
+  }, e_file, after)
+  set_review(2)
+  local approvals = #received("dev/approve")
+  assert(client():request_sync("test/hold", { methods = { "dev/approve" } }, 2000))
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("\\aY"), "x", false)
+  vim.api.nvim_win_set_cursor(0, { 6, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("\\aY"), "x", false)
+  wait(function()
+    return #received("dev/approve") == approvals + 2
+  end, "both approvals sent")
+  -- The answer to the second (0 left) comes first, then the first's (1 left).
+  assert(client():request_sync("test/flush", {}, 2000))
+  vim.wait(100)
+  eq(0, dev_client.states[root].review, "the last approval's count")
+  vim.cmd("silent edit!")
 end)
 
 test("<leader>aD toggles the inline diffs of every hunk of the file, which follow its changes", function()
@@ -3423,6 +3469,250 @@ test("the review list is fzf-lua's when it is installed, the file previewed at t
   asked[2].cb(asked[2].items[1])
   vim.ui.select = real
   vim.cmd.edit(main)
+end)
+
+test("a jump fetches the file it goes to and the few after it, not every file first", function()
+  vim.api.nvim_set_current_win(main_win)
+  local files = {}
+  for i = 1, 4 do
+    local path = ("src/g%d.lua"):format(i)
+    vim.fn.writefile({ "a", "B" }, root .. "/" .. path)
+    files[i] = {
+      path = path,
+      status = "M",
+      before = "a\nb\n",
+      after = "a\nB\n",
+      origins = { rework },
+      lines = { { start = 2, count = 1, origin = 0 } },
+    }
+  end
+  assert(client():request_sync("test/review", { files = files }, 2000))
+  vim.cmd.edit(main)
+  set_review(4)
+  wait(function()
+    return dev.status() == "OpenCode idle · 4 files to review"
+  end, "counted from the list alone")
+  local function asked()
+    return vim.tbl_map(function(m)
+      return m.params.path
+    end, received("dev/reviewFile"))
+  end
+  local before = #asked()
+  local ahead = review.AHEAD
+  review.AHEAD = 1
+  review.restart()
+  review_step("1DevReviewNext", "review 1/4 · hunk 1/1 · Claude Code")
+  eq({ "src/g1.lua", "src/g2.lua" }, vim.list_slice(asked(), before + 1), "that file, then one ahead")
+  review_step("DevReviewNext", "review 2/4 · hunk 1/1 · Claude Code")
+  wait(function()
+    return #asked() == before + 3
+  end, "the next one ahead")
+  eq("src/g3.lua", asked()[before + 3], "the next one ahead")
+  review.AHEAD = ahead
+  set_review(0)
+end)
+
+local pr_review = { "dev: no PR to review here, the review stays on the changes" }
+local c1 =
+  { author = "commit", sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", title = "fix the parser", who = "Ada" }
+local c2 =
+  { author = "commit", sha = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", title = "add the feature", who = "Bob" }
+local p1, p2 = root .. "/src/p1.lua", root .. "/src/p2.lua"
+
+test(":DevReviewSource pr says when there is no PR, and the review stays on the changes", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(e_file)
+  notifications = {}
+  vim.cmd("DevReviewSource pr")
+  wait(function()
+    return #notifications == 2
+  end, "the answer")
+  eq({
+    "dev: reviewing PR",
+    pr_review[1] .. " (HEAD is not on a branch: there is no PR to review)",
+  }, messages(), "said once")
+  eq(
+    { { root = root } },
+    vim.tbl_map(function(m)
+      return m.params
+    end, received("dev/pr/review")),
+    "asked once"
+  )
+  ok(not dev.status():find("PR", 1, true), "the changes: " .. dev.status())
+end)
+
+test("the PR is a second source: its own walk and numbers, commits as origins, files viewed", function()
+  vim.api.nvim_set_current_win(main_win)
+  -- The changes, walked first.
+  local after = "e1\nE2\ne3\ne4\ne5\nE6\n"
+  new_review({
+    {
+      path = "src/e.lua",
+      status = "M",
+      before = "e1\ne2\ne3\ne4\ne5\ne6\n",
+      after = after,
+      origins = { rework },
+      lines = { { start = 2, count = 1, origin = 0 }, { start = 6, count = 1, origin = 0 } },
+    },
+  }, e_file, after)
+  review_step("1DevReviewNext", "review 1/1 · hunk 1/2 · Claude Code")
+
+  vim.fn.writefile({ "p1", "P2", "p3", "p4", "P5" }, p1)
+  vim.fn.writefile({ "n1", "n2" }, p2)
+  local files = {
+    {
+      path = "src/p1.lua",
+      status = "M",
+      before = "p1\np2\np3\np4\np5\n",
+      after = "p1\nP2\np3\np4\nP5\n",
+      origins = { c1, { author = "user" } },
+      lines = { { start = 2, count = 1, origin = 0 }, { start = 5, count = 1, origin = 1 } },
+    },
+    {
+      path = "src/p2.lua",
+      status = "A",
+      before = vim.NIL,
+      after = "n1\nn2\n",
+      origins = { c2 },
+      lines = { { start = 1, count = 2, origin = 0 } },
+    },
+  }
+  assert(client():request_sync("test/pr", { number = 12, files = files }, 2000))
+  notifications = {}
+  vim.cmd("DevReviewSource")
+  eq({ "dev: reviewing PR" }, messages(), "toggled, and said which")
+  local pr_reviews = #received("dev/pr/review")
+  review_step("1DevReviewNext", "PR #12 · 1/2 · hunk 1/2 · a1b2c3d fix the parser")
+  eq(p1, vim.api.nvim_buf_get_name(0), "p1")
+  eq(pr_reviews, #received("dev/pr/review"), "the list asked when switching, once")
+  eq({ root = root, path = "src/p1.lua" }, received("dev/pr/reviewFile")[1].params, "file params")
+  eq("OpenCode idle · PR #12 · 1/2", dev.status(), "where the walk is")
+  review_step("DevReviewHunk", "PR #12 · 1/2 · hunk 2/2 · you")
+  notifications = {}
+  vim.api.nvim_feedkeys(vim.keycode("\\aj"), "x", false)
+  eq({ "dev: PR #12: this change is not committed" }, messages(), "the user's own")
+
+  -- Viewed: the next file.
+  vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
+  wait(function()
+    return review_header() == "PR #12 · 2/2 · hunk 1/1 · 9f8e7d6 add the feature"
+  end, "viewed: the next file")
+  local viewed = received("dev/pr/approve")
+  eq(
+    { { root = root, files = { { path = "src/p1.lua", content = "p1\nP2\np3\np4\nP5\n" } } } },
+    vim.tbl_map(function(m)
+      return m.params
+    end, viewed),
+    "marked viewed"
+  )
+  eq(0, #vim.tbl_filter(function(m)
+    return m.params.path == "src/p1.lua"
+  end, received("dev/approve")), "not approved as a change")
+  selects.review, selects.review_shown = 2, nil
+  vim.cmd("DevReviewList")
+  wait(function()
+    return selects.review_shown ~= nil
+  end, "the list")
+  eq({
+    "✓ 1  src/p1.lua  viewed",
+    "  2  src/p2.lua  +2 -0  1 hunk  9f8e7d6 add the feature",
+  }, selects.review_shown, "the commits of each file, viewed checked")
+
+  -- The commit, read from git.
+  local system, ran = vim.system, nil
+  vim.system = function(cmd, opts, cb)
+    ran = { cmd = cmd, cwd = opts.cwd }
+    cb({ code = 0, stdout = "commit 9f8e7d6\n\n    add the feature\n\n+n1\n+n2\n", stderr = "" })
+    return {}
+  end
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("\\aj"), "x", false)
+  vim.system = system
+  eq({ cmd = { "git", "show", "--stat", "--patch", c2.sha, "--", "src/p2.lua" }, cwd = root }, ran, "git show")
+  local float
+  wait(function()
+    float = vim.api.nvim_get_current_win()
+    return vim.api.nvim_win_get_config(float).relative ~= ""
+  end, "the commit in a float")
+  local fbuf = vim.api.nvim_win_get_buf(float)
+  eq("diff", vim.bo[fbuf].filetype, "diff filetype")
+  eq({ "commit 9f8e7d6", "", "    add the feature", "", "+n1", "+n2" }, vim.api.nvim_buf_get_lines(fbuf, 0, -1, false))
+  vim.api.nvim_feedkeys("q", "x", false)
+  ok(not vim.api.nvim_win_is_valid(float), "q closes it")
+
+  selects.confirm = "no"
+  vim.cmd("DevReviewApproveAll")
+  eq({ "dev: mark all 1 file of PR #12 viewed?", { "yes", "no" } }, selects.confirm_shown, "asked, in its words")
+
+  -- Each source keeps its walk.
+  notifications = {}
+  vim.cmd("DevReviewSource changes")
+  eq({ "dev: reviewing the changes" }, messages(), "said")
+  eq(nil, review_header(), "the PR's header gone")
+  vim.cmd.edit(e_file)
+  eq("OpenCode idle · review 1/1", dev.status(), "the changes' walk")
+  review_step("DevReviewHunk", "review 1/1 · hunk 2/2 · Claude Code")
+  vim.cmd("DevReviewSource pr")
+  vim.cmd.edit(p2)
+  eq("OpenCode idle · PR #12 · 2/2", dev.status(), "the PR's walk, where it was")
+  review_step("1DevReviewNext", "PR #12 · 1/2 · viewed")
+  vim.cmd("DevReviewSource changes")
+  vim.cmd.edit(main)
+end)
+
+test("a PR context reviews its PR unless changes wait, and says how many files are left", function()
+  local ctx = root .. "/.dev/pr-7"
+  vim.fn.mkdir(ctx .. "/.git", "p")
+  vim.fn.mkdir(ctx .. "/src", "p")
+  vim.fn.writefile({ "q1", "Q2" }, ctx .. "/src/q.lua")
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(ctx .. "/src/q.lua")
+  local c
+  wait(function()
+    c = dev_client.get(ctx)
+    return c and c.initialized
+  end, "the context's client")
+  local files = {
+    {
+      path = "src/q.lua",
+      status = "M",
+      before = "q1\nq2\n",
+      after = "q1\nQ2\n",
+      origins = { c1 },
+      lines = { { start = 2, count = 1, origin = 0 } },
+    },
+  }
+  assert(c:request_sync("test/pr", { number = 7, files = files }, 2000))
+  -- Entering the root asks again.
+  vim.cmd.edit(main)
+  vim.cmd.edit(ctx .. "/src/q.lua")
+  wait(function()
+    return dev.status() == "PR #7: 1 file to review"
+  end, "the PR's count")
+  local function waiting(n)
+    local entry = { root = ctx, state = "idle", turns = 0, queued = 0, review = n }
+    assert(c:request_sync("test/roots", { roots = { entry } }, 2000))
+  end
+  waiting(3)
+  wait(function()
+    return dev.status() == "5 files to review"
+  end, "changes wait: the changes")
+  waiting(0)
+  wait(function()
+    return dev.status() == "PR #7: 1 file to review"
+  end, "none: the PR again")
+  review_step("1DevReviewNext", "PR #7 · 1/1 · hunk 1/1 · a1b2c3d fix the parser")
+  vim.cmd("DevReviewApprove")
+  wait(function()
+    return #vim.tbl_filter(function(m)
+      return m.method == "dev/pr/approve"
+    end, c:request_sync("test/received", {}, 2000).result) == 1
+  end, "viewed")
+  vim.cmd.edit(e_file)
+  eq("OpenCode idle · review 1/1", dev.status(), "the walk of the other root kept")
+  vim.cmd.edit(main)
+  c:stop(true)
+  vim.fn.delete(root .. "/.dev", "rf")
 end)
 
 test("no deprecated API was called", function()

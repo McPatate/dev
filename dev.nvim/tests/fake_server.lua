@@ -29,6 +29,8 @@ local session_extra = {}
 -- What `dev/top` answers; set by `test/top`.
 local top = { roots = {} }
 local exit = false
+-- The answers to the methods `test/hold` names wait for `test/flush`, which sends them last first.
+local holding, held = {}, {}
 
 local function write(msg)
   local body = vim.json.encode(msg)
@@ -275,58 +277,116 @@ local function review_files()
 end
 local reviewed = review_files()
 
-local function hunks_left()
+local function hunks_of(f)
+  local before, after = f.before == vim.NIL and "" or f.before, f.after == vim.NIL and "" or f.after
+  return #vim.text.diff(before, after, { result_type = "indices" })
+end
+
+-- Both review sources serve `files` the same way: the list (taking the snapshot the file
+-- request reads), a file, and the approval of contents or of everything.
+local function hunks_left(files)
   local n = 0
-  for _, f in ipairs(reviewed) do
-    if f.skipped then
-      n = n + 1
-    else
-      local before, after = f.before == vim.NIL and "" or f.before, f.after == vim.NIL and "" or f.after
-      n = n + #vim.text.diff(before, after, { result_type = "indices" })
-    end
+  for _, f in ipairs(files) do
+    n = n + (f.skipped and 1 or hunks_of(f))
   end
   return n
 end
 
+local function list(files)
+  local out = {}
+  for _, f in ipairs(files) do
+    f.snapshot = { after = f.after, origins = f.origins, lines = f.lines }
+    if f.skipped or f.before ~= f.after then
+      out[#out + 1] = { path = f.path, status = f.status, skipped = f.skipped, hunks = f.skipped and 0 or hunks_of(f) }
+    end
+  end
+  return { files = out, hunks = hunks_left(files) }
+end
+
+local function file(files, params)
+  for _, f in ipairs(files) do
+    if f.path == params.path then
+      local snapshot = f.snapshot or f
+      return {
+        before = f.before,
+        after = snapshot.after,
+        origins = snapshot.origins or {},
+        lines = snapshot.lines or {},
+        skipped = f.skipped,
+      }
+    end
+  end
+  return nil, "no such file"
+end
+
+local function approve(files, params)
+  for _, f in ipairs(files) do
+    if params.all then
+      f.skipped = nil
+      f.before = f.after
+    end
+    for _, a in ipairs(params.files or {}) do
+      if a.path == f.path then
+        f.before = a.content
+      end
+    end
+  end
+  return { hunks = hunks_left(files) }
+end
+
+-- The PR of the root: its files against what was marked viewed (`before`), the commits as
+-- origins; `test/pr` sets its `number` and `files`. Until then, a PR context's has no files, and
+-- any other root has none.
+local pr
+local function pr_of(root)
+  local n = tonumber(root:match("/%.dev/pr%-(%d+)$"))
+  return pr or n and { number = n, files = {} } or { error = "HEAD is not on a branch: there is no PR to review" }
+end
+
 local requests = {
   ["dev/review"] = function()
-    local files = {}
-    for _, f in ipairs(reviewed) do
-      f.snapshot = { after = f.after, origins = f.origins, lines = f.lines }
-      if f.skipped or f.before ~= f.after then
-        files[#files + 1] = { path = f.path, status = f.status, skipped = f.skipped }
-      end
-    end
-    return { files = files, hunks = hunks_left() }
+    return list(reviewed)
   end,
   ["dev/reviewFile"] = function(params)
-    for _, f in ipairs(reviewed) do
-      if f.path == params.path then
-        local snapshot = f.snapshot or f
-        return {
-          before = f.before,
-          after = snapshot.after,
-          origins = snapshot.origins or {},
-          lines = snapshot.lines or {},
-          skipped = f.skipped,
-        }
-      end
-    end
-    return nil, "no such file"
+    return file(reviewed, params)
   end,
   ["dev/approve"] = function(params)
-    for _, f in ipairs(reviewed) do
-      if params.all then
-        f.skipped = nil
-        f.before = f.after
-      end
-      for _, a in ipairs(params.files or {}) do
-        if a.path == f.path then
-          f.before = a.content
-        end
-      end
+    return approve(reviewed, params)
+  end,
+  ["dev/pr/review"] = function(params)
+    local p = pr_of(params.root)
+    if p.error then
+      return nil, p.error
     end
-    return { hunks = hunks_left() }
+    return vim.tbl_extend("force", list(p.files), { base = "b45e", number = p.number })
+  end,
+  ["dev/pr/reviewFile"] = function(params)
+    local p = pr_of(params.root)
+    if p.error then
+      return nil, p.error
+    end
+    return file(p.files, params)
+  end,
+  ["dev/pr/approve"] = function(params)
+    return approve(pr_of(params.root).files, params)
+  end,
+  ["test/pr"] = function(params)
+    pr = params
+    return vim.empty_dict()
+  end,
+  ["test/hold"] = function(params)
+    holding = {}
+    for _, m in ipairs(params.methods) do
+      holding[m] = true
+    end
+    return vim.empty_dict()
+  end,
+  ["test/flush"] = function()
+    for i = #held, 1, -1 do
+      respond(held[i].id, held[i].result)
+    end
+    holding, held = {}, {}
+    return vim.empty_dict()
   end,
   ["test/review"] = function(params)
     reviewed = params.files or review_files()
@@ -543,6 +603,10 @@ local function handle(msg)
   local fn = requests[msg.method]
   if fn then
     local result, err = fn(msg.params)
+    if holding[msg.method] then
+      held[#held + 1] = { id = msg.id, result = result }
+      return
+    end
     if err then
       return respond_error(msg.id, err)
     end

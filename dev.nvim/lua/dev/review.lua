@@ -9,17 +9,38 @@ M.MAX_SAVED = 1024 * 1024
 local ns = api.nvim_create_namespace("dev.review")
 local pos_ns = api.nvim_create_namespace("dev.review.pos")
 
---- The review of one root: `{ root, files?, entries?, total, gen, cbs, loading?, again?, pos?,
---- n?, walk?, inside? }`. `files` are those of `dev/review` with their `dev/reviewFile` content:
---- `{ path, status, skipped?, before, before_nl, after?, origins, ranges, cur?, hunks, ... }`,
---- `cur` being the text the hunks were computed against (the buffer's, else the file's on disk).
---- `entries` is the flat list of hunks (`{ file, fi, hunk, start, n, k }`, `k` its place in its
---- file) and of the files passed with a message (`{ file, fi, start = 0, skipped }`); `left` the
---- number of files. `walk` numbers the files (see `sync_walk`), `n` the one it went to last.
---- `pos` is where the last jump went:
---- `{ fi, start, buf, mark, row }`, the mark following the edits above it. `gen` counts the
---- approvals, so that a fetch started before one does not undo it.
+--- What can be reviewed, with the same shapes: the changes waiting in the work tree (the agents'
+--- and the user's edits against what was approved), and the root's PR against its merge base
+--- (minus what was marked viewed). Their requests, and the word for a file done.
+local SOURCES = {
+  changes = { list = "dev/review", file = "dev/reviewFile", approve = "dev/approve", done = "approved" },
+  pr = { list = "dev/pr/review", file = "dev/pr/reviewFile", approve = "dev/pr/approve", done = "viewed" },
+}
+
+--- Files whose content a jump fetches ahead of the one it goes to.
+M.AHEAD = 3
+
+--- The review of one root from one source: `{ root, source, number?, files?, entries?, total,
+--- gen, cbs, loading?, again?, stale?, gone?, pos?, n?, walk?, inside? }`. `files` are those of
+--- the source's list (`{ path, status, skipped?, count }`, `count` the daemon's number of hunks),
+--- with their content once fetched: `{ before, before_nl, after?, origins, ranges, cur?, hunks,
+--- ... }`, `cur` being the text the hunks were computed against (the buffer's, else the file's
+--- on disk). `entries` is the flat list of hunks (`{ file, fi, hunk, start, n, k }`, `k` its
+--- place in its file), of the files passed with a message (`{ file, fi, start = 0, skipped }`)
+--- and of those whose content is not fetched yet (`{ file, fi, start = 0, pending = true }`);
+--- `left` the number of files. `walk` numbers the files (see `sync_walk`), `n` the one it went
+--- to last. `pos` is where the last jump went: `{ fi, start, buf, mark, row }`, the mark
+--- following the edits above it. `gen` counts the approvals, so that a fetch started before one
+--- does not undo it. `stale` when it was not fetched again after a change, not being in use;
+--- `gone` once dropped.
 local review
+--- The reviews of each root, by source; the source of each root that the user picked or a walk
+--- started in; why a root has no PR to review.
+local reviews = {}
+local chosen, no_pr = {}, {}
+--- The files left in the PR of the roots whose PR review is not loaded: `{ files?, number?,
+--- stale?, asking? }`, asked again at the next redraw once stale.
+local pr_left = {}
 
 --- The header shown by the last jump: `{ buf, row, text, autocmds }`; the inline diffs:
 --- `{ buf, entry, anchor, above, lines, rows, mark, tick }[]`, `mark` following the hunk's place
@@ -66,6 +87,43 @@ end
 
 local function abs(path)
   return review.root .. "/" .. path
+end
+
+--- What `root` reviews: the source picked, else its PR in a PR context where no change waits
+--- for review, else its changes.
+local function source_of(root)
+  if chosen[root] then
+    return chosen[root]
+  end
+  local st = conn.states[root]
+  if require("dev.pr.context").number(root) and not no_pr[root] and (st and st.review or 0) == 0 then
+    return "pr"
+  end
+  return "changes"
+end
+
+local function pr_name(root)
+  local r = reviews[root] and reviews[root].pr
+  local n = r and r.number or pr_left[root] and pr_left[root].number or require("dev.pr.context").number(root)
+  return n and ("PR #%d"):format(n) or "PR"
+end
+
+--- What the messages call review `r`: `review`, or `PR #12`.
+local function name(r)
+  return r.source == "pr" and pr_name(r.root) or "review"
+end
+
+--- File `n` of the walk of `r`: `review 3/12`, or `PR #12 · 3/12`.
+local function place(r, n)
+  return ("%s%s%d/%d"):format(name(r), r.source == "pr" and " · " or " ", n, r.walk.total)
+end
+
+local function nothing(r)
+  return r.source == "pr" and name(r) .. ": nothing to review" or "nothing to review"
+end
+
+local function all_done(r)
+  return r.source == "pr" and name(r) .. ": every file viewed" or "review done"
 end
 
 local function draw()
@@ -133,9 +191,12 @@ local function redraw_indicator()
   vim.cmd.redrawstatus()
 end
 
---- Ends the walk: the next one numbers the hunks as they are then.
-local function end_walk()
-  review.walk, review.n = nil, nil
+--- Ends the walk of `r`: the next one numbers the hunks as they are then.
+local function end_walk(r)
+  r.walk, r.n = nil, nil
+  if r ~= review then
+    return
+  end
   for buf, how in pairs(every) do
     if how == "walk" then
       every[buf] = nil
@@ -202,10 +263,16 @@ local function read(path)
   return text
 end
 
---- The files of review `r` with hunks to review, in order.
+--- The files of review `r` with hunks to review, in order, those not fetched yet included.
 local function changed_files(r)
   return vim.tbl_filter(function(f)
-    return not f.skipped and f.cur ~= nil and f.hunks ~= nil and #f.hunks > 0
+    if f.skipped then
+      return false
+    end
+    if not f.before then
+      return f.exists
+    end
+    return f.cur ~= nil and f.hunks ~= nil and #f.hunks > 0
   end, r.files)
 end
 
@@ -270,8 +337,15 @@ local function entries_of(r)
   if changed then
     local entries, n = {}, 0
     for fi, f in ipairs(r.files) do
+      if not (f.before or f.skipped) and f.exists == nil then
+        local path = r.root .. "/" .. f.path
+        f.exists = bufs[path] ~= nil or f.status == "D" or vim.uv.fs_stat(path) ~= nil
+      end
       if f.skipped then
         entries[#entries + 1] = { file = f, fi = fi, start = 0, skipped = f.skipped }
+      elseif not f.before and f.exists then
+        n = n + f.count
+        entries[#entries + 1] = { file = f, fi = fi, start = 0, pending = true }
       elseif not f.cur then
         entries[#entries + 1] = { file = f, fi = fi, start = 0, skipped = "the file no longer exists" }
       else
@@ -283,7 +357,7 @@ local function entries_of(r)
     end
     r.entries, r.total = entries, n
     r.left = #vim.tbl_filter(function(e)
-      return e.skipped or e.k == 1
+      return e.skipped or e.pending or e.k == 1
     end, entries)
     if r.walk then
       sync_walk(r)
@@ -299,6 +373,8 @@ local function start_walk(r)
     return
   end
   entries_of(r)
+  -- The root stays on the source it walks.
+  chosen[r.root] = r.source
   r.walk = { slots = {}, by_path = {}, total = 0, unseen = 0 }
   for _, f in ipairs(changed_files(r)) do
     local slot = { n = r.walk.total + 1, path = f.path }
@@ -375,13 +451,14 @@ local function reattribute(r, f, cb)
       c()
     end
   end
-  -- `dev/reviewFile` reads the snapshot of the last `dev/review`.
-  conn.request(r.root, "dev/review", { root = r.root }, function(err)
-    if err or review ~= r then
+  -- The file request reads the snapshot of the last list request.
+  local src = SOURCES[r.source]
+  conn.request(r.root, src.list, { root = r.root }, function(err)
+    if err or r.gone then
       return done()
     end
-    conn.request(r.root, "dev/reviewFile", { root = r.root, path = f.path }, function(ferr, fres)
-      if not ferr and fres and not conn.val(fres.skipped) and review == r then
+    conn.request(r.root, src.file, { root = r.root, path = f.path }, function(ferr, fres)
+      if not ferr and fres and not conn.val(fres.skipped) and not r.gone then
         f.after = conn.val(fres.after) and lines_of(fres.after) or nil
         f.origins = conn.val(fres.origins) or {}
         f.ranges = conn.val(fres.lines) or {}
@@ -408,20 +485,31 @@ local function cut(text, width)
   return out .. "…"
 end
 
---- Who made origin `o`: `you`, `Claude Code`, or a subagent and its task, `lucky-bison · map
---- the review code`. The task is cut to what is left of `room` cells, within TASK_MIN..TASK_MAX.
+local function one_line(text)
+  return vim.trim((tostring(conn.val(text) or "")):gsub("%s+", " "))
+end
+
+--- `text` after `prefix`, cut to what is left of `room` cells, within TASK_MIN..TASK_MAX.
+local function prefixed(prefix, text, room)
+  local width = room and room - api.nvim_strwidth(prefix) or TASK_MAX
+  return prefix .. cut(one_line(text), math.max(TASK_MIN, math.min(TASK_MAX, width)))
+end
+
+--- Who made origin `o`: `you`, `Claude Code`, a subagent and its task, `lucky-bison · map the
+--- review code`, or a commit, `a1b2c3d fix the parser`. The task or the subject is cut to what
+--- is left of `room` cells, within TASK_MIN..TASK_MAX.
 local function origin_label(o, room)
   if o.author == "user" then
     return "you"
+  end
+  if o.author == "commit" then
+    return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, room)
   end
   local sub = conn.val(o.subagent)
   if not sub then
     return conn.val(o.agent) or require("dev.input").agent_name(review.root)
   end
-  local name = sub.name .. " · "
-  local task = vim.trim((tostring(conn.val(sub.task) or "")):gsub("%s+", " "))
-  local width = room and room - api.nvim_strwidth(name) or TASK_MAX
-  return name .. cut(task, math.max(TASK_MIN, math.min(TASK_MAX, width)))
+  return prefixed(sub.name .. " · ", sub.task, room)
 end
 
 local function entry_label(e, room)
@@ -465,12 +553,13 @@ local function position()
 end
 
 --- The header of entry `e` at the end of line `row` of window `win`, `review 3/12 · hunk 2/5 ·
---- <origin>`: the task of its origin cut to what fits after the code there.
+--- <origin>` (`PR #12 · 3/12 · ...` for a PR): the task or subject of its origin cut to what
+--- fits after the code there.
 local function header_text(e, win, row)
   local slot = review.walk and review.walk.by_path[e.file.path]
   local text = ("hunk %d/%d"):format(e.k, #e.file.hunks)
   if slot then
-    text = ("review %d/%d · %s"):format(slot.n, review.walk.total, text)
+    text = ("%s · %s"):format(place(review, slot.n), text)
   end
   local info = vim.fn.getwininfo(win)[1]
   local line = api.nvim_buf_get_lines(api.nvim_win_get_buf(win), row - 1, row, false)[1] or ""
@@ -629,13 +718,86 @@ local function show_file(buf)
   end
 end
 
---- Goes to file `slot` of the walk: to its first hunk, with the diff of the whole file; to
---- its top when it is done.
-local function land(slot)
-  review.wrapped = nil
-  local f = vim.iter(review.files):find(function(x)
-    return x.path == slot.path
+--- Fetches the content of the files `fs` of review `r` that lack it, then calls `cb`, if any.
+local function load(r, fs, cb)
+  local pending = 1
+  local function done()
+    pending = pending - 1
+    if pending == 0 and cb then
+      cb()
+    end
+  end
+  for _, f in ipairs(fs) do
+    if not (f.before or f.skipped) then
+      pending = pending + 1
+      if f.loads then
+        f.loads[#f.loads + 1] = done
+      else
+        f.loads = { done }
+        conn.request(r.root, SOURCES[r.source].file, { root = r.root, path = f.path }, function(err, res)
+          if err or not res then
+            f.skipped = err and err.message or "unavailable"
+          elseif conn.val(res.skipped) then
+            f.skipped = res.skipped
+          else
+            f.before, f.before_nl = lines_of(res.before)
+            f.after = conn.val(res.after) and lines_of(res.after) or nil
+            f.origins = conn.val(res.origins) or {}
+            f.ranges = conn.val(res.lines) or {}
+          end
+          r.entries = nil
+          local loads = f.loads
+          f.loads = nil
+          for _, c in ipairs(loads) do
+            c()
+          end
+        end)
+      end
+    end
+  end
+  done()
+end
+
+local function file_of(r, path)
+  return vim.iter(r.files):find(function(x)
+    return x.path == path
   end)
+end
+
+--- Fetches the content of file `slot` of the walk, then calls `cb`; and that of the few files
+--- after it going `dir`.
+local function prefetch(slot, dir, cb)
+  local r, w = review, review.walk
+  local by = {}
+  for _, f in ipairs(r.files) do
+    by[f.path] = f
+  end
+  load(r, { by[slot.path] }, cb)
+  local ahead, i = {}, slot.n
+  while #ahead < M.AHEAD do
+    i = i + dir
+    local s = w.slots[i]
+    if not s then
+      break
+    end
+    if not s.done and by[s.path] then
+      ahead[#ahead + 1] = by[s.path]
+    end
+  end
+  load(r, ahead)
+end
+
+--- Counts the moves of the walk: one that waits for a file's content goes on only if it is
+--- still the last one.
+local moves = 0
+
+local step
+
+--- Goes to file `slot` of the walk: to its first hunk, with the diff of the whole file; to
+--- its top when it is done. Going `dir`, on to the next file when it turns out unchanged.
+local function arrive(slot, dir)
+  review.wrapped = nil
+  local f = file_of(review, slot.path)
   for i, e in ipairs(entries_of(review)) do
     if e.hunk and e.file == f and not slot.done then
       jump(i)
@@ -644,6 +806,12 @@ local function land(slot)
       end
       return
     end
+  end
+  if dir and slot.done == "gone" then
+    if f and f.skipped then
+      notify(("skipped %s (%s)"):format(f.path, f.skipped))
+    end
+    return step(dir, slot.n)
   end
   clear_header()
   clear_diff(true)
@@ -656,10 +824,9 @@ local function land(slot)
   end
   api.nvim_win_set_cursor(win, { 1, 0 })
   review.n = slot.n
-  local text = ("review %d/%d · %s"):format(
-    slot.n,
-    review.walk.total,
-    slot.done == "approved" and "approved" or "no longer changed"
+  local text = ("%s · %s"):format(
+    place(review, slot.n),
+    slot.done == "approved" and SOURCES[review.source].done or "no longer changed"
   )
   local autocmds = {}
   autocmds[1] = api.nvim_create_autocmd("CursorMoved", {
@@ -676,47 +843,69 @@ local function land(slot)
   redraw_indicator()
 end
 
+--- `arrive` once the content of file `slot` is in, unless the walk moved on meanwhile.
+local function land(slot, dir)
+  moves = moves + 1
+  local r, move = review, moves
+  prefetch(slot, dir or 1, function()
+    if review == r and moves == move and r.walk then
+      arrive(slot, dir)
+    end
+  end)
+end
+
 --- The file of the walk the cursor is in, else the one the walk went to last.
 local function current_slot()
   local w = review.walk
-  local name = vim.fs.normalize(api.nvim_buf_get_name(0))
+  local path = vim.fs.normalize(api.nvim_buf_get_name(0))
   for _, slot in ipairs(w.slots) do
-    if abs(slot.path) == name and w.by_path[slot.path] == slot then
+    if abs(slot.path) == path and w.by_path[slot.path] == slot then
       return slot
     end
   end
   return review.n and w.slots[review.n]
 end
 
---- Goes `dir` (1 or -1) files on from the one of the walk the cursor is in, skipping those
---- done. Past the end, says so and starts over from the other end on the next move.
-local function step(dir)
+--- Goes `dir` (1 or -1) files on from file number `from` of the walk, else from the one the
+--- cursor is in, skipping those done. Past the end, says so and starts over from the other end
+--- on the next move.
+function step(dir, from)
   local w = review.walk
-  local from = not review.wrapped and current_slot()
-  local n = from and from.n or (dir > 0 and 0 or w.total + 1)
-  for i = n + dir, dir > 0 and w.total or 1, dir do
+  if not from then
+    local slot = not review.wrapped and current_slot()
+    from = slot and slot.n or (dir > 0 and 0 or w.total + 1)
+  end
+  for i = from + dir, dir > 0 and w.total or 1, dir do
     if not w.slots[i].done then
-      return land(w.slots[i])
+      return land(w.slots[i], dir)
     end
   end
   clear_header()
   review.n, review.wrapped = nil, true
   local left = #changed_files(review)
   if left == 0 then
-    end_walk()
-    notify("nothing to review")
+    end_walk(review)
+    notify(nothing(review))
   else
-    notify(("review: %s of the files (%s left)"):format(dir > 0 and "end" or "start", left))
+    notify(("%s: %s of the files (%s left)"):format(name(review), dir > 0 and "end" or "start", left))
   end
 end
 
+--- The review of `root` from its source, which becomes the one in use.
 local function state(root)
-  if not (review and review.root == root) then
+  reviews[root] = reviews[root] or {}
+  local source = source_of(root)
+  local r = reviews[root][source]
+  if not r then
+    r = { root = root, source = source, gen = 0, total = 0, cbs = {} }
+    reviews[root][source] = r
+  end
+  if review ~= r then
     clear_header()
     clear_diff()
-    review = { root = root, gen = 0, total = 0, cbs = {} }
+    review = r
   end
-  return review
+  return r
 end
 
 local fetch
@@ -743,10 +932,12 @@ local function fetched(r, files)
     end
   end
   entries_of(r)
-  sync_diffs()
+  if r == review then
+    sync_diffs()
+  end
   if r.walk then
     if r.total == 0 then
-      end_walk()
+      end_walk(r)
     else
       redraw_indicator()
     end
@@ -758,72 +949,142 @@ local function fetched(r, files)
   end
 end
 
---- Fetches the net diff of the review and the content of its files.
+--- Says once that `root` has no PR to review (`why`), and reviews its changes.
+local function no_pr_here(root, why)
+  if not no_pr[root] then
+    notify(("no PR to review here, the review stays on the changes (%s)"):format(why))
+  end
+  no_pr[root], pr_left[root] = why, nil
+  if chosen[root] == "pr" then
+    chosen[root] = nil
+  end
+  local r = reviews[root] and reviews[root].pr
+  if not r then
+    return
+  end
+  reviews[root].pr, r.gone, r.loading = nil, true, false
+  if review == r then
+    state(root)
+    redraw_indicator()
+  end
+  -- What waited goes to the changes.
+  for _, cb in ipairs(r.cbs) do
+    cb()
+  end
+end
+
+--- The paths of the files of `r` that the editor shows review marks in, or the cursor is in,
+--- and of the few the walk goes to next.
+local function in_view(r)
+  local out = {}
+  if review ~= r or not r.files then
+    return out
+  end
+  local w, ahead = r.walk, 0
+  for i = (r.n or 0) + 1, w and w.total or 0 do
+    if ahead == M.AHEAD then
+      break
+    end
+    if not w.slots[i].done then
+      out[w.slots[i].path], ahead = true, ahead + 1
+    end
+  end
+  if header and header.file then
+    out[header.file.path] = true
+  end
+  for _, d in ipairs(diffs) do
+    out[d.entry.file.path] = true
+  end
+  local here = vim.fs.normalize(api.nvim_buf_get_name(0))
+  if conn.under(r.root, here) then
+    out[here:sub(#r.root + 2)] = true
+  end
+  return out
+end
+
+--- Fetches the files of the review and the content of those in view; that of the others when
+--- needed.
 function fetch(r)
-  r.loading, r.again = true, false
+  r.loading, r.again, r.stale = true, false, nil
   local gen = r.gen
-  conn.request(r.root, "dev/review", { root = r.root }, function(err, res)
-    if review ~= r then
+  conn.request(r.root, SOURCES[r.source].list, { root = r.root }, function(err, res)
+    if r.gone then
       return
+    end
+    if err and r.source == "pr" then
+      return no_pr_here(r.root, err.message or "unavailable")
     end
     if err or not res then
       return fetched(r, nil)
     end
-    local files, pending = {}, 1
-    local function done()
-      pending = pending - 1
-      if pending == 0 and review == r then
-        fetched(r, gen == r.gen and files or nil)
-      end
-    end
+    r.number = tonumber(conn.val(res.number)) or r.number
+    local shown, files, wanted = in_view(r), {}, {}
     for i, item in ipairs(conn.val(res.files) or {}) do
       local f = { path = item.path, status = item.status, skipped = conn.val(item.skipped) }
-      files[i] = f
-      if not f.skipped then
-        pending = pending + 1
-        conn.request(r.root, "dev/reviewFile", { root = r.root, path = item.path }, function(ferr, fres)
-          if ferr or not fres then
-            f.skipped = ferr and ferr.message or "unavailable"
-          elseif conn.val(fres.skipped) then
-            f.skipped = fres.skipped
-          else
-            f.before, f.before_nl = lines_of(fres.before)
-            f.after = conn.val(fres.after) and lines_of(fres.after) or nil
-            f.origins = conn.val(fres.origins) or {}
-            f.ranges = conn.val(fres.lines) or {}
-          end
-          done()
-        end)
+      f.count = tonumber(conn.val(item.hunks)) or 1
+      if shown[f.path] then
+        wanted[#wanted + 1] = f
       end
+      files[i] = f
     end
-    done()
-  end)
+    load(r, wanted, function()
+      if not r.gone then
+        fetched(r, gen == r.gen and files or nil)
+      end
+    end)
+  end, r.source == "pr")
 end
 
 --- Runs `cb` once the review of the current root is loaded, loading it if needed; at once on
---- the list there is while it is fetched again.
-local function with_review(cb)
+--- the list there is while it is fetched again. With `here`, once the content of the file of
+--- the current buffer is in too.
+local function with_review(cb, here)
   local r = state(conn.root())
-  if r.files then
-    return cb()
+  local function go()
+    if review ~= r then
+      return with_review(cb, here)
+    end
+    local f = here and M.in_review(api.nvim_get_current_buf())
+    f = f and file_of(r, f)
+    if f and not f.before then
+      return load(r, { f }, function()
+        if review == r then
+          cb()
+        end
+      end)
+    end
+    cb()
   end
-  r.cbs[#r.cbs + 1] = cb
+  if r.files and not r.stale then
+    return go()
+  end
+  r.cbs[#r.cbs + 1] = go
   if not r.loading then
     fetch(r)
   end
 end
 
---- Fetches the review of `root` again if it was loaded: its turn ended, a file was saved,
---- something was approved, or the daemon's count changed.
-function M.refresh(root)
-  local r = review
-  if not (r and r.root == root and (r.files or r.loading)) then
-    return
-  end
+--- Fetches review `r` again if it is loaded and in use; else once it is in use again.
+local function refetch(r)
   if r.loading then
     r.again = true
-  else
-    fetch(r)
+  elseif r.files then
+    if r == review then
+      fetch(r)
+    else
+      r.stale = true
+    end
+  end
+end
+
+--- Fetches the reviews of `root` again if they were loaded: its turn ended, a file was saved,
+--- something was approved, or the daemon's count changed.
+function M.refresh(root)
+  if pr_left[root] then
+    pr_left[root].stale = true
+  end
+  for _, r in pairs(reviews[root] or {}) do
+    refetch(r)
   end
 end
 
@@ -833,8 +1094,8 @@ function M.go(dir, nth)
   with_review(function()
     entries_of(review)
     if review.total == 0 then
-      end_walk()
-      return notify("nothing to review")
+      end_walk(review)
+      return notify(nothing(review))
     end
     start_walk(review)
     if nth and nth > 0 then
@@ -848,10 +1109,10 @@ end
 --- going round within it.
 function M.hunk(dir)
   with_review(function()
-    local name = vim.fs.normalize(api.nvim_buf_get_name(0))
+    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
     local mine = {}
     for i, e in ipairs(entries_of(review)) do
-      if e.hunk and abs(e.file.path) == name then
+      if e.hunk and abs(e.file.path) == path then
         mine[#mine + 1] = i
       end
     end
@@ -860,7 +1121,7 @@ function M.hunk(dir)
     end
     start_walk(review)
     if #mine == 1 then
-      notify("review: the only hunk of this file")
+      notify(name(review) .. ": the only hunk of this file")
       return jump(mine[1])
     end
     local row = api.nvim_win_get_cursor(0)[1]
@@ -874,7 +1135,7 @@ function M.hunk(dir)
       end
     end
     jump(pick)
-  end)
+  end, true)
 end
 
 --- The review hunk under the cursor of the current window, if any.
@@ -1014,15 +1275,38 @@ local function count_text(n)
   return ("%d file%s to review"):format(n, n == 1 and "" or "s")
 end
 
---- Number of files to review in `root`, nil while unknown: from the review when it is loaded,
---- else from a `dev/review` (the daemon counts hunks), asked once per count it gives.
+--- Number of files to review in `root` from its source, nil while unknown: from the review when
+--- it is loaded, else from a list request: for the changes once per count of hunks the daemon
+--- gives, for a PR once stale (on entering the root, after an approval, a save, a turn).
 local function files_left(root)
   local st = conn.states[root]
+  local source = source_of(root)
+  local r = reviews[root] and reviews[root][source]
+  if source == "pr" then
+    if r then
+      return r.files and r.left or nil
+    end
+    local c = pr_left[root] or { stale = true }
+    pr_left[root] = c
+    if c.stale and not c.asking then
+      c.stale, c.asking = false, true
+      conn.request(root, "dev/pr/review", { root = root }, function(err, res)
+        c.asking = false
+        if err then
+          return no_pr_here(root, err.message or "unavailable")
+        end
+        if res then
+          c.files, c.number = #(conn.val(res.files) or {}), tonumber(conn.val(res.number))
+          redraw_indicator()
+        end
+      end, true)
+    end
+    return c.files
+  end
   if not (st and st.review and st.review > 0) then
     return nil
   end
-  local r = review
-  if r and r.root == root and r.files then
+  if r and r.files then
     return r.left
   end
   if st.files_for ~= st.review then
@@ -1037,21 +1321,28 @@ local function files_left(root)
   return st.files
 end
 
---- Sends `params` to `dev/approve`, then fetches the review again.
+--- Sends `params` to the approval request of the source of `r`, then fetches it again.
 local function send_approval(r, params)
   r.gen = r.gen + 1
+  local gen = r.gen
   params.root = r.root
-  conn.request(r.root, "dev/approve", params, function(err, res)
+  conn.request(r.root, SOURCES[r.source].approve, params, function(err, res)
     local left = not err and res and tonumber(conn.val(res.hunks))
-    if left then
+    -- Answers may come in another order than the approvals: the count is the last one's.
+    if r.source == "changes" and left and gen == r.gen then
       conn.state(r.root).review = left
       redraw_indicator()
     end
-    M.refresh(r.root)
+    if r.source == "pr" and pr_left[r.root] then
+      pr_left[r.root].stale = true
+    end
+    if not r.gone then
+      refetch(r)
+    end
   end)
 end
 
---- Marks file `f` of the walk approved: it keeps its number.
+--- Marks file `f` of the walk approved (viewed): it keeps its number.
 local function approved(f)
   local slot = review.walk and review.walk.by_path[f.path]
   if slot then
@@ -1064,8 +1355,8 @@ local function next_file(f)
   approved(f)
   if review.total == 0 then
     clear_header()
-    end_walk()
-    return notify("review done")
+    end_walk(review)
+    return notify(all_done(review))
   end
   if review.walk then
     step(1)
@@ -1110,40 +1401,42 @@ function M.approve(first, last)
   if not (review and review.files) then
     return notify("no review hunk here")
   end
-  local picked = {}
-  if first then
-    local name = vim.fs.normalize(api.nvim_buf_get_name(0))
-    local count = api.nvim_buf_line_count(0)
-    for _, e in ipairs(entries_of(review)) do
-      if e.hunk and abs(e.file.path) == name then
-        local a, b = span(e.hunk, count)
-        if a <= last and b >= first then
-          picked[#picked + 1] = e
+  with_review(function()
+    local picked = {}
+    if first then
+      local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+      local count = api.nvim_buf_line_count(0)
+      for _, e in ipairs(entries_of(review)) do
+        if e.hunk and abs(e.file.path) == path then
+          local a, b = span(e.hunk, count)
+          if a <= last and b >= first then
+            picked[#picked + 1] = e
+          end
         end
       end
+    else
+      picked[1] = M.hunk_at_cursor()
     end
-  else
-    picked[1] = M.hunk_at_cursor()
-  end
-  if #picked == 0 then
-    return notify("no review hunk here")
-  end
-  approve_entries(picked[1].file, picked)
+    if #picked == 0 then
+      return notify("no review hunk here")
+    end
+    approve_entries(picked[1].file, picked)
+  end, true)
 end
 
 --- Approves every hunk of the file of the current buffer (its text, or its removal), then goes
 --- to the next file.
 function M.approve_file()
   with_review(function()
-    local name = vim.fs.normalize(api.nvim_buf_get_name(0))
+    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
     entries_of(review)
     local f = vim.iter(review.files):find(function(x)
-      return abs(x.path) == name
+      return abs(x.path) == path
     end)
     if not (f and f.cur and not f.skipped and #f.hunks > 0) then
       return notify("nothing to review in this file")
     end
-    local gone = #f.cur == 0 and not vim.uv.fs_stat(name)
+    local gone = #f.cur == 0 and not vim.uv.fs_stat(path)
     send_approval(review, { files = { { path = f.path, content = gone and vim.NIL or content(f.cur, f.cur_nl) } } })
     f.before, f.before_nl = f.cur, f.cur_nl
     f.hunks = nil
@@ -1154,14 +1447,21 @@ function M.approve_file()
     clear_diff()
     start_walk(review)
     next_file(f)
-  end)
+  end, true)
 end
 
---- Approves the whole working tree of the current root, once confirmed.
+--- Approves the whole working tree of the current root (marks the whole PR viewed), once
+--- confirmed.
 function M.approve_all()
   local root = conn.root()
   local n = files_left(root)
-  local question = n and ("dev: approve all %s?"):format(count_text(n):gsub(" to review$", "")) or "dev: approve all?"
+  local files = n and count_text(n):gsub(" to review$", "")
+  local question
+  if source_of(root) == "pr" then
+    question = ("dev: mark all %sof %s viewed?"):format(files and files .. " " or "", pr_name(root))
+  else
+    question = files and ("dev: approve all %s?"):format(files) or "dev: approve all?"
+  end
   require("dev.permission").select({ "yes", "no" }, { prompt = question, kind = "dev.confirm" }, function(choice)
     if choice ~= "yes" then
       return
@@ -1173,8 +1473,20 @@ function M.approve_all()
     r.walk, r.n = nil, nil
     redraw_indicator()
     send_approval(r, { all = true })
-    notify("review done")
+    notify(all_done(r))
   end)
+end
+
+--- Who made origin `o`, for the list: `you`, an agent, a subagent, or a commit and its subject.
+local function origin_name(o)
+  if o.author == "commit" then
+    return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, TASK_MIN)
+  end
+  local sub = conn.val(o.subagent)
+  return o.author == "user" and "you"
+    or sub and sub.name
+    or conn.val(o.agent)
+    or require("dev.input").agent_name(review.root)
 end
 
 --- The parts of the line of file `slot` of the walk in the list: whether it is done, the line
@@ -1182,25 +1494,18 @@ end
 --- it is done.
 local function list_parts(slot)
   if slot.done then
-    return true, 1, slot.done == "approved" and "approved" or "no longer changed"
+    return true, 1, slot.done == "approved" and SOURCES[review.source].done or "no longer changed"
   end
   local adds, dels, hunks, line, names, seen = 0, 0, 0, nil, {}, {}
   for _, e in ipairs(review.entries) do
     if e.hunk and e.file.path == slot.path then
       adds, dels, hunks = adds + e.hunk[4], dels + e.hunk[2], hunks + 1
       line = line or math.max(1, math.min(e.start, #e.file.cur))
-      local o = origins_of(e.file, e.hunk)[1]
-      o = o and e.file.origins[o]
-      local sub = o and conn.val(o.subagent)
-      local name = o
-        and (
-          o.author == "user" and "you"
-          or sub and sub.name
-          or conn.val(o.agent)
-          or require("dev.input").agent_name(review.root)
-        )
-      if name and not seen[name] then
-        seen[name], names[#names + 1] = true, name
+      for _, o in ipairs(origins_of(e.file, e.hunk)) do
+        local who = origin_name(e.file.origins[o])
+        if not seen[who] then
+          seen[who], names[#names + 1] = true, who
+        end
       end
     end
   end
@@ -1234,7 +1539,7 @@ local function fzf_pick(fzf, slots, on_choice)
   end
   local closed = permission.displace()
   fzf.fzf_exec(lines, {
-    prompt = "dev review> ",
+    prompt = ("dev %s> "):format(name(review)),
     previewer = "builtin",
     fzf_opts = {
       ["--delimiter"] = sep,
@@ -1262,57 +1567,96 @@ end
 --- Picks a file of the walk in a list, those done checked, and goes to it.
 function M.list()
   with_review(function()
-    entries_of(review)
-    if review.total == 0 then
-      end_walk()
-      return notify("nothing to review")
-    end
-    start_walk(review)
-    local r, waiting = review, 1
-    local function show()
-      waiting = waiting - 1
-      if waiting > 0 or review ~= r or not r.walk then
+    local r = review
+    load(r, r.files, function()
+      if review ~= r then
         return
       end
-      local slots = r.walk.slots
-      local function on_choice(slot)
-        if slot then
-          land(slot)
+      entries_of(r)
+      if r.total == 0 then
+        end_walk(r)
+        return notify(nothing(r))
+      end
+      start_walk(r)
+      local waiting = 1
+      local function show()
+        waiting = waiting - 1
+        if waiting > 0 or review ~= r or not r.walk then
+          return
+        end
+        local slots = r.walk.slots
+        local function on_choice(slot)
+          if slot then
+            land(slot)
+          end
+        end
+        local ok, fzf = pcall(require, "fzf-lua")
+        if ok and type(fzf) == "table" and fzf.fzf_exec then
+          return fzf_pick(fzf, slots, on_choice)
+        end
+        local width = #tostring(r.walk.total)
+        require("dev.permission").select(slots, {
+          prompt = "dev " .. name(r),
+          kind = "dev.review",
+          format_item = function(slot)
+            local done, _, rest = list_parts(slot)
+            return ("%s %" .. width .. "d  %s  %s"):format(done and "✓" or " ", slot.n, slot.path, rest)
+          end,
+        }, on_choice)
+      end
+      -- Hunks the agent made since the fetch get their origin first.
+      local asked = {}
+      for _, e in ipairs(r.entries) do
+        if e.hunk and not asked[e.file] and unseen(e.file, e.hunk) then
+          asked[e.file] = true
+          waiting = waiting + 1
+          reattribute(r, e.file, show)
         end
       end
-      local ok, fzf = pcall(require, "fzf-lua")
-      if ok and type(fzf) == "table" and fzf.fzf_exec then
-        return fzf_pick(fzf, slots, on_choice)
+      show()
+    end)
+  end)
+end
+
+--- Shows commit `o` (`git show --stat --patch`), as far as it touches `path` of `root`, in a
+--- float; `q` closes it.
+local function show_commit(root, o, path)
+  local sha = tostring(o.sha)
+  vim.system({ "git", "show", "--stat", "--patch", sha, "--", path }, { cwd = root, text = true }, function(res)
+    vim.schedule(function()
+      if res.code ~= 0 then
+        return notify(("cannot show %s: %s"):format(sha:sub(1, 7), vim.trim(res.stderr or "")))
       end
-      local width = #tostring(r.walk.total)
-      require("dev.permission").select(slots, {
-        prompt = "dev review",
-        kind = "dev.review",
-        format_item = function(slot)
-          local done, _, rest = list_parts(slot)
-          return ("%s %" .. width .. "d  %s  %s"):format(done and "✓" or " ", slot.n, slot.path, rest)
-        end,
-      }, on_choice)
-    end
-    -- Hunks the agent made since the fetch get their origin first.
-    local asked = {}
-    for _, e in ipairs(review.entries) do
-      if e.hunk and not asked[e.file] and unseen(e.file, e.hunk) then
-        asked[e.file] = true
-        waiting = waiting + 1
-        reattribute(r, e.file, show)
-      end
-    end
-    show()
+      local lines = vim.split(res.stdout, "\n", { plain = true, trimempty = true })
+      local buf = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      vim.bo[buf].modifiable = false
+      vim.bo[buf].bufhidden = "wipe"
+      vim.bo[buf].filetype = "diff"
+      local width = math.max(20, math.min(vim.o.columns - 4, 100))
+      local height = math.max(1, math.min(#lines, vim.o.lines - 6))
+      api.nvim_open_win(buf, true, {
+        relative = "editor",
+        row = math.floor((vim.o.lines - height) / 2) - 1,
+        col = math.floor((vim.o.columns - width) / 2),
+        width = width,
+        height = height,
+        border = "rounded",
+        style = "minimal",
+        title = (" %s "):format(prefixed(sha:sub(1, 7) .. " ", o.title, width - 12)),
+        title_pos = "center",
+      })
+      vim.keymap.set("n", "q", "<Cmd>close<CR>", { buf = buf, nowait = true, desc = "dev: close the commit" })
+    end)
   end)
 end
 
 --- The origin `origin` goes to next, by hunk: `{ file, start, i }`.
 local cycle
 
---- Puts the cursor of the transcript on the edit that made the review hunk under the cursor
---- (else the current one): the line of its tool call, of the subagent that made it, else the
---- prompt of its turn; again on the same hunk, on that of its next origin.
+--- Shows what made the review hunk under the cursor (else the current one): puts the cursor of
+--- the transcript on its edit (the line of its tool call, of the subagent that made it, else
+--- the prompt of its turn), or shows its commit; again on the same hunk, its next origin.
 function M.origin()
   local e = M.hunk_at_cursor() or current_entry()
   if not e then
@@ -1320,7 +1664,7 @@ function M.origin()
   end
   local list = origins_of(e.file, e.hunk)
   if #list == 0 then
-    return notify("review: no known origin for this change")
+    return notify(name(review) .. ": no known origin for this change")
   end
   local i = 1
   if cycle and cycle.file == e.file and cycle.start == e.start then
@@ -1329,10 +1673,16 @@ function M.origin()
   cycle = { file = e.file, start = e.start, i = i }
   local o = e.file.origins[list[i]]
   if o.author == "user" then
-    return notify("review: this change is your own edit")
+    return notify(
+      review.source == "pr" and name(review) .. ": this change is not committed"
+        or "review: this change is your own edit"
+    )
+  end
+  local root = review.root
+  if o.author == "commit" then
+    return show_commit(root, o, e.file.path)
   end
   local activity = require("dev.activity")
-  local root = review.root
   local sub, tool, turn = conn.val(o.subagent), conn.val(o.tool), tonumber(conn.val(o.turn))
   local row
   if tool then
@@ -1355,45 +1705,73 @@ function M.origin()
   vim.cmd("normal! zvzt")
 end
 
---- The path of the file of the review `buf` shows, false if none; cached, the bar asks at
+--- The path of the file of review `r` that `buf` shows, false if none; cached, the bar asks at
 --- every redraw.
-function M.in_review(buf)
-  local r = review
+local function inside(r, buf)
   if not (r and r.files) then
     return false
   end
   r.inside = r.inside or {}
   if r.inside[buf] == nil then
-    local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+    local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
     local f = vim.iter(r.files):find(function(x)
-      return abs(x.path) == name
+      return r.root .. "/" .. x.path == path
     end)
     r.inside[buf] = f and f.path or false
   end
   return r.inside[buf]
 end
 
+--- The path of the file of the review in use that `buf` shows, false if none.
+function M.in_review(buf)
+  return inside(review, buf)
+end
+
 --- Starts the numbering of the walk over, from the hunks as they are now.
 function M.restart()
   if review and review.walk then
     clear_header()
-    end_walk()
+    end_walk(review)
   end
-  notify("review: numbered again at the next move")
+  notify(("%s: numbered again at the next move"):format(review and name(review) or "review"))
+end
+
+--- Reviews `source` (`changes` or `pr`) in the current root, else the other one than now; each
+--- keeps its walk.
+function M.source(source)
+  local root = conn.root()
+  if source and not SOURCES[source] then
+    return notify(("no review source %s: changes or pr"):format(source))
+  end
+  source = source or (source_of(root) == "pr" and "changes" or "pr")
+  if source == "pr" then
+    no_pr[root] = nil
+  end
+  chosen[root] = source
+  local r = state(root)
+  notify(source == "pr" and "reviewing " .. pr_name(root) or "reviewing the changes")
+  redraw_indicator()
+  if source == "pr" and not r.files then
+    -- Tells now whether there is a PR to review.
+    with_review(function() end)
+  end
 end
 
 --- What the bar and the statusline say about the review of `root`: the place in the walk, else
---- the number of changes waiting; nil when none waits.
+--- the number of files waiting; nil when none waits.
 function M.indicator(root)
-  local r = review
-  local path = r and r.root == root and r.walk and M.in_review(api.nvim_get_current_buf())
+  local r = reviews[root] and reviews[root][source_of(root)]
+  local path = r and r.walk and inside(r, api.nvim_get_current_buf())
   local slot = path and r.walk.by_path[path]
   if slot then
-    local text = ("review %d/%d"):format(slot.n, r.walk.total)
+    local text = place(r, slot.n)
     return r.walk.unseen > 0 and ("%s · %d new"):format(text, r.walk.unseen) or text
   end
   local n = files_left(root)
-  return n and n > 0 and count_text(n) or nil
+  if not (n and n > 0) then
+    return nil
+  end
+  return source_of(root) == "pr" and ("%s: %s"):format(pr_name(root), count_text(n)) or count_text(n)
 end
 
 --- `entry` as a unified diff with up to 3 lines of context that stay clear of its neighbours.
@@ -1448,10 +1826,25 @@ end
 --- that it can tell the user's edits from the agent's, and fetches a loaded review again after
 --- a save. Never fails a save.
 function M.setup(group)
-  -- The bar shows the place in the walk only in the files of the review.
+  local entered
   api.nvim_create_autocmd("BufEnter", {
     group = group,
-    callback = function()
+    callback = function(ev)
+      -- What is left of a PR is asked again on entering its root (after a context switch too).
+      local root = conn.is_file_buf(ev.buf) and conn.root(ev.buf)
+      if root and root ~= entered then
+        entered = root
+        if pr_left[root] then
+          pr_left[root].stale = true
+        end
+      end
+      local path = M.in_review(ev.buf)
+      local f = path and file_of(review, path)
+      if f and not f.before then
+        -- For the hunk under the cursor.
+        load(review, { f })
+      end
+      -- The bar shows the place in the walk only in the files of the review.
       if review and review.walk then
         redraw_indicator()
       end
