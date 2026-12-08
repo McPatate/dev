@@ -170,13 +170,19 @@ local function old_hunks(root, path, cb)
   end, cb)
 end
 
---- The threads and pending comments of `s` on `path` with a line: `{ line, left, thread?, pending? }`.
+--- The threads and pending comments of `s` on `path` with a line: `{ line, left, thread?,
+--- replied?, pending? }`, `replied` when a reply of the user's waits in the pending review.
 local function items(s, path)
-  local out = {}
+  local out, replied = {}, {}
+  for _, c in ipairs(s.pending or {}) do
+    if val(c.in_reply_to) then
+      replied[c.in_reply_to] = true
+    end
+  end
   for _, t in ipairs(s.threads or {}) do
     local line = tonumber(val(t.line))
     if t.path == path and line and not val(t.outdated) then
-      out[#out + 1] = { line = line, left = t.side == "LEFT", thread = t }
+      out[#out + 1] = { line = line, left = t.side == "LEFT", thread = t, replied = replied[t.id] }
     end
   end
   for _, c in ipairs(s.pending or {}) do
@@ -220,6 +226,7 @@ local function draw(buf, list, moves, old)
     rows[row] = g
     if it.thread then
       g.threads[#g.threads + 1] = it.thread
+      g.replied = g.replied or it.replied
     else
       g.pending[#g.pending + 1] = it.pending
     end
@@ -232,7 +239,8 @@ local function draw(buf, list, moves, old)
     end)
     local hl = open and "DevThread" or #g.pending > 0 and "DevThreadPending" or "DevThreadResolved"
     local id = api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-      sign_text = "●",
+      -- A comment of the user's waits on a thread's line.
+      sign_text = #g.threads > 0 and (#g.pending > 0 or g.replied) and "●+" or "●",
       sign_hl_group = hl,
       priority = 30,
       virt_text = g.left and { { "◂ on the old side", "DevThreadOld" } } or nil,
@@ -261,7 +269,7 @@ function M.place(buf, cb)
   end
   head_text(root, path, function(head)
     local function go(old)
-      if s.gen ~= gen or not api.nvim_buf_is_valid(buf) then
+      if s.gen ~= gen or not api.nvim_buf_is_loaded(buf) then
         return cb()
       end
       if not head then
@@ -447,6 +455,15 @@ local function where(t)
   return start and ("%s:%d-%d"):format(t.path, start, line) or ("%s:%d"):format(t.path, line)
 end
 
+--- Reads the pending review of `root` again after a comment of the user's went in, and says
+--- how many wait.
+local function saved(root)
+  M.reload_pending(root, function(s)
+    local n = #(s.pending or {})
+    util.notify(("comment saved in the pending review (%d waiting)"):format(n))
+  end)
+end
+
 --- Saves a reply to thread `t` of `root` in the pending review.
 local function reply_target(root, t)
   return {
@@ -457,7 +474,7 @@ local function reply_target(root, t)
       conn.request(root, "dev/pr/reply", { root = root, thread = t.id, body = body }, function(err)
         done(err and (err.message or vim.inspect(err)))
         if not err then
-          M.reload_pending(root)
+          saved(root)
         end
       end, true)
     end,
@@ -474,7 +491,7 @@ local function edit_target(root, c)
       conn.request(root, "dev/pr/edit", { root = root, id = c.id, body = body }, function(err)
         done(err and (err.message or vim.inspect(err)))
         if not err then
-          M.reload_pending(root)
+          saved(root)
         end
       end, true)
     end,
@@ -561,6 +578,18 @@ local function contents(v)
   return lines, regions
 end
 
+--- The keys of the conversation in `v`, `R` as it acts on the threads shown.
+local function footer(v)
+  local open, resolved = false, false
+  for _, id in ipairs(v.threads) do
+    local t = thread(v.root, id)
+    open = open or (t and not t.resolved) or false
+    resolved = resolved or (t and t.resolved) or false
+  end
+  local verb = open and resolved and "resolve or unresolve" or resolved and "unresolve" or "resolve"
+  return (" r reply · R %s · gx open · q close "):format(verb)
+end
+
 function render()
   local v = view
   if not (v and api.nvim_win_is_valid(v.win)) then
@@ -576,7 +605,7 @@ function render()
   api.nvim_buf_set_lines(v.buf, 0, -1, false, lines)
   vim.bo[v.buf].modifiable = false
   local height = math.max(1, math.min(#lines, math.floor(vim.o.lines / 2)))
-  api.nvim_win_set_config(v.win, { height = height })
+  api.nvim_win_set_config(v.win, { height = height, footer = footer(v), footer_pos = "right" })
 end
 
 function M.close()
@@ -655,8 +684,6 @@ function M.show(root, threads, pending)
     border = vim.o.winborder == "" and "rounded" or nil,
     title = " PR conversation ",
     title_pos = "center",
-    footer = " r reply · R resolve · gx open · q close ",
-    footer_pos = "right",
   })
   for name, value in pairs({
     wrap = true,
@@ -774,7 +801,7 @@ function M.comment(first, last)
         conn.request(root, "dev/pr/comment", params, function(err)
           done(err and (err.message or vim.inspect(err)))
           if not err then
-            M.reload_pending(root)
+            saved(root)
           end
         end, true)
       end,
@@ -821,7 +848,7 @@ function M.list()
       return (tonumber(val(a.line)) or 0) < (tonumber(val(b.line)) or 0)
     end)
     require("dev.permission").select(sorted, {
-      prompt = ("dev PR #%s threads"):format(tostring(s.number or "?")),
+      prompt = ("dev PR #%s threads> "):format(tostring(s.number or "?")),
       kind = "dev.pr.threads",
       format_item = function(t)
         local states = { t.resolved and "resolved" or "unresolved" }

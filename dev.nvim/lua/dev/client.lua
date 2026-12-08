@@ -213,8 +213,13 @@ function M.subscribe(root)
       end
     end
     require("dev.activity").rebuild(root, events)
+    local live = {}
+    for _, a in ipairs(st.subagents) do
+      live[a.id] = true
+    end
+    require("dev.activity").live(root, live)
     for _, p in ipairs(val(result.permissions) or {}) do
-      p.root = p.root or root
+      p.root, p.replayed = p.root or root, true
       require("dev.permission").push(p)
     end
     require("dev.input").refresh()

@@ -73,15 +73,12 @@ end
 
 local function pick_agent(list, cb)
   permission.select(list, {
-    prompt = "dev agent",
+    prompt = "dev agent> ",
     kind = "dev.agent",
     format_item = function(a)
       return a.name
     end,
   }, function(choice)
-    if choice then
-      save_agent(choice.id)
-    end
     cb(choice and choice.id)
   end)
 end
@@ -100,6 +97,7 @@ local function resolve_agent(root, cb, dismissed)
     end
     pick_agent(list, function(choice)
       if choice then
+        save_agent(choice)
         cb(choice)
       else
         dismissed()
@@ -386,13 +384,25 @@ local function model_effort(root)
     chosen(config_option(root, "mode", "mode")) or conn.val(entry.mode)
 end
 
+--- The settings the input of each root showed when the daemon restarted: `{ agent, text? }`.
+--- The daemon tells a session's options once its agent runs again, and keeps the choices.
+local carried = {}
+
 function input.settings(root)
+  local st = conn.states[root]
+  if st and st.config then
+    carried[root] = nil
+  end
   local model, effort, mode = model_effort(root)
   local all, parts = { model, effort, mode }, {}
   for i = 1, 3 do
     parts[#parts + 1] = all[i]
   end
-  return #parts > 0 and table.concat(parts, " · ") or nil
+  if #parts > 0 then
+    return table.concat(parts, " · ")
+  end
+  local c = carried[root]
+  return c and c.agent == input.agent_name(root) and c.text or nil
 end
 
 --- The model and effort of subagent `a` of `root` where they differ from its session's,
@@ -425,11 +435,14 @@ conn.on_roots = function(entry)
     review.refresh(entry.root)
     vim.cmd.redrawstatus()
   end
+  local live = {}
   for _, a in ipairs(conn.val(entry.subagents) or {}) do
     -- Without a task, the name is the task, as the tool call's title says.
     local label = conn.val(a.task) and ("%s · %s"):format(a.name, a.task)
     activity.subagent(entry.root, a.id, label, subagent_settings(entry.root, a))
+    live[a.id] = true
   end
+  activity.live(entry.root, live)
 end
 
 --- Asks for the choice of config option `id` (else the first of `category`) of the session of
@@ -445,7 +458,7 @@ local function pick_config(id, category, label, missing)
     return
   end
   permission.select(option.options, {
-    prompt = "dev " .. label,
+    prompt = ("dev %s> "):format(label),
     kind = "dev.config",
     format_item = function(c)
       local text = (c.value == option.value and "● " or "  ") .. c.name
@@ -574,14 +587,22 @@ function M.cancel()
   conn.request(root, "dev/cancel", { root = root })
 end
 
-function M.reset()
+--- Drops the session of the current root and clears its conversation; `done()` runs first
+--- once the daemon did.
+function M.reset(done)
   local root = conn.root()
   conn.request(root, "dev/reset", { root = root }, function(err)
     if not err then
-      -- The options, usage and commands were the dropped session's.
+      if done then
+        done()
+      end
+      -- The options, usage and commands were the dropped session's; the next send says which
+      -- agent it goes to.
       local st = conn.state(root)
-      st.session, st.config, st.usage, st.commands = nil, nil, nil, nil
+      st.session, st.config, st.usage, st.commands, st.agent = nil, nil, nil, nil, nil
       activity.clear_queue(root)
+      activity.clear(root, ("a new conversation starts with %s"):format(input.agent_name(root)))
+      input.hint(root)
       input.refresh()
       vim.cmd.redrawstatus()
     end
@@ -612,14 +633,48 @@ function M.toggle()
   panel.toggle(root)
 end
 
---- Asks which agent to use for later sends and remembers the choice.
+--- The agent of the conversation of `root`, if it has one.
+local function session_agent(root)
+  local st = conn.states[root]
+  local entry = vim.iter(conn.roots):find(function(r)
+    return r.root == root
+  end)
+  return st and st.session and st.session.agent or entry and conn.val(entry.agent)
+end
+
+local function agent_label(id)
+  return conn.agents[id] and conn.agents[id].name or id
+end
+
+--- Asks which agent to use for later sends and remembers the choice. The conversation of the
+--- current root goes on with its agent: another one starts a new conversation, once confirmed.
 function M.select_agent()
-  available_agents(conn.root(), function(list)
+  local root = conn.root()
+  available_agents(root, function(list)
     if #list == 0 then
       conn.notify_error("no agent available")
       return
     end
-    pick_agent(list, function() end)
+    pick_agent(list, function(id)
+      if not id then
+        return
+      end
+      local current = session_agent(root)
+      if not current or current == id then
+        return save_agent(id)
+      end
+      local question = ("dev: the conversation here is with %s; start a new conversation with %s?"):format(
+        agent_label(current),
+        agent_label(id)
+      )
+      permission.select({ "yes", "no" }, { prompt = question, kind = "dev.confirm" }, function(choice)
+        if choice == "yes" then
+          M.reset(function()
+            save_agent(id)
+          end)
+        end
+      end)
+    end)
   end)
 end
 
@@ -679,6 +734,9 @@ end
 local function restart_now()
   local clients = vim.lsp.get_clients({ name = "dev" })
   wait_restart(false)
+  for root in pairs(conn.states) do
+    carried[root] = { agent = input.agent_name(root), text = input.settings(root) }
+  end
   local n = reclaim()
   if n > 0 then
     vim.notify(("dev: %d prompt%s back in the input box"):format(n, n == 1 and " is" or "s are"))
@@ -704,6 +762,9 @@ conn.on_roots_changed = function(roots)
     listed[r.root] = true
   end
   for root, st in pairs(conn.states) do
+    if not listed[root] then
+      activity.live(root, {})
+    end
     if st.review and not listed[root] then
       st.review, st.files = nil, nil
       review.refresh(root)
@@ -828,7 +889,9 @@ local function commands()
       vim.notify("dev: no permission is waiting")
     end
   end, { desc = "dev: show the permission prompt that is waiting again" })
-  cmd("DevReset", M.reset, { desc = "dev: drop the session" })
+  cmd("DevReset", function()
+    M.reset()
+  end, { desc = "dev: drop the session" })
   cmd("DevStatus", M.show_status, { desc = "dev: show the session state" })
   cmd("DevActivity", M.toggle, { desc = "dev: toggle the panel" })
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })

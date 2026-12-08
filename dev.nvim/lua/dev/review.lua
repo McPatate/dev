@@ -1083,7 +1083,7 @@ function M.refresh(root)
 end
 
 --- Goes to the next (`dir` = 1) or previous (-1) file of the review of the current root, or to
---- its file number `nth` when given.
+--- its file number `nth` when given. A walk starts at its first file, wherever the cursor is.
 function M.go(dir, nth)
   with_review(function()
     entries_of(review)
@@ -1091,11 +1091,12 @@ function M.go(dir, nth)
       end_walk(review)
       return notify(nothing(review))
     end
+    local fresh = not review.walk
     start_walk(review)
     if nth and nth > 0 then
       return land(review.walk.slots[math.min(nth, review.walk.total)])
     end
-    step(dir)
+    step(dir, fresh and dir > 0 and 0 or nil)
   end)
 end
 
@@ -1582,7 +1583,7 @@ function M.list()
         end
         local width = #tostring(r.walk.total)
         require("dev.permission").select(slots, {
-          prompt = "dev " .. name(r),
+          prompt = ("dev %s> "):format(name(r)),
           kind = "dev.review",
           format_item = function(slot)
             local done, _, rest = list_parts(slot)

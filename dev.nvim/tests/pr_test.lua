@@ -278,6 +278,13 @@ local function dots(buf)
   return out
 end
 
+--- The sign of the dot on line `row` of `buf`, if any.
+local function sign(buf, row)
+  for _, m in ipairs(api.nvim_buf_get_extmarks(buf, ns, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+    return vim.trim(m[4].sign_text or "")
+  end
+end
+
 local function float_lines()
   for _, w in ipairs(api.nvim_list_wins()) do
     if api.nvim_win_get_config(w).relative ~= "" then
@@ -311,7 +318,7 @@ test("the picker lists the main clone, the contexts, then the PRs without one", 
     return last_asked("dev.pr") ~= nil
   end, "the picker")
   local q = last_asked("dev.pr")
-  eq("dev PR (main)", q.prompt)
+  eq("dev PR (main)> ", q.prompt)
   eq({
     "● main  " .. vim.fn.fnamemodify(root, ":~"),
     "  #7  other  Other work  [dirty]  [↑2]",
@@ -451,6 +458,13 @@ test("the conversation float, and a reply", function()
   end, "the reply")
   eq({ root = ctx12, thread = "T1", body = "Because the spec says so." }, received(ctx12, "dev/pr/reply")[1])
   wait(function()
+    return notified("comment saved in the pending review (2 waiting)")
+  end, "said where it went")
+  wait(function()
+    return sign(abuf, 7) == "●+"
+  end, "a sign of its own on the thread's line")
+  eq("●", sign(abuf, 14), "a thread alone")
+  wait(function()
     local l = float_lines()
     return l and vim.tbl_contains(l, "**me** · pending · e edit · d discard")
   end, "the pending reply in the conversation")
@@ -469,6 +483,7 @@ test("resolving asks first, then sends confirm", function()
   vim.wait(50)
   eq(0, #received(ctx12, "dev/pr/resolve"), "nothing sent when cancelled")
   eq("dev: resolve this thread on GitHub (src/a.lua:5)?", last_asked("dev.confirm").prompt)
+  eq(" r reply · R resolve · gx open · q close ", api.nvim_win_get_config(win).footer[1][1], "the keys")
   answers["dev.confirm"] = { "resolve" }
   vim.api.nvim_feedkeys("R", "x", false)
   wait(function()
@@ -478,6 +493,7 @@ test("resolving asks first, then sends confirm", function()
   wait(function()
     return (float_lines() or {})[1] == "## src/a.lua:5 · resolved"
   end, "the resolved state")
+  eq(" r reply · R unresolve · gx open · q close ", api.nvim_win_get_config(win).footer[1][1], "R unresolves now")
   close_floats()
 end)
 
@@ -552,6 +568,9 @@ test("a comment on lines mapped back to HEAD", function()
     { root = ctx12, path = "src/a.lua", line = 6, start_line = 5, side = "RIGHT", body = "Two lines here." },
     received(ctx12, "dev/pr/comment")[1]
   )
+  wait(function()
+    return notified("comment saved in the pending review (3 waiting)")
+  end, "said on every save")
   wait(function()
     return float_lines() == nil
   end, "the editor closing once saved")
@@ -744,6 +763,34 @@ test("a sweep that removes the current context goes back to the main clone", fun
   ok(not vim.uv.fs_stat(ctx12), "the context is gone")
   ok(not vim.uv.fs_stat(context.session_file(ctx12)), "and its session")
   eq(before, errors(), "no error")
+end)
+
+test("removing the current context leaves it only once it is removed", function()
+  answers["dev.pr"] = { "  #12  Add the feature  alice  [review requested]" }
+  vim.cmd("DevPR")
+  wait(function()
+    return vim.fn.getcwd() == ctx12
+  end, "back in PR #12")
+  fake = read_fake()
+  fake.remove_refusal = "the context of PR #12 is kept: it has uncommitted changes; remove it with force to lose that"
+  write_fake()
+  local before = #received(root, "dev/context/remove")
+  answers["dev.confirm"] = { "remove", "cancel" }
+  vim.cmd("DevPRRemove")
+  wait(function()
+    return #answers["dev.confirm"] == 0
+  end, "the questions")
+  vim.wait(50)
+  eq(before + 1, #received(root, "dev/context/remove"), "asked the daemon")
+  eq(ctx12, vim.fn.getcwd(), "refused, then cancelled: still where he was")
+  ok(vim.uv.fs_stat(ctx12), "the context is there")
+  answers["dev.confirm"] = { "remove", "remove anyway", "yes, lose it" }
+  vim.cmd("DevPRRemove")
+  wait(function()
+    return notified("removed the context of PR #12")
+  end, "the removal")
+  eq(root, vim.fn.getcwd(), "back in the main clone")
+  ok(not vim.uv.fs_stat(ctx12), "the context is gone")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

@@ -330,7 +330,7 @@ local function fzf_pick(fzf, entries, prompt, on_choice)
   end
   local closed = require("dev.permission").displace()
   fzf.fzf_exec(lines, {
-    prompt = prompt .. "> ",
+    prompt = prompt,
     preview = function(selected)
       local e = selected and picked[selected[1]]
       return e and M.preview(e) or {}
@@ -363,7 +363,7 @@ function M.pick()
     if #entries == 0 then
       return
     end
-    local prompt = ("dev PR (%s)"):format(M.label(current) or vim.fs.basename(current))
+    local prompt = ("dev PR (%s)> "):format(M.label(current) or vim.fs.basename(current))
     local ok, fzf = pcall(require, "fzf-lua")
     if ok and type(fzf) == "table" and fzf.fzf_exec then
       return fzf_pick(fzf, entries, prompt, function(e)
@@ -411,17 +411,19 @@ end
 
 --- Removes the context of PR `number` at `path` through `main`, once confirmed; a refusal
 --- (uncommitted or unpushed work, a running turn, an unsent review) is shown and can be
---- overridden with two more confirmations.
+--- overridden with two more confirmations. The editor leaves the context once it is removed.
 local function remove(main, number, path)
   local function send(force)
-    if refuse_unsaved(("not removing PR #%d"):format(number), path) then
-      return
-    end
-    if M.current() == path and not M.switch(main) then
+    -- Leaving the context checks every buffer.
+    local here = M.current() == path
+    if refuse_unsaved(("not removing PR #%d"):format(number), not here and path or nil) then
       return
     end
     conn.request(main, "dev/context/remove", { root = main, number = number, force = force or nil }, function(err)
       if not err then
+        if here then
+          M.switch(main, path)
+        end
         removed(path)
         return util.notify(("removed the context of PR #%d"):format(number))
       end
@@ -470,7 +472,7 @@ function M.remove(number)
       return util.notify("there is no PR context to remove")
     end
     require("dev.permission").select(list, {
-      prompt = "dev: remove the context of",
+      prompt = "dev PR context to remove> ",
       kind = "dev.pr.remove",
       format_item = function(c)
         return ("#%d  %s  %s"):format(c.number, val(c.branch) or "", util.tilde(c.path))

@@ -5,7 +5,7 @@ local M = {}
 -- again only by `M.ask`, so that `:DevPermission` reaches each waiting request in turn.
 local queue = {}
 local active
--- Whether the prompt of `active` is open: it waits for normal mode otherwise.
+-- Whether the prompt of `active` is open: it waits for the user to pause otherwise.
 local shown = false
 
 local function same(a, b)
@@ -91,11 +91,55 @@ local function prompt(p)
   end)
 end
 
-local deferred = false
+--- Milliseconds without a key before a waiting request is prompted for: a picker opening while
+--- the user types or moves would take the keys.
+M.PAUSE = 400
+
+local keys = vim.api.nvim_create_namespace("dev.permission.keys")
+-- Runs only while a request waits to be prompted for: restarted by every key.
+local timer
+
+local function unwatch()
+  if timer then
+    vim.on_key(nil, keys)
+    timer:close()
+    timer = nil
+  end
+end
+
+local function normal()
+  local mode = vim.api.nvim_get_mode()
+  return mode.mode == "n" and not mode.blocking
+end
+
+--- Prompts for the active request once the user paused in normal mode; one the editor found
+--- waiting when it subscribed also waits for the panel of its root.
+local function paused()
+  if not active or shown then
+    return unwatch()
+  end
+  if normal() and (not active.replayed or require("dev.panel").is_open(active.root)) then
+    unwatch()
+    prompt(active)
+    sync()
+  end
+end
+
+local on_pause = vim.schedule_wrap(paused)
+
+local function watch()
+  if not timer then
+    timer = assert(vim.uv.new_timer())
+    vim.on_key(function()
+      timer:start(M.PAUSE, 0, on_pause)
+    end, keys)
+  end
+  timer:start(M.PAUSE, 0, on_pause)
+end
 
 --- Prompts for the active request, else for the first waiting one that was not dismissed, or
---- any waiting one when `explicit`; false when there is none. Outside normal mode the prompt
---- waits for it: a picker opening while the user types would take the keys.
+--- any waiting one when `explicit`; false when there is none. Unless `explicit`, the prompt
+--- waits for the user to pause (see `paused`).
 function ask(explicit)
   if not active then
     for i, p in ipairs(queue) do
@@ -106,20 +150,13 @@ function ask(explicit)
       end
     end
   end
-  if active and vim.api.nvim_get_mode().mode:sub(1, 1) == "n" then
+  if active and explicit and normal() then
+    unwatch()
     prompt(active)
-  elseif active and not deferred then
-    deferred = true
-    vim.api.nvim_create_autocmd("ModeChanged", {
-      pattern = "*:n",
-      once = true,
-      callback = function()
-        deferred = false
-        vim.schedule(function()
-          ask(false)
-        end)
-      end,
-    })
+  elseif active and not shown then
+    watch()
+  else
+    unwatch()
   end
   sync()
   return active ~= nil
@@ -133,7 +170,7 @@ end
 
 --- For a picker of dev's own about to open over the permission prompt, if one is open: returns
 --- the function to call once that picker is done, which asks the permission again (once); with
---- `idle`, once the cursor rests: a picker opening while another one settles may not show.
+--- `idle`, once the user paused: a picker opening while another one settles may not show.
 function M.displace()
   local replaced = active
   if replaced then
@@ -143,7 +180,8 @@ function M.displace()
   return function(idle)
     if replaced and active == replaced then
       if idle then
-        vim.api.nvim_create_autocmd("CursorHold", { once = true, callback = M.ask })
+        shown = false
+        ask(false)
       else
         vim.schedule(M.ask)
       end

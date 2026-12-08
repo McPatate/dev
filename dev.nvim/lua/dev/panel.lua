@@ -188,6 +188,8 @@ function M.open(root)
     foldcolumn = "0",
     fillchars = "fold: ",
     winhighlight = "Folded:DevFold",
+    -- Whole lines: a line partly scrolled out shows `<<<` over its start.
+    smoothscroll = false,
   })
   local input_win = api.nvim_open_win(input.buf(root), false, {
     split = "below",

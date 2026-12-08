@@ -560,15 +560,35 @@ test("<CR> opens a closed fold, then the location of a tool call in the previous
   end)
 end)
 
-test("resubscribing rebuilds the view from the replayed events", function()
+test("resubscribing rebuilds the view from the replayed events, the answers under their tool calls", function()
+  local function folds()
+    local win, out = conv_win(), {}
+    vim.api.nvim_win_call(win, function()
+      for l = 1, vim.api.nvim_buf_line_count(0) do
+        if vim.fn.foldclosed(l) == l then
+          out[#out + 1] = vim.fn.foldtextresult(l)
+        end
+      end
+    end)
+    return out
+  end
+  local live = folds()
   dev_client.subscribe(root)
   wait(function()
-    return #received("dev/subscribe") == 2 and #lines() == #turn1 - 2
+    return #received("dev/subscribe") == 2 and #lines() == #turn1 - 1
   end, "rebuild")
+  -- The daemon does not replay the answers: the one about a tool call comes back under its line,
+  -- the other one is gone.
   local expected = vim.tbl_filter(function(l)
     return not l:find("permission")
   end, turn1)
+  table.insert(
+    expected,
+    vim.fn.index(expected, "✗ execute  cargo test --all  failed") + 2,
+    "✓ permission: Allow once"
+  )
   eq(expected, lines(), "rebuilt activity buffer")
+  eq(live, folds(), "the same folds")
   eq("OpenCode idle", dev.status(), "status from the subscribed session")
 end)
 
@@ -722,11 +742,12 @@ test("the panel opens on the end of a long conversation, also with splitkeep=scr
   panel.close()
 end)
 
-test("the conversation scrolls with a paragraph that grows past the window", function()
+test("the conversation scrolls by whole lines, with a paragraph that grows past the window", function()
   local r = base .. "/scroll"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
   panel.open(r)
   local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  eq(false, vim.wo[conv].smoothscroll, "no smooth scrolling: no <<< over a line scrolled in part")
   ok(conv ~= vim.api.nvim_get_current_win(), "focus is elsewhere")
   local chunk = ("word "):rep(vim.o.columns)
   for _ = 1, vim.api.nvim_win_get_height(conv) + 5 do
@@ -1323,6 +1344,46 @@ test("subagents: their work is a count on their tool call line, named, their tas
   end, "gone after a new subscribe")
 end)
 
+test("subagent lines: stopped when their turn ends, running while the subagent lives", function()
+  local r = base .. "/stale"
+  local function apply(u)
+    activity.apply(r, u, false)
+  end
+  local function tools()
+    return vim.api.nvim_buf_get_lines(activity.buf(r), 2, -1, false)
+  end
+  local function roots(subagents)
+    local entry = { root = r, state = "working", turns = 0, queued = 0, subagents = subagents }
+    assert(client():request_sync("test/roots", { roots = { entry } }, 2000))
+  end
+  apply({ kind = "turn_started", mode = "raw", note = "go" })
+  apply({ kind = "tool_call", id = "bg", tool_name = "Agent", title = "Watch", status = "in_progress" })
+  -- Run in the background: its call completes at once.
+  apply({ kind = "tool_call_update", id = "bg", status = "completed" })
+  eq({ "✓ agent  Watch" }, tools(), "completed")
+  roots({ { id = "bg", name = "Watch" } })
+  wait(function()
+    return tools()[1] == "● agent  Watch  in_progress"
+  end, "running while it lives")
+  roots({})
+  wait(function()
+    return tools()[1] == "✓ agent  Watch"
+  end, "done once gone")
+  roots({ { id = "bg", name = "Watch" } })
+  apply({ kind = "tool_call", id = "fg", tool_name = "Agent", title = "Map", status = "in_progress" })
+  apply({ kind = "tool_call", id = "rd", tool_kind = "read", title = "x", status = "pending" })
+  wait(function()
+    return tools()[1] == "● agent  Watch  in_progress"
+  end, "running again")
+  apply({ kind = "turn_ended", stop_reason = "end_turn" })
+  eq(
+    { "✓ agent  Watch", "■ agent  Map  stopped", "■ read  x  stopped" },
+    tools(),
+    "the end of the turn stops what did not finish"
+  )
+  roots({})
+end)
+
 test("a compaction is one line updated in place, its summary folded under it", function()
   local r = base .. "/compaction"
   local function apply(u, live)
@@ -1485,7 +1546,7 @@ test("the model and effort pickers set the session's config options", function()
   selects.config = 3
   vim.cmd("DevModel")
   eq(
-    { "dev model", { "  Haiku", "● Sonnet — Balanced", "  Opus" } },
+    { "dev model> ", { "  Haiku", "● Sonnet — Balanced", "  Opus" } },
     selects.shown,
     "choices, the current one marked"
   )
@@ -1512,7 +1573,7 @@ test("the model and effort pickers set the session's config options", function()
 
   selects.config = 1
   vim.cmd("DevEffort")
-  eq({ "dev effort", { "  Low", "● Medium" } }, selects.shown, "found by category")
+  eq({ "dev effort> ", { "  Low", "● Medium" } }, selects.shown, "found by category")
   wait(function()
     return #received("dev/setConfig") == 3
   end, "dev/setConfig effort")
@@ -1601,7 +1662,7 @@ test("the mode and approvals pickers, the mode in the hint", function()
 
   selects.config = 3
   vim.api.nvim_feedkeys(vim.keycode("\\aM"), "x", false)
-  eq({ "dev mode", { "● Manual", "  Accept edits", "  Plan" } }, selects.shown, "modes")
+  eq({ "dev mode> ", { "● Manual", "  Accept edits", "  Plan" } }, selects.shown, "modes")
   wait(function()
     return #vim.tbl_filter(function(m)
       return m.params.id == "mode"
@@ -1625,7 +1686,7 @@ test("the mode and approvals pickers, the mode in the hint", function()
   )
   selects.config = 2
   vim.cmd("DevApprovals")
-  eq({ "dev approvals", { "● Ask", "  Accept all" } }, selects.shown, "approvals")
+  eq({ "dev approvals> ", { "● Ask", "  Accept all" } }, selects.shown, "approvals")
   wait(function()
     local sent = received("dev/setConfig")
     return sent[#sent].params.id == "approvals"
@@ -2145,15 +2206,51 @@ test("request errors are notified", function()
   eq({ msg = "dev: nothing to send", level = vim.log.levels.ERROR }, notifications[1], "notification")
 end)
 
-test("reset drops the session, and its options with it", function()
+test("reset drops the session, and its options with it, and clears the conversation", function()
   local st = dev_client.states[root]
   st.config = { { id = "mode", name = "Mode", value = "plan", options = { { value = "plan", name = "Plan" } } } }
   st.usage = { used = 1, size = 4 }
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "a draft" })
   vim.cmd("DevReset")
   wait(function()
     return dev.status() == ""
   end, "status cleared")
   eq({}, { st.config, st.usage, st.commands }, "nothing of the old session to pick from")
+  eq({ "· a new conversation starts with OpenCode" }, lines(), "the conversation cleared")
+  eq({ "a draft" }, input_lines(), "the draft kept")
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
+end)
+
+test(":DevAgent on a conversation with another agent asks to start a new one", function()
+  local file = vim.fn.stdpath("state") .. "/dev/agent"
+  local resets = #received("dev/reset")
+  local st = dev_client.states[root]
+  st.session = { agent = "claude", state = "idle", turns = 2 }
+  activity.apply(root, { kind = "note", text = "with claude" }, false)
+  -- On disk only: the choice saved last is still OpenCode.
+  vim.fn.writefile({ "claude" }, file)
+  selects.confirm = "no"
+  vim.cmd("DevAgent")
+  wait(function()
+    return selects.confirm_shown ~= nil
+  end, "the question")
+  eq({
+    "dev: the conversation here is with Claude Code; start a new conversation with OpenCode?",
+    { "yes", "no" },
+  }, selects.confirm_shown, "asked, saying why")
+  vim.wait(50)
+  eq(resets, #received("dev/reset"), "no: nothing reset")
+  eq("claude", st.session.agent, "no: the conversation goes on")
+  eq({ "claude" }, vim.fn.readfile(file), "no: the choice is not saved")
+
+  selects.confirm, selects.confirm_shown = "yes", nil
+  vim.cmd("DevAgent")
+  wait(function()
+    return #received("dev/reset") == resets + 1 and #lines() == 1
+  end, "the reset")
+  eq({ "opencode" }, vim.fn.readfile(file), "yes: the choice saved")
+  eq({ "· a new conversation starts with OpenCode" }, lines(), "a new conversation")
+  selects.confirm, selects.confirm_shown = nil, nil
 end)
 
 test("toggle closes and reopens the panel", function()
@@ -2218,7 +2315,18 @@ test("status pane renders the command's coloured output under the input", functi
   vim.cmd("DevActivity")
 end)
 
-test("restart stops the daemon and resubscribes with a new client", function()
+test("restart stops the daemon and resubscribes with a new client, the hint keeping the settings", function()
+  local model = {
+    id = "model",
+    name = "Model",
+    category = "model",
+    value = "sonnet",
+    options = { { value = "sonnet", name = "Sonnet" } },
+  }
+  push({ kind = "config", options = { model } }, true)
+  wait(function()
+    return input_hint() == "ask OpenCode · Sonnet · s send · ↑ history · q close"
+  end, "the model in the hint")
   local old = client().id
   vim.cmd("DevRestart")
   wait(function()
@@ -2232,6 +2340,8 @@ test("restart stops the daemon and resubscribes with a new client", function()
   wait(function()
     return #lines() == 1 and lines()[1] == ""
   end, "activity rebuilt from the new daemon")
+  eq(nil, dev_client.states[root].config, "no options until the agent runs")
+  eq("ask OpenCode · Sonnet · s send · ↑ history · q close", input_hint(), "the settings it last knew")
 end)
 
 local function messages()
@@ -3448,7 +3558,9 @@ test("the review list is fzf-lua's when it is installed, the file previewed at t
     asked[#asked + 1] = { items = items, opts = opts, cb = cb }
   end
   permission.push({ root = root, id = "pz", title = "Behind", options = { { id = "allow", name = "Allow once" } } })
-  eq(1, #asked, "prompted")
+  wait(function()
+    return #asked == 1
+  end, "prompted")
   panel.open(root)
   vim.api.nvim_set_current_win(panel.input_win())
   package.loaded["fzf-lua"] = {
@@ -3476,10 +3588,9 @@ test("the review list is fzf-lua's when it is installed, the file previewed at t
   eq({ 2, 0 }, vim.api.nvim_win_get_cursor(0), "on its first hunk")
   vim.wait(50)
   eq(1, #asked, "not while the cursor moves on")
-  vim.api.nvim_exec_autocmds("CursorHold", {})
   wait(function()
     return #asked == 2
-  end, "the permission asked again once the cursor rests")
+  end, "the permission asked again once the user paused")
   eq("dev: Behind", asked[2].opts.prompt, "the same request")
   asked[2].cb(asked[2].items[1])
   vim.ui.select = real
@@ -3524,6 +3635,16 @@ test("a jump fetches the file it goes to and the few after it, not every file fi
   end, "the next one ahead")
   eq("src/g3.lua", asked()[before + 3], "the next one ahead")
   review.AHEAD = ahead
+end)
+
+test("the first <leader>n of a walk goes to file 1, wherever the cursor is", function()
+  review.restart()
+  vim.cmd.edit(root .. "/src/g3.lua")
+  review_step("DevReviewNext", "review 1/4 · hunk 1/1 · Claude Code")
+  eq(root .. "/src/g1.lua", vim.api.nvim_buf_get_name(0), "file 1")
+  vim.cmd.edit(root .. "/src/g3.lua")
+  review_step("DevReviewNext", "review 4/4 · hunk 1/1 · Claude Code")
+  eq(root .. "/src/g4.lua", vim.api.nvim_buf_get_name(0), "once walking, the next file")
   set_review(0)
 end)
 
@@ -3787,7 +3908,9 @@ test("a permission prompt another picker replaced is asked again", function()
   end
   local replies = #received("dev/permissionReply")
   permission.push({ root = root, id = "px", title = "Replaced", options = { { id = "allow", name = "Allow once" } } })
-  eq(1, #asked, "prompted")
+  wait(function()
+    return #asked == 1
+  end, "prompted")
   permission.select({ "a" }, { kind = "dev.restart" }, function() end)
   asked[2].cb("a")
   wait(function()
@@ -3812,15 +3935,60 @@ test("a permission prompt another picker replaced is asked again", function()
     return { mode = "i", blocking = false }
   end
   permission.push({ root = root, id = "py", title = "Typing", options = { { id = "allow", name = "Allow once" } } })
+  vim.wait(permission.PAUSE + 100)
   eq(4, #asked, "no prompt while typing")
   ok(permission.unprompted(root), "held back while typing: the key is shown")
   vim.api.nvim_get_mode = get_mode
-  vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "x", false)
   wait(function()
     return #asked == 5
   end, "asked once back in normal mode")
   ok(not permission.unprompted(root), "no key once asked")
   asked[5].cb(asked[5].items[1])
+  vim.ui.select = real
+end)
+
+test("a permission prompt opens once the user paused, a replayed one once the panel shows", function()
+  local permission = require("dev.permission")
+  local real, asked = vim.ui.select, {}
+  vim.ui.select = function(items, opts, cb)
+    asked[#asked + 1] = { items = items, opts = opts, cb = cb }
+  end
+  local options = { { id = "allow", name = "Allow once", kind = "allow_once" } }
+  vim.api.nvim_set_current_win(main_win)
+  permission.push({ root = root, id = "pk", title = "Keys", options = options })
+  -- Moving around: every key puts the prompt off.
+  for _ = 1, 6 do
+    vim.api.nvim_feedkeys("l", "x", false)
+    vim.wait(permission.PAUSE / 4)
+  end
+  eq(0, #asked, "not while keys come")
+  ok(permission.unprompted(root), "the key is shown meanwhile")
+  wait(function()
+    return #asked == 1
+  end, "asked once the keys stop")
+  asked[1].cb(options[1])
+  wait(function()
+    return has_line("✓ permission: Allow once")()
+  end, "answered")
+
+  panel.close()
+  permission.push({ root = root, id = "pr", title = "Found", options = options, replayed = true })
+  vim.wait(permission.PAUSE + 100)
+  eq(1, #asked, "not before the panel shows")
+  panel.open(root)
+  vim.api.nvim_feedkeys("l", "x", false)
+  wait(function()
+    return #asked == 2
+  end, "asked once the panel shows and the user paused")
+  asked[2].cb(options[1])
+
+  permission.push({ root = root, id = "pn", title = "Now", options = options })
+  vim.api.nvim_feedkeys(vim.keycode("\\ap"), "x", false)
+  eq(3, #asked, "<leader>ap asks at once")
+  asked[3].cb(options[1])
+  vim.wait(permission.PAUSE + 100)
+  eq(3, #asked, "asked once")
   vim.ui.select = real
 end)
 
@@ -3844,12 +4012,19 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
       end
     end
   end
+  -- A session of its own, in the main window: earlier tests leave others.
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(main)
   local st = dev_client.states[root]
-  local streamed = st.streamed
-  st.session.state, st.streamed = "working", 0
+  local session, streamed = st.session, st.streamed
+  st.session, st.streamed = { agent = "opencode", state = "working", turns = 1 }, 0
   local replies = #received("dev/permissionReply")
   permission.push({ root = root, id = "pa", title = "First", options = options })
   permission.push({ root = root, id = "pb", title = "Second", options = options })
+  wait(function()
+    return #asked > 0
+  end, "the prompt")
+  vim.wait(permission.PAUSE + 100)
   eq(1, #asked, "one prompt at a time")
   eq("OpenCode is waiting for permission", input.status(root), "bar while a prompt is open")
   eq(nil, hint("First"), "no hint while its prompt is open")
@@ -3866,7 +4041,7 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
     return hint("Second") ~= nil
   end, "hint on the second")
   eq("OpenCode is waiting for permission · <leader>ap to answer", input.status(root), "bar with the key")
-  vim.wait(100)
+  vim.wait(permission.PAUSE + 100)
   eq(2, #asked, "dismissed prompts do not come back by themselves")
   eq(replies, #received("dev/permissionReply"), "a dismiss answers nothing")
   ok(has_line("? permission: First")() and has_line("? permission: Second")(), "the transcript says they wait")
@@ -3882,7 +4057,7 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
   asked[4].cb(options[1])
   eq(allowed + 1, count("✓ permission: Allow once"), "answered")
   ok(not has_line("? permission: Second")(), "no longer waiting")
-  vim.wait(100)
+  vim.wait(permission.PAUSE + 100)
   eq(4, #asked, "answering does not bring back a dismissed prompt")
   vim.cmd("DevPermission")
   eq("dev: First", asked[5].opts.prompt, "the one left")
@@ -3901,11 +4076,14 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
   eq("OpenCode is working", input.status(root), "bar once answered")
 
   permission.push({ root = root, id = "pc", title = "Third", options = options })
+  wait(function()
+    return #asked == 6
+  end, "the third")
   asked[6].cb(nil)
   permission.drop(root)
   eq(0, permission.pending(root), "the end of the turn drops a dismissed request")
   ok(has_line("✗ permission: not answered")() and not has_line("? permission: Third")(), "its line says so")
-  st.session.state, st.streamed = "idle", streamed
+  st.session, st.streamed = session, streamed
   vim.ui.select = real
 end)
 

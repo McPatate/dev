@@ -113,13 +113,20 @@ local OPEN = 2 ^ 32 - 1
 -- Tools that run a subagent, by the agent's name for them.
 local AGENT_TOOLS = { Agent = true, Task = true }
 
-local tool_icons = { pending = "○", in_progress = "●", completed = "✓", failed = "✗" }
+local tool_icons = { pending = "○", in_progress = "●", completed = "✓", failed = "✗", stopped = "■" }
 local tool_hl = {
   pending = "DevPending",
   in_progress = "DevRunning",
   completed = "DevDone",
   failed = "DevFailed",
+  stopped = "DevFooter",
 }
+
+--- The answers to the permission requests of each root, which the daemon does not replay: by
+--- root, by the tool call asked about, `{ id, text }[]`.
+local answered = {}
+--- The tool call each permission request shown is about, by root and request id.
+local asked_about = {}
 
 -- How far the background of the user's prompts goes from Normal's background to its
 -- foreground: enough to tell them from the agent's text in any colorscheme, light or dark.
@@ -202,12 +209,14 @@ local function reset(v)
   v.prompts, v.pending, v.expanded = {}, {}, nil
   -- The marks of `v.prompts` by the number of the turn they started.
   v.turns = {}
+  -- The ids of the tool calls that run a live subagent.
+  v.live = {}
   v.regions = {}
   v.compactions = {}
 end
 
 local function done(t)
-  return t.status == "completed" or t.status == "failed"
+  return not t.live and (t.status == "completed" or t.status == "failed" or t.status == "stopped")
 end
 
 --- Adds `item` (a tool call or THOUGHT) at `row` to the open work block, opening one if needed.
@@ -864,7 +873,9 @@ end
 --- Line of tool call `t`, the byte length of its icon and the icon's highlight group. The
 --- description is cut at TOOL_WIDTH unless `full`; `t.long` tells whether there is more.
 local function tool_text(root, t, full)
-  local icon = tool_icons[t.status] or "●"
+  -- A subagent run in the background has its call completed at once.
+  local status = t.live and "in_progress" or t.status
+  local icon = tool_icons[status] or "●"
   local what
   local loc = t.locations and t.locations[1]
   if t.label then
@@ -894,10 +905,10 @@ local function tool_text(root, t, full)
   if t.calls then
     line = ("%s · %d tool call%s"):format(line, t.calls, t.calls == 1 and "" or "s")
   end
-  if t.status and t.status ~= "completed" then
-    line = line .. "  " .. t.status
+  if status and status ~= "completed" then
+    line = line .. "  " .. status
   end
-  return line, #icon, tool_hl[t.status] or "DevRunning"
+  return line, #icon, tool_hl[status] or "DevRunning"
 end
 
 local function put_tool(v, t)
@@ -955,10 +966,59 @@ local function tool_call(v, u)
     end
   end
   t.agent = t.agent or AGENT_TOOLS[t.tool_name]
+  t.live = v.live[t.id]
   if t.block then
     t.block.fold = nil
   end
   put_tool(v, t)
+end
+
+--- The tool call `id` of the conversation, if it has a line.
+local function tool_of(v, id)
+  local mark = v.tool_marks[id]
+  return v.tools[id] or mark and v.marks[mark]
+end
+
+--- Marks the unfinished tool calls of the turn that ended as stopped; its subagents end with it.
+local function stop_tools(v)
+  v.live = {}
+  for _, t in pairs(v.tools) do
+    local live = t.live
+    t.live = nil
+    if t.mark and (live or not done(t)) then
+      if not done(t) then
+        t.status = "stopped"
+      end
+      if t.block then
+        t.block.fold = nil
+      end
+      put_tool(v, t)
+    end
+  end
+end
+
+--- Appends a permission line for request `id`; the work block above ends there.
+local function permission_line(v, id, text)
+  close_stream(v)
+  -- Text after it is set apart as it is after a work block.
+  v.work_above = v.work_above or v.block ~= nil
+  block_end(v)
+  local row = append(v, { text })
+  v.perms[id] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
+  return row
+end
+
+local function answer_hl(v, row, text)
+  range_hl(v, row, #text:match("^%S+"), text:match("^✓") and "DevDone" or "DevFailed")
+end
+
+--- Puts back the answered permissions about tool call `id` under its line, in a replay.
+local function replay_answers(v, id)
+  for _, a in ipairs(answered[v.root] and answered[v.root][id] or {}) do
+    if not v.perms[a.id] then
+      answer_hl(v, permission_line(v, a.id, a.text), a.text)
+    end
+  end
 end
 
 --- Counts tool call `id` of the subagent run by tool call `parent` on the line of that one.
@@ -1083,6 +1143,7 @@ local function plan(v, entries)
     if gap then
       append(v, { "" })
     end
+    v.work_above = nil
     row = append(v, lines)
     -- Left gravity so that replacing the plan's own lines does not push the mark past them.
     v.plan = {
@@ -1228,9 +1289,13 @@ local function show(v, u, live)
     stream(v, kind, u.text or "")
   elseif kind == "tool_call" or kind == "tool_call_update" then
     tool_call(v, u)
+    if not live then
+      replay_answers(v, u.id)
+    end
   elseif kind == "plan" then
     plan(v, val(u.entries) or {})
   elseif kind == "turn_ended" then
+    stop_tools(v)
     local reason = val(u.stop_reason)
     if reason == "end_turn" then
       close_stream(v)
@@ -1364,7 +1429,7 @@ end
 --- call `id` that runs a subagent of `root`.
 function M.subagent(root, id, label, settings)
   local v = view(root)
-  local t = v.tools[id]
+  local t = tool_of(v, id)
   if not t then
     t = { id = id, agent = true }
     v.tools[id] = t
@@ -1381,21 +1446,56 @@ function M.subagent(root, id, label, settings)
   end
 end
 
+--- Shows the tool calls of `root` that run the live subagents `ids` (a set) as running, and
+--- the others as their status says.
+function M.live(root, ids)
+  local v = views[root]
+  if not v then
+    return
+  end
+  local changed = {}
+  for id in pairs(v.live) do
+    if not ids[id] then
+      changed[id] = false
+    end
+  end
+  for id in pairs(ids) do
+    if not v.live[id] then
+      changed[id] = true
+    end
+  end
+  if next(changed) == nil then
+    return
+  end
+  flush(v)
+  edit(v, function()
+    for id, on in pairs(changed) do
+      v.live[id] = on or nil
+      local t = tool_of(v, id)
+      if t then
+        t.live = v.live[id]
+        if t.block then
+          t.block.fold = nil
+        end
+        if t.mark then
+          put_tool(v, t)
+        end
+      end
+    end
+  end)
+end
+
 --- Shows permission request `p` unless the view already does; returns whether it did not.
 function M.permission(root, p)
   local v = view(root)
+  asked_about[root] = asked_about[root] or {}
+  asked_about[root][p.id] = val(p.tool_call_id)
   if v.perms[p.id] then
     return false
   end
   flush(v)
   edit(v, function()
-    close_stream(v)
-    -- The line is not replayed: the text after it is set apart as it is in a replay.
-    v.work_above = v.work_above or v.block ~= nil
-    block_end(v)
-    local row = append(v, { "? permission: " .. oneline(p.title or "") })
-    v.perms[p.id] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
-    range_hl(v, row, 1, "DevPermission")
+    range_hl(v, permission_line(v, p.id, "? permission: " .. oneline(p.title or "")), 1, "DevPermission")
   end)
   return true
 end
@@ -1417,23 +1517,36 @@ function M.permission_hint(root, id, key)
   end
 end
 
---- Marks permission `id` as answered with `option`.
+--- Marks permission `id` as answered with `option`, which a rebuild shows again under the line
+--- of the tool call it was about.
 function M.permission_done(root, id, option)
   local v = view(root)
+  local text = ("%s permission: %s"):format(
+    option.kind and option.kind:match("^reject") and "✗" or "✓",
+    option.name
+  )
+  local tool = asked_about[root] and asked_about[root][id]
+  if tool then
+    answered[root] = answered[root] or {}
+    answered[root][tool] = answered[root][tool] or {}
+    table.insert(answered[root][tool], { id = id, text = text })
+  end
   local mark = v.perms[id]
   if not mark then
     return
   end
   local row = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
-  local text = ("%s permission: %s"):format(
-    option.kind and option.kind:match("^reject") and "✗" or "✓",
-    option.name
-  )
   edit(v, function()
     local old = api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
     api.nvim_buf_set_text(v.buf, row, 0, row, #old, { text })
-    range_hl(v, row, #text:match("^%S+"), text:match("^✓") and "DevDone" or "DevFailed")
+    answer_hl(v, row, text)
   end)
+end
+
+--- Clears the view of `root` for a new conversation, which `text` announces.
+function M.clear(root, text)
+  answered[root], asked_about[root] = nil, nil
+  M.rebuild(root, { { kind = "note", text = text } })
 end
 
 return M
