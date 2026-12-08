@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::changes::{self, Calls};
 use crate::registry::AgentSpec;
 use crate::state::{APPROVALS, Daemon, Root};
 use crate::wire::RpcError;
@@ -234,13 +235,30 @@ async fn drive(
             {
                 let root = root.clone();
                 let replaying = replaying.clone();
+                let agent = agent.clone();
+                let calls = Arc::new(Mutex::new(Calls::default()));
                 async move |notification: SessionNotification, _cx| {
                     if replaying.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                     let background = launches_in_background(&notification.update);
                     if let Some(update) = map_update(notification.update) {
+                        let tool = matches!(
+                            update["kind"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        );
+                        let completed = tool
+                            .then(|| {
+                                calls
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .follow(&update, &root.path)
+                            })
+                            .flatten();
                         root.agent_update(update, background);
+                        if let Some(completed) = completed {
+                            changes::edited(&root, &agent, completed);
+                        }
                     }
                     Ok(())
                 }

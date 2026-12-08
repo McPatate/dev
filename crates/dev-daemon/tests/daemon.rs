@@ -1293,8 +1293,26 @@ fn attributed(file: &Value) -> Vec<(u64, u64, Value)> {
         .collect()
 }
 
-fn by_agent(turn: u64, title: &str) -> Value {
-    json!({ "author": "agent", "agent": "Custom ($DEV_AGENT_CMD)", "turn": turn, "title": title })
+/// The origin of what the agent changed in turn `turn` without a tool call.
+fn by_agent(turn: u64) -> Value {
+    json!({ "author": "agent", "agent": "Custom ($DEV_AGENT_CMD)", "turn": turn })
+}
+
+/// The origin of the edit of tool call `tool` of the main agent in turn `turn`.
+fn by_tool(turn: u64, tool: &str) -> Value {
+    let mut origin = by_agent(turn);
+    origin["tool"] = tool.into();
+    origin
+}
+
+/// The origin of the edit of tool call `tool` of the subagent of turn `turn`, as
+/// the fake agent runs it.
+fn by_subagent(turn: u64, tool: &str) -> Value {
+    let mut origin = by_tool(turn, tool);
+    let id = format!("task-{turn}");
+    origin["subagent"] =
+        json!({ "id": id, "name": subagent_name(&id), "task": "Explore the code" });
+    origin
 }
 
 fn by_user() -> Value {
@@ -1339,7 +1357,6 @@ fn review_shows_the_net_diff_with_who_made_it() {
         .find(|u| u["kind"] == "turn_started")
         .unwrap();
     assert_eq!(started["turn"], 1);
-    let first = format!("{}…", "é".repeat(79));
 
     std::fs::write(repo.join("main.rs"), "fn main() {\n    hello();\n}\n").unwrap();
     let note = "second\n[write lib.rs] a\\nB\\nc\\nd\\n\n[remove tmp.txt]";
@@ -1366,10 +1383,10 @@ fn review_shows_the_net_diff_with_who_made_it() {
     assert_eq!(
         attributed(&lib),
         [
-            (1, 1, by_agent(1, &first)),
-            (2, 1, by_agent(2, "second")),
-            (3, 1, by_agent(1, &first)),
-            (4, 1, by_agent(2, "second")),
+            (1, 1, by_agent(1)),
+            (2, 1, by_agent(2)),
+            (3, 1, by_agent(1)),
+            (4, 1, by_agent(2)),
         ]
     );
     assert_eq!(lib["origins"].as_array().unwrap().len(), 2, "{lib}");
@@ -1392,16 +1409,13 @@ fn review_shows_the_net_diff_with_who_made_it() {
         attributed(&lib),
         [
             (1, 1, by_user()),
-            (2, 1, by_agent(2, "second")),
-            (3, 1, by_agent(1, &first)),
-            (4, 1, by_agent(2, "second")),
+            (2, 1, by_agent(2)),
+            (3, 1, by_agent(1)),
+            (4, 1, by_agent(2)),
         ]
     );
     // Oldest to newest on the chain, whatever the order of the lines.
-    assert_eq!(
-        lib["origins"],
-        json!([by_agent(1, &first), by_agent(2, "second"), by_user()])
-    );
+    assert_eq!(lib["origins"], json!([by_agent(1), by_agent(2), by_user()]));
     let main = review_file(&mut client, &root, "main.rs");
     assert_eq!(attributed(&main), [(2, 1, by_user()), (4, 1, by_user())]);
 
@@ -1594,12 +1608,12 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
         to_strings(&["A agent_draft.txt 1", "M main.rs 1", "A notes.txt 1"])
     );
     let draft = review_file(&mut client, &root, "agent_draft.txt");
-    assert_eq!(attributed(&draft), [(1, 1, by_agent(1, "draft it"))]);
+    assert_eq!(attributed(&draft), [(1, 1, by_agent(1))]);
     let new = repo.join("agent_new.txt");
     std::fs::write(&new, "new\n").unwrap();
     review(&mut client, &root);
     let file = review_file(&mut client, &root, "agent_new.txt");
-    assert_eq!(attributed(&file), [(1, 1, by_agent(1, "draft it"))]);
+    assert_eq!(attributed(&file), [(1, 1, by_agent(1))]);
     std::fs::remove_file(&new).unwrap();
 
     client.allow(&permission);
@@ -1614,8 +1628,8 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
         ])
     );
     for (path, origin) in [
-        ("agent_draft.txt", by_agent(1, "draft it")),
-        ("agent_output.txt", by_agent(1, "draft it")),
+        ("agent_draft.txt", by_agent(1)),
+        ("agent_output.txt", by_tool(1, "call-1")),
         ("main.rs", by_user()),
         ("notes.txt", by_user()),
     ] {
@@ -1630,6 +1644,153 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
     assert_eq!(client.call("dev/saved", saved), json!({}));
     assert_eq!(git_out(&repo, &["rev-parse", "refs/dev/changes"]), tip);
     assert!(!fixture.dir.join("hook-ran").exists());
+}
+
+/// The `Dev-Tool` of the chain's segments, oldest first.
+fn recorded_tools(repo: &Path) -> Vec<String> {
+    let format = "--format=%(trailers:key=Dev-Tool,valueonly,separator=)";
+    git_out(repo, &["log", "--reverse", format, "refs/dev/changes"])
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits until the chain has a segment for tool call `tool`.
+fn wait_recorded(repo: &Path, tool: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !recorded_tools(repo).iter().any(|t| t == tool) {
+        assert!(Instant::now() < deadline, "{tool} was not recorded");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn edits_are_attributed_to_the_tool_call_that_made_them() {
+    let mut fixture = Fixture::new("edits");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let mut client = fixture.client();
+    review(&mut client, &root);
+
+    let note = [
+        "[subagent] edit things",
+        "[edit shared.txt] main 1\\nbase 2\\n",
+        "[edit main_only.txt] main\\n",
+        "[subedit sub_only.txt] sub\\n",
+        "[ask]",
+        "[subedit shared.txt] main 1\\nsub 2\\nuser 3\\n",
+        "[write shell.txt] shell\\n",
+    ]
+    .join("\n");
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    let ask = client.permission();
+    assert_eq!(ask["title"], "Go on");
+    wait_recorded(&repo, "subedit-1-3");
+    assert_eq!(
+        recorded_tools(&repo),
+        ["edit-1-1", "edit-1-2", "subedit-1-3"]
+    );
+
+    // A save of the user while the turn runs stays theirs, a prompt steered into
+    // the turn changes nothing of who made what.
+    let shared = repo.join("shared.txt");
+    std::fs::write(&shared, "main 1\nbase 2\nuser 3\n").unwrap();
+    let saved = json!({ "root": root, "path": shared, "before": "main 1\nbase 2\n" });
+    assert_eq!(client.call("dev/saved", saved), json!({}));
+    let steer = json!({ "root": root, "raw": true, "note": "also look at this" });
+    assert_eq!(client.call("dev/send", steer), json!({ "steered": true }));
+    client.allow(&ask);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+
+    let expected = [
+        ("agent_output.txt", vec![(1, 1, by_tool(1, "call-1"))]),
+        ("main_only.txt", vec![(1, 1, by_tool(1, "edit-1-2"))]),
+        (
+            "shared.txt",
+            vec![
+                (1, 1, by_tool(1, "edit-1-1")),
+                (2, 1, by_subagent(1, "subedit-1-4")),
+                (3, 1, by_user()),
+            ],
+        ),
+        ("shell.txt", vec![(1, 1, by_agent(1))]),
+        ("sub_only.txt", vec![(1, 1, by_subagent(1, "subedit-1-3"))]),
+    ];
+    let check = |client: &mut Client| {
+        assert_eq!(
+            review(client, &root),
+            (
+                to_strings(&[
+                    "A agent_output.txt 1",
+                    "A main_only.txt 1",
+                    "A shared.txt 1",
+                    "A shell.txt 1",
+                    "A sub_only.txt 1",
+                ]),
+                5
+            )
+        );
+        for (path, lines) in &expected {
+            let file = review_file(client, &root, path);
+            assert_eq!(&attributed(&file), lines, "{path}: {file}");
+        }
+    };
+    check(&mut client);
+    let shared = review_file(&mut client, &root, "shared.txt");
+    assert_eq!(
+        shared["origins"],
+        json!([
+            by_tool(1, "edit-1-1"),
+            by_user(),
+            by_subagent(1, "subedit-1-4")
+        ])
+    );
+
+    fixture.restart(false);
+    check(&mut fixture.client());
+    assert!(!fixture.dir.join("hook-ran").exists());
+}
+
+#[test]
+fn a_burst_of_edits_is_recorded_in_order() {
+    let fixture = Fixture::new("burst");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let mut client = fixture.client();
+    review(&mut client, &root);
+
+    let edits: Vec<String> = (1..=50)
+        .map(|n| format!("[edit f{n:02}.txt] edit {n}\\n"))
+        .collect();
+    let note = format!("burst\n{}", edits.join("\n"));
+    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let mut tools: Vec<String> = (1..=50).map(|n| format!("edit-1-{n}")).collect();
+    tools.push("call-1".into());
+    assert_eq!(recorded_tools(&repo), tools);
+    assert_eq!(
+        client.call("dev/roots", json!({}))["roots"][0]["review"],
+        51
+    );
+    assert_eq!(review(&mut client, &root).1, 51);
+    for n in [1, 25, 50] {
+        let file = review_file(&mut client, &root, &format!("f{n:02}.txt"));
+        assert_eq!(
+            attributed(&file),
+            [(1, 1, by_tool(1, &format!("edit-1-{n}")))]
+        );
+    }
+
+    let files = json!([{ "path": "f01.txt", "content": "edit 1\n" }]);
+    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 50);
+    assert_eq!(review(&mut client, &root).1, 50);
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
 }
 
 #[test]

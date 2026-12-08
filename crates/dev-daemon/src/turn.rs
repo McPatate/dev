@@ -98,7 +98,6 @@ pub async fn send(
         }
     };
 
-    let title = changes::title(note.as_deref());
     let prepared = match prepare(daemon, root, params, note, &repo, epoch, queue_id).await {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -120,7 +119,7 @@ pub async fn send(
     } = prepared;
     let turn = root.state().saved.turns + 1;
     if let Ok(repo) = &repo {
-        let running = Running { agent, turn, title };
+        let running = Running { agent, turn };
         changes::turn_started(root, repo, running, snapshot).await;
     }
     let mut started = started;

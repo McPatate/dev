@@ -5,14 +5,20 @@
 //! `refs/dev/reviewed` is a commit whose tree is what the user approved: the review
 //! is the difference from that tree to the work tree as it is now.
 //!
-//! A segment's message is its title (`user edits` for the user's) followed by the
-//! trailers `Dev-Author: agent|user` and, for the agent's, `Dev-Agent: <id>` and
-//! `Dev-Turn: <n>`.
+//! The agent's segments are of two sorts: one per tool call that edited files,
+//! holding those files alone, and one per turn for what no such call accounts for
+//! (shell commands, tools that name no file).
+//!
+//! A segment's message is a subject followed by the trailers `Dev-Author:
+//! agent|user` and, for the agent's, `Dev-Agent: <id>`, `Dev-Turn: <n>` when it
+//! is known, and for a tool call's `Dev-Tool: <call id>`, with `Dev-Subagent: <call
+//! id>`, `Dev-Subagent-Name: <name>` and `Dev-Task: <task>` when a subagent made it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -26,7 +32,6 @@ use crate::wire::RpcError;
 const CHAIN: &str = "changes";
 const REVIEWED: &str = "reviewed";
 const LARGE: u64 = 2 << 20;
-const TITLE: usize = 80;
 
 /// Commits are made as this, whatever the user's git config says.
 const IDENTITY: [(&str, &str); 4] = [
@@ -41,58 +46,296 @@ const IDENTITY: [(&str, &str); 4] = [
 pub struct Running {
     pub agent: String,
     pub turn: u64,
-    pub title: String,
 }
 
-/// A segment title from a send's note: the first line of its own prose, cut to
-/// [`TITLE`] chars. Fenced blocks, blockquotes and `path:12-30` references are what
-/// the editor adds around a selection; the first line is taken when there is nothing else.
-pub fn title(note: Option<&str>) -> String {
-    let note = note.unwrap_or_default();
-    let line = prose(note)
-        .or_else(|| note.lines().map(str::trim).find(|line| !line.is_empty()))
-        .unwrap_or("sketch");
-    let line: String = line
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if line.chars().count() <= TITLE {
-        return line;
-    }
-    let mut cut: String = line.chars().take(TITLE - 1).collect();
-    cut.push('…');
-    cut
+/// The tool calls of a session that name files, followed until they complete to
+/// tell which files each changed.
+#[derive(Default)]
+pub struct Calls(HashMap<String, Call>);
+
+struct Call {
+    /// Its kind edits files (`edit`, `delete`, `move`): the files it names are taken
+    /// as changed. Another kind's are when their size or time of change moved.
+    edits: bool,
+    parent: Option<String>,
+    /// The files it names under the root, relative to it, with their state when
+    /// first named (for a call that does not edit).
+    files: Vec<(String, Option<Stamp>)>,
 }
 
-/// The first non-blank line of `note` outside fenced blocks, blockquotes and
-/// reference lines.
-fn prose(note: &str) -> Option<&str> {
-    let mut fence: Option<(char, usize)> = None;
-    for line in note.lines().map(str::trim) {
-        let marker = line.chars().next().filter(|c| *c == '`' || *c == '~');
-        let run = marker.map_or(0, |c| line.chars().take_while(|&x| x == c).count());
-        match (fence, marker) {
-            (Some((c, open)), Some(m)) if m == c && run >= open && run == line.len() => {
-                fence = None;
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// A tool call that completed having changed files.
+pub struct Completed {
+    tool: String,
+    parent: Option<String>,
+    /// Relative to the root.
+    paths: Vec<String>,
+}
+
+impl Calls {
+    /// Follows the tool calls through a `dev/update` payload of the agent: returns
+    /// the call it completes if it changed files under `root`.
+    pub fn follow(&mut self, update: &Value, root: &Path) -> Option<Completed> {
+        let text = |key: &str| update[key].as_str();
+        let (Some(kind @ ("tool_call" | "tool_call_update")), Some(id)) =
+            (text("kind"), text("id"))
+        else {
+            return None;
+        };
+        if kind == "tool_call" {
+            let edits = matches!(text("tool_kind"), Some("edit" | "delete" | "move"));
+            let parent = text("parent").map(str::to_owned);
+            let call = Call {
+                edits,
+                parent,
+                files: Vec::new(),
+            };
+            self.0.insert(id.to_owned(), call);
+        }
+        let call = self.0.get_mut(id)?;
+        if call.parent.is_none() {
+            call.parent = text("parent").map(str::to_owned);
+        }
+        for location in update["locations"].as_array().into_iter().flatten() {
+            let Some(path) = location["path"].as_str().and_then(|p| under(root, p)) else {
+                continue;
+            };
+            if !call.files.iter().any(|(known, _)| *known == path) {
+                let stamp = (!call.edits).then(|| stamp(&root.join(&path)));
+                call.files.push((path, stamp));
             }
-            (Some(_), _) => {}
-            (None, Some(m)) if run >= 3 => fence = Some((m, run)),
-            _ if line.is_empty() || line.starts_with('>') || is_reference(line) => {}
-            _ => return Some(line),
+        }
+        match text("status") {
+            Some("completed") => {
+                let call = self.0.remove(id)?;
+                let paths: Vec<String> = call
+                    .files
+                    .into_iter()
+                    .filter(|(path, before)| {
+                        before
+                            .as_ref()
+                            .is_none_or(|before| *before != stamp(&root.join(path)))
+                    })
+                    .map(|(path, _)| path)
+                    .collect();
+                (!paths.is_empty()).then(|| Completed {
+                    tool: id.to_owned(),
+                    parent: call.parent,
+                    paths,
+                })
+            }
+            Some("failed") => {
+                self.0.remove(id);
+                None
+            }
+            _ => None,
         }
     }
-    None
 }
 
-/// Whether `line` is a `path:line` or `path:first-last` reference.
-fn is_reference(line: &str) -> bool {
-    let Some((path, lines)) = line.rsplit_once(':') else {
-        return false;
+/// `path`, absolute or relative to `root`, relative to `root` if it is under it
+/// and outside `.git`.
+fn under(root: &Path, path: &str) -> Option<String> {
+    let path = root.join(path);
+    let relative = path.strip_prefix(root).ok()?;
+    let plain = relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(name) if name != ".git"));
+    let relative = relative.to_str()?;
+    (plain && !relative.is_empty()).then(|| relative.to_owned())
+}
+
+/// The edits waiting to be recorded, per root.
+#[derive(Default)]
+struct Queue {
+    edits: Vec<Edited>,
+    /// A task records them.
+    recording: bool,
+}
+
+static QUEUES: LazyLock<Mutex<HashMap<PathBuf, Queue>>> = LazyLock::new(Mutex::default);
+
+/// A tool call's edit to record as a segment of its own.
+struct Edited {
+    paths: Vec<String>,
+    trailers: String,
+}
+
+/// Records in the background the files `completed` changed as a segment of its
+/// own, by `agent` in the running turn and by the subagent the call belongs to.
+/// Segments follow the order their calls completed in; the calls that complete
+/// while a batch is recorded make the next one.
+pub fn edited(root: &Root, agent: &str, completed: Completed) {
+    let line = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
     };
-    let mut bounds = lines.splitn(2, '-');
-    !path.is_empty()
-        && !path.contains(char::is_whitespace)
-        && bounds.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(agent));
+    {
+        let state = root.state();
+        if let Some(running) = &state.running {
+            trailers.push_str(&format!("\nDev-Turn: {}", running.turn));
+        }
+        trailers.push_str(&format!("\nDev-Tool: {}", line(&completed.tool)));
+        if let Some(parent) = &completed.parent {
+            let (name, task) = state
+                .subagent(parent)
+                .unwrap_or_else(|| (dev_socket::subagent_name(parent), String::new()));
+            trailers.push_str(&format!(
+                "\nDev-Subagent: {}\nDev-Subagent-Name: {}\nDev-Task: {}",
+                line(parent),
+                line(&name),
+                line(&task)
+            ));
+        }
+    }
+    let edit = Edited {
+        paths: completed.paths,
+        trailers,
+    };
+    let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    let queue = queues.entry(root.path.clone()).or_default();
+    queue.edits.push(edit);
+    if !queue.recording {
+        queue.recording = true;
+        tokio::spawn(record_queued(root.path.clone()));
+    }
+}
+
+/// Records the edits queued for `root` until there are none left.
+async fn record_queued(root: PathBuf) {
+    let repo = match Repo::open(&root).await {
+        Ok(repo) => Some(repo),
+        Err(error) => {
+            tracing::warn!("cannot record the agent's edits: {error:#}");
+            None
+        }
+    };
+    let _lock = match &repo {
+        Some(repo) => Some(lock(repo).await),
+        None => None,
+    };
+    loop {
+        let edits = {
+            let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+            match queues.get_mut(&root) {
+                Some(queue) if !queue.edits.is_empty() => std::mem::take(&mut queue.edits),
+                _ => {
+                    queues.remove(&root);
+                    return;
+                }
+            }
+        };
+        if let Some(repo) = &repo {
+            record_edits(repo, &root, edits).await;
+        }
+    }
+}
+
+/// Records the edits queued for `root` now; the caller holds the lock.
+async fn flush(root: &Root, repo: &Repo) {
+    let edits = QUEUES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&root.path)
+        .map(|queue| std::mem::take(&mut queue.edits))
+        .unwrap_or_default();
+    if !edits.is_empty() {
+        record_edits(repo, &root.path, edits).await;
+    }
+}
+
+/// Commits a segment onto the chain for each of `edits` in order: the tip's tree
+/// with its files as they are in the work tree, unless that changes nothing. A
+/// file of several edits is attributed to the last one, as the work tree only
+/// holds its last content. Without a chain, the next turn's start records them.
+async fn record_edits(repo: &Repo, root: &Path, mut edits: Vec<Edited>) {
+    let mut later = HashSet::new();
+    for edit in edits.iter_mut().rev() {
+        edit.paths.retain(|path| later.insert(path.clone()));
+    }
+    edits.retain(|edit| !edit.paths.is_empty());
+    let index = repo.temp_index();
+    if let Err(error) = commit_edits(repo, root, &edits, &index).await {
+        tracing::warn!("cannot record the agent's edits: {error:#}");
+    }
+    let _ = std::fs::remove_file(&index);
+}
+
+async fn commit_edits(repo: &Repo, root: &Path, edits: &[Edited], index: &Path) -> Result<()> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let chain = repo.dev_ref(CHAIN);
+    let tip = repo
+        .git(
+            &["for-each-ref", "--format=%(objectname) %(tree)", &chain],
+            &[],
+        )
+        .await?;
+    let [tip, tree] = tip.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Ok(());
+    };
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    repo.git(&["read-tree", tree], &env).await?;
+    // Ignored files the tip lacks stay out, as they do of snapshots.
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+    ];
+    args.extend(edits.iter().flat_map(|e| &e.paths).map(String::as_str));
+    let ignored = repo.git(&args, &env).await?;
+    let ignored: HashSet<&str> = ignored.split_terminator('\0').collect();
+    let (mut parent, mut last) = (tip.to_owned(), tree.to_owned());
+    let identity = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+    for edit in edits {
+        let mut paths = Vec::new();
+        for path in &edit.paths {
+            if !ignored.contains(path.as_str()) && !root.join(path).is_dir() {
+                paths.extend_from_slice(path.as_bytes());
+                paths.push(0);
+            }
+        }
+        let args = ["update-index", "--add", "--remove", "-z", "--stdin"];
+        if let Err(error) = repo.git_stdin_bytes(&args, &paths, &env).await {
+            tracing::warn!("cannot record an edit of the agent: {error:#}");
+            continue;
+        }
+        let tree = repo.git(&["write-tree"], &env).await?.trim().to_owned();
+        if tree == last {
+            continue;
+        }
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &tree,
+            "-p",
+            &parent,
+            "-m",
+            "agent edit",
+            "-m",
+            &edit.trailers,
+        ];
+        parent = repo.git(&args, &identity).await?.trim().to_owned();
+        last = tree;
+    }
+    if parent != tip {
+        repo.git(&["update-ref", &chain, &parent, tip], &[]).await?;
+    }
+    Ok(())
 }
 
 /// Serializes the snapshots and chain updates of a git dir, which roots may share.
@@ -113,6 +356,7 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
 /// [`turn_ended`].
 pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: Option<String>) {
     let _lock = lock(repo).await;
+    flush(root, repo).await;
     let recorded = async {
         let tree = match snapshot {
             Some(tree) => tree,
@@ -127,10 +371,11 @@ pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: 
     root.state().running = Some(running);
 }
 
-/// Records the turn's changes, counts what waits for review and returns the
-/// snapshot it took.
+/// Records the turn's changes that its tool calls' segments do not hold, counts
+/// what waits for review and returns the snapshot it took.
 pub async fn turn_ended(root: &Root, repo: &Repo) -> Option<String> {
     let _lock = lock(repo).await;
+    flush(root, repo).await;
     let running = root.state().running.take();
     let tree = match repo.snapshot().await {
         Ok(tree) => tree,
@@ -162,6 +407,7 @@ pub async fn saved(
         .filter(|relative| !relative.is_empty())
         .ok_or_else(|| RpcError::invalid_params("path must be a file under the root"))?;
     let _lock = lock(repo).await;
+    flush(root, repo).await;
     let running = root.state().running.clone();
     let current = repo.snapshot().await?;
     if let Some(running) = running {
@@ -420,6 +666,7 @@ async fn approve_files(
 /// user's edits up to it while no turn runs; returns it with the reviewed tree,
 /// `None` without a chain.
 async fn review_snapshot(root: &Root, repo: &Repo) -> Result<(String, Option<String>)> {
+    flush(root, repo).await;
     let before = reviewed(repo).await?;
     let snapshot = repo.snapshot().await?;
     if root.state().running.is_none() {
@@ -515,7 +762,7 @@ async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> 
         ([_, tip_tree], _) if tip_tree == &tree => return Ok(()),
         ([tip, _], Some(agent)) => (
             Some(*tip),
-            agent.title.clone(),
+            "agent edits".to_owned(),
             format!(
                 "Dev-Author: agent\nDev-Agent: {}\nDev-Turn: {}",
                 agent.agent, agent.turn
@@ -751,9 +998,9 @@ async fn attribute(
             origin["agent"] = name(agent).into();
         }
     }
-    let uncommitted = running.map(|running| {
-        json!({ "author": "agent", "agent": name(&running.agent), "turn": running.turn, "title": running.title })
-    });
+    let uncommitted = running.map(
+        |running| json!({ "author": "agent", "agent": name(&running.agent), "turn": running.turn }),
+    );
     let mut origins: Vec<(Option<&str>, Value)> = Vec::new();
     let mut indices: HashMap<Option<&str>, usize> = HashMap::new();
     let mut lines: Vec<(u64, u64, usize)> = Vec::new();
@@ -1025,45 +1272,28 @@ async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String
         let origin = match trailer("Dev-Author") {
             Some("user") => json!({ "author": "user" }),
             Some("agent") => {
-                let (Some(agent), Some(turn)) = (
-                    trailer("Dev-Agent"),
-                    trailer("Dev-Turn").and_then(|t| t.parse::<u64>().ok()),
-                ) else {
+                let Some(agent) = trailer("Dev-Agent") else {
                     continue;
                 };
-                let title = message.lines().next().unwrap_or_default();
-                json!({ "author": "agent", "agent": agent, "turn": turn, "title": title })
+                let mut origin = json!({ "author": "agent", "agent": agent });
+                if let Some(id) = trailer("Dev-Subagent") {
+                    origin["subagent"] = json!({
+                        "id": id,
+                        "name": trailer("Dev-Subagent-Name").unwrap_or_default(),
+                        "task": trailer("Dev-Task").unwrap_or_default(),
+                    });
+                }
+                if let Some(tool) = trailer("Dev-Tool") {
+                    origin["tool"] = tool.into();
+                }
+                if let Some(turn) = trailer("Dev-Turn").and_then(|t| t.parse::<u64>().ok()) {
+                    origin["turn"] = turn.into();
+                }
+                origin
             }
             _ => continue,
         };
         origins.insert(id.to_owned(), origin);
     }
     Ok(origins)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn titles_skip_what_the_editor_adds() {
-        assert_eq!(title(Some("\n  fix it  \nmore")), "fix it");
-        assert_eq!(title(None), "sketch");
-        let hunk = "```diff\n--- a/x\n+++ b/x\n-old\n```\n\nwhy is this here?";
-        assert_eq!(title(Some(hunk)), "why is this here?");
-        let selection = "about this:\n\nsrc/q.lua:1-2\n````lua\n```x```\n````\n";
-        assert_eq!(title(Some(selection)), "about this:");
-        let after = "src/q.lua:1-2\n````lua\ns = [[\n```x```\n````\n\nexplain";
-        assert_eq!(title(Some(after)), "explain");
-        assert_eq!(
-            title(Some("> quoted\n>\n> text\nsrc/a.rs:3\nreply")),
-            "reply"
-        );
-        assert_eq!(title(Some("```diff\n-a\n```")), "```diff");
-        assert_eq!(title(Some("> only a quote")), "> only a quote");
-        assert_eq!(
-            title(Some("see main.rs:12 for it")),
-            "see main.rs:12 for it"
-        );
-    }
 }

@@ -16,7 +16,11 @@
 //!
 //! Once allowed, each prompt line `[write <path>] <text>` writes `<text>` to
 //! `<path>` in the session cwd, `\n` standing for a newline, and each line
-//! `[remove <path>]` removes that file.
+//! `[remove <path>]` removes that file, without a tool call (as a shell command
+//! would). A line `[edit <path>] <text>` writes it with an `Edit` tool call
+//! `edit-<turn>-<n>` of the main agent, `[subedit <path>] <text>` with one
+//! `subedit-<turn>-<n>` of the subagent (see below), `n` counting both in order;
+//! a line `[ask]` among them asks for a permission (`ask-<turn>`) and waits for it.
 //!
 //! A prompt containing `[subagent]` runs a subagent as Claude Code's adapter
 //! reports one (an `Agent` call `task-<turn>`, its inner calls `sub-<turn>-<n>`
@@ -547,6 +551,9 @@ async fn run_turn(
         for update in inner_call(turn, 2) {
             send(update)?;
         }
+    }
+    edit_calls(&cx, &session, &cwd, turn, &prompt).await?;
+    if subagent {
         send(SessionUpdate::AgentMessageChunk(sub_chunk(
             turn, "SUB:done",
         )))?;
@@ -568,6 +575,89 @@ async fn run_turn(
             .cost(Cost::new(0.25 * f64::from(turn), "USD")),
     ))?;
     Ok(StopReason::EndTurn)
+}
+
+/// Makes the `[edit …]` and `[subedit …]` edits of `prompt` in `cwd`, each with an
+/// `Edit` tool call as Claude Code's adapter reports one: the main agent's names
+/// its file from the start, the subagent's (stamped with the subagent of turn
+/// `turn`) once its input streamed in. Each call completes once the file is
+/// written and is followed by the update of the `PostToolUse` hook. A line `[ask]`
+/// between them waits for a permission to go on.
+async fn edit_calls(
+    cx: &ConnectionTo<Client>,
+    session: &SessionId,
+    cwd: &Path,
+    turn: u32,
+    prompt: &str,
+) -> Result<()> {
+    let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
+    let mut n = 0;
+    for line in prompt.lines() {
+        if line == "[ask]" {
+            let ask = ToolCallUpdate::new(
+                format!("ask-{turn}"),
+                ToolCallUpdateFields::new().title("Go on"),
+            );
+            let allow = PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce);
+            cx.send_request(RequestPermissionRequest::new(
+                session.clone(),
+                ask,
+                vec![allow],
+            ))
+            .block_task()
+            .await?;
+            continue;
+        }
+        let (sub, rest) = match line.strip_prefix("[edit ") {
+            Some(rest) => (false, rest),
+            None => match line.strip_prefix("[subedit ") {
+                Some(rest) => (true, rest),
+                None => continue,
+            },
+        };
+        let Some((path, text)) = rest.split_once("] ") else {
+            continue;
+        };
+        n += 1;
+        let (id, parent) = if sub {
+            (format!("subedit-{turn}-{n}"), Some(format!("task-{turn}")))
+        } else {
+            (format!("edit-{turn}-{n}"), None)
+        };
+        let meta = claude_code(Some("Edit"), parent.as_deref());
+        let file = cwd.join(path);
+        let title = format!("Edit {path}");
+        let location = || vec![ToolCallLocation::new(file.clone())];
+        let call = ToolCall::new(id.clone(), if sub { "Edit" } else { title.as_str() })
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .meta(meta.clone());
+        if sub {
+            send(SessionUpdate::ToolCall(call))?;
+            send(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(
+                    id.clone(),
+                    ToolCallUpdateFields::new()
+                        .title(title)
+                        .locations(location()),
+                )
+                .meta(meta.clone()),
+            ))?;
+        } else {
+            send(SessionUpdate::ToolCall(call.locations(location())))?;
+        }
+        std::fs::write(&file, text.replace("\\n", "\n"))
+            .map_err(agent_client_protocol::Error::into_internal_error)?;
+        let done = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+        send(SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(id.clone(), done).meta(meta.clone()),
+        ))?;
+        let hook = ToolCallUpdateFields::new().locations(vec![ToolCallLocation::new(file).line(1)]);
+        send(SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(id, hook).meta(meta),
+        ))?;
+    }
+    Ok(())
 }
 
 /// Makes the `[write …]` and `[remove …]` edits of `prompt` in `cwd`.

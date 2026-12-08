@@ -1280,6 +1280,12 @@ impl RootState {
         })
     }
 
+    /// The name and task of the subagent of tool call `id`, if it is known.
+    pub fn subagent(&self, id: &str) -> Option<(String, String)> {
+        let subagent = self.subagents.iter().find(|s| s.id == id)?;
+        Some((subagent.name.clone(), subagent.task.clone()))
+    }
+
     /// The last title the log has for tool call `id`, for a subagent that works on
     /// after the daemon that saw it start is gone.
     fn logged_title(&self, id: &str) -> String {
