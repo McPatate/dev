@@ -24,7 +24,8 @@ usage: dev ps
        dev review [-p PATH]
 
 commands:
-  ps      list the workspace roots dev-daemon has sessions for, with their
+  ps      list the workspaces dev-daemon has sessions for (by name, or by
+          their home for those without one), with their
           model, effort, mode, files waiting for review and running
           subagents (each with its name and task); a root's sessions other
           than main follow it, each with its agent and state
@@ -37,10 +38,12 @@ commands:
           main, the default), where each subagent is one line, another
           session's (NAME its name), or only what a subagent did (NAME the
           subagent's, of main, or SESSION/SUBAGENT). The workspace is the
-          nearest ancestor holding .git of the current directory, or of PATH
-          with -p/--project. With -f, keep printing updates as they arrive
-  review  list the files of a workspace (as for logs) that changed since
-          the changes last approved, with their status and number of hunks
+          one of the nearest ancestor holding .git of the current directory,
+          or of PATH with -p/--project: a git tree of a named workspace stands
+          for that workspace. With -f, keep printing updates as they arrive
+  review  list the files of a git tree (found as for logs) that changed
+          since the changes last approved, with their status and number of
+          hunks
 
 A workspace has a main session, named main, and may have others, each named
 with one word (oak, cedar) or as the user renamed it. Each subagent gets a
@@ -185,6 +188,7 @@ fn ps() -> Result<()> {
     let mut rows = vec![COLUMNS.map(str::to_uppercase)];
     for root in &roots {
         rows.push(COLUMNS.map(|key| match key {
+            "root" => place(root),
             "name" => MAIN.into(),
             "review" => waiting(&root["review_files"]),
             "task" => String::new(),
@@ -219,6 +223,15 @@ fn ps() -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// How a `dev/roots` or `dev/top` root entry is named: its workspace's name,
+/// else its root's path.
+fn place(root: &Value) -> String {
+    match root["workspace"].as_str() {
+        Some(name) => name.to_owned(),
+        None => field(&root["root"]),
+    }
 }
 
 /// The sessions of a `dev/roots` or `dev/top` root entry other than main,
@@ -329,6 +342,7 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
     for root in roots {
         let path = root["root"].as_str().unwrap_or_default();
         let path = match path.strip_prefix(home.as_str()) {
+            _ if root["workspace"].is_string() => place(root),
             Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
                 format!("~{rest}")
             }

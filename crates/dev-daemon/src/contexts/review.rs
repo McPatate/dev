@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{base_remote, of, stored};
+use super::{Context, base_remote, of, stored};
 use crate::changes::{self, Approved, Edit};
 use crate::snapshot::Repo;
 use crate::wire::RpcError;
@@ -57,12 +57,30 @@ pub(super) async fn merge_base(repo: &Repo) -> Result<String, RpcError> {
     let branch = repo
         .git(&["symbolic-ref", "-q", "--short", "HEAD"], &[])
         .await
-        .map_err(|_| RpcError::new("HEAD is not on a branch: there is no PR to review"))?;
-    let branch = branch.trim();
+        .map(|branch| branch.trim().to_owned());
+    // A review checkout is detached: its marker names the PR's base.
+    let checkout = || {
+        of(repo.root())
+            .filter(Context::checkout)
+            .and_then(|checkout| checkout.base)
+    };
+    let (branch, name) = match branch {
+        Ok(branch) => {
+            let key = format!("branch.{branch}.gh-merge-base");
+            let name = repo.git(&["config", "--get", &key], &[]).await;
+            (branch, name)
+        }
+        Err(_) => match checkout() {
+            Some(base) => ("HEAD".to_owned(), Ok(base)),
+            None => {
+                return Err(RpcError::new(
+                    "HEAD is not on a branch: there is no PR to review",
+                ));
+            }
+        },
+    };
     let key = format!("branch.{branch}.gh-merge-base");
-    let get = ["config", "--get", &key];
-    let (remote, name) = tokio::join!(base_remote(repo), repo.git(&get, &[]));
-    let remote = remote?;
+    let remote = base_remote(repo).await?;
     let base = match name {
         Ok(name) => {
             let src = format!("refs/heads/{}", name.trim());

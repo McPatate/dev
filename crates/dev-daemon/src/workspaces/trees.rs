@@ -1,0 +1,389 @@
+//! A named workspace's trees, added and removed by the user, and the review
+//! checkouts of PRs.
+//!
+//! A PR added to a workspace joins the stack of a tree of its repository it
+//! belongs to: one that has its head branch, or its base branch (other than the
+//! default branch), or a branch based on its head; else one whose checked-out
+//! branch (other than the default branch) is its ancestor or descendant. The
+//! tree's checkout is never moved: agents may be working there. Any other PR,
+//! or branch, gets a tree of its own in the workspace's directory.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::link::{self, current, tree_meta};
+use super::{Link, Workspace};
+use crate::contexts::{self, Context, PullRequest, Target, Wanted, same_repo};
+use crate::snapshot::Repo;
+use crate::state::{Daemon, Outbox};
+use crate::store;
+use crate::wire::RpcError;
+
+/// What `dev/workspace/addTree` adds: a PR, or a branch of a repository.
+pub type Add = Target;
+
+/// `dev/workspace/addTree` to the named workspace at `home`: its tree for the
+/// PR or branch, made unless it exists. Answers `{workspace, tree, attached}`,
+/// `attached` when it joined a tree the workspace had.
+pub async fn add(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    home: &Path,
+    add: Add,
+) -> Result<Value, RpcError> {
+    let workspace = daemon
+        .workspaces
+        .by_home(home)
+        .ok_or_else(|| RpcError::new(format!("{} is no named workspace", home.display())))?;
+    let (tree, attached) = match add.wanted()? {
+        Wanted::Pr { repo, number } => add_pr(daemon, outbox, &workspace, &repo, number).await?,
+        Wanted::Branch { repo, branch, base } => {
+            add_branch(daemon, outbox, &workspace, &repo, &branch, base.as_deref()).await?
+        }
+    };
+    daemon.relayout(home);
+    super::changed(daemon);
+    Ok(json!({ "workspace": home, "tree": tree, "attached": attached }))
+}
+
+fn of_repo<'a>(
+    workspace: &'a Workspace,
+    repo: &'a str,
+) -> impl Iterator<Item = &'a super::TreeMeta> {
+    workspace
+        .trees
+        .iter()
+        .filter(move |tree| tree.repo.as_deref().is_some_and(|r| same_repo(r, repo)))
+}
+
+async fn add_pr(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    workspace: &Workspace,
+    repo: &str,
+    number: u64,
+) -> Result<(PathBuf, bool), RpcError> {
+    if let Some(tree) =
+        of_repo(workspace, repo).find(|tree| tree.stack.iter().any(|l| l.pr == Some(number)))
+    {
+        return Ok((tree.path.clone(), true));
+    }
+    let pr = contexts::view(daemon, repo, number).await?;
+    if let Some((path, index)) = stack_of(workspace, repo, &pr).await {
+        let link = Link {
+            branch: pr.head_ref_name.clone(),
+            base: Some(pr.base_ref_name.clone()),
+            pr: Some(number),
+            state: pr.state.clone(),
+            draft: pr.is_draft,
+            auto: false,
+        };
+        daemon.workspaces.change(|list| {
+            let tree = list
+                .iter_mut()
+                .find(|w| w.home == workspace.home)
+                .and_then(|w| w.tree_mut(&path));
+            if let Some(tree) = tree {
+                match tree.stack.iter_mut().find(|l| l.branch == link.branch) {
+                    Some(held) => *held = link,
+                    None => tree.stack.insert(index.min(tree.stack.len()), link),
+                }
+            }
+        });
+        tracing::info!("{repo}#{number} joins the stack of {}", path.display());
+        return Ok((path, true));
+    }
+    let at = workspace.free_tree_path(repo);
+    let context = contexts::open_pr(daemon, outbox, repo, number, Some(&at), Some(pr)).await?;
+    let path = taken(daemon, workspace, &context, &at)?;
+    push(daemon, workspace, &path).await;
+    Ok((path, false))
+}
+
+async fn add_branch(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    workspace: &Workspace,
+    repo: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<(PathBuf, bool), RpcError> {
+    if let Some(tree) =
+        of_repo(workspace, repo).find(|tree| tree.stack.iter().any(|l| l.branch == branch))
+    {
+        return Ok((tree.path.clone(), true));
+    }
+    let at = workspace.free_tree_path(repo);
+    let context = contexts::open_branch(daemon, outbox, repo, branch, base, Some(&at)).await?;
+    let path = taken(daemon, workspace, &context, &at)?;
+    push(daemon, workspace, &path).await;
+    Ok((path, false))
+}
+
+/// The tree `context` makes for `workspace`, which was asked for at `at`: a
+/// context that existed elsewhere joins the workspace where it is, unless it is
+/// another workspace's or has a conversation of its own.
+fn taken(
+    daemon: &Daemon,
+    workspace: &Workspace,
+    context: &Context,
+    at: &Path,
+) -> Result<PathBuf, RpcError> {
+    if context.path == at {
+        return Ok(context.path.clone());
+    }
+    let home = daemon.home(&context.path);
+    if home != context.path {
+        if home == workspace.home {
+            return Ok(context.path.clone());
+        }
+        return Err(RpcError::new(format!(
+            "it is checked out at {}, a tree of the workspace at {} already",
+            context.path.display(),
+            home.display()
+        )));
+    }
+    if store::has_conversation(daemon.sessions_dir(), &context.path) {
+        return Err(RpcError::new(format!(
+            "it is checked out at {}, a context with a conversation of its own: open that one, or remove it first",
+            context.path.display()
+        )));
+    }
+    Ok(context.path.clone())
+}
+
+async fn push(daemon: &Daemon, workspace: &Workspace, path: &Path) {
+    let meta = tree_meta(path, false).await;
+    daemon.workspaces.change(|list| {
+        if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home)
+            && held.tree(path).is_none()
+        {
+            held.trees.push(meta);
+        }
+    });
+}
+
+/// The default branch of the repository of the tree at `path`, as `origin/HEAD` says.
+async fn default_branch(path: &Path) -> Option<String> {
+    let head = Repo::at(path)
+        .git(
+            &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+            &[],
+        )
+        .await
+        .ok()?;
+    let head = head.trim();
+    Some(head.strip_prefix("origin/").unwrap_or(head).to_owned())
+}
+
+/// The tree of `workspace` whose stack PR `pr` of `repo` belongs to, with the
+/// place it takes there. See the module's docs.
+async fn stack_of(workspace: &Workspace, repo: &str, pr: &PullRequest) -> Option<(PathBuf, usize)> {
+    if pr.is_cross_repository {
+        return None;
+    }
+    let (head, base) = (&pr.head_ref_name, &pr.base_ref_name);
+    for tree in of_repo(workspace, repo) {
+        let stack = &tree.stack;
+        if let Some(index) = stack.iter().position(|l| &l.branch == head) {
+            return Some((tree.path.clone(), index));
+        }
+        let default = default_branch(&tree.path).await;
+        if Some(base) != default.as_ref()
+            && let Some(index) = stack.iter().position(|l| &l.branch == base)
+        {
+            return Some((tree.path.clone(), index + 1));
+        }
+        if let Some(index) = stack.iter().position(|l| l.base.as_ref() == Some(head)) {
+            return Some((tree.path.clone(), index));
+        }
+    }
+    for tree in of_repo(workspace, repo).filter(|tree| tree.path.is_dir()) {
+        let Some(checked_out) = current(&tree.path).await else {
+            continue;
+        };
+        if Some(&checked_out) == default_branch(&tree.path).await.as_ref() {
+            continue;
+        }
+        let git = Repo::at(&tree.path);
+        let theirs = format!("refs/remotes/origin/{head}");
+        let spec = format!("+refs/heads/{head}:{theirs}");
+        let fetched = git
+            .git(
+                &[
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "origin",
+                    &spec,
+                ],
+                &[],
+            )
+            .await;
+        if fetched.is_err() {
+            continue;
+        }
+        let ancestor = |a: String, b: String| {
+            let git = &git;
+            async move {
+                git.git(&["merge-base", "--is-ancestor", &a, &b], &[])
+                    .await
+                    .is_ok()
+            }
+        };
+        let at = tree
+            .stack
+            .iter()
+            .position(|l| l.branch == checked_out)
+            .unwrap_or(tree.stack.len());
+        if ancestor(theirs.clone(), "HEAD".to_owned()).await {
+            return Some((tree.path.clone(), at));
+        }
+        if ancestor("HEAD".to_owned(), theirs).await {
+            return Some((tree.path.clone(), tree.stack.len()));
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+pub struct Remove {
+    path: PathBuf,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `dev/workspace/removeTree`: removes the tree at `path` from its named
+/// workspace, and from disk when dev made it (a worktree, or a clone in the
+/// workspace's directory); refuses to lose uncommitted or unpushed work, a
+/// running turn or an unsubmitted review unless `force`.
+pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> {
+    let path = store::resolve(&remove.path);
+    let workspace = daemon
+        .workspaces
+        .all()
+        .into_iter()
+        .find(|w| w.tree(&path).is_some())
+        .ok_or_else(|| {
+            RpcError::new(format!(
+                "{} is no tree of a named workspace (a context goes with dev/context/remove)",
+                path.display()
+            ))
+        })?;
+    if path == workspace.home {
+        return Err(RpcError::new(
+            "the home of a workspace is no tree to remove: delete the workspace instead",
+        ));
+    }
+    if !remove.force
+        && let Some(why) = unsafe_to_remove(daemon, &path).await
+    {
+        return Err(RpcError::new(format!(
+            "the tree at {} is kept: {why}; remove it with force to lose that",
+            path.display()
+        )));
+    }
+    drop_tree(daemon, &path, true).await?;
+    daemon.workspaces.change(|list| {
+        if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home) {
+            held.trees.retain(|tree| tree.path != path);
+        }
+    });
+    daemon.relayout(&workspace.home);
+    super::changed(daemon);
+    Ok(json!({}))
+}
+
+/// Why removing the tree at `path` would lose work, if it would.
+pub async fn unsafe_to_remove(daemon: &Daemon, path: &Path) -> Option<String> {
+    if !path.is_dir() {
+        return None;
+    }
+    match contexts::status(path).await {
+        Ok(status) => {
+            if let Some(why) = status.unsafe_to_remove() {
+                return Some(why);
+            }
+        }
+        Err(error) => return Some(format!("{error:#}")),
+    }
+    if !daemon.running_in(path).is_empty() {
+        return Some("an agent turn is running in its workspace".to_owned());
+    }
+    contexts::held(daemon, path)
+}
+
+/// Removes the tree at `path` from disk if dev made it, and what the daemon
+/// holds for it; a folder that is not dev's stays where it is.
+pub async fn drop_tree(daemon: &Daemon, path: &Path, force: bool) -> Result<(), RpcError> {
+    if contexts::of(path).is_some_and(|c| c.path == path) {
+        contexts::remove(daemon, path, force).await?;
+        return Ok(());
+    }
+    if path.exists() && path.starts_with(&daemon.data) {
+        std::fs::remove_dir_all(path)
+            .map_err(|error| RpcError::new(format!("cannot remove {}: {error}", path.display())))?;
+        tracing::info!("removed the tree at {}", path.display());
+    }
+    contexts::release(daemon, path);
+    Ok(())
+}
+
+/// `dev/pr/checkout`: where PR `target` can be reviewed at its head: a tree or
+/// context that has its branch checked out, else its review checkout, made or
+/// moved to the PR's head. Answers `{path, checkout}`.
+pub async fn checkout(daemon: &Daemon, outbox: &Outbox, target: Target) -> Result<Value, RpcError> {
+    let Wanted::Pr { repo, number } = target.wanted()? else {
+        return Err(RpcError::invalid_params(
+            "give a PR as {repo, number} or {ref}",
+        ));
+    };
+    let pr = contexts::view(daemon, &repo, number).await?;
+    let head = (!pr.is_cross_repository).then_some(pr.head_ref_name.as_str());
+    let found = contexts::scan(&daemon.data).into_iter().find(|c| {
+        same_repo(&c.repo, &repo)
+            && (c.number == Some(number) || (head.is_some() && c.branch.as_deref() == head))
+    });
+    if let Some(context) = found {
+        return Ok(json!({ "path": context.path, "checkout": false }));
+    }
+    if let Some(head) = head {
+        for workspace in daemon.workspaces.all() {
+            for tree in workspace.trees.iter().filter(|t| {
+                t.repo.as_deref().is_some_and(|r| same_repo(r, &repo)) && t.path.is_dir()
+            }) {
+                if current(&tree.path).await.as_deref() == Some(head) {
+                    return Ok(json!({ "path": tree.path, "checkout": false }));
+                }
+            }
+        }
+    }
+    let path = contexts::review_checkout(daemon, outbox, &repo, number, &pr).await?;
+    Ok(json!({ "path": path, "checkout": true }))
+}
+
+#[derive(Deserialize)]
+pub struct Release {
+    path: PathBuf,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `dev/pr/release`: the review checkout at `path` is no longer used.
+pub async fn release(daemon: &Daemon, release: Release) -> Result<Value, RpcError> {
+    let path = store::resolve(&release.path);
+    contexts::release_checkout(daemon, &path, release.force).await
+}
+
+/// `dev/workspace/refresh`: links what the workspace's agents made, as the end
+/// of a turn does. Answers its entry.
+pub async fn refresh(daemon: &Daemon, home: &Path) -> Result<Value, RpcError> {
+    if link::link(daemon, home).await {
+        daemon.relayout(home);
+    }
+    super::changed(daemon);
+    Ok(super::entry(daemon, home))
+}

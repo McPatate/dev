@@ -1,4 +1,4 @@
-//! `dev/session/*`: the sessions of a context, made, renamed, closed, opened
+//! `dev/session/*`: the sessions of a workspace, made, renamed, closed, opened
 //! and deleted by the user. A session forked from another goes on from that
 //! one's conversation: forked by the agent itself when it can, else with that
 //! conversation rendered ahead of its first prompt (see [`crate::handover`]).

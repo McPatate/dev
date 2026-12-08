@@ -33,7 +33,9 @@ pub use gh::Gh;
 
 const MARKER: &str = "dev-context";
 const REPOS: &str = "repos";
-const WORKTREES: &str = "worktrees";
+pub const WORKTREES: &str = "worktrees";
+/// Where the review checkouts go: detached worktrees at a PR's head.
+const CHECKOUTS: &str = "checkouts";
 
 /// The daemon's data dir: `$DEV_DATA_DIR`, else `dev` under `$XDG_DATA_HOME`
 /// (default `~/.local/share`), resolved as far as it exists, as git resolves
@@ -71,6 +73,8 @@ struct Marker {
     /// What the PR was last seen as: `OPEN`, `CLOSED` or `MERGED`.
     state: Option<String>,
     draft: Option<bool>,
+    /// A review checkout, no context: detached at the PR's head, for its review alone.
+    checkout: bool,
 }
 
 impl Marker {
@@ -85,6 +89,7 @@ impl Marker {
                 Some(("remote", remote)) => marker.remote = Some(remote.to_owned()),
                 Some(("state", state)) => marker.state = Some(state.to_owned()),
                 Some(("draft", draft)) => marker.draft = draft.parse().ok(),
+                Some(("checkout", checkout)) => marker.checkout = checkout == "true",
                 Some(("fetch", rest)) => {
                     if let Some((remote, spec)) = rest.split_once(' ') {
                         marker.fetch.push((remote.to_owned(), spec.to_owned()));
@@ -124,6 +129,9 @@ impl Marker {
         }
         if let Some(draft) = &self.draft {
             line("draft", draft);
+        }
+        if self.checkout {
+            line("checkout", &true);
         }
         text
     }
@@ -230,6 +238,20 @@ impl Context {
         common_dir(&self.admin)
     }
 
+    /// What its PR was last seen as: `OPEN`, `CLOSED` or `MERGED`.
+    pub fn state(&self) -> Option<&str> {
+        self.marker.state.as_deref()
+    }
+
+    pub fn draft(&self) -> Option<bool> {
+        self.marker.draft
+    }
+
+    /// Whether it is a review checkout rather than a context.
+    pub fn checkout(&self) -> bool {
+        self.marker.checkout
+    }
+
     fn kind(&self) -> &'static str {
         if self.number.is_some() {
             "pr"
@@ -314,6 +336,20 @@ pub fn of(root: &Path) -> Option<Context> {
 /// The contexts on disk, their worktree included, by repository then PR number
 /// then branch: no git run.
 pub fn scan(data: &Path) -> Vec<Context> {
+    let mut contexts = worktrees(data);
+    contexts.retain(|context| !context.checkout());
+    contexts
+}
+
+/// The review checkouts on disk.
+pub fn checkouts(data: &Path) -> Vec<Context> {
+    let mut checkouts = worktrees(data);
+    checkouts.retain(Context::checkout);
+    checkouts
+}
+
+/// The worktrees of the clones with a marker, contexts and review checkouts.
+fn worktrees(data: &Path) -> Vec<Context> {
     let dirs = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| {
@@ -350,7 +386,7 @@ pub fn scan(data: &Path) -> Vec<Context> {
 }
 
 /// `owner/name`, checked to be one: it makes paths.
-fn repo_name(repo: &str) -> Result<(&str, &str), RpcError> {
+pub fn repo_name(repo: &str) -> Result<(&str, &str), RpcError> {
     let invalid = || {
         RpcError::invalid_params(format!(
             "{repo} is not a GitHub repository: give it as owner/name"
@@ -429,9 +465,10 @@ fn utf8(path: &Path) -> Result<&str> {
         .with_context(|| format!("{} is not a UTF-8 path", path.display()))
 }
 
-/// What `dev/context/open` is asked for.
-#[derive(Deserialize)]
-pub struct Open {
+/// A PR, as `{repo, number}` or `{ref}`, or a branch of a repository whose PR
+/// does not exist yet, as `{repo, branch, base?}`.
+#[derive(Deserialize, Default)]
+pub struct Target {
     repo: Option<String>,
     number: Option<u64>,
     /// `owner/name#123`, or a PR's URL.
@@ -441,55 +478,122 @@ pub struct Open {
     base: Option<String>,
 }
 
-/// `dev/context/open`: the context of a PR, or of a branch of a repository whose
-/// PR does not exist yet, made unless it exists. `outbox` hears how a clone
-/// goes, if one is needed.
-pub async fn open(daemon: &Daemon, outbox: &Outbox, open: Open) -> Result<Value, RpcError> {
-    let result = match open {
-        Open {
-            reference: Some(text),
-            repo: None,
-            number: None,
-            branch: None,
-            base: None,
-        } => {
-            let (repo, number) = reference(&text)?;
-            open_pr(daemon, outbox, &repo, number).await
-        }
-        Open {
-            repo: Some(repo),
-            number: Some(number),
-            reference: None,
-            branch: None,
-            base: None,
-        } => open_pr(daemon, outbox, &repo, number).await,
-        Open {
-            repo: Some(repo),
-            branch: Some(branch),
-            base,
-            reference: None,
-            number: None,
-        } => open_branch(daemon, outbox, &repo, &branch, base.as_deref()).await,
-        _ => {
-            return Err(RpcError::invalid_params(
+/// What a [`Target`] names.
+pub enum Wanted {
+    Pr {
+        repo: String,
+        number: u64,
+    },
+    Branch {
+        repo: String,
+        branch: String,
+        base: Option<String>,
+    },
+}
+
+impl Target {
+    pub fn is_empty(&self) -> bool {
+        self.repo.is_none()
+            && self.number.is_none()
+            && self.reference.is_none()
+            && self.branch.is_none()
+            && self.base.is_none()
+    }
+
+    pub fn wanted(self) -> Result<Wanted, RpcError> {
+        match self {
+            Target {
+                reference: Some(text),
+                repo: None,
+                number: None,
+                branch: None,
+                base: None,
+            } => {
+                let (repo, number) = reference(&text)?;
+                Ok(Wanted::Pr { repo, number })
+            }
+            Target {
+                repo: Some(repo),
+                number: Some(number),
+                reference: None,
+                branch: None,
+                base: None,
+            } => {
+                repo_name(&repo)?;
+                Ok(Wanted::Pr { repo, number })
+            }
+            Target {
+                repo: Some(repo),
+                branch: Some(branch),
+                base,
+                reference: None,
+                number: None,
+            } => {
+                repo_name(&repo)?;
+                Ok(Wanted::Branch { repo, branch, base })
+            }
+            _ => Err(RpcError::invalid_params(
                 "give a PR as {repo, number} or {ref}, or a branch as {repo, branch, base?}",
-            ));
+            )),
+        }
+    }
+}
+
+/// What `dev/context/open` is asked for.
+#[derive(Deserialize)]
+pub struct Open {
+    #[serde(flatten)]
+    target: Target,
+    /// The workspace to add it to (its name, or its home or a tree's path),
+    /// rather than opening it standalone.
+    workspace: Option<String>,
+}
+
+/// `dev/context/open`: the context of a PR, or of a branch of a repository whose
+/// PR does not exist yet, made unless it exists; with `workspace`, what
+/// `dev/workspace/addTree` does instead. `outbox` hears how a clone goes, if
+/// one is needed.
+pub async fn open(daemon: &Daemon, outbox: &Outbox, open: Open) -> Result<Value, RpcError> {
+    if let Some(workspace) = open.workspace {
+        let workspace = daemon
+            .workspaces
+            .find(&workspace)
+            .ok_or_else(|| RpcError::new(format!("there is no workspace {workspace}")))?;
+        return crate::workspaces::trees::add(daemon, outbox, &workspace.home, open.target).await;
+    }
+    let context = match open.target.wanted()? {
+        Wanted::Pr { repo, number } => open_pr(daemon, outbox, &repo, number, None, None).await,
+        Wanted::Branch { repo, branch, base } => {
+            open_branch(daemon, outbox, &repo, &branch, base.as_deref(), None).await
         }
     }?;
     poll::contexts_changed(daemon);
-    Ok(result)
+    Ok(context.entry())
 }
 
-fn same_repo(a: &str, b: &str) -> bool {
+pub fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-async fn open_pr(
+/// The PR `number` of `repo` as GitHub has it.
+pub async fn view(daemon: &Daemon, repo: &str, number: u64) -> Result<PullRequest, RpcError> {
+    repo_name(repo)?;
+    Gh::new(&daemon.data, Some(repo))
+        .json(&["pr", "view", &number.to_string(), "--json", VIEWED])
+        .await
+}
+
+/// The context of PR `number` of `repo`, made at `at` (else its place under
+/// `worktrees/`) unless the PR has one already, wherever it is. `viewed` is the
+/// PR if it was looked up already.
+pub async fn open_pr(
     daemon: &Daemon,
     outbox: &Outbox,
     repo: &str,
     number: u64,
-) -> Result<Value, RpcError> {
+    at: Option<&Path>,
+    viewed: Option<PullRequest>,
+) -> Result<Context, RpcError> {
     repo_name(repo)?;
     let opened = |data: &Path| {
         scan(data)
@@ -497,18 +601,22 @@ async fn open_pr(
             .find(|c| same_repo(&c.repo, repo) && c.number == Some(number))
     };
     if let Some(context) = opened(&daemon.data) {
-        return Ok(context.entry());
+        return Ok(context);
     }
-    let pr: PullRequest = Gh::new(&daemon.data, Some(repo))
-        .json(&["pr", "view", &number.to_string(), "--json", VIEWED])
-        .await?;
+    let pr = match viewed {
+        Some(pr) => pr,
+        None => view(daemon, repo, number).await?,
+    };
     let clone = clone::ensure(daemon, Some(outbox), repo).await?;
     let _lock = lock(&clone.dir).await;
     if let Some(context) = opened(&daemon.data) {
-        return Ok(context.entry());
+        return Ok(context);
     }
     let repo = Repo::at(&clone.dir);
-    let path = clone.worktrees(&daemon.data).join(format!("pr-{number}"));
+    let path = match at {
+        Some(at) => at.to_path_buf(),
+        None => clone.worktrees(&daemon.data).join(format!("pr-{number}")),
+    };
     prune(&repo, &path).await?;
     let base = base_remote(&repo).await?;
     let head = head(&repo, &base, number, &pr).await?;
@@ -520,7 +628,7 @@ async fn open_pr(
         context.marker.saw(pr.state.as_deref(), pr.is_draft);
         context.marker.write(&context.admin)?;
         let context = Context::read(&context.admin).context("the context just updated")?;
-        return Ok(context.entry());
+        return Ok(context);
     }
     let mut marker = Marker {
         repo: Some(clone.name.clone()),
@@ -537,7 +645,7 @@ async fn open_pr(
         clone.name,
         path.display()
     );
-    Ok(context.entry())
+    Ok(context)
 }
 
 /// The context of the clone `repo` that has `branch` checked out.
@@ -589,21 +697,24 @@ async fn finish(
     }
 }
 
-async fn open_branch(
+/// The context of `branch` of `repo`, made at `at` (else its place under
+/// `worktrees/`) unless a context has it checked out already.
+pub async fn open_branch(
     daemon: &Daemon,
     outbox: &Outbox,
     repo: &str,
     branch: &str,
     base: Option<&str>,
-) -> Result<Value, RpcError> {
+    at: Option<&Path>,
+) -> Result<Context, RpcError> {
     repo_name(repo)?;
     if let Some(context) = checked_out(&daemon.data, repo, branch) {
-        return Ok(context.entry());
+        return Ok(context);
     }
     let clone = clone::ensure(daemon, Some(outbox), repo).await?;
     let _lock = lock(&clone.dir).await;
     if let Some(context) = checked_out(&daemon.data, &clone.name, branch) {
-        return Ok(context.entry());
+        return Ok(context);
     }
     let repo = Repo::at(&clone.dir);
     let valid = repo
@@ -618,7 +729,10 @@ async fn open_branch(
         Some(base) => base.to_owned(),
         None => clone.default_branch().await?,
     };
-    let path = clone.worktrees(&daemon.data).join(escape(branch));
+    let path = match at {
+        Some(at) => at.to_path_buf(),
+        None => clone.worktrees(&daemon.data).join(escape(branch)),
+    };
     prune(&repo, &path).await?;
     let mut marker = Marker {
         repo: Some(clone.name.clone()),
@@ -632,7 +746,7 @@ async fn open_branch(
         clone.name,
         path.display()
     );
-    Ok(context.entry())
+    Ok(context)
 }
 
 /// Makes the worktree of a new branch `branch` of the clone `repo`: from the
@@ -777,6 +891,116 @@ async fn create(
     Ok(())
 }
 
+/// The review checkout of PR `number` of `repo` (`pr` as GitHub has it): a
+/// worktree detached at its head at `checkouts/<owner>/<name>/pr-<n>`, for its
+/// review alone. Made unless it exists; one that exists is moved to the PR's
+/// head as fetched now, unless it holds changes.
+pub async fn review_checkout(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    repo: &str,
+    number: u64,
+    pr: &PullRequest,
+) -> Result<PathBuf, RpcError> {
+    let clone = clone::ensure(daemon, Some(outbox), repo).await?;
+    let _lock = lock(&clone.dir).await;
+    let git = Repo::at(&clone.dir);
+    let path = daemon
+        .data
+        .join(CHECKOUTS)
+        .join(&clone.name)
+        .join(format!("pr-{number}"));
+    let remote = base_remote(&git).await?;
+    // The base repository has every PR's head, from a fork too.
+    let head = format!("refs/remotes/{}/pull/{number}", remote.name);
+    let base_src = format!("refs/heads/{}", pr.base_ref_name);
+    let base = stored(&git, &remote.name, &base_src)
+        .await
+        .unwrap_or_else(|| format!("refs/remotes/{}/{}", remote.name, pr.base_ref_name));
+    let head_spec = format!("+refs/pull/{number}/head:{head}");
+    let base_spec = format!("+{base_src}:{base}");
+    fetch(&git, &remote.name, &[&head_spec, &base_spec]).await?;
+    if path.join(".git").exists() {
+        let dirty = status(&path).await.map_or(true, |status| status.dirty);
+        if !dirty {
+            Repo::at(&path)
+                .git(&["checkout", "-q", "--detach", &head], &[])
+                .await?;
+        }
+        return Ok(path);
+    }
+    prune(&git, &path).await?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(anyhow::Error::from)?;
+    }
+    git.git(
+        &["worktree", "add", "-q", "--detach", utf8(&path)?, &head],
+        &[],
+    )
+    .await?;
+    let marker = Marker {
+        repo: Some(clone.name.clone()),
+        number: Some(number),
+        base: Some(pr.base_ref_name.clone()),
+        state: pr.state.clone(),
+        draft: pr.is_draft,
+        checkout: true,
+        ..Marker::default()
+    };
+    let made = async { marker.write(Repo::open(&path).await?.git_dir()) }.await;
+    if let Err(error) = made {
+        let _ = git
+            .git(&["worktree", "remove", "--force", utf8(&path)?], &[])
+            .await;
+        return Err(error.into());
+    }
+    tracing::info!(
+        "made the review checkout of {}#{number} at {}",
+        clone.name,
+        path.display()
+    );
+    Ok(path)
+}
+
+/// `dev/pr/release`: removes the review checkout at `path`, refusing to lose
+/// changes or an unsubmitted review there unless `force`.
+pub async fn release_checkout(
+    daemon: &Daemon,
+    path: &Path,
+    force: bool,
+) -> Result<Value, RpcError> {
+    let checkout = of(path)
+        .filter(|c| c.path == path && c.checkout())
+        .ok_or_else(|| {
+            RpcError::new(format!("there is no review checkout at {}", path.display()))
+        })?;
+    let clone = checkout.clone_dir();
+    let _lock = lock(&clone).await;
+    if !force {
+        let dirty = status(path).await.is_ok_and(|status| status.dirty);
+        let why = dirty
+            .then(|| "it has changes".to_owned())
+            .or_else(|| held(daemon, path));
+        if let Some(why) = why {
+            return Err(RpcError::new(format!(
+                "the review checkout at {} is kept: {why}; release it with force to lose that",
+                path.display()
+            )));
+        }
+    }
+    drop_checkout(&Repo::at(&clone), path).await?;
+    release(daemon, path);
+    Ok(json!({}))
+}
+
+async fn drop_checkout(clone: &Repo, path: &Path) -> Result<()> {
+    clone
+        .git(&["worktree", "remove", "--force", utf8(path)?], &[])
+        .await?;
+    tracing::info!("removed the review checkout at {}", path.display());
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct CreatePr {
     title: String,
@@ -904,7 +1128,7 @@ pub async fn remove(daemon: &Daemon, root: &Path, force: bool) -> Result<Value, 
 }
 
 /// What the daemon holds for the context at `path` that its removal would lose.
-fn held(daemon: &Daemon, path: &Path) -> Option<String> {
+pub fn held(daemon: &Daemon, path: &Path) -> Option<String> {
     if daemon.running_under(path).is_some() {
         return Some("an agent turn is running in it".to_owned());
     }
@@ -915,7 +1139,7 @@ fn held(daemon: &Daemon, path: &Path) -> Option<String> {
 }
 
 /// Ends what the daemon holds for the context at `path`, which is gone.
-fn release(daemon: &Daemon, path: &Path) {
+pub fn release(daemon: &Daemon, path: &Path) {
     daemon.forget(path);
     comments::forget(path);
     review::forget(path);
@@ -1036,14 +1260,46 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
             }
         }
     }
+    for checkout in checkouts(&daemon.data) {
+        let path = checkout.path.clone();
+        let watched = daemon
+            .roots()
+            .iter()
+            .any(|root| root.path == path && root.watched());
+        let dirty = status(&path).await.map_or(true, |status| status.dirty);
+        if watched || dirty || held(daemon, &path).is_some() {
+            continue;
+        }
+        let clone = checkout.clone_dir();
+        let _lock = lock(&clone).await;
+        if drop_checkout(&Repo::at(&clone), &path).await.is_ok() {
+            release(daemon, &path);
+            removed.push(json!({
+                "repo": checkout.repo,
+                "number": checkout.number,
+                "path": path,
+                "checkout": true,
+            }));
+        }
+    }
     poll::contexts_changed(daemon);
     Ok(json!({ "removed": removed, "kept": kept }))
 }
 
+/// The contexts the old wire lists: those that are a workspace of their own,
+/// not a tree of a named workspace with another home.
+fn own(daemon: &Daemon) -> Vec<Context> {
+    let mut contexts = scan(&daemon.data);
+    contexts.retain(|c| daemon.home(&c.path) == c.path);
+    contexts
+}
+
 /// `dev/contexts`: every context with the state of its work tree, then the
-/// folders with a stored conversation that are no context (kind `local`). No network.
+/// folders with a stored conversation that are no context (kind `local`). No
+/// network. The trees of a named workspace whose home is elsewhere, and the
+/// homes dev made, are left to `dev/workspaces`.
 pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
-    let contexts = scan(&daemon.data);
+    let contexts = own(daemon);
     let statuses =
         futures::future::join_all(contexts.iter().map(|context| status(&context.path))).await;
     let mut entries: Vec<Value> = contexts
@@ -1069,7 +1325,7 @@ pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
 /// [`contexts`] without the state of the work trees, which takes a git run each:
 /// what `dev/contexts/changed` tells. No git run.
 pub fn listed(daemon: &Daemon) -> Value {
-    let contexts = scan(&daemon.data);
+    let contexts = own(daemon);
     let mut entries: Vec<Value> = contexts.iter().map(|c| counted(daemon, c)).collect();
     entries.extend(locals(daemon));
     json!({ "contexts": entries })
@@ -1090,9 +1346,13 @@ fn sessions(entry: &mut Value, count: usize) {
 
 fn locals(daemon: &Daemon) -> Vec<Value> {
     let worktrees = daemon.data.join(WORKTREES);
+    let homes = daemon.data.join(crate::workspaces::WORKSPACES);
     let mut entries = Vec::new();
     for stored in daemon.stored_roots() {
-        if stored.root.starts_with(&worktrees) {
+        if stored.root.starts_with(&worktrees)
+            || stored.root.starts_with(&homes)
+            || daemon.home(&stored.root) != stored.root
+        {
             continue;
         }
         let mut entry = json!({ "kind": "local", "path": stored.root, "turns": stored.turns });
@@ -1124,16 +1384,18 @@ fn legacy(path: &Path) -> bool {
 }
 
 /// A work tree's state against its upstream.
-struct Status {
-    dirty: bool,
+pub struct Status {
+    pub dirty: bool,
     /// Commits not on the upstream, or on no remote without one.
-    ahead: u64,
-    behind: u64,
+    pub ahead: u64,
+    pub behind: u64,
     upstream: Option<String>,
-    head: Option<String>,
+    pub head: Option<String>,
+    /// The branch checked out, unless detached.
+    pub branch: Option<String>,
 }
 
-async fn status(path: &Path) -> Result<Status> {
+pub async fn status(path: &Path) -> Result<Status> {
     let repo = Repo::at(path);
     let out = repo
         .git(&["status", "--porcelain=v2", "--branch", "-z"], &[])
@@ -1144,6 +1406,7 @@ async fn status(path: &Path) -> Result<Status> {
         behind: 0,
         upstream: None,
         head: None,
+        branch: None,
     };
     let mut counted = false;
     for entry in out.split('\0').filter(|entry| !entry.is_empty()) {
@@ -1160,6 +1423,8 @@ async fn status(path: &Path) -> Result<Status> {
             counted = true;
         } else if let Some(upstream) = header.strip_prefix("branch.upstream ") {
             status.upstream = Some(upstream.to_owned());
+        } else if let Some(branch) = header.strip_prefix("branch.head ") {
+            status.branch = (branch != "(detached)").then(|| branch.to_owned());
         } else if let Some(oid) = header.strip_prefix("branch.oid ") {
             status.head = (oid != "(initial)").then(|| oid.to_owned());
         }
@@ -1175,7 +1440,7 @@ async fn status(path: &Path) -> Result<Status> {
 
 impl Status {
     /// Why a context in this state cannot be removed without losing work.
-    fn unsafe_to_remove(&self) -> Option<String> {
+    pub fn unsafe_to_remove(&self) -> Option<String> {
         if self.dirty {
             return Some("it has uncommitted changes".to_owned());
         }
@@ -1203,16 +1468,16 @@ struct Named {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PullRequest {
-    head_ref_name: String,
-    base_ref_name: String,
-    is_cross_repository: bool,
+pub struct PullRequest {
+    pub head_ref_name: String,
+    pub base_ref_name: String,
+    pub is_cross_repository: bool,
     maintainer_can_modify: bool,
     head_repository: Option<Named>,
     head_repository_owner: Option<Login>,
     /// `OPEN`, `CLOSED` or `MERGED`.
-    state: Option<String>,
-    is_draft: Option<bool>,
+    pub state: Option<String>,
+    pub is_draft: Option<bool>,
 }
 
 const VIEWED: &str = "headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state,isDraft";

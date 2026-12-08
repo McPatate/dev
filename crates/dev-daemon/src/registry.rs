@@ -114,10 +114,17 @@ impl Registry {
     }
 }
 
+/// Claude Code reads the `CLAUDE.md` of the additional directories of a
+/// workspace (its other trees) only when told to.
+const CLAUDE_ADDED_MD: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
+
 fn builtin_env(id: &str) -> Vec<(String, String)> {
     const CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
     if id == "opencode" && std::env::var_os(CONTENT).is_none() {
         return vec![(CONTENT.into(), OPENCODE_ASK.into())];
+    }
+    if id == "claude" && std::env::var_os(CLAUDE_ADDED_MD).is_none() {
+        return vec![(CLAUDE_ADDED_MD.into(), "1".into())];
     }
     Vec::new()
 }

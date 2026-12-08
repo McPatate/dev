@@ -1,9 +1,10 @@
-//! A context as the daemon holds it: a root (a PR or branch worktree, or a
-//! local folder), its sessions, and what they share: the work tree, its change
-//! sets and what waits for review. The `main` session always exists; the
-//! others are made, renamed, closed and deleted by the user. A session the
-//! daemon has not used since it started is only listed, from what it saved:
-//! its transcript is read, and its agent started, once it is used.
+//! A workspace's conversations as the daemon holds them, keyed by its home:
+//! its sessions and where their agents work (its [`Layout`]). The `main`
+//! session always exists; the others are made, renamed, closed and deleted by
+//! the user. A session the daemon has not used since it started is only
+//! listed, from what it saved: its transcript is read, and its agent started,
+//! once it is used. The review of the agents' changes is per git tree: see
+//! [`crate::tree`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,59 @@ use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
 
+/// Where a workspace's agents work.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub home: PathBuf,
+    /// Its git trees, resolved: the agents' edits there go to their change sets.
+    pub trees: Vec<PathBuf>,
+    /// Where a new session's agent starts.
+    pub cwd: PathBuf,
+    /// The workspace's name, for a named one.
+    pub name: Option<String>,
+}
+
+impl Layout {
+    /// The layout of a home that is no named workspace: its own one tree.
+    pub fn single(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            trees: vec![home.to_path_buf()],
+            cwd: home.to_path_buf(),
+            name: None,
+        }
+    }
+
+    /// The directories an agent started in `cwd` is given besides it: the
+    /// home, then the trees.
+    pub fn additional(&self, cwd: &Path) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in std::iter::once(&self.home).chain(&self.trees) {
+            if dir != cwd && !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Whether its agents are told about it: it is more than one directory.
+    pub fn told(&self) -> bool {
+        self.trees.len() > 1 || self.trees.first() != Some(&self.home) || self.cwd != self.home
+    }
+
+    /// The tree holding the absolute `path`, the innermost.
+    pub fn tree_of(&self, path: &Path) -> Option<&Path> {
+        self.trees
+            .iter()
+            .filter(|tree| path.starts_with(tree))
+            .max_by_key(|tree| tree.as_os_str().len())
+            .map(PathBuf::as_path)
+    }
+}
+
 pub struct Root {
     pub path: PathBuf,
+    layout: Arc<Mutex<Layout>>,
     /// The root as its conversations are stored for; see [`store::spelling`].
     spelling: PathBuf,
     /// Where its main session is stored, and the others beneath.
@@ -38,10 +90,6 @@ pub struct Root {
 struct RootState {
     /// The other sessions, in the order they were made.
     others: Vec<Slot>,
-    /// What waits for review; `None` until counted, and without change sets.
-    review: Option<Review>,
-    /// The snapshot of the work tree the last `dev/review` (or fresh `dev/reviewFile`) took.
-    reviewing: Option<String>,
 }
 
 enum Slot {
@@ -80,15 +128,18 @@ enum Listed {
 
 impl Root {
     pub fn load(
-        path: PathBuf,
+        layout: Layout,
         changed: Arc<Notify>,
         sessions: &Path,
         idle_stop: Option<Duration>,
     ) -> Self {
+        let path = layout.home.clone();
+        let layout = Arc::new(Mutex::new(layout));
         let spelling = store::spelling(sessions, &path);
         let stored = store::dir(sessions, &spelling);
         let main = Conversation::load(
             path.clone(),
+            layout.clone(),
             MAIN_SESSION.to_owned(),
             Store::at(stored.clone(), &spelling),
             changed.clone(),
@@ -104,16 +155,13 @@ impl Root {
             .collect();
         Self {
             path,
+            layout,
             spelling,
             stored,
             changed,
             idle_stop,
             main: Arc::new(main),
-            state: Mutex::new(RootState {
-                others,
-                review: None,
-                reviewing: None,
-            }),
+            state: Mutex::new(RootState { others }),
             told: Mutex::default(),
         }
     }
@@ -150,6 +198,7 @@ impl Root {
         if let Slot::Stored { id, dir, saved } = slot {
             let conversation = Arc::new(Conversation::load(
                 self.path.clone(),
+                self.layout.clone(),
                 saved.name.clone().unwrap_or_default(),
                 Store::at(dir.clone(), &self.spelling),
                 self.changed.clone(),
@@ -178,27 +227,23 @@ impl Root {
         conversations
     }
 
-    pub fn review(&self) -> Option<Review> {
-        self.state().review
+    pub fn layout(&self) -> Layout {
+        lock(&self.layout).clone()
     }
 
-    pub fn set_review(&self, review: Option<Review>) {
-        let mut state = self.state();
-        if state.review != review {
-            state.review = review;
-            self.changed.notify_one();
+    /// Takes in where the workspace's agents work now; whether that changed.
+    pub fn set_layout(&self, layout: Layout) -> bool {
+        let mut held = lock(&self.layout);
+        if *held == layout {
+            return false;
         }
+        *held = layout;
+        self.changed.notify_one();
+        true
     }
 
-    pub fn reviewing(&self) -> Option<String> {
-        self.state().reviewing.clone()
-    }
-
-    pub fn set_reviewing(&self, snapshot: String) {
-        self.state().reviewing = Some(snapshot);
-    }
-
-    /// The agent turns running in its sessions, in the order of the sessions.
+    /// The agent turns running in its sessions, in the order of the sessions:
+    /// what the changes of its trees no tool call accounts for go to.
     pub fn running(&self) -> Vec<Running> {
         let conversations = self.conversations();
         conversations
@@ -237,16 +282,17 @@ impl Root {
     }
 
     /// Answers `id` with the replay of `conversation`, one of its sessions, and
-    /// subscribes `conn` to it.
+    /// subscribes `conn` to it; `review` is what waits for review in its trees.
     pub fn subscribe(
         &self,
         conversation: &Arc<Conversation>,
         conn: u64,
         outbox: &Outbox,
         id: &Value,
+        review: Option<Review>,
     ) {
         let sessions = Value::Array(self.sessions(false));
-        conversation.subscribe(conn, outbox, id, self.review(), sessions);
+        conversation.subscribe(conn, outbox, id, review, sessions);
     }
 
     pub fn disconnect(&self, conn: u64) {
@@ -300,11 +346,10 @@ impl Root {
     }
 
     /// Its `dev/roots` entry: its main session's summary, what waits for review
-    /// and, once it has other sessions, the list of all; `None` while none of
-    /// that tells anything.
-    pub fn summary(&self, tools: bool) -> Option<Value> {
+    /// in its trees and, once it has other sessions, the list of all; `None`
+    /// while none of that tells anything.
+    pub fn summary(&self, tools: bool, review: Review) -> Option<Value> {
         let main = self.main();
-        let review = self.review().unwrap_or_default();
         let others = self.has_others();
         if !main.state().active() && review.hunks == 0 && !others {
             return None;
@@ -319,9 +364,8 @@ impl Root {
 
     /// Its `dev/top` entry, but for its agents' CPU and memory: as its
     /// [`Root::summary`], with what each of its sessions does now.
-    pub fn top(&self) -> Option<Value> {
+    pub fn top(&self, review: Review) -> Option<Value> {
         let main = self.main();
-        let review = self.review().unwrap_or_default();
         let others = self.has_others();
         if !main.state().active() && review.hunks == 0 && !others {
             return None;
@@ -336,6 +380,9 @@ impl Root {
 
     fn complete(&self, entry: &mut Value, review: Review) {
         entry["root"] = json!(self.path);
+        if let Some(name) = lock(&self.layout).name.clone() {
+            entry["workspace"] = name.into();
+        }
         entry["review"] = review.hunks.into();
         entry["review_files"] = review.files.into();
     }
@@ -400,6 +447,7 @@ impl Root {
         self.main.state().save();
         let conversation = Arc::new(Conversation::load(
             self.path.clone(),
+            self.layout.clone(),
             name,
             store,
             self.changed.clone(),

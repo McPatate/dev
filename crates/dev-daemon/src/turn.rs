@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -11,7 +12,8 @@ use crate::changes::{self, Running};
 use crate::conversation::{Conversation, ConversationState, Entry, Plan, UNQUEUED, with_client_id};
 use crate::handover::{self, How};
 use crate::registry::{self, AgentSpec};
-use crate::session::{self, Setup};
+use crate::root::Layout;
+use crate::session::{self, Place, Setup};
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Root};
 use crate::wire::RpcError;
@@ -45,11 +47,28 @@ struct Prepared {
     handover: Option<(u64, Value)>,
     /// The conversation of the session it was forked from goes ahead of the prompt.
     seeded: bool,
-    /// The work tree the prompt was built from, for the change sets.
-    snapshot: Option<String>,
+    /// The snapshot of each tree the prompt was built from, for the change sets.
+    snapshots: Vec<(PathBuf, String)>,
+    /// The trees the prompt tells the agent of, which it knows once the turn ends.
+    told: Option<Vec<PathBuf>>,
 }
 
-/// Runs one `dev/send` turn in `conversation`, a session of `context`, and
+/// The git trees of `layout` that open, each with its repository.
+async fn open_trees(layout: &Layout) -> (Vec<(PathBuf, Repo)>, Option<anyhow::Error>) {
+    let mut repos = Vec::new();
+    let mut failed = None;
+    for tree in &layout.trees {
+        match Repo::open(tree).await {
+            Ok(repo) => repos.push((tree.clone(), repo)),
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    (repos, failed)
+}
+
+/// Runs one `dev/send` turn in `root`, a session of `context`, and
 /// returns `{stop_reason}` once the agent's turn ends. While another turn runs
 /// in the session, the send waits in its queue first, unless it is a raw prompt
 /// the agent steers into that turn: it then returns `{steered: true}` at once.
@@ -64,11 +83,14 @@ pub async fn send(
     if params.raw && note.is_none() {
         return Err(RpcError::new("raw mode needs a note"));
     }
-    let repo = Repo::open(&root.path).await;
-    if !params.raw
-        && let Err(error) = &repo
-    {
-        return Err(RpcError::new(format!("{error:#}")));
+    let layout = root.layout();
+    let (repos, failed) = open_trees(&layout).await;
+    if !params.raw && repos.is_empty() {
+        let error = match failed {
+            Some(error) => format!("{error:#}"),
+            None => format!("{} has no git tree yet", root.path.display()),
+        };
+        return Err(RpcError::new(error));
     }
 
     let gate = root.gate.lock().await;
@@ -104,7 +126,7 @@ pub async fn send(
         }
     };
 
-    let prepared = match prepare(daemon, root, params, note, &repo, epoch, queue_id).await {
+    let prepared = match prepare(daemon, root, params, note, &repos, epoch, queue_id).await {
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(id) = queue_id {
@@ -123,20 +145,27 @@ pub async fn send(
         started,
         handover,
         seeded,
-        snapshot,
+        snapshots,
+        told,
     } = prepared;
     let (turn, session) = {
         let state = root.state();
         let main = state.name == dev_socket::MAIN_SESSION;
         (state.saved.turns + 1, (!main).then(|| state.name.clone()))
     };
-    if let Ok(repo) = &repo {
-        let running = Running {
+    if !repos.is_empty() {
+        for (tree, repo) in &repos {
+            let snapshot = snapshots
+                .iter()
+                .find(|(path, _)| path == tree)
+                .map(|(_, snapshot)| snapshot.clone());
+            changes::turn_started(tree, repo, snapshot).await;
+        }
+        root.state().running = Some(Running {
             agent,
             turn,
             session,
-        };
-        changes::turn_started(root, repo, running, snapshot).await;
+        });
     }
     let mut started = started;
     started["turn"] = turn.into();
@@ -160,17 +189,24 @@ pub async fn send(
                 .as_ref()
                 .is_some_and(|s| s.generation == generation)
     };
-    let mut baseline = None;
+    let mut baselines = Vec::new();
     // A root forgotten meanwhile has nothing left to record in.
-    if let Ok(repo) = &repo
-        && daemon.holds(context)
-        && let Some(tree) = changes::turn_ended(context, root, repo).await
-        && alive
-    {
-        if let Err(error) = repo.keep(&tree).await {
-            tracing::warn!("cannot keep baseline: {error:#}");
+    if !repos.is_empty() && daemon.holds(context) {
+        let running = root.state().running.take();
+        for (tree, repo) in &repos {
+            let ended = changes::turn_ended(&daemon.tree(tree), repo, running.as_ref()).await;
+            if let Some(snapshot) = ended
+                && alive
+            {
+                if let Err(error) = repo.keep(&snapshot).await {
+                    tracing::warn!("cannot keep baseline: {error:#}");
+                }
+                baselines.push((tree.clone(), snapshot));
+            }
         }
-        baseline = Some(tree);
+    }
+    if daemon.holds(context) {
+        crate::workspaces::link::after_turn(daemon, &root.path).await;
     }
     let (ended, result) = match result {
         Ok(response) => {
@@ -187,8 +223,15 @@ pub async fn send(
     // The turn's count, its error and its end are seen at once.
     let mut state = root.state();
     if alive && state.epoch == epoch {
-        if baseline.is_some() {
-            state.saved.baseline = baseline;
+        for (tree, snapshot) in baselines {
+            if tree == root.path {
+                state.saved.baseline = Some(snapshot);
+            } else {
+                state.saved.baselines.insert(tree, snapshot);
+            }
+        }
+        if told.is_some() && result.is_ok() {
+            state.saved.told = told;
         }
         state.saved.turns += 1;
         if let Some((seq, _)) = handover
@@ -302,7 +345,7 @@ async fn prepare(
     root: &Arc<Conversation>,
     params: SendParams,
     note: Option<String>,
-    repo: &anyhow::Result<Repo>,
+    repos: &[(PathBuf, Repo)],
     epoch: u64,
     queue_id: Option<u64>,
 ) -> Result<Prepared, RpcError> {
@@ -332,21 +375,44 @@ async fn prepare(
         spec
     };
     let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
-    let (prompt, mut started, snapshot) = match note {
+    let (prompt, mut started, snapshots) = match note {
         Some(note) if params.raw => {
             let started = json!({ "kind": "turn_started", "mode": "raw", "note": note });
-            (note, started, None)
+            (note, started, Vec::new())
         }
         note => {
-            let repo = repo.as_ref().map_err(|e| RpcError::new(format!("{e:#}")))?;
-            let baseline = root.state().saved.baseline.clone();
-            let baseline = match baseline {
-                Some(tree) => tree,
-                None => repo.head_tree().await?,
-            };
-            let current = repo.snapshot().await?;
-            let diff = repo.diff(&baseline, &current).await?;
-            if diff.is_empty() && note.is_none() {
+            // Each tree's diff says which tree it is, unless the root is the only one.
+            let labelled = repos.len() > 1 || repos.iter().any(|(tree, _)| *tree != root.path);
+            let mut diffs = String::new();
+            let mut stats = String::new();
+            let mut snapshots = Vec::new();
+            for (tree, repo) in repos {
+                let baseline = {
+                    let state = root.state();
+                    if *tree == root.path {
+                        state.saved.baseline.clone()
+                    } else {
+                        state.saved.baselines.get(tree).cloned()
+                    }
+                };
+                let baseline = match baseline {
+                    Some(baseline) => baseline,
+                    None => repo.head_tree().await?,
+                };
+                let current = repo.snapshot().await?;
+                let diff = repo.diff(&baseline, &current).await?;
+                if !diff.is_empty() {
+                    let stat = repo.diff_stat(&baseline, &current).await?;
+                    if labelled {
+                        diffs.push_str(&format!("# in {}\n", tree.display()));
+                        stats.push_str(&format!("{}:\n", tree.display()));
+                    }
+                    diffs.push_str(&diff);
+                    stats.push_str(&stat);
+                }
+                snapshots.push((tree.clone(), current));
+            }
+            if diffs.is_empty() && note.is_none() {
                 return Err(RpcError::new(
                     "nothing to send: no edits since the agent's last turn",
                 ));
@@ -355,13 +421,13 @@ async fn prepare(
             if let Some(note) = &note {
                 started["note"] = note.as_str().into();
             }
-            if !diff.is_empty() {
-                started["diff_stat"] = repo.diff_stat(&baseline, &current).await?.into();
+            if !diffs.is_empty() {
+                started["diff_stat"] = stats.into();
             }
             (
-                sketch_prompt(&diff, diagnostics.as_deref(), note.as_deref()),
+                sketch_prompt(&diffs, diagnostics.as_deref(), note.as_deref()),
                 started,
-                Some(current),
+                snapshots,
             )
         }
     };
@@ -373,6 +439,7 @@ async fn prepare(
     let live = start(root, spec, epoch, None).await?;
     let (prompt, handover) = hand_over(daemon, root, spec, prompt).await?;
     let (prompt, seeded) = seed(root, prompt);
+    let (prompt, told) = tell(daemon, root, prompt);
     Ok(Prepared {
         agent: spec.id.clone(),
         cx: live.cx,
@@ -382,8 +449,117 @@ async fn prepare(
         started,
         handover,
         seeded,
-        snapshot,
+        snapshots,
+        told,
     })
+}
+
+/// Instruction files a harness reads in its cwd, which it does not for the
+/// other directories of its workspace.
+const INSTRUCTIONS_FILES: [&str; 4] = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".github/copilot-instructions.md",
+];
+
+/// `prompt` with what the agent was not told yet of its workspace ahead of it,
+/// unless it is a slash command or the workspace is its one directory; and the
+/// trees it then tells.
+fn tell(
+    daemon: &Daemon,
+    conversation: &Conversation,
+    prompt: String,
+) -> (String, Option<Vec<PathBuf>>) {
+    let layout = conversation.layout();
+    if !layout.told() || prompt.trim_start().starts_with('/') {
+        return (prompt, None);
+    }
+    let cwd = {
+        let state = conversation.state();
+        if state.saved.told.as_ref() == Some(&layout.trees) {
+            return (prompt, None);
+        }
+        state
+            .saved
+            .cwd
+            .clone()
+            .unwrap_or_else(|| conversation.path.clone())
+    };
+    let named = daemon.workspaces.by_home(&layout.home);
+    let mut note = format!(
+        "<workspace>\nYou work in the workspace {}, whose home is {}; you run in {}. Its git trees:\n",
+        layout.name.as_deref().unwrap_or("(unnamed)"),
+        layout.home.display(),
+        cwd.display()
+    );
+    if layout.trees.is_empty() {
+        note.push_str("- none yet\n");
+    }
+    for tree in &layout.trees {
+        note.push_str(&format!("- {}", tree.display()));
+        if let Some(repo) = named.as_ref().and_then(|w| w.tree(tree)?.repo.clone()) {
+            note.push_str(&format!(" ({repo})"));
+        }
+        let files: Vec<String> = INSTRUCTIONS_FILES
+            .iter()
+            .map(|file| tree.join(file))
+            .filter(|file| file.is_file())
+            .map(|file| file.display().to_string())
+            .collect();
+        if !files.is_empty() && *tree != cwd {
+            note.push_str(&format!("; its instructions: {}", files.join(", ")));
+        }
+        note.push('\n');
+    }
+    note.push_str(&format!(
+        "Before working in a tree, read its instructions. A repository you clone for this work goes in {}.\n</workspace>",
+        layout.home.display()
+    ));
+    (format!("{note}\n\n{prompt}"), Some(layout.trees))
+}
+
+/// Where the agent of `conversation` runs: where its native session was made
+/// while that directory is still the workspace's, else where the workspace's
+/// agents start now; a session that moves hands the conversation over to a new
+/// native session.
+fn place(conversation: &Conversation, state: &mut ConversationState) -> Place {
+    let layout = conversation.layout();
+    let before = state.saved.cwd.clone().or_else(|| {
+        state
+            .saved
+            .session_id
+            .as_ref()
+            .map(|_| conversation.path.clone())
+    });
+    let native = state.saved.session_id.is_some();
+    let kept = |dir: &PathBuf| dir.is_dir() && (*dir == layout.home || layout.trees.contains(dir));
+    let cwd = match before {
+        Some(before) if before == layout.cwd || (native && kept(&before)) => before,
+        Some(before) if native => {
+            state.saved.session_id = None;
+            state.saved.sessions.clear();
+            state.saved.handover = Some(0);
+            state.saved.told = None;
+            let text = format!(
+                "{} is no longer in the workspace: the agent runs in {} from now on, the conversation handed over with the next prompt",
+                before.display(),
+                layout.cwd.display()
+            );
+            state.push(&conversation.path, json!({ "kind": "note", "text": text }));
+            layout.cwd.clone()
+        }
+        _ => layout.cwd.clone(),
+    };
+    let stored = (cwd != conversation.path).then(|| cwd.clone());
+    if state.saved.cwd != stored {
+        state.saved.cwd = stored;
+        state.save();
+    }
+    Place {
+        additional: layout.additional(&cwd),
+        cwd,
+    }
 }
 
 /// `prompt` with the conversation of the session it was forked from ahead of
@@ -520,7 +696,15 @@ async fn summarize(
     let (side, mut updates) = mpsc::unbounded_channel();
     let restore = Setup::Restore(SessionId::new(session_id));
     let generation = session::next_generation();
-    let (session, ready) = session::spawn(root, spec, generation, restore, Some(side))
+    let place = {
+        let state = root.state();
+        let cwd = state.saved.cwd.clone().unwrap_or_else(|| root.path.clone());
+        Place {
+            additional: root.layout().additional(&cwd),
+            cwd,
+        }
+    };
+    let (session, ready) = session::spawn(root, spec, generation, restore, Some(side), place)
         .map_err(|error| format!("{error:#}"))?;
     let started = ready
         .await
@@ -584,14 +768,26 @@ pub async fn start(
         if let Some(session) = &state.session
             && let Some((cx, id)) = &session.conn
         {
-            return Ok(Live {
-                cx: cx.clone(),
-                session_id: id.clone(),
-                generation: session.generation,
-                forked: false,
-            });
+            let cwd = state.saved.cwd.clone().unwrap_or_else(|| root.path.clone());
+            let wanted = root.layout().additional(&cwd);
+            let stale = session
+                .additional
+                .as_ref()
+                .is_some_and(|given| *given != wanted);
+            if !stale {
+                return Ok(Live {
+                    cx: cx.clone(),
+                    session_id: id.clone(),
+                    generation: session.generation,
+                    forked: false,
+                });
+            }
+            // The workspace's directories changed: its session goes on with them.
+            tracing::info!(root = %root.path.display(), session = state.name, "restarting the agent for the workspace's directories");
+            state.session = None;
         }
         let generation = session::next_generation();
+        let place = place(root, &mut state);
         let setup = match fork {
             Some(id) => Setup::Fork(id),
             None => match state.saved.session_id.clone() {
@@ -599,7 +795,7 @@ pub async fn start(
                 None => Setup::New,
             },
         };
-        let (session, ready) = session::spawn(root, spec, generation, setup, None)?;
+        let (session, ready) = session::spawn(root, spec, generation, setup, None, place)?;
         state.session = Some(session);
         (ready, generation)
     };
@@ -619,6 +815,7 @@ pub async fn start(
             if let Some(session) = state.session.as_mut() {
                 session.conn = Some((cx.clone(), id.clone()));
                 session.steering = started.steering;
+                session.additional = started.additional;
             }
             let forked = forking && started.lost.is_none();
             if forking && let Some(reason) = &started.lost {

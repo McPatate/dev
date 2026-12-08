@@ -101,6 +101,29 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub seed: Option<String>,
+    /// Where its agent runs: the directory its native session belongs to.
+    /// Absent, the root itself.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub cwd: Option<PathBuf>,
+    /// The tree the next sketch is diffed against, for each git tree of a
+    /// workspace other than the root itself (whose tree is `baseline`).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub baselines: BTreeMap<PathBuf, String>,
+    /// The workspace's trees as the agent was last told them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub told: Option<Vec<PathBuf>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -284,6 +307,21 @@ pub fn roots(sessions: &Path) -> Vec<StoredRoot> {
         }
     }
     roots.into_values().collect()
+}
+
+/// Deletes what is stored for the root `root` alone, however it was spelled.
+pub fn remove_root(sessions: &Path, root: &Path) {
+    let stored = dir(sessions, &spelling(sessions, root));
+    if let Err(error) = fs::remove_dir_all(&stored)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %stored.display(), "cannot delete the stored conversation: {error}");
+    }
+}
+
+/// Whether a conversation is stored for the root `root`.
+pub fn has_conversation(sessions: &Path, root: &Path) -> bool {
+    dir(sessions, &spelling(sessions, root)).join(META).exists()
 }
 
 /// Deletes what is stored for `dir` and the roots under it.

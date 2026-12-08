@@ -54,6 +54,10 @@
 //! `[whole]` sends the summary on the last update instead of in chunks, `[hold]`
 //! asks for a permission once started, and `[dangle]` leaves it running.
 //!
+//! `--dirs` advertises `additionalDirectories`; each turn then starts with a
+//! `PLACE:<cwd> <dir>,<dir>…` chunk naming the session's cwd and additional
+//! directories.
+//!
 //! `--commands` sends `available_commands_update` after each session setup,
 //! and again with one more command on a prompt containing `[commands]`.
 //!
@@ -71,12 +75,13 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
     PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
-    SessionConfigSelectOption, SessionForkCapabilities, SessionId, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, UsageUpdate,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
+    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectGroup, SessionConfigSelectOption,
+    SessionForkCapabilities, SessionId, SessionNotification, SessionResumeCapabilities,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnstructuredCommandInput, UsageUpdate,
 };
 use agent_client_protocol::{
     Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
@@ -87,6 +92,8 @@ use serde_json::json;
 #[derive(Default)]
 struct State {
     cwd: Option<PathBuf>,
+    /// Whether it takes additional directories (`--dirs`), and those it was given.
+    dirs: Option<Vec<PathBuf>>,
     /// The session and how it was set up, when it can be restored or was forked.
     session: Option<(SessionId, String)>,
     turns: u32,
@@ -465,7 +472,7 @@ async fn run_turn(
     if prompt.contains("[commands]") {
         send(commands(true))?;
     }
-    let (cwd, turn, thought, draft, config) = {
+    let (cwd, turn, thought, draft, config, place) = {
         let mut state = state.lock().unwrap();
         state.turns += 1;
         let thought = match &state.session {
@@ -473,13 +480,17 @@ async fn run_turn(
             None => "thinking".to_owned(),
         };
         let cwd = state.cwd.clone().unwrap_or_default();
+        let place = state.dirs.as_ref().map(|dirs| {
+            let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+            format!("PLACE:{} {}", cwd.display(), dirs.join(","))
+        });
         let config = state.config.then(|| {
             format!(
                 "CONFIG:model={} effort={} sets={}",
                 state.model, state.effort, state.sets
             )
         });
-        (cwd, state.turns, thought, state.draft, config)
+        (cwd, state.turns, thought, state.draft, config, place)
     };
     let file = cwd.join("agent_output.txt");
 
@@ -488,6 +499,9 @@ async fn run_turn(
     )))?;
     if let Some(config) = config {
         send(chunk(config))?;
+    }
+    if let Some(place) = place {
+        send(chunk(place))?;
     }
     send(chunk(format!("ECHO:{prompt}")))?;
     send(chunk("\nworking on it"))?;
@@ -738,6 +752,7 @@ async fn main() {
         fail_compact: flag("--fail-compact"),
         slow_compact: flag("--slow-compact"),
         config: flag("--config"),
+        dirs: flag("--dirs").then(Vec::new),
         model: "sonnet".into(),
         effort: "medium".into(),
         mode: "default".into(),
@@ -746,6 +761,7 @@ async fn main() {
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
     let fork = flag("--fork");
+    let dirs = flag("--dirs");
     let (legacy_compaction, with_commands) = (flag("--legacy-compaction"), flag("--commands"));
     let fail_start = flag("--fail-start");
     let session_set_up = move |cx: &ConnectionTo<Client>, id: SessionId| {
@@ -770,6 +786,12 @@ async fn main() {
                     }
                     if fork {
                         sessions = sessions.fork(SessionForkCapabilities::new());
+                    }
+                    if dirs {
+                        sessions =
+                            sessions.additional_directories(
+                                SessionAdditionalDirectoriesCapabilities::new(),
+                            );
                     }
                     let capabilities = AgentCapabilities::new()
                         .load_session(load)
@@ -805,6 +827,9 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        if state.dirs.is_some() {
+                            state.dirs = Some(request.additional_directories);
+                        }
                         if resume || load {
                             state.session = Some((id.clone(), "new".into()));
                         }
@@ -828,6 +853,9 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        if state.dirs.is_some() {
+                            state.dirs = Some(request.additional_directories);
+                        }
                         state.session = Some((id.clone(), "resumed".into()));
                         state.options()
                     };
@@ -845,6 +873,9 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        if state.dirs.is_some() {
+                            state.dirs = Some(request.additional_directories);
+                        }
                         let how = format!("forked from {}", request.session_id);
                         state.session = Some((id.clone(), how));
                         state.options()
@@ -871,6 +902,9 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
+                        if state.dirs.is_some() {
+                            state.dirs = Some(request.additional_directories);
+                        }
                         state.session = Some((id.clone(), "loaded".into()));
                         state.options()
                     };

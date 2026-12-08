@@ -40,6 +40,8 @@ pub struct GitHub {
     list: Mutex<List>,
     /// What `dev/contexts/changed` last told, so that what did not change is not told.
     told: Mutex<Option<Value>>,
+    /// What `dev/workspaces/changed` last told.
+    told_workspaces: Mutex<Option<Value>>,
     /// By context path.
     watched: Mutex<HashMap<PathBuf, Watched>>,
     list_wake: Notify,
@@ -105,6 +107,7 @@ impl GitHub {
             watchers: Mutex::default(),
             list: Mutex::default(),
             told: Mutex::default(),
+            told_workspaces: Mutex::default(),
             watched: Mutex::default(),
             list_wake: Notify::new(),
             context_wake: Notify::new(),
@@ -159,23 +162,57 @@ pub async fn prs(
     fetch(daemon).await
 }
 
-/// The cached list with each PR's context, if the list was fetched.
+/// The PR list as last fetched, if it was.
+pub fn cached(daemon: &Daemon) -> Option<Vec<Value>> {
+    lock(&daemon.github.list).prs.clone()
+}
+
+/// The cached list with each PR's tree and workspace, if the list was fetched.
 fn decorated(daemon: &Daemon) -> Option<Value> {
     let list = lock(&daemon.github.list);
     let prs = list.prs.as_ref()?;
     let contexts = scan(&daemon.data);
+    let workspaces = daemon.workspaces.all();
     let prs: Vec<Value> = prs
         .iter()
         .map(|pr| {
             let mut pr = pr.clone();
-            let found = contexts.iter().find(|context| {
-                pr["repo"]
-                    .as_str()
-                    .is_some_and(|repo| same_repo(&context.repo, repo))
-                    && context.number == pr["number"].as_u64()
+            let repo = pr["repo"].as_str().unwrap_or_default().to_owned();
+            let number = pr["number"].as_u64();
+            let in_stack = workspaces.iter().find_map(|workspace| {
+                let tree = workspace.trees.iter().find(|tree| {
+                    tree.repo.as_deref().is_some_and(|r| same_repo(r, &repo))
+                        && tree
+                            .stack
+                            .iter()
+                            .any(|link| link.pr.is_some() && link.pr == number)
+                })?;
+                Some((tree.path.clone(), workspace))
             });
-            if let Some(context) = found {
-                pr["context"] = json!(context.path);
+            let found = in_stack
+                .map(|(path, workspace)| {
+                    (path, workspace.home.clone(), Some(workspace.name.clone()))
+                })
+                .or_else(|| {
+                    let context = contexts.iter().find(|context| {
+                        same_repo(&context.repo, &repo)
+                            && context.number.is_some()
+                            && context.number == number
+                    })?;
+                    let home = daemon.home(&context.path);
+                    let name = workspaces
+                        .iter()
+                        .find(|w| w.home == home)
+                        .map(|w| w.name.clone());
+                    Some((context.path.clone(), home, name))
+                });
+            if let Some((tree, home, name)) = found {
+                pr["context"] = json!(tree);
+                pr["tree"] = json!(tree);
+                pr["workspace"] = json!(home);
+                if let Some(name) = name {
+                    pr["workspace_name"] = name.into();
+                }
             }
             pr
         })
@@ -250,7 +287,8 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
         list.fetched = now();
         changed
     };
-    let told = marked && contexts_changed(daemon);
+    let linked = crate::workspaces::link::prs(daemon);
+    let told = (marked || linked) && contexts_changed(daemon);
     let result = decorated(daemon).unwrap_or_default();
     if changed && !told {
         github.broadcast(result.clone());
@@ -289,15 +327,20 @@ fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
 /// `dev/contexts/changed` to the watchers of `dev/roots`, and the PR list, whose
 /// entries name their contexts, to its watchers if it was fetched. Whether it told.
 pub fn contexts_changed(daemon: &Daemon) -> bool {
-    {
+    let contexts = {
         let mut told = lock(&daemon.github.told);
         let now = listed(daemon);
-        if told.as_ref() == Some(&now) {
-            return false;
+        let changed = told.as_ref() != Some(&now);
+        if changed {
+            // Under the lock: what is told goes out in the order it was seen.
+            daemon.tell_watchers("dev/contexts/changed", now.clone());
+            *told = Some(now);
         }
-        // Under the lock: what is told goes out in the order it was seen.
-        daemon.tell_watchers("dev/contexts/changed", now.clone());
-        *told = Some(now);
+        changed
+    };
+    let workspaces = crate::workspaces::tell(daemon, &mut lock(&daemon.github.told_workspaces));
+    if !contexts && !workspaces {
+        return false;
     }
     if let Some(result) = decorated(daemon) {
         daemon.github.broadcast(result);
@@ -336,17 +379,18 @@ async fn poll_list(daemon: &Daemon) {
     }
 }
 
-/// The contexts an editor is subscribed to, with their roots.
+/// The contexts and trees with a marker of the workspaces an editor is
+/// subscribed to, with their roots.
 fn subscribed(daemon: &Daemon) -> Vec<(Arc<Root>, Context)> {
-    daemon
-        .roots()
-        .into_iter()
-        .filter(|root| root.watched())
-        .filter_map(|root| {
-            let context = of(&root.path).filter(|context| context.path == root.path)?;
-            Some((root, context))
-        })
-        .collect()
+    let mut found = Vec::new();
+    for root in daemon.roots().into_iter().filter(|root| root.watched()) {
+        for tree in root.layout().trees {
+            if let Some(context) = of(&tree).filter(|context| context.path == tree) {
+                found.push((root.clone(), context));
+            }
+        }
+    }
+    found
 }
 
 async fn poll_contexts(daemon: &Daemon) {
@@ -409,6 +453,9 @@ async fn check(daemon: &Daemon, root: &Root, context: &Context) {
         "repo": context.repo,
         "changes": changes,
     });
+    if root.path != context.path {
+        params["workspace"] = json!(root.path);
+    }
     if let Some(number) = context.number {
         params["number"] = number.into();
     }

@@ -11,8 +11,10 @@ mod sessions;
 mod snapshot;
 mod state;
 mod store;
+mod tree;
 mod turn;
 mod wire;
+mod workspaces;
 
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::DirBuilderExt;

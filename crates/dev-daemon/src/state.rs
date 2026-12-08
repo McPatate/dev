@@ -1,4 +1,5 @@
-//! The daemon: its contexts (see [`Root`]), and who watches them.
+//! The daemon: its workspaces' conversations (see [`Root`]), its trees' reviews
+//! (see [`Tree`]), and who watches them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,12 +9,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::changes::{Review, Running};
 use crate::contexts::poll::GitHub;
 use crate::registry::Registry;
+use crate::root::Layout;
 pub use crate::root::Root;
 use crate::session;
 use crate::store;
+use crate::tree::Tree;
 use crate::wire;
+use crate::workspaces::{self, Workspaces};
 
 pub enum Outgoing {
     Message(Value),
@@ -32,7 +37,10 @@ pub struct Daemon {
     /// Where the clones and the contexts are.
     pub data: PathBuf,
     pub github: GitHub,
+    pub workspaces: Workspaces,
+    /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
+    trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
     pub shutdown: Notify,
     /// Signalled by a [`Root`] when its [`Root::summary`] or its sessions may have changed.
     changed: Arc<Notify>,
@@ -48,12 +56,15 @@ impl Daemon {
         data: PathBuf,
         idle_stop: Option<Duration>,
     ) -> Self {
+        let workspaces = Workspaces::load(sessions.parent().unwrap_or(&sessions));
         Self {
             registry,
             sessions,
             data,
             github: GitHub::from_env(),
+            workspaces,
             roots: Mutex::default(),
+            trees: Mutex::default(),
             shutdown: Notify::new(),
             changed: Arc::default(),
             watchers: Mutex::default(),
@@ -61,20 +72,101 @@ impl Daemon {
         }
     }
 
-    /// The root at `path`, loaded from its stored conversations on first use.
-    pub fn root(&self, path: &Path) -> Arc<Root> {
+    /// The conversations of the workspace whose home is `home`, loaded from
+    /// what they stored on first use.
+    pub fn root(&self, home: &Path) -> Arc<Root> {
+        if let Some(root) = lock(&self.roots).get(home) {
+            return root.clone();
+        }
+        let layout = self.layout(home);
         let mut roots = lock(&self.roots);
         roots
-            .entry(path.to_path_buf())
+            .entry(home.to_path_buf())
             .or_insert_with(|| {
                 Arc::new(Root::load(
-                    path.to_path_buf(),
+                    layout,
                     self.changed.clone(),
                     &self.sessions,
                     self.idle_stop,
                 ))
             })
             .clone()
+    }
+
+    /// The home of the workspace `path` is the home or a tree of: a named
+    /// workspace's, else `path` itself, a workspace of its own.
+    pub fn home(&self, path: &Path) -> PathBuf {
+        self.workspaces
+            .home_of(path)
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
+    /// Where the agents of the workspace whose home is `home` work.
+    pub fn layout(&self, home: &Path) -> Layout {
+        self.workspaces
+            .by_home(home)
+            .map_or_else(|| Layout::single(home), |w| w.layout())
+    }
+
+    /// Tells the conversations of the workspace at `home`, if loaded, where
+    /// their agents work now.
+    pub fn relayout(&self, home: &Path) {
+        let root = lock(&self.roots).get(home).cloned();
+        if let Some(root) = root {
+            root.set_layout(self.layout(home));
+        }
+    }
+
+    /// The review of the git tree at `path`.
+    pub fn tree(&self, path: &Path) -> Arc<Tree> {
+        lock(&self.trees)
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Tree::new(path.to_path_buf(), self.changed.clone())))
+            .clone()
+    }
+
+    /// The agent turns running in the workspace the tree at `path` is in:
+    /// what its changes no tool call accounts for go to.
+    pub fn running_in(&self, path: &Path) -> Vec<Running> {
+        let home = self.home(path);
+        let root = lock(&self.roots).get(&home).cloned();
+        root.map(|root| root.running()).unwrap_or_default()
+    }
+
+    /// The tree a per-tree request names with `path`: `path`, unless it is
+    /// the home of a named workspace with one tree, which it then means.
+    pub fn tree_path(&self, path: &Path) -> PathBuf {
+        match self.workspaces.by_home(path) {
+            Some(workspace) if workspace.made && workspace.trees.len() == 1 => {
+                workspace.trees[0].path.clone()
+            }
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// What waits for review in the trees of the workspace whose home is `home`.
+    pub fn review_of(&self, layout: &Layout) -> Review {
+        workspaces::review(self, layout)
+    }
+
+    /// Where the conversations are stored.
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions
+    }
+
+    /// `dev/workspaces`'s summary of the sessions of the workspace at `home`:
+    /// how many, and how many are at work. No transcript is read.
+    pub fn sessions_of(&self, home: &Path) -> Value {
+        let count = store::session_count(&self.stored(home));
+        let root = lock(&self.roots).get(home).cloned();
+        let working = root.map_or(0, |root| {
+            root.conversations()
+                .iter()
+                .filter(|c| c.state().busy())
+                .count()
+        });
+        let stored = store::has_conversation(&self.sessions, home);
+        json!({ "count": count, "working": working, "stored": stored })
     }
 
     /// Where the root at `path` keeps what it stores.
@@ -97,11 +189,15 @@ impl Daemon {
         store::dirs_under(&self.sessions, dir)
     }
 
-    /// A root at or under `dir` where a turn runs, if any.
+    /// A root at or under `dir`, or with a tree there, where a turn runs, if any.
     pub fn running_under(&self, dir: &Path) -> Option<PathBuf> {
         self.roots()
             .into_iter()
-            .find(|root| root.path.starts_with(dir) && root.busy())
+            .find(|root| {
+                let there = root.path.starts_with(dir)
+                    || root.layout().trees.iter().any(|tree| tree.starts_with(dir));
+                there && root.busy()
+            })
             .map(|root| root.path.clone())
     }
 
@@ -120,7 +216,20 @@ impl Daemon {
         for root in forgotten {
             root.forget();
         }
+        lock(&self.trees).retain(|path, _| !path.starts_with(dir));
         store::remove_under(&self.sessions, dir);
+        self.changed.notify_one();
+    }
+
+    /// Ends what the daemon holds for the root `home` alone, and what it stored:
+    /// for a workspace deleted whose home stays.
+    pub fn forget_root(&self, home: &Path) {
+        let forgotten = lock(&self.roots).remove(home);
+        if let Some(root) = forgotten {
+            root.forget();
+        }
+        lock(&self.trees).remove(home);
+        store::remove_root(&self.sessions, home);
         self.changed.notify_one();
     }
 
@@ -146,7 +255,7 @@ impl Daemon {
         roots.sort_by(|a, b| a.path.cmp(&b.path));
         let roots: Vec<Value> = roots
             .iter()
-            .filter_map(|root| root.summary(tools))
+            .filter_map(|root| root.summary(tools, self.review_of(&root.layout())))
             .collect();
         json!({ "roots": roots })
     }
@@ -192,7 +301,10 @@ impl Daemon {
     pub async fn top(&self) -> Value {
         let mut roots = self.roots();
         roots.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut roots: Vec<Value> = roots.iter().filter_map(|root| root.top()).collect();
+        let mut roots: Vec<Value> = roots
+            .iter()
+            .filter_map(|root| root.top(self.review_of(&root.layout())))
+            .collect();
         let measured = |entry: &Value| -> Option<u32> { entry["pid"].as_u64()?.try_into().ok() };
         let groups: Vec<u32> = roots
             .iter()

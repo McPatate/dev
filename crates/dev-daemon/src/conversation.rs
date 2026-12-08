@@ -1,6 +1,6 @@
-//! A session of a context, as the wire calls it: one conversation with its
-//! transcript, queue, agent, permissions and subagents. The context's sessions
-//! share its work tree and what waits for review (see [`crate::root`]).
+//! A session of a workspace, as the wire calls it: one conversation with its
+//! transcript, queue, agent, permissions and subagents. The workspace's
+//! sessions share its trees (see [`crate::root`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use crate::changes::{Review, Running};
 use crate::handover::{self, Handover, How, Rendered};
 use crate::registry::{self, Registry};
 use crate::replay::{Kept, Log};
+use crate::root::Layout;
 use crate::session::Session;
 use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
@@ -51,8 +52,10 @@ pub enum Plan {
 }
 
 pub struct Conversation {
-    /// The root of its context, where its agent runs.
+    /// The home of its workspace, which keys it.
     pub path: PathBuf,
+    /// Where its workspace's agents work; shared with the other sessions.
+    layout: Arc<Mutex<Layout>>,
     /// Held by a send from its steering attempt until it has entered, so sends
     /// reach the agent in the order they arrived.
     pub gate: tokio::sync::Mutex<()>,
@@ -199,6 +202,7 @@ impl Conversation {
     /// The conversation `store` holds, of the context at `path`, named `name`.
     pub fn load(
         path: PathBuf,
+        layout: Arc<Mutex<Layout>>,
         name: String,
         mut store: Store,
         changed: Arc<Notify>,
@@ -218,6 +222,7 @@ impl Conversation {
         state.store = Some(store);
         Self {
             path,
+            layout,
             gate: tokio::sync::Mutex::default(),
             cancel_handover: Notify::new(),
             state: Mutex::new(state),
@@ -288,6 +293,10 @@ impl Conversation {
 
     pub fn state(&self) -> MutexGuard<'_, ConversationState> {
         lock(&self.state)
+    }
+
+    pub fn layout(&self) -> Layout {
+        lock(&self.layout).clone()
     }
 
     pub fn name(&self) -> String {

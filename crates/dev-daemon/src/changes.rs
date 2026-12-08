@@ -16,9 +16,10 @@
 //! `Dev-Subagent: <call id>`, `Dev-Subagent-Name: <name>` and `Dev-Task: <task>`
 //! when a subagent made it.
 //!
-//! The sessions of a context share its work tree. A tool call's edit is known
-//! to be its session's; what no tool call accounts for goes to the turn that
-//! ends next, whichever session's.
+//! Each git tree of a workspace has its own chain and review. The sessions of
+//! a workspace share its trees: a tool call's edit is known to be its
+//! session's, and goes to the chain of the tree the file is in; what no tool
+//! call accounts for goes to the turn that ends next, whichever session's.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -32,8 +33,10 @@ use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::conversation::Conversation;
+use crate::root::Layout;
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Root};
+use crate::state::Daemon;
+use crate::tree::Tree;
 use crate::wire::RpcError;
 
 const CHAIN: &str = "changes";
@@ -110,8 +113,6 @@ fn line(value: &str) -> String {
 #[derive(Default)]
 pub struct Calls {
     calls: HashMap<String, Call>,
-    /// The root as the file system resolves it, once a call needed it.
-    canonical: Option<Option<PathBuf>>,
 }
 
 struct Call {
@@ -119,12 +120,9 @@ struct Call {
     /// as changed. Another kind's are when their size or time of change moved.
     edits: bool,
     parent: Option<String>,
-    /// The files it names under the root, relative to it, with their state when
-    /// first named (for a call that does not edit).
-    files: Vec<(String, Option<Stamp>)>,
-    /// The other absolute paths a call that edits names: they may be under the
-    /// root spelled another way (`/tmp` for `/private/tmp`, a symlink).
-    elsewhere: Vec<PathBuf>,
+    /// The files it names, absolute, with their state when first named (for a
+    /// call that does not edit).
+    files: Vec<(PathBuf, Option<Stamp>)>,
 }
 
 type Stamp = Option<(SystemTime, u64)>;
@@ -138,14 +136,15 @@ fn stamp(path: &Path) -> Stamp {
 pub struct Completed {
     tool: String,
     parent: Option<String>,
-    /// Relative to the root.
-    paths: Vec<String>,
+    /// Absolute, as the agent named them.
+    paths: Vec<PathBuf>,
 }
 
 impl Calls {
-    /// Follows the tool calls through a `dev/update` payload of the agent: returns
-    /// the call it completes if it changed files under `root`.
-    pub fn follow(&mut self, update: &Value, root: &Path) -> Option<Completed> {
+    /// Follows the tool calls through a `dev/update` payload of the agent, whose
+    /// relative paths are relative to `cwd`: returns the call it completes if
+    /// it changed files.
+    pub fn follow(&mut self, update: &Value, cwd: &Path) -> Option<Completed> {
         let text = |key: &str| update[key].as_str();
         let (Some(kind @ ("tool_call" | "tool_call_update")), Some(id)) =
             (text("kind"), text("id"))
@@ -159,7 +158,6 @@ impl Calls {
                 edits,
                 parent,
                 files: Vec::new(),
-                elsewhere: Vec::new(),
             };
             self.calls.insert(id.to_owned(), call);
         }
@@ -171,43 +169,23 @@ impl Calls {
             let Some(path) = location["path"].as_str() else {
                 continue;
             };
-            match under(root, path) {
-                Some(path) if !call.files.iter().any(|(known, _)| *known == path) => {
-                    let stamp = (!call.edits).then(|| stamp(&root.join(&path)));
-                    call.files.push((path, stamp));
-                }
-                None if call.edits
-                    && Path::new(path).is_absolute()
-                    && !call.elsewhere.iter().any(|known| known == Path::new(path)) =>
-                {
-                    call.elsewhere.push(path.into());
-                }
-                _ => {}
+            let path: PathBuf = cwd.join(path).components().collect();
+            if !call.files.iter().any(|(known, _)| *known == path) {
+                let stamp = (!call.edits).then(|| stamp(&path));
+                call.files.push((path, stamp));
             }
         }
         match text("status") {
             Some("completed") => {
                 let call = self.calls.remove(id)?;
-                let mut paths: Vec<String> = call
+                let paths: Vec<PathBuf> = call
                     .files
                     .into_iter()
                     .filter(|(path, before)| {
-                        before
-                            .as_ref()
-                            .is_none_or(|before| *before != stamp(&root.join(path)))
+                        before.as_ref().is_none_or(|before| *before != stamp(path))
                     })
                     .map(|(path, _)| path)
                     .collect();
-                for path in &call.elsewhere {
-                    let canonical = self
-                        .canonical
-                        .get_or_insert_with(|| root.canonicalize().ok());
-                    if let Some(path) = canonical.as_deref().and_then(|root| resolved(root, path))
-                        && !paths.contains(&path)
-                    {
-                        paths.push(path);
-                    }
-                }
                 (!paths.is_empty()).then(|| Completed {
                     tool: id.to_owned(),
                     parent: call.parent,
@@ -223,10 +201,8 @@ impl Calls {
     }
 }
 
-/// `path`, absolute or relative to `root`, relative to `root` if it is under it
-/// and outside `.git`.
-fn under(root: &Path, path: &str) -> Option<String> {
-    let path = root.join(path);
+/// `path`, absolute, relative to `root` if it is under it and outside `.git`.
+fn under(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     let plain = relative
         .components()
@@ -235,11 +211,18 @@ fn under(root: &Path, path: &str) -> Option<String> {
     (plain && !relative.is_empty()).then(|| relative.to_owned())
 }
 
-/// [`under`] the canonical `root` for `path` with its directory resolved, the
-/// file itself being possibly gone.
-fn resolved(root: &Path, path: &Path) -> Option<String> {
-    let directory = path.parent()?.canonicalize().ok()?;
-    under(root, directory.join(path.file_name()?).to_str()?)
+/// The tree of `layout` the absolute `path` is in, with the path relative to
+/// it: as spelled, else with its directory resolved (`/tmp` for `/private/tmp`,
+/// a symlink), the file itself being possibly gone.
+fn locate(layout: &Layout, path: &Path) -> Option<(PathBuf, String)> {
+    let found = |path: &Path| {
+        let tree = layout.tree_of(path)?;
+        Some((tree.to_path_buf(), under(tree, path)?))
+    };
+    found(path).or_else(|| {
+        let directory = path.parent()?.canonicalize().ok()?;
+        found(&directory.join(path.file_name()?))
+    })
 }
 
 /// The edits waiting to be recorded, per root.
@@ -263,6 +246,20 @@ struct Edited {
 /// call belongs to. Segments follow the order their calls completed in; the
 /// calls that complete while a batch is recorded make the next one.
 pub fn edited(conversation: &Conversation, agent: &str, completed: Completed) {
+    let layout = conversation.layout();
+    let mut by_tree: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for path in &completed.paths {
+        let Some((tree, relative)) = locate(&layout, path) else {
+            continue;
+        };
+        match by_tree.iter_mut().find(|(known, _)| *known == tree) {
+            Some((_, paths)) => paths.push(relative),
+            None => by_tree.push((tree, vec![relative])),
+        }
+    }
+    if by_tree.is_empty() {
+        return;
+    }
     let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(agent));
     {
         let state = conversation.state();
@@ -285,16 +282,17 @@ pub fn edited(conversation: &Conversation, agent: &str, completed: Completed) {
             ));
         }
     }
-    let edit = Edited {
-        paths: completed.paths,
-        trailers,
-    };
     let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
-    let queue = queues.entry(conversation.path.clone()).or_default();
-    queue.edits.push(edit);
-    if !queue.recording {
-        queue.recording = true;
-        tokio::spawn(record_queued(conversation.path.clone()));
+    for (tree, paths) in by_tree {
+        let queue = queues.entry(tree.clone()).or_default();
+        queue.edits.push(Edited {
+            paths,
+            trailers: trailers.clone(),
+        });
+        if !queue.recording {
+            queue.recording = true;
+            tokio::spawn(record_queued(tree));
+        }
     }
 }
 
@@ -439,17 +437,12 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-/// Records the user's edits since the chain's tip, up to `snapshot` when the turn
-/// already took one, then attributes the work tree's changes to `running`, the
-/// turn of `conversation`, until [`turn_ended`].
-pub async fn turn_started(
-    conversation: &Conversation,
-    repo: &Repo,
-    running: Running,
-    snapshot: Option<String>,
-) {
+/// Records the user's edits to the tree at `tree` since the chain's tip, up to
+/// `snapshot` when the turn already took one: a turn starts, which its
+/// changes are attributed to from then on, until [`turn_ended`].
+pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>) {
     let _lock = lock(repo).await;
-    flush(&conversation.path, repo).await;
+    flush(tree, repo).await;
     let recorded = async {
         let tree = match snapshot {
             Some(tree) => tree,
@@ -461,65 +454,64 @@ pub async fn turn_started(
     if let Err(error) = recorded {
         tracing::warn!("cannot record the user's changes: {error:#}");
     }
-    conversation.state().running = Some(running);
 }
 
-/// Records the changes of the turn of `conversation`, a session of `root`, that
-/// its tool calls' segments do not hold, counts what waits for review and
-/// returns the snapshot it took.
-pub async fn turn_ended(root: &Root, conversation: &Conversation, repo: &Repo) -> Option<String> {
+/// Records the changes to `tree` of the turn `running` that its tool calls'
+/// segments do not hold, counts what waits for review there and returns the
+/// snapshot it took.
+pub async fn turn_ended(tree: &Tree, repo: &Repo, running: Option<&Running>) -> Option<String> {
     let _lock = lock(repo).await;
-    flush(&root.path, repo).await;
-    let running = conversation.state().running.take();
-    let tree = match repo.snapshot().await {
+    flush(&tree.path, repo).await;
+    let snapshot = match repo.snapshot().await {
         Ok(tree) => tree,
         Err(error) => {
             tracing::warn!("cannot snapshot after turn: {error:#}");
             return None;
         }
     };
-    if let Err(error) = record(repo, &tree, running.as_ref()).await {
+    if let Err(error) = record(repo, &snapshot, running).await {
         tracing::warn!("cannot record the turn's changes: {error:#}");
     }
-    recount(root, repo, &tree).await;
-    Some(tree)
+    recount(tree, repo, &snapshot).await;
+    Some(snapshot)
 }
 
 /// `dev/saved`: during a turn, splits the user's write of `path` off the agent's work,
 /// `before` being the file's content before that write. Recounts the review.
 pub async fn saved(
-    root: &Root,
+    tree: &Tree,
     repo: &Repo,
+    running: Vec<Running>,
     path: &Path,
     before: Option<&str>,
 ) -> Result<(), RpcError> {
     let path: PathBuf = path.components().collect();
     let relative = path
-        .strip_prefix(&root.path)
+        .strip_prefix(&tree.path)
         .ok()
         .and_then(Path::to_str)
         .filter(|relative| !relative.is_empty())
         .ok_or_else(|| RpcError::invalid_params("path must be a file under the root"))?;
     let _lock = lock(repo).await;
-    flush(&root.path, repo).await;
+    flush(&tree.path, repo).await;
     // With turns running in several sessions, the agents' work goes to the first's.
-    let running = root.running().into_iter().next();
+    let running = running.into_iter().next();
     let current = repo.snapshot().await?;
     if let Some(running) = running {
         let agent = with_content(repo, &current, relative, before).await?;
         record(repo, &agent, Some(&running)).await?;
         record(repo, &current, None).await?;
     }
-    recount(root, repo, &current).await;
+    recount(tree, repo, &current).await;
     Ok(())
 }
 
-/// Counts what waits for review on a root not counted yet, if it has a chain.
-pub async fn count(root: &Root) {
-    if root.review().is_some() {
+/// Counts what waits for review on a tree not counted yet, if it has a chain.
+pub async fn count(tree: &Tree) {
+    if tree.review().is_some() {
         return;
     }
-    let Ok(repo) = Repo::open(&root.path).await else {
+    let Ok(repo) = Repo::open(&tree.path).await else {
         return;
     };
     let _lock = lock(&repo).await;
@@ -527,16 +519,16 @@ pub async fn count(root: &Root) {
         return;
     }
     match repo.snapshot().await {
-        Ok(snapshot) => recount(root, &repo, &snapshot).await,
+        Ok(snapshot) => recount(tree, &repo, &snapshot).await,
         Err(error) => tracing::warn!("cannot snapshot to count the review: {error:#}"),
     }
 }
 
 /// `dev/review`: the files that differ from the reviewed tree to a snapshot of the
 /// work tree, which `dev/reviewFile` then reads.
-pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
+pub async fn review(tree: &Tree, repo: &Repo, idle: bool) -> Result<Value, RpcError> {
     let _lock = lock(repo).await;
-    let (snapshot, reviewed) = review_snapshot(root, repo).await?;
+    let (snapshot, reviewed) = review_snapshot(tree, repo, idle).await?;
     let Some(reviewed) = reviewed else {
         return Ok(json!({ "files": [], "hunks": 0 }));
     };
@@ -548,7 +540,7 @@ pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
         .collect();
     let sizes = sizes(repo, &ids).await?;
     let review = Review::of(&changes);
-    root.set_review(Some(review));
+    tree.set_review(Some(review));
     let files: Vec<Value> = changes
         .iter()
         .map(|change| {
@@ -575,18 +567,19 @@ pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
 /// later ones then read), with the change sets that last touched the lines that differ.
 pub async fn review_file(
     daemon: &Daemon,
-    root: &Root,
+    tree: &Tree,
     repo: &Repo,
+    running: Vec<Running>,
     path: &str,
     fresh: bool,
 ) -> Result<Value, RpcError> {
     let path = relative(path)?;
     let (snapshot, reviewed) = {
         let _lock = lock(repo).await;
-        let snapshot = root.reviewing().filter(|_| !fresh);
+        let snapshot = tree.reviewing().filter(|_| !fresh);
         match snapshot {
             Some(snapshot) => (snapshot, reviewed(repo).await?.map(|(_, tree)| tree)),
-            None => review_snapshot(root, repo).await?,
+            None => review_snapshot(tree, repo, running.is_empty()).await?,
         }
     };
     let full = format!("{}{path}", repo.prefix());
@@ -630,7 +623,9 @@ pub async fn review_file(
     let ids = blobs.map(|blob| blob.map(|(id, _)| id));
     let [before, after] = contents;
     let (origins, lines) = match &after {
-        Some(after) => attribute(daemon, root, repo, path, &ids, after).await?,
+        Some(after) => {
+            attribute(daemon, running.into_iter().next(), repo, path, &ids, after).await?
+        }
         None => (Vec::new(), Vec::new()),
     };
     Ok(json!({ "before": before, "after": after, "origins": origins, "lines": lines }))
@@ -652,7 +647,7 @@ impl Approved {
 /// `dev/approve`: gives the reviewed tree `files`' contents, or the work tree's
 /// under the root with `all`; returns the hunks and files left to review.
 pub async fn approve(
-    root: &Root,
+    at: &Tree,
     repo: &Repo,
     files: Option<Vec<Approved>>,
     all: bool,
@@ -709,7 +704,7 @@ pub async fn approve(
         repo.git(&args, &[]).await?;
     }
     let review = Review::of(&net(repo, &approved, &snapshot).await?);
-    root.set_review(Some(review));
+    at.set_review(Some(review));
     Ok(json!({ "hunks": review.hunks, "files": review.files }))
 }
 
@@ -766,24 +761,24 @@ pub(crate) async fn approve_files(
 /// Takes the snapshot `dev/review` and `dev/reviewFile` work on and records the
 /// user's edits up to it while no turn runs; returns it with the reviewed tree,
 /// `None` without a chain.
-async fn review_snapshot(root: &Root, repo: &Repo) -> Result<(String, Option<String>)> {
-    flush(&root.path, repo).await;
+async fn review_snapshot(tree: &Tree, repo: &Repo, idle: bool) -> Result<(String, Option<String>)> {
+    flush(&tree.path, repo).await;
     let before = reviewed(repo).await?;
     let snapshot = repo.snapshot().await?;
-    if root.running().is_empty() {
+    if idle {
         record(repo, &snapshot, None).await?;
     }
     let reviewed = match before {
         Some((_, tree)) => Some(tree),
         None => reviewed(repo).await?.map(|(_, tree)| tree),
     };
-    root.set_reviewing(snapshot.clone());
+    tree.set_reviewing(snapshot.clone());
     Ok((snapshot, reviewed))
 }
 
 /// Sets what waits for review on the root to the diff from the reviewed tree to
 /// `snapshot`, which is one `git diff` of two trees.
-async fn recount(root: &Root, repo: &Repo, snapshot: &str) {
+async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
     let counted = async {
         match reviewed(repo).await? {
             Some((_, tree)) => Ok(Some(Review::of(&net(repo, &tree, snapshot).await?))),
@@ -792,7 +787,7 @@ async fn recount(root: &Root, repo: &Repo, snapshot: &str) {
     }
     .await;
     match counted {
-        Ok(review) => root.set_review(review),
+        Ok(review) => tree.set_review(review),
         Err(error) => tracing::warn!("cannot count the review: {error:#}"),
     }
 }
@@ -1070,7 +1065,7 @@ pub(crate) async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'
 /// running (the first session's, if several run), which no segment holds yet.
 async fn attribute(
     daemon: &Daemon,
-    root: &Root,
+    running: Option<Running>,
     repo: &Repo,
     path: &str,
     ids: &[Option<String>; 2],
@@ -1082,7 +1077,6 @@ async fn attribute(
     }
     let blamed = blamed(repo, path, ids, after).await?;
     let mut known = blamed.origins.clone();
-    let running = root.running().into_iter().next();
     let name = |id: &str| {
         daemon
             .registry

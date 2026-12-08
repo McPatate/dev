@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,8 @@ pub struct Session {
     pub steering: bool,
     /// See [`AgentSpec::approvals`].
     pub approvals: bool,
+    /// The additional directories it was given, if it takes them.
+    pub additional: Option<Vec<PathBuf>>,
     pid: Option<u32>,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -116,6 +118,8 @@ pub struct Started {
     pub config: Option<Vec<Value>>,
     /// The agent's preferences (option id, value) it refused.
     pub refused: Vec<(String, String)>,
+    /// The additional directories it was given, if it takes them.
+    pub additional: Option<Vec<PathBuf>>,
 }
 
 pub type Ready = oneshot::Receiver<Result<Started, String>>;
@@ -129,13 +133,21 @@ pub enum Setup {
     Fork(SessionId),
 }
 
+/// Where an agent runs: its cwd, and the other directories of its workspace,
+/// given as ACP additional directories to an agent that takes them.
+#[derive(Clone)]
+pub struct Place {
+    pub cwd: PathBuf,
+    pub additional: Vec<PathBuf>,
+}
+
 /// A generation no session had yet.
 pub fn next_generation() -> u64 {
     static GENERATION: AtomicU64 = AtomicU64::new(0);
     GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Spawns `spec` in its own process group with cwd = root and drives the ACP
+/// Spawns `spec` in its own process group in `place` and drives the ACP
 /// connection in the background. `Ready` resolves once the ACP session exists,
 /// as `setup` asks if the agent can, else a new one. With `side`, the session
 /// is not the conversation's: its updates go to `side` alone, and its
@@ -146,11 +158,12 @@ pub fn spawn(
     generation: u64,
     setup: Setup,
     side: Option<mpsc::UnboundedSender<Value>>,
+    place: Place,
 ) -> Result<(Session, Ready)> {
     let mut child = Command::new(&spec.command[0])
         .args(&spec.command[1..])
         .envs(spec.env.iter().map(|(key, value)| (key, value)))
-        .current_dir(&root.path)
+        .current_dir(&place.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -191,6 +204,7 @@ pub fn spawn(
         generation,
         setup,
         side,
+        place,
         transport,
         child,
         ready_tx,
@@ -205,6 +219,7 @@ pub fn spawn(
         conn: None,
         steering: false,
         approvals: spec.approvals,
+        additional: None,
         pid,
         kill: Some(kill_tx),
     };
@@ -238,6 +253,7 @@ async fn drive(
     generation: u64,
     setup: Setup,
     side: Option<mpsc::UnboundedSender<Value>>,
+    place: Place,
     transport: Lines<
         impl futures::Sink<String, Error = io::Error> + Send + 'static,
         impl futures::Stream<Item = io::Result<String>> + Send + 'static,
@@ -248,7 +264,7 @@ async fn drive(
     tail: Arc<Mutex<VecDeque<String>>>,
 ) {
     let ready = Arc::new(Mutex::new(Some(ready)));
-    let cwd = root.path.clone();
+    let Place { cwd, additional } = place;
     let replaying = Arc::new(AtomicBool::new(false));
     let connection = Client
         .v1()
@@ -260,6 +276,7 @@ async fn drive(
                 let agent = agent.clone();
                 let side = side.clone();
                 let calls = Arc::new(Mutex::new(Calls::default()));
+                let cwd = cwd.clone();
                 async move |notification: SessionNotification, _cx| {
                     if replaying.load(Ordering::Relaxed) {
                         return Ok(());
@@ -281,7 +298,7 @@ async fn drive(
                                 calls
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .follow(&update, &root.path)
+                                    .follow(&update, &cwd)
                             })
                             .flatten();
                         root.agent_update(update, background);
@@ -343,9 +360,16 @@ async fn drive(
                     .and_then(|meta| meta.get("steering")?.get("supported"))
                     == Some(&Value::Bool(true));
                 let capabilities = &initialized.agent_capabilities;
+                let takes_dirs = capabilities
+                    .session_capabilities
+                    .additional_directories
+                    .is_some();
+                let additional = if takes_dirs { additional } else { Vec::new() };
+                let given = takes_dirs.then(|| additional.clone());
                 let (restored, lost) = match setup {
                     Setup::Restore(id) => {
-                        match continue_session(&cx, capabilities, &id, &cwd, &replaying).await {
+                        let place = (cwd.as_path(), additional.as_slice());
+                        match continue_session(&cx, capabilities, &id, place, &replaying).await {
                             Ok((method, options)) => {
                                 tracing::info!(root = %cwd.display(), session = %id, "{method} succeeded");
                                 (Some((id, options)), None)
@@ -353,7 +377,7 @@ async fn drive(
                             Err(error) => (None, Some(error)),
                         }
                     }
-                    Setup::Fork(id) => match fork(&cx, capabilities, &id, &cwd).await {
+                    Setup::Fork(id) => match fork(&cx, capabilities, &id, &cwd, &additional).await {
                         Ok((forked, options)) => {
                             tracing::info!(root = %cwd.display(), session = %id, "session/fork made {forked}");
                             (Some((forked, options)), None)
@@ -366,7 +390,7 @@ async fn drive(
                     Some(restored) => restored,
                     None => {
                         let created = cx
-                            .send_request(NewSessionRequest::new(cwd))
+                            .send_request(NewSessionRequest::new(cwd).additional_directories(additional))
                             .block_task()
                             .await?;
                         (created.session_id, created.config_options)
@@ -389,6 +413,7 @@ async fn drive(
                         lost,
                         config: options.as_deref().map(config),
                         refused,
+                        additional: given,
                     }));
                 }
                 cx.incoming_closed().await;
@@ -465,12 +490,14 @@ async fn continue_session(
     cx: &ConnectionTo<Agent>,
     capabilities: &AgentCapabilities,
     id: &SessionId,
-    cwd: &Path,
+    (cwd, additional): (&Path, &[PathBuf]),
     replaying: &AtomicBool,
 ) -> Result<(&'static str, Options), String> {
     if capabilities.session_capabilities.resume.is_some() {
+        let request =
+            ResumeSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec());
         return cx
-            .send_request(ResumeSessionRequest::new(id.clone(), cwd))
+            .send_request(request)
             .block_task()
             .await
             .map(|resumed| ("session/resume", resumed.config_options))
@@ -481,7 +508,9 @@ async fn continue_session(
     }
     replaying.store(true, Ordering::Relaxed);
     let loaded = cx
-        .send_request(LoadSessionRequest::new(id.clone(), cwd))
+        .send_request(
+            LoadSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec()),
+        )
         .block_task()
         .await;
     replaying.store(false, Ordering::Relaxed);
@@ -497,11 +526,14 @@ async fn fork(
     capabilities: &AgentCapabilities,
     id: &SessionId,
     cwd: &Path,
+    additional: &[PathBuf],
 ) -> Result<(SessionId, Options), String> {
     if capabilities.session_capabilities.fork.is_none() {
         return Err("the agent cannot fork sessions".into());
     }
-    cx.send_request(ForkSessionRequest::new(id.clone(), cwd))
+    let request =
+        ForkSessionRequest::new(id.clone(), cwd).additional_directories(additional.to_vec());
+    cx.send_request(request)
         .block_task()
         .await
         .map(|forked| (forked.session_id, forked.config_options))

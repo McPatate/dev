@@ -1,0 +1,825 @@
+//! Workspaces: the unit of work. A workspace holds the sessions (their
+//! conversations are keyed by its home) and any number of git trees, each a
+//! working tree on a branch of some repository, carrying a stack: the chain of
+//! branches, and their PRs, that build on each other.
+//!
+//! A named workspace is made by the user, with a home of dev's own at
+//! `workspaces/<dir>` of the data dir (its trees beneath it, one directory each),
+//! or adopting an existing folder as its home and first tree (the trees added
+//! later go to `workspaces/<dir>`). They are kept in `workspaces.json` in the
+//! state dir. Every other home is a workspace of one tree without a name: a
+//! context of old (a PR or branch worktree under `worktrees/`), or a folder with
+//! a stored conversation; nothing is kept for those.
+//!
+//! What an agent of the workspace makes joins it (see [`link`]): a repository
+//! that appears in the home becomes a tree, a branch made in a tree joins its
+//! stack, and the PR of a stack's branch, once known, is attached.
+
+pub mod link;
+pub mod trees;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::changes::Review;
+use crate::contexts::{self, Context};
+use crate::root::Layout;
+use crate::state::{Daemon, lock, now};
+use crate::store;
+use crate::wire::RpcError;
+
+const FILE: &str = "workspaces.json";
+/// Where the homes of the workspaces dev makes go, in the data dir.
+pub const WORKSPACES: &str = "workspaces";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    /// Resolved.
+    pub home: PathBuf,
+    /// Its home is dev's own `dir`; else an adopted folder.
+    #[serde(default)]
+    pub made: bool,
+    /// Where the trees dev makes for it go: `workspaces/<dir>` of the data
+    /// dir, named once and kept across renames.
+    pub dir: PathBuf,
+    #[serde(default)]
+    pub trees: Vec<TreeMeta>,
+    #[serde(default)]
+    pub created: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TreeMeta {
+    /// Resolved.
+    pub path: PathBuf,
+    /// `owner/name` on GitHub, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Its stack, bottom first.
+    #[serde(default)]
+    pub stack: Vec<Link>,
+    /// An agent of the workspace made it; the user added the others.
+    #[serde(default)]
+    pub auto: bool,
+    /// The local branches when last looked at, so that new ones stand out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<String>,
+}
+
+/// A branch of a stack, and its PR once known.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct Link {
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// What its PR was last seen as: `OPEN`, `CLOSED` or `MERGED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<bool>,
+    /// Joined automatically.
+    #[serde(default)]
+    pub auto: bool,
+}
+
+impl Link {
+    pub fn branch(branch: &str, base: Option<String>, auto: bool) -> Self {
+        Self {
+            branch: branch.to_owned(),
+            base,
+            pr: None,
+            state: None,
+            draft: None,
+            auto,
+        }
+    }
+
+    fn entry(&self) -> Value {
+        let mut entry = json!({ "branch": self.branch });
+        if let Some(base) = &self.base {
+            entry["base"] = base.as_str().into();
+        }
+        if let Some(pr) = self.pr {
+            entry["pr"] = pr.into();
+        }
+        if let Some(state) = &self.state {
+            entry["state"] = state.as_str().into();
+        }
+        if let Some(draft) = self.draft {
+            entry["draft"] = draft.into();
+        }
+        if self.auto {
+            entry["auto"] = true.into();
+        }
+        entry
+    }
+}
+
+impl Workspace {
+    pub fn tree(&self, path: &Path) -> Option<&TreeMeta> {
+        self.trees.iter().find(|tree| tree.path == path)
+    }
+
+    pub fn tree_mut(&mut self, path: &Path) -> Option<&mut TreeMeta> {
+        self.trees.iter_mut().find(|tree| tree.path == path)
+    }
+
+    /// Where its agents work: its trees that exist, and the first of them for a
+    /// home of dev's own (the harnesses read a repository's instructions and
+    /// settings from their cwd alone), its home for an adopted one.
+    pub fn layout(&self) -> Layout {
+        let trees: Vec<PathBuf> = self
+            .trees
+            .iter()
+            .map(|tree| tree.path.clone())
+            .filter(|path| path.is_dir())
+            .collect();
+        let cwd = match trees.first() {
+            Some(first) if self.made => first.clone(),
+            _ => self.home.clone(),
+        };
+        Layout {
+            home: self.home.clone(),
+            trees,
+            cwd,
+            name: Some(self.name.clone()),
+        }
+    }
+
+    /// A directory name free in `dir` for a new tree of `repo` (`owner/name`):
+    /// the repository's name, suffixed from the second on.
+    pub fn free_tree_path(&self, repo: &str) -> PathBuf {
+        let name = repo.rsplit('/').next().unwrap_or(repo);
+        (1..)
+            .map(|n| match n {
+                1 => self.dir.join(name),
+                n => self.dir.join(format!("{name}-{n}")),
+            })
+            .find(|path| !path.exists() && self.tree(path).is_none())
+            .expect("some name is free")
+    }
+}
+
+/// The named workspaces, as kept in the state dir.
+pub struct Workspaces {
+    file: PathBuf,
+    list: Mutex<Vec<Workspace>>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Kept {
+    workspaces: Vec<Workspace>,
+}
+
+impl Workspaces {
+    /// What is kept in `state`, the daemon's state dir.
+    pub fn load(state: &Path) -> Self {
+        let file = state.join(FILE);
+        let list = match std::fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice::<Kept>(&bytes) {
+                Ok(kept) => kept.workspaces,
+                Err(error) => {
+                    tracing::warn!("cannot read {}: {error}", file.display());
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        Self {
+            file,
+            list: Mutex::new(list),
+        }
+    }
+
+    fn list(&self) -> MutexGuard<'_, Vec<Workspace>> {
+        lock(&self.list)
+    }
+
+    pub fn all(&self) -> Vec<Workspace> {
+        self.list().clone()
+    }
+
+    /// Changes the workspaces with `change`, then keeps them, replaced at once.
+    pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Workspace>) -> T) -> T {
+        let mut list = self.list();
+        let result = change(&mut list);
+        self.keep(&list);
+        result
+    }
+
+    /// Changes the workspaces with `change`, and keeps them if it says it
+    /// changed them; whether it did.
+    pub fn update(&self, change: impl FnOnce(&mut Vec<Workspace>) -> bool) -> bool {
+        let mut list = self.list();
+        let changed = change(&mut list);
+        if changed {
+            self.keep(&list);
+        }
+        changed
+    }
+
+    fn keep(&self, list: &[Workspace]) {
+        let kept = Kept {
+            workspaces: list.to_vec(),
+        };
+        let bytes = serde_json::to_vec_pretty(&kept).expect("workspaces serialize");
+        if let Err(error) = store::write_private(&self.file, &bytes) {
+            tracing::warn!(
+                "cannot keep the workspaces in {}: {error}",
+                self.file.display()
+            );
+        }
+    }
+
+    /// The home of the named workspace whose home or tree `path` is.
+    pub fn home_of(&self, path: &Path) -> Option<PathBuf> {
+        self.list()
+            .iter()
+            .find(|w| w.home == path || w.tree(path).is_some())
+            .map(|w| w.home.clone())
+    }
+
+    pub fn by_home(&self, home: &Path) -> Option<Workspace> {
+        self.list().iter().find(|w| w.home == home).cloned()
+    }
+
+    /// The named workspace `key` names: its name, or its home or a tree's path.
+    pub fn find(&self, key: &str) -> Option<Workspace> {
+        let list = self.list();
+        let path = Path::new(key);
+        list.iter()
+            .find(|w| w.name == key)
+            .or_else(|| {
+                path.is_absolute()
+                    .then(|| {
+                        let path = store::resolve(path);
+                        list.iter()
+                            .find(|w| w.home == path || w.tree(&path).is_some())
+                    })
+                    .flatten()
+            })
+            .cloned()
+    }
+}
+
+/// Why `name` cannot name a workspace, if it cannot.
+pub fn invalid_name(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() || name.chars().count() > 64 {
+        Some("a workspace name has 1 to 64 characters")
+    } else if name.chars().any(char::is_control) {
+        Some("a workspace name has no control characters")
+    } else {
+        None
+    }
+}
+
+/// `name` as a directory name: what is not alphanumeric, `-`, `_` or `.` becomes `-`.
+pub fn slug(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_start_matches('.').to_owned();
+    if slug.is_empty() {
+        "workspace".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// A workspace as `dev/workspaces` lists it, the state of its trees' work
+/// trees aside.
+struct Listed {
+    entry: Value,
+    /// The paths of the entry's trees, in its order.
+    trees: Vec<PathBuf>,
+}
+
+/// The name a context of old is listed under: its PR, else its branch.
+fn context_name(context: &Context) -> String {
+    match (context.number, &context.branch) {
+        (Some(number), _) => format!("{}#{number}", context.repo),
+        (None, Some(branch)) => format!("{}:{branch}", context.repo),
+        (None, None) => context.repo.clone(),
+    }
+}
+
+fn tree_entry(daemon: &Daemon, path: &Path, layout: &Layout) -> Value {
+    let review = daemon.tree(path).review().unwrap_or_default();
+    let mut entry = json!({
+        "path": path,
+        "review": review.hunks,
+        "review_files": review.files,
+    });
+    if layout.cwd == path {
+        entry["cwd"] = true.into();
+    }
+    if !path.is_dir() {
+        entry["missing"] = true.into();
+    }
+    entry
+}
+
+/// The named workspace `workspace` as listed.
+fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
+    let layout = workspace.layout();
+    let trees: Vec<Value> = workspace
+        .trees
+        .iter()
+        .map(|tree| {
+            let mut entry = tree_entry(daemon, &tree.path, &layout);
+            let context = contexts::of(&tree.path).filter(|c| c.path == tree.path);
+            entry["kind"] = match &context {
+                Some(_) => "worktree",
+                None if tree.path == workspace.home => "home",
+                None => "clone",
+            }
+            .into();
+            if let Some(repo) = &tree.repo {
+                entry["repo"] = repo.as_str().into();
+            }
+            let mut stack = tree.stack.clone();
+            if let Some(context) = &context {
+                link::overlay(&mut stack, context);
+            }
+            entry["stack"] = stack.iter().map(Link::entry).collect::<Vec<_>>().into();
+            if tree.auto {
+                entry["auto"] = true.into();
+            }
+            entry
+        })
+        .collect();
+    let mut entry = json!({
+        "name": workspace.name,
+        "home": workspace.home,
+        "kind": if workspace.made { "made" } else { "adopted" },
+        "cwd": layout.cwd,
+        "trees": trees,
+    });
+    if !workspace.home.is_dir() {
+        entry["missing"] = true.into();
+    }
+    Listed {
+        entry,
+        trees: workspace.trees.iter().map(|t| t.path.clone()).collect(),
+    }
+}
+
+/// A context of old, a workspace of its one tree.
+fn context(daemon: &Daemon, context: &Context) -> Listed {
+    let layout = Layout::single(&context.path);
+    let mut tree = tree_entry(daemon, &context.path, &layout);
+    tree["kind"] = "worktree".into();
+    tree["repo"] = context.repo.as_str().into();
+    let mut stack = Vec::new();
+    link::overlay(&mut stack, context);
+    tree["stack"] = stack.iter().map(Link::entry).collect::<Vec<_>>().into();
+    Listed {
+        entry: json!({
+            "name": context_name(context),
+            "home": context.path,
+            "kind": "context",
+            "cwd": context.path,
+            "trees": [tree],
+        }),
+        trees: vec![context.path.clone()],
+    }
+}
+
+/// A folder with a stored conversation, a workspace of itself.
+fn folder(daemon: &Daemon, path: &Path) -> Listed {
+    let layout = Layout::single(path);
+    let git = path.ancestors().any(|dir| dir.join(".git").exists());
+    let trees: Vec<Value> = if git {
+        let mut tree = tree_entry(daemon, path, &layout);
+        tree["kind"] = "home".into();
+        vec![tree]
+    } else {
+        Vec::new()
+    };
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let mut entry = json!({
+        "name": name,
+        "home": path,
+        "kind": "folder",
+        "cwd": path,
+        "trees": trees,
+    });
+    if !path.is_dir() {
+        entry["missing"] = true.into();
+    }
+    Listed {
+        entry,
+        trees: if git {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Every workspace: the named ones by name, then the contexts, then the
+/// folders. No git run, no network.
+fn every(daemon: &Daemon) -> Vec<Listed> {
+    let named_list = daemon.workspaces.all();
+    let mut sorted = named_list.clone();
+    sorted.sort_by_key(|w| w.name.to_lowercase());
+    let taken = |path: &Path| {
+        named_list
+            .iter()
+            .any(|w| w.home == path || w.tree(path).is_some())
+    };
+    let mut listed: Vec<Listed> = sorted.iter().map(|w| named(daemon, w)).collect();
+    listed.extend(
+        contexts::scan(&daemon.data)
+            .iter()
+            .filter(|c| !taken(&c.path))
+            .map(|c| context(daemon, c)),
+    );
+    let dev_owned = [
+        daemon.data.join(contexts::WORKTREES),
+        daemon.data.join(WORKSPACES),
+    ];
+    for stored in daemon.stored_roots() {
+        if dev_owned.iter().any(|dir| stored.root.starts_with(dir)) || taken(&stored.root) {
+            continue;
+        }
+        listed.push(folder(daemon, &stored.root));
+    }
+    for item in &mut listed {
+        let home = PathBuf::from(item.entry["home"].as_str().unwrap_or_default());
+        item.entry["sessions"] = daemon.sessions_of(&home);
+    }
+    listed
+}
+
+/// What `dev/workspaces/changed` tells: [`list`] without the state of the
+/// work trees. No git run.
+pub fn listed(daemon: &Daemon) -> Value {
+    let entries: Vec<Value> = every(daemon).into_iter().map(|l| l.entry).collect();
+    json!({ "workspaces": entries })
+}
+
+/// `dev/workspaces`: every workspace with its trees, each with the state of its
+/// work tree against its upstream. No network.
+pub async fn list(daemon: &Daemon) -> Result<Value, RpcError> {
+    let mut listed = every(daemon);
+    let paths: Vec<PathBuf> = listed.iter().flat_map(|l| l.trees.clone()).collect();
+    let statuses = futures::future::join_all(paths.iter().map(|path| contexts::status(path))).await;
+    let mut statuses = paths.into_iter().zip(statuses);
+    for item in &mut listed {
+        let Some(trees) = item.entry["trees"].as_array_mut() else {
+            continue;
+        };
+        for tree in trees.iter_mut() {
+            let Some((_, status)) = statuses.next() else {
+                break;
+            };
+            match status {
+                Ok(status) => {
+                    tree["branch"] = status.branch.clone().into();
+                    tree["head"] = status.head.clone().into();
+                    tree["dirty"] = status.dirty.into();
+                    tree["ahead"] = status.ahead.into();
+                    tree["behind"] = status.behind.into();
+                }
+                Err(error) => tree["error"] = format!("{error:#}").into(),
+            }
+        }
+    }
+    let entries: Vec<Value> = listed.into_iter().map(|l| l.entry).collect();
+    Ok(json!({ "workspaces": entries }))
+}
+
+/// The entry of the workspace whose home is `home`, as listed.
+pub fn entry(daemon: &Daemon, home: &Path) -> Value {
+    every(daemon)
+        .into_iter()
+        .map(|l| l.entry)
+        .find(|entry| entry["home"].as_str().map(Path::new) == Some(home))
+        .unwrap_or(Value::Null)
+}
+
+/// What waits for review in the trees of `layout`.
+pub fn review(daemon: &Daemon, layout: &Layout) -> Review {
+    let mut total = Review::default();
+    for tree in &layout.trees {
+        let review = daemon.tree(tree).review().unwrap_or_default();
+        total.hunks += review.hunks;
+        total.files += review.files;
+    }
+    total
+}
+
+#[derive(Deserialize)]
+pub struct Create {
+    name: String,
+    /// A folder to adopt as its home and first tree.
+    adopt: Option<String>,
+    /// A first tree, as `dev/workspace/addTree` takes it.
+    #[serde(flatten)]
+    tree: trees::Add,
+}
+
+/// `dev/workspace/create`: a named workspace, with a home of dev's own (and a
+/// first tree if one is given) or the folder `adopt`.
+pub async fn create(
+    daemon: &Daemon,
+    outbox: &crate::state::Outbox,
+    create: Create,
+) -> Result<Value, RpcError> {
+    let name = create.name.trim().to_owned();
+    if let Some(why) = invalid_name(&name) {
+        return Err(RpcError::invalid_params(format!("{name:?}: {why}")));
+    }
+    if daemon.workspaces.find(&name).is_some() {
+        return Err(RpcError::new(format!(
+            "a workspace is named {name} already"
+        )));
+    }
+    let root = daemon.data.join(WORKSPACES);
+    let free_dir = |slug: &str| {
+        let taken = daemon.workspaces.all();
+        (1..)
+            .map(|n| match n {
+                1 => root.join(slug),
+                n => root.join(format!("{slug}-{n}")),
+            })
+            .find(|dir| !dir.exists() && taken.iter().all(|w| &w.dir != dir))
+            .expect("some name is free")
+    };
+    let workspace = match create.adopt {
+        Some(folder) => {
+            if !create.tree.is_empty() {
+                return Err(RpcError::invalid_params(
+                    "adopt a folder, or give a first tree: not both",
+                ));
+            }
+            let path = Path::new(&folder);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(RpcError::invalid_params(format!(
+                    "{folder} is not an absolute path to a folder"
+                )));
+            }
+            let home = store::resolve(path);
+            if let Some(owner) = daemon.workspaces.home_of(&home) {
+                return Err(RpcError::new(format!(
+                    "{} is in the workspace at {} already",
+                    home.display(),
+                    owner.display()
+                )));
+            }
+            let mut trees = Vec::new();
+            if crate::snapshot::Repo::open(&home).await.is_ok() {
+                trees.push(link::tree_meta(&home, false).await);
+            }
+            Workspace {
+                name: name.clone(),
+                dir: free_dir(&slug(&name)),
+                home,
+                made: false,
+                trees,
+                created: now(),
+            }
+        }
+        None => {
+            let dir = free_dir(&slug(&name));
+            std::fs::create_dir_all(&dir).map_err(|error| {
+                RpcError::new(format!("cannot make {}: {error}", dir.display()))
+            })?;
+            let dir = store::resolve(&dir);
+            Workspace {
+                name: name.clone(),
+                home: dir.clone(),
+                dir,
+                made: true,
+                trees: Vec::new(),
+                created: now(),
+            }
+        }
+    };
+    let home = workspace.home.clone();
+    let first = !create.tree.is_empty();
+    daemon.workspaces.change(|list| list.push(workspace));
+    daemon.relayout(&home);
+    tracing::info!("made the workspace {name} at {}", home.display());
+    if first {
+        let added = trees::add(daemon, outbox, &home, create.tree).await;
+        if let Err(error) = added {
+            changed(daemon);
+            return Err(RpcError::new(format!(
+                "the workspace {name} was made, without its first tree: {}",
+                error.message
+            )));
+        }
+    }
+    changed(daemon);
+    Ok(entry(daemon, &home))
+}
+
+#[derive(Deserialize)]
+pub struct Rename {
+    workspace: String,
+    name: String,
+}
+
+/// `dev/workspace/rename`. A workspace without a name gets one: it is kept from
+/// then on, adopted as it is.
+pub async fn rename(daemon: &Daemon, rename: Rename) -> Result<Value, RpcError> {
+    let name = rename.name.trim().to_owned();
+    if let Some(why) = invalid_name(&name) {
+        return Err(RpcError::invalid_params(format!("{name:?}: {why}")));
+    }
+    if let Some(other) = daemon.workspaces.find(&name)
+        && Some(&other.home)
+            != daemon
+                .workspaces
+                .find(&rename.workspace)
+                .as_ref()
+                .map(|w| &w.home)
+    {
+        return Err(RpcError::new(format!(
+            "a workspace is named {name} already"
+        )));
+    }
+    let home = match daemon.workspaces.find(&rename.workspace) {
+        Some(workspace) => {
+            daemon.workspaces.change(|list| {
+                if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home) {
+                    held.name = name.clone();
+                }
+            });
+            workspace.home
+        }
+        None => {
+            let home = unnamed(daemon, &rename.workspace)?;
+            let mut trees = Vec::new();
+            if crate::snapshot::Repo::open(&home).await.is_ok() {
+                trees.push(link::tree_meta(&home, false).await);
+            }
+            let root = daemon.data.join(WORKSPACES);
+            let slug = slug(&name);
+            let dir = (1..)
+                .map(|n| match n {
+                    1 => root.join(&slug),
+                    n => root.join(format!("{slug}-{n}")),
+                })
+                .find(|dir| !dir.exists())
+                .expect("some name is free");
+            daemon.workspaces.change(|list| {
+                list.push(Workspace {
+                    name: name.clone(),
+                    home: home.clone(),
+                    made: false,
+                    dir,
+                    trees,
+                    created: now(),
+                });
+            });
+            home
+        }
+    };
+    daemon.relayout(&home);
+    changed(daemon);
+    Ok(entry(daemon, &home))
+}
+
+/// The home of the workspace without a name `key` is: a context's path or a
+/// folder with a stored conversation.
+fn unnamed(daemon: &Daemon, key: &str) -> Result<PathBuf, RpcError> {
+    let path = Path::new(key);
+    let unknown = || RpcError::new(format!("there is no workspace {key}"));
+    if !path.is_absolute() {
+        return Err(unknown());
+    }
+    let path = store::resolve(path);
+    let known = contexts::of(&path).is_some_and(|c| c.path == path)
+        || store::has_conversation(daemon.sessions_dir(), &path);
+    if known { Ok(path) } else { Err(unknown()) }
+}
+
+#[derive(Deserialize)]
+pub struct Delete {
+    workspace: String,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `dev/workspace/delete`: deletes the workspace, its trees of dev's own and
+/// its stored conversation; an adopted home stays where it is. Refused without
+/// `confirm`, and without `force` while it holds work a deletion would lose:
+/// uncommitted or unpushed work in a tree, a turn running, an unsubmitted
+/// review, a stored conversation.
+pub async fn delete(daemon: &Daemon, delete: Delete) -> Result<Value, RpcError> {
+    if !delete.confirm {
+        return Err(RpcError::new(format!(
+            "deleting the workspace {} loses its sessions and the trees dev made for it: ask the user, then send confirm: true",
+            delete.workspace
+        )));
+    }
+    let Some(workspace) = daemon.workspaces.find(&delete.workspace) else {
+        let home = unnamed(daemon, &delete.workspace)?;
+        return delete_unnamed(daemon, &home, delete.force).await;
+    };
+    let home = workspace.home.clone();
+    if !delete.force {
+        if store::has_conversation(daemon.sessions_dir(), &home) {
+            return Err(RpcError::new(format!(
+                "the workspace {} is kept: it has a stored conversation; delete it with force to lose that",
+                workspace.name
+            )));
+        }
+        for tree in workspace.trees.iter().filter(|t| t.path != home) {
+            if let Some(why) = trees::unsafe_to_remove(daemon, &tree.path).await {
+                return Err(RpcError::new(format!(
+                    "the workspace {} is kept: its tree {} {why}; delete it with force to lose that",
+                    workspace.name,
+                    tree.path.display()
+                )));
+            }
+        }
+    }
+    for tree in workspace.trees.iter().filter(|t| t.path != home) {
+        if let Err(error) = trees::drop_tree(daemon, &tree.path, true).await {
+            tracing::warn!(
+                "cannot remove the tree {}: {}",
+                tree.path.display(),
+                error.message
+            );
+        }
+    }
+    daemon
+        .workspaces
+        .change(|list| list.retain(|w| w.home != home));
+    if workspace.made {
+        daemon.forget(&home);
+        if let Err(error) = std::fs::remove_dir_all(&workspace.dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("cannot remove {}: {error}", workspace.dir.display());
+        }
+    } else {
+        daemon.forget_root(&home);
+        let _ = std::fs::remove_dir(&workspace.dir);
+    }
+    tracing::info!("deleted the workspace {}", workspace.name);
+    changed(daemon);
+    Ok(json!({}))
+}
+
+async fn delete_unnamed(daemon: &Daemon, home: &Path, force: bool) -> Result<Value, RpcError> {
+    if contexts::of(home).is_some_and(|c| c.path == home) {
+        if !force && store::has_conversation(daemon.sessions_dir(), home) {
+            return Err(RpcError::new(format!(
+                "the workspace at {} is kept: it has a stored conversation; delete it with force to lose that",
+                home.display()
+            )));
+        }
+        return contexts::remove(daemon, home, force).await;
+    }
+    if !force {
+        return Err(RpcError::new(format!(
+            "the workspace at {} is kept: it has a stored conversation; delete it with force to lose that",
+            home.display()
+        )));
+    }
+    daemon.forget_root(home);
+    changed(daemon);
+    Ok(json!({}))
+}
+
+/// Tells the editors the workspaces changed, unless they are as last told:
+/// `dev/workspaces/changed` to the watchers of `dev/roots`. Whether it told.
+pub fn changed(daemon: &Daemon) -> bool {
+    crate::contexts::poll::contexts_changed(daemon)
+}
+
+/// Sends `dev/workspaces/changed` unless the list is as last told, `told`;
+/// whether it did.
+pub fn tell(daemon: &Daemon, told: &mut Option<Value>) -> bool {
+    let now = listed(daemon);
+    if told.as_ref() == Some(&now) {
+        return false;
+    }
+    daemon.tell_watchers("dev/workspaces/changed", now.clone());
+    *told = Some(now);
+    true
+}

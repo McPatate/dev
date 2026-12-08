@@ -1,0 +1,400 @@
+//! Workspaces: their trees, what their agents make joining them, their
+//! sessions across trees, and the wire of old still answered for a home that
+//! is its own one tree.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Client, Fixture, git, git_out, updates};
+use serde_json::{Value, json};
+
+/// A repository with one commit on `main` and `origin` pointing at
+/// `https://github.com/acme/<name>.git`, at `dir/name`, as an agent would clone it.
+fn clone_at(dir: &Path, name: &str) -> PathBuf {
+    let repo = dir.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let url = format!("https://github.com/acme/{name}.git");
+    git(&repo, &["remote", "add", "origin", &url]);
+    std::fs::write(repo.join("README"), format!("{name}\n")).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    repo.canonicalize().unwrap()
+}
+
+fn listed(client: &mut Client, home: &Path) -> Value {
+    let all = client.call("dev/workspaces", json!({}));
+    all["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["home"] == json!(home))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn tree_paths(workspace: &Value) -> Vec<String> {
+    workspace["trees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn reviewed_files(client: &mut Client, root: &Path) -> Vec<String> {
+    let review = client.call("dev/review", json!({ "root": root }));
+    review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            format!(
+                "{} {}",
+                f["status"].as_str().unwrap(),
+                f["path"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// The origin of the first range of lines of `path` in the tree at `root`.
+fn origin(client: &mut Client, root: &Path, path: &str) -> Value {
+    let file = client.call("dev/reviewFile", json!({ "root": root, "path": path }));
+    let index = file["lines"][0]["origin"].as_u64().unwrap() as usize;
+    file["origins"][index].clone()
+}
+
+/// The agent's text in the notifications of a turn.
+fn chunks(notifications: &[Value]) -> String {
+    updates(notifications)
+        .iter()
+        .filter(|u| u["kind"] == "message")
+        .filter_map(|u| u["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_session_edits_two_trees_of_two_repositories_in_one_turn() {
+    let fixture = Fixture::with_agent("ws-two", " --dirs --resume");
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "safetensors 0.9" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    assert_eq!(created["kind"], "made");
+    assert_eq!(created["name"], "safetensors 0.9");
+    assert!(
+        home.ends_with("data/workspaces/safetensors-0.9"),
+        "{home:?}"
+    );
+    assert_eq!(created["trees"], json!([]));
+    let told = watcher.find(|m| {
+        m["method"] == "dev/workspaces/changed"
+            && m["params"]["workspaces"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|w| w["name"] == "safetensors 0.9"))
+    });
+    assert_eq!(told["params"]["workspaces"][0]["home"], json!(home));
+
+    // Repositories an agent clones into the home join the workspace once its turn ends.
+    let alpha = clone_at(&home, "alpha");
+    let beta = clone_at(&home, "beta");
+    let root = home.to_str().unwrap();
+    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": "clone them" }));
+    assert!(response.get("error").is_none(), "{response}");
+    let workspace = listed(&mut client, &home);
+    let mut trees = tree_paths(&workspace);
+    trees.sort();
+    assert_eq!(trees, [alpha.to_str().unwrap(), beta.to_str().unwrap()]);
+    let first = &workspace["trees"][0];
+    assert_eq!(first["auto"], true);
+    assert_eq!(first["kind"], "clone");
+    assert!(first["repo"] == "acme/alpha" || first["repo"] == "acme/beta");
+    assert_eq!(first["stack"][0]["branch"], "main");
+    assert_eq!(first["branch"], "main");
+    assert_eq!(first["dirty"], false);
+
+    // One turn edits both trees: each tree's change set has its own edit.
+    let note = format!(
+        "[edit {}] from alpha\n[edit {}] from beta",
+        alpha.join("a.txt").display(),
+        beta.join("b.txt").display()
+    );
+    let (response, updates) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    assert!(response.get("error").is_none(), "{response}");
+    let said = chunks(&updates);
+    // The agent goes on in its home, with the trees as additional directories,
+    // and is told of them once.
+    let place = said
+        .split("PLACE:")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .unwrap()
+        .to_owned();
+    let (cwd, dirs) = place.split_once(' ').unwrap();
+    assert_eq!(cwd, root);
+    let mut dirs: Vec<&str> = dirs.split(',').collect();
+    dirs.sort();
+    assert_eq!(dirs, [alpha.to_str().unwrap(), beta.to_str().unwrap()]);
+    assert!(said.contains("<workspace>"), "{said}");
+    assert!(said.contains(&format!("- {}", alpha.display())), "{said}");
+    assert_eq!(reviewed_files(&mut client, &alpha), ["A a.txt"]);
+    assert_eq!(reviewed_files(&mut client, &beta), ["A b.txt"]);
+    let from_alpha = origin(&mut client, &alpha, "a.txt");
+    assert_eq!(from_alpha["author"], "agent");
+    // The agent was started again for its new directories: its own count of
+    // turns, which names its calls, starts over.
+    assert_eq!(from_alpha["tool"], "edit-1-1");
+    assert_eq!(from_alpha["turn"], 2);
+    let from_beta = origin(&mut client, &beta, "b.txt");
+    assert_eq!(from_beta["tool"], "edit-1-2");
+    assert_eq!(from_beta["turn"], 2);
+    // The home, no tree, has no review of its own.
+    assert!(client.call_raw("dev/review", json!({ "root": root }))["error"].is_object());
+
+    // The workspace's sessions are its, whichever of its paths names it.
+    let send = client.send(
+        "dev/send",
+        json!({ "root": alpha, "raw": true, "note": "again" }),
+    );
+    let mut seen = Vec::new();
+    loop {
+        let message = client.read();
+        if message["id"] == send {
+            assert!(message.get("error").is_none(), "{message}");
+            break;
+        }
+        if message["method"] == "dev/permission" {
+            assert_eq!(message["params"]["root"], json!(home));
+            client.allow(&message["params"]);
+        }
+        seen.push(message);
+    }
+    assert!(!chunks(&seen).contains("<workspace>"));
+    let roots = client.call("dev/roots", json!({}));
+    let entry = &roots["roots"][0];
+    assert_eq!(entry["root"], json!(home));
+    assert_eq!(entry["workspace"], "safetensors 0.9");
+    assert_eq!(entry["turns"], 3);
+    assert_eq!(entry["review_files"], 2);
+
+    // A sketch turn diffs each tree against its own baseline.
+    std::fs::write(beta.join("README"), "beta, edited\n").unwrap();
+    let (response, updates) = client.turn(json!({ "root": root, "note": "look" }));
+    assert!(response.get("error").is_none(), "{response}");
+    let started = updates
+        .iter()
+        .filter(|n| n["method"] == "dev/update")
+        .map(|n| &n["params"]["update"])
+        .find(|u| u["kind"] == "turn_started")
+        .unwrap()
+        .clone();
+    let stat = started["diff_stat"].as_str().unwrap();
+    assert!(stat.contains(&format!("{}:", beta.display())), "{stat}");
+    assert!(!stat.contains(&format!("{}:", alpha.display())), "{stat}");
+}
+
+#[test]
+fn a_tree_added_later_moves_no_running_agent_and_new_branches_join_stacks() {
+    let fixture = Fixture::with_agent("ws-branch", " --dirs --resume");
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let refreshed = client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    assert_eq!(tree_paths(&refreshed), [alpha.to_str().unwrap()]);
+    assert_eq!(refreshed["cwd"], json!(alpha));
+
+    // An agent's first turn starts in the first tree, the home given besides.
+    let root = home.to_str().unwrap();
+    let (_, updates) = client.turn(json!({ "root": root, "raw": true, "note": "go" }));
+    let said = chunks(&updates);
+    assert!(
+        said.contains(&format!("PLACE:{} {}", alpha.display(), home.display())),
+        "{said}"
+    );
+    assert!(alpha.join("agent_output.txt").exists());
+
+    // A branch made on the stack joins it; one that does not build on it does not.
+    git(&alpha, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(alpha.join("f.txt"), "f\n").unwrap();
+    git(&alpha, &["add", "f.txt"]);
+    git(&alpha, &["commit", "-q", "-m", "feat"]);
+    git(&alpha, &["checkout", "-q", "--orphan", "elsewhere"]);
+    git(&alpha, &["rm", "-rq", "--cached", "."]);
+    git(
+        &alpha,
+        &["commit", "-q", "--allow-empty", "-m", "unrelated"],
+    );
+    git(&alpha, &["checkout", "-q", "-f", "feat"]);
+    let (_, _) = client.turn(json!({ "root": root, "raw": true, "note": "branch" }));
+    let workspace = listed(&mut client, &home);
+    let stack: Vec<(Value, Value, Value)> = workspace["trees"][0]["stack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["branch"].clone(), l["base"].clone(), l["auto"].clone()))
+        .collect();
+    assert_eq!(
+        stack,
+        [
+            (json!("main"), Value::Null, json!(true)),
+            (json!("feat"), json!("main"), json!(true)),
+        ]
+    );
+    assert_eq!(workspace["trees"][0]["branch"], "feat");
+
+    // A second repository: the agent that runs is given it with its next turn.
+    let beta = clone_at(&home, "beta");
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    let (_, updates) = client.turn(json!({ "root": root, "raw": true, "note": "more" }));
+    let said = chunks(&updates);
+    let expected = format!(
+        "PLACE:{} {},{}",
+        alpha.display(),
+        home.display(),
+        beta.display()
+    );
+    assert!(said.contains(&expected), "{said}");
+    assert!(said.contains("<workspace>"), "{said}");
+}
+
+#[test]
+fn trees_and_workspaces_are_removed_without_losing_work() {
+    let fixture = Fixture::new("ws-remove");
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let beta = clone_at(&home, "beta");
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+
+    std::fs::write(alpha.join("README"), "dirty\n").unwrap();
+    let refused = client.call_raw("dev/workspace/removeTree", json!({ "path": alpha }));
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("uncommitted changes"), "{message}");
+    assert!(alpha.exists());
+    client.call(
+        "dev/workspace/removeTree",
+        json!({ "path": alpha, "force": true }),
+    );
+    assert!(!alpha.exists());
+    assert_eq!(
+        tree_paths(&listed(&mut client, &home)),
+        [beta.to_str().unwrap()]
+    );
+
+    // A stored conversation, or a tree's unpushed commit, keeps the workspace.
+    let root = home.to_str().unwrap();
+    client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    let refused = client.call_raw("dev/workspace/delete", json!({ "workspace": "w" }));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirm")
+    );
+    let refused = client.call_raw(
+        "dev/workspace/delete",
+        json!({ "workspace": "w", "confirm": true }),
+    );
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("stored conversation"), "{message}");
+    assert!(home.exists());
+    client.call(
+        "dev/workspace/delete",
+        json!({ "workspace": "w", "confirm": true, "force": true }),
+    );
+    assert!(!home.exists());
+    assert_eq!(listed(&mut client, &home), Value::Null);
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(roots["roots"], json!([]));
+}
+
+#[test]
+fn an_adopted_folder_keeps_its_conversation_and_the_old_wire() {
+    let mut fixture = Fixture::new("ws-adopt");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.canonicalize().unwrap();
+    let mut client = fixture.client();
+    client.turn(json!({ "root": root, "raw": true, "note": "before" }));
+
+    // Without a name, it is listed as a folder of its own.
+    let folder = listed(&mut client, &repo);
+    assert_eq!(folder["kind"], "folder");
+    assert_eq!(folder["name"], "repo");
+    assert_eq!(folder["sessions"]["stored"], true);
+    assert_eq!(tree_paths(&folder), [root.as_str()]);
+
+    let adopted = client.call(
+        "dev/workspace/create",
+        json!({ "name": "dev", "adopt": root }),
+    );
+    assert_eq!(adopted["kind"], "adopted");
+    assert_eq!(adopted["home"], json!(repo));
+    assert_eq!(adopted["cwd"], json!(repo));
+    let taken = client.call_raw(
+        "dev/workspace/create",
+        json!({ "name": "dev", "adopt": root }),
+    );
+    assert!(taken["error"].is_object());
+    let renamed = client.call(
+        "dev/workspace/rename",
+        json!({ "workspace": "dev", "name": "the dev tool" }),
+    );
+    assert_eq!(renamed["name"], "the dev tool");
+
+    // What the plugin of today calls answers as before.
+    fixture.restart(false);
+    let mut client = fixture.client();
+    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    let events = subscribed["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "turn_started" && e["note"] == "before")
+    );
+    let contexts = client.call("dev/contexts", json!({}));
+    assert!(
+        contexts["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "local" && c["path"] == json!(repo))
+    );
+    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": "after" }));
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(reviewed_files(&mut client, &repo).contains(&"A agent_output.txt".to_owned()));
+    let workspace = listed(&mut client, &repo);
+    assert_eq!(workspace["name"], "the dev tool");
+    assert_eq!(workspace["trees"][0]["kind"], "home");
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(roots["roots"][0]["workspace"], "the dev tool");
+    // Its conversation is stored for its path, as before.
+    let stored = fixture.dir.join("sessions");
+    let stored: Vec<String> = std::fs::read_dir(stored)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(stored, [repo.to_str().unwrap().replace('/', "%2F")]);
+    let meta: Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .dir
+                .join("sessions")
+                .join(&stored[0])
+                .join("meta.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(meta.get("cwd").is_none(), "{meta}");
+    assert!(git_out(&repo, &["status", "--porcelain"]).contains("agent_output.txt"));
+}

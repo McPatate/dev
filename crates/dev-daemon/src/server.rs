@@ -18,8 +18,10 @@ use crate::sessions;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::store;
+use crate::tree::Tree;
 use crate::turn;
 use crate::wire::{self, RpcError};
+use crate::workspaces::{self, trees};
 
 /// Accepts connections until `dev/shutdown`.
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
@@ -96,7 +98,7 @@ struct RootParams {
 
 #[derive(Deserialize)]
 struct SessionParams {
-    /// The session of the root's context: `main` when absent.
+    /// The session of the root's workspace: `main` when absent.
     session: Option<String>,
 }
 
@@ -224,22 +226,55 @@ fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
     Ok(store::resolve(&path.components().collect::<PathBuf>()))
 }
 
-/// The root of the params and the session they name, `main` by default.
+/// The workspace whose home or tree the `root` of the params is: its
+/// conversations are keyed by its home.
+fn workspace(daemon: &Daemon, params: &Value) -> Result<Arc<Root>, RpcError> {
+    Ok(daemon.root(&daemon.home(&root_path(params)?)))
+}
+
+/// The workspace of the params and the session they name, `main` by default.
 fn conversation(
     daemon: &Daemon,
     params: &Value,
 ) -> Result<(Arc<Root>, Arc<Conversation>), RpcError> {
-    let root = daemon.root(&root_path(params)?);
+    let root = workspace(daemon, params)?;
     let SessionParams { session } = parse(params)?;
     let conversation = root.session(session.as_deref())?;
     Ok((root, conversation))
 }
 
-/// The root's git work tree, for the change sets and their review which need one.
-async fn repo(root: &Root) -> Result<Repo, RpcError> {
-    Repo::open(&root.path)
+/// The git tree the `root` of the params names, for the change sets and
+/// their review, with its work tree.
+async fn tree(daemon: &Daemon, params: &Value) -> Result<(Arc<Tree>, Repo), RpcError> {
+    let tree = daemon.tree(&daemon.tree_path(&root_path(params)?));
+    // Its workspace is listed by `dev/roots` with what waits for review.
+    daemon.root(&daemon.home(&tree.path));
+    let repo = Repo::open(&tree.path)
         .await
-        .map_err(|error| RpcError::new(format!("change sets are unavailable: {error:#}")))
+        .map_err(|error| RpcError::new(format!("change sets are unavailable: {error:#}")))?;
+    Ok((tree, repo))
+}
+
+/// The path of a per-PR request: a tree's, or a review checkout's.
+fn pr_path(daemon: &Daemon, params: &Value) -> Result<PathBuf, RpcError> {
+    Ok(daemon.tree_path(&root_path(params)?))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceParams {
+    workspace: String,
+}
+
+/// The home of the named workspace the `workspace` of the params names, or
+/// of the workspace without a name whose home it is.
+fn home(daemon: &Daemon, params: &Value) -> Result<PathBuf, RpcError> {
+    let WorkspaceParams { workspace } = parse(params)?;
+    if let Some(found) = daemon.workspaces.find(&workspace) {
+        return Ok(found.home);
+    }
+    Err(RpcError::new(format!(
+        "there is no named workspace {workspace}"
+    )))
 }
 
 async fn pr_repo(root: &Path) -> Result<Repo, RpcError> {
@@ -294,8 +329,15 @@ async fn handle(
         }
         "dev/subscribe" => {
             let (root, conversation) = conversation(daemon, params)?;
-            changes::count(&root).await;
-            root.subscribe(&conversation, conn, outbox, id);
+            let layout = root.layout();
+            let mut counted = false;
+            for path in &layout.trees {
+                let tree = daemon.tree(path);
+                changes::count(&tree).await;
+                counted |= tree.review().is_some();
+            }
+            let review = counted.then(|| daemon.review_of(&layout));
+            root.subscribe(&conversation, conn, outbox, id, review);
             daemon.github.subscribed();
             return Ok(None);
         }
@@ -353,39 +395,60 @@ async fn handle(
             }
             json!({})
         }
-        "dev/session/list" => sessions::list(&daemon.root(&root_path(params)?)),
+        "dev/session/list" => sessions::list(&*workspace(daemon, params)?),
         "dev/session/create" => {
-            let root = daemon.root(&root_path(params)?);
+            let root = workspace(daemon, params)?;
             sessions::create(daemon, &root, parse(params)?).await?
         }
-        "dev/session/rename" => {
-            sessions::rename(&daemon.root(&root_path(params)?), parse(params)?)?
-        }
-        "dev/session/close" => sessions::close(&daemon.root(&root_path(params)?), parse(params)?)?,
-        "dev/session/open" => sessions::open(&daemon.root(&root_path(params)?), parse(params)?)?,
+        "dev/session/rename" => sessions::rename(&*workspace(daemon, params)?, parse(params)?)?,
+        "dev/session/close" => sessions::close(&*workspace(daemon, params)?, parse(params)?)?,
+        "dev/session/open" => sessions::open(&*workspace(daemon, params)?, parse(params)?)?,
         "dev/session/delete" => {
-            let root = daemon.root(&root_path(params)?);
+            let root = workspace(daemon, params)?;
             sessions::delete(daemon, &root, parse(params)?)?
         }
         "dev/review" => {
-            let root = daemon.root(&root_path(params)?);
-            changes::review(&root, &repo(&root).await?).await?
+            let (tree, repo) = tree(daemon, params).await?;
+            let idle = daemon.running_in(&tree.path).is_empty();
+            changes::review(&tree, &repo, idle).await?
         }
         "dev/reviewFile" => {
-            let root = daemon.root(&root_path(params)?);
+            let (tree, repo) = tree(daemon, params).await?;
             let ReviewFile { path, fresh } = parse(params)?;
-            changes::review_file(daemon, &root, &repo(&root).await?, &path, fresh).await?
+            let running = daemon.running_in(&tree.path);
+            changes::review_file(daemon, &tree, &repo, running, &path, fresh).await?
         }
         "dev/approve" => {
-            let root = daemon.root(&root_path(params)?);
+            let (tree, repo) = tree(daemon, params).await?;
             let Approve { files, all } = parse(params)?;
-            changes::approve(&root, &repo(&root).await?, files, all).await?
+            changes::approve(&tree, &repo, files, all).await?
         }
         "dev/saved" => {
-            let root = daemon.root(&root_path(params)?);
+            let (tree, repo) = tree(daemon, params).await?;
             let Saved { path, before } = parse(params)?;
-            changes::saved(&root, &repo(&root).await?, &path, before.as_deref()).await?;
+            let running = daemon.running_in(&tree.path);
+            changes::saved(&tree, &repo, running, &path, before.as_deref()).await?;
             json!({})
+        }
+        "dev/workspaces" => workspaces::list(daemon).await?,
+        "dev/workspace/create" => workspaces::create(daemon, outbox, parse(params)?).await?,
+        "dev/workspace/rename" => workspaces::rename(daemon, parse(params)?).await?,
+        "dev/workspace/delete" => workspaces::delete(daemon, parse(params)?).await?,
+        "dev/workspace/addTree" => {
+            let home = home(daemon, params)?;
+            let mut target = params.clone();
+            if let Some(fields) = target.as_object_mut() {
+                fields.remove("workspace");
+            }
+            trees::add(daemon, outbox, &home, parse(&target)?).await?
+        }
+        "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
+        "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
+        "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,
+        "dev/pr/release" => {
+            let released = trees::release(daemon, parse(params)?).await?;
+            poll::contexts_changed(daemon);
+            released
         }
         "dev/prs" => {
             let Threads { refresh } = parse(params)?;
@@ -402,48 +465,48 @@ async fn handle(
             contexts::create_pr(daemon, &root_path(params)?, parse(params)?).await?
         }
         "dev/pr/review" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             pr::review(&root, &pr_repo(&root).await?).await?
         }
         "dev/pr/reviewFile" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             let ReviewFile { path, fresh } = parse(params)?;
             pr::review_file(&root, &pr_repo(&root).await?, &path, fresh).await?
         }
         "dev/pr/approve" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             let PrApprove { files, all } = parse(params)?;
             pr::approve(&pr_repo(&root).await?, files, all).await?
         }
         "dev/pr/threads" => {
             let Threads { refresh } = parse(params)?;
-            comments::threads(&root_path(params)?, refresh).await?
+            comments::threads(&pr_path(daemon, params)?, refresh).await?
         }
-        "dev/pr/pending" => comments::pending(&daemon.stored(&root_path(params)?))?,
+        "dev/pr/pending" => comments::pending(&daemon.stored(&pr_path(daemon, params)?))?,
         "dev/pr/comment" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             comments::comment(&root, &daemon.stored(&root), parse(params)?).await?
         }
         "dev/pr/reply" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             let Reply { thread, body } = parse(params)?;
             comments::reply(&root, &daemon.stored(&root), thread, body).await?
         }
         "dev/pr/edit" => {
             let EditComment { id, body } = parse(params)?;
             let body = body.ok_or_else(|| RpcError::invalid_params("body is missing"))?;
-            comments::edit(&daemon.stored(&root_path(params)?), &id, body)?
+            comments::edit(&daemon.stored(&pr_path(daemon, params)?), &id, body)?
         }
         "dev/pr/discard" => {
             let EditComment { id, .. } = parse(params)?;
-            comments::discard(&daemon.stored(&root_path(params)?), &id)?
+            comments::discard(&daemon.stored(&pr_path(daemon, params)?), &id)?
         }
         "dev/pr/body" => {
             let Body { body } = parse(params)?;
-            comments::body(&daemon.stored(&root_path(params)?), body)?
+            comments::body(&daemon.stored(&pr_path(daemon, params)?), body)?
         }
         "dev/pr/submit" => {
-            let root = root_path(params)?;
+            let root = pr_path(daemon, params)?;
             let Submit { event, confirm } = parse(params)?;
             comments::submit(&root, &daemon.stored(&root), event, confirm).await?
         }
@@ -453,7 +516,7 @@ async fn handle(
                 resolved,
                 confirm,
             } = parse(params)?;
-            comments::resolve(&root_path(params)?, &thread, resolved, confirm).await?
+            comments::resolve(&pr_path(daemon, params)?, &thread, resolved, confirm).await?
         }
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),

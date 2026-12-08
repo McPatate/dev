@@ -79,6 +79,11 @@ impl Repo {
         }
     }
 
+    /// The directory git runs in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
     }

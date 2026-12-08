@@ -565,6 +565,8 @@ fn prs_are_listed_across_github_from_a_cache() {
             "updated": "2026-12-01T10:00:00Z",
             "url": "https://github.com/acme/widget/pull/1",
             "context": hub.context(1),
+            "tree": hub.context(1),
+            "workspace": hub.context(1),
         })
     );
     assert!(prs["prs"][0].get("context").is_none());
@@ -2361,4 +2363,246 @@ fn the_poller_tells_what_changed_while_someone_listens() {
     let asked = hub.asked().len();
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(hub.asked().len(), asked, "{:#?}", &hub.asked()[asked..]);
+}
+
+/// The workspace's entry in `dev/workspaces` named `name`.
+fn workspace_named(client: &mut Client, name: &str) -> Value {
+    let all = client.call("dev/workspaces", json!({}));
+    all["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .cloned()
+        .unwrap()
+}
+
+/// The `(branch, pr)` of each link of a tree's stack.
+fn stack(tree: &Value) -> Vec<(String, Value)> {
+    tree["stack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            (
+                link["branch"].as_str().unwrap().to_owned(),
+                link["pr"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
+    let hub = Hub::new("ws-stack");
+    // #5 builds on #1's `feature`; #6 stands alone on `main`.
+    let seed = hub.dir.join("seed");
+    let base_url = hub.base.to_str().unwrap().to_owned();
+    hub.git(&seed, &["checkout", "-q", "-b", "feature-2", "feature"]);
+    std::fs::write(seed.join("stacked.txt"), "on top\n").unwrap();
+    hub.commit(&seed, "Ada", "stack it");
+    hub.git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            &base_url,
+            "feature-2",
+            "feature-2:refs/pull/5/head",
+        ],
+    );
+    let stacked = hub.git(&seed, &["rev-parse", "HEAD"]).trim().to_owned();
+    hub.git(&seed, &["checkout", "-q", "-b", "other", "main"]);
+    std::fs::write(seed.join("other.txt"), "other\n").unwrap();
+    hub.commit(&seed, "Bob", "other work");
+    hub.git(
+        &seed,
+        &["push", "-q", &base_url, "other", "other:refs/pull/6/head"],
+    );
+    let view = |head: &str, base: &str| {
+        json!({
+            "headRefName": head,
+            "headRepository": { "id": "R_1", "name": "widget" },
+            "headRepositoryOwner": { "id": "U_1", "login": "acme" },
+            "isCrossRepository": false,
+            "maintainerCanModify": false,
+            "baseRefName": base,
+            "headRefOid": "0000000000000000000000000000000000000000",
+        })
+    };
+    hub.answer("view-5", &view("feature-2", "feature"));
+    hub.answer("view-6", &view("other", "main"));
+    let mut client = hub.client();
+
+    let created = client.call(
+        "dev/workspace/create",
+        json!({ "name": "widget work", "repo": "acme/widget", "number": 1 }),
+    );
+    let tree = PathBuf::from(created["trees"][0]["path"].as_str().unwrap());
+    assert!(
+        tree.ends_with("data/workspaces/widget-work/widget"),
+        "{tree:?}"
+    );
+    assert_eq!(created["trees"][0]["kind"], "worktree");
+    assert_eq!(
+        stack(&created["trees"][0]),
+        [("feature".to_owned(), json!(1))]
+    );
+    assert_eq!(created["cwd"], json!(tree));
+
+    // A PR built on the stack joins its tree, whose checkout stays.
+    let added = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "widget work", "repo": "acme/widget", "number": 5 }),
+    );
+    assert_eq!(
+        (&added["tree"], &added["attached"]),
+        (&json!(tree), &json!(true))
+    );
+    assert_eq!(
+        hub.git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "feature"
+    );
+    // Another gets a tree of its own, a second one of the repository.
+    let other = client.call(
+        "dev/context/open",
+        json!({ "workspace": "widget work", "ref": "acme/widget#6" }),
+    );
+    assert_eq!(other["attached"], false);
+    let other = PathBuf::from(other["tree"].as_str().unwrap());
+    assert!(
+        other.ends_with("data/workspaces/widget-work/widget-2"),
+        "{other:?}"
+    );
+    // A branch whose PR the list knows gets it.
+    let topic = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "widget work", "repo": "acme/widget", "branch": "branch-7" }),
+    );
+    assert!(topic["tree"].as_str().unwrap().ends_with("widget-3"));
+    hub.answer(
+        "search",
+        &search(
+            vec![
+                found("acme/widget", 5, "Stacked", "me", "2026-12-02T10:00:00Z"),
+                found("acme/widget", 7, "Topic", "me", "2026-12-01T10:00:00Z"),
+            ],
+            vec![],
+            vec![],
+        ),
+    );
+    let prs = client.call("dev/prs", json!({}));
+    assert_eq!(prs["prs"][0]["number"], 5);
+    assert_eq!(prs["prs"][0]["tree"], json!(tree));
+    assert_eq!(prs["prs"][0]["workspace_name"], "widget work");
+    let workspace = workspace_named(&mut client, "widget work");
+    let trees = workspace["trees"].as_array().unwrap();
+    assert_eq!(trees.len(), 3);
+    assert_eq!(
+        stack(&trees[0]),
+        [
+            ("feature".to_owned(), json!(1)),
+            ("feature-2".to_owned(), json!(5))
+        ]
+    );
+    assert_eq!(stack(&trees[1]), [("other".to_owned(), json!(6))]);
+    assert_eq!(stack(&trees[2]), [("branch-7".to_owned(), json!(7))]);
+    assert_eq!(trees[0]["branch"], "feature");
+    // The old wire lists no tree of a workspace whose home is elsewhere.
+    let contexts = client.call("dev/contexts", json!({}));
+    assert_eq!(contexts["contexts"], json!([]));
+
+    // The PR in the middle of the stack is reviewed at its head, apart.
+    let checkout = client.call(
+        "dev/pr/checkout",
+        json!({ "repo": "acme/widget", "number": 5 }),
+    );
+    assert_eq!(checkout["checkout"], true);
+    let at = PathBuf::from(checkout["path"].as_str().unwrap());
+    assert_eq!(at, hub.data.join("checkouts/acme/widget/pr-5"));
+    assert_eq!(hub.git(&at, &["rev-parse", "HEAD"]).trim(), stacked);
+    let review = client.call("dev/pr/review", json!({ "root": at }));
+    assert_eq!(files(&review), ["A stacked.txt 1"]);
+    assert_eq!(review["number"], 5);
+    assert_eq!(
+        hub.git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "feature"
+    );
+    // Again, the same one; the PR its tree has checked out is reviewed there.
+    let again = client.call("dev/pr/checkout", json!({ "ref": "acme/widget#5" }));
+    assert_eq!(again["path"], json!(at));
+    let one = client.call("dev/pr/checkout", json!({ "ref": "acme/widget#1" }));
+    assert_eq!(
+        (&one["path"], &one["checkout"]),
+        (&json!(tree), &json!(false))
+    );
+    client.call("dev/pr/release", json!({ "path": at }));
+    assert!(!at.exists());
+
+    // A tree with unpushed work is kept.
+    std::fs::write(tree.join("local.txt"), "mine\n").unwrap();
+    hub.commit(&tree, "Me", "local");
+    let refused = client.error(
+        "dev/workspace/removeTree",
+        json!({ "path": other.join("..").join("widget") }),
+    );
+    assert!(refused.contains("not pushed"), "{refused}");
+    client.call("dev/workspace/removeTree", json!({ "path": other }));
+    assert!(!other.exists());
+    assert_eq!(
+        workspace_named(&mut client, "widget work")["trees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn contexts_are_workspaces_of_their_own_and_workspaces_outlive_the_daemon() {
+    let mut hub = Hub::new("ws-legacy");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    client.turn(&root, "hello");
+    let all = client.call("dev/workspaces", json!({}));
+    let context = &all["workspaces"][0];
+    assert_eq!(context["kind"], "context");
+    assert_eq!(context["name"], "acme/widget#1");
+    assert_eq!(context["home"], json!(one));
+    assert_eq!(context["sessions"]["stored"], true);
+    assert_eq!(context["trees"][0]["path"], json!(one));
+    assert_eq!(
+        stack(&context["trees"][0]),
+        [("feature".to_owned(), json!(1))]
+    );
+    // No tree for a context: it is not a named workspace.
+    let refused = client.error(
+        "dev/workspace/addTree",
+        json!({ "workspace": root, "repo": "acme/widget", "number": 2 }),
+    );
+    assert!(refused.contains("no named workspace"), "{refused}");
+
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "topic" }),
+    );
+    let tree = made["trees"][0]["path"].clone();
+    let path = hub.gh_path();
+    hub.restart(&path);
+    let mut client = hub.client();
+    let w = workspace_named(&mut client, "w");
+    assert_eq!(w["trees"][0]["path"], tree);
+    assert_eq!(stack(&w["trees"][0]), [("topic".to_owned(), Value::Null)]);
+    assert_eq!(w["trees"][0]["stack"][0]["base"], "main");
+    // A restart starts nothing.
+    assert_eq!(client.call("dev/roots", json!({}))["roots"], json!([]));
+    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    assert!(
+        subscribed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["note"] == "hello")
+    );
 }
