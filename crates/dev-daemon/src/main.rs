@@ -1,4 +1,5 @@
 mod changes;
+mod contexts;
 mod registry;
 mod server;
 mod session;

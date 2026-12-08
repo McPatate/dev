@@ -11,6 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes;
+use crate::contexts::{self, review as pr};
 use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
@@ -114,6 +115,20 @@ struct Approve {
 }
 
 #[derive(Deserialize)]
+struct PrApprove {
+    files: Option<Vec<contexts::Approved>>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+struct Context {
+    number: u64,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
 struct SetConfig {
     id: String,
     value: String,
@@ -156,6 +171,12 @@ async fn repo(root: &Root) -> Result<Repo, RpcError> {
     Repo::open(&root.path)
         .await
         .map_err(|error| RpcError::new(format!("change sets are unavailable: {error:#}")))
+}
+
+async fn pr_repo(root: &Path) -> Result<Repo, RpcError> {
+    Repo::open(root)
+        .await
+        .map_err(|error| RpcError::new(format!("the PR review is unavailable: {error:#}")))
 }
 
 async fn request(
@@ -274,6 +295,31 @@ async fn handle(
             let Saved { path, before } = parse(params)?;
             changes::saved(&root, &repo(&root).await?, &path, before.as_deref()).await?;
             json!({})
+        }
+        "dev/prs" => contexts::prs(&root_path(params)?).await?,
+        "dev/contexts" => contexts::contexts(&root_path(params)?).await?,
+        "dev/context/open" => {
+            let Context { number, .. } = parse(params)?;
+            contexts::open(&root_path(params)?, number).await?
+        }
+        "dev/context/remove" => {
+            let Context { number, force } = parse(params)?;
+            contexts::remove(&root_path(params)?, number, force).await?
+        }
+        "dev/context/sweep" => contexts::sweep(&root_path(params)?).await?,
+        "dev/pr/review" => {
+            let root = root_path(params)?;
+            pr::review(&root, &pr_repo(&root).await?).await?
+        }
+        "dev/pr/reviewFile" => {
+            let root = root_path(params)?;
+            let ReviewFile { path } = parse(params)?;
+            pr::review_file(&root, &pr_repo(&root).await?, &path).await?
+        }
+        "dev/pr/approve" => {
+            let root = root_path(params)?;
+            let PrApprove { files, all } = parse(params)?;
+            pr::approve(&pr_repo(&root).await?, files, all).await?
         }
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),
