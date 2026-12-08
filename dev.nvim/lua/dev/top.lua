@@ -34,15 +34,20 @@ local function field(x)
   return x == nil and "-" or tostring(x)
 end
 
---- The time since `since` (unix seconds) as `m:ss` or `h:mm:ss`.
+--- `seconds` as `42s`, `3m12s` or `1h05m30s`.
+function M.duration(seconds)
+  local s = math.max(0, math.floor(seconds))
+  local h, m = math.floor(s / 3600), math.floor(s / 60) % 60
+  if h > 0 then
+    return ("%dh%02dm%02ds"):format(h, m, s % 60)
+  end
+  return m > 0 and ("%dm%02ds"):format(m, s % 60) or ("%ds"):format(s)
+end
+
+--- The time since `since` (unix seconds).
 local function elapsed(since, now)
   since = tonumber(conn.val(since))
-  if not since then
-    return "-"
-  end
-  local s = math.max(0, now - since)
-  local h, m = math.floor(s / 3600), math.floor(s / 60) % 60
-  return h > 0 and ("%d:%02d:%02d"):format(h, m, s % 60) or ("%d:%02d"):format(m, s % 60)
+  return since and M.duration(now - since) or "-"
 end
 
 local function bytes(n)

@@ -304,17 +304,17 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
     aligned(&rows)
 }
 
-/// The time since `since`, in unix seconds, as `m:ss` or `h:mm:ss`.
+/// The time since `since`, in unix seconds, as `42s`, `3m12s` or `1h05m30s`.
 fn elapsed(since: &Value, now: u64) -> String {
     let Some(since) = since.as_u64() else {
         return "-".into();
     };
     let seconds = now.saturating_sub(since);
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
+    match (hours, minutes) {
+        (0, 0) => format!("{seconds}s"),
+        (0, _) => format!("{minutes}m{seconds:02}s"),
+        _ => format!("{hours}h{minutes:02}m{seconds:02}s"),
     }
 }
 

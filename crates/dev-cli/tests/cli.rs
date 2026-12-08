@@ -626,7 +626,7 @@ fn top_prints_once_when_not_a_terminal() {
     let subagent: Vec<&str> = lines[2].split_whitespace().collect();
     assert!(lines[2].starts_with("  Explore the code "), "{stdout}");
     assert_eq!(subagent.len(), 5, "{stdout}");
-    assert!(subagent[3].starts_with("0:"), "{stdout}");
+    assert!(subagent[3].ends_with('s'), "{stdout}");
     assert_eq!(subagent[4], "1", "{stdout}");
 
     client.send(

@@ -322,7 +322,7 @@ function input.status(root)
     or " is working"
   local text = input.agent_name(root) .. doing
   if working and st.turn_started then
-    text = ("%s · %ds"):format(text, (vim.uv.now() - st.turn_started) / 1000)
+    text = ("%s · %s"):format(text, top.duration((vim.uv.now() - st.turn_started) / 1000))
   end
   if st.streamed > 0 then
     -- About 4 characters per token.

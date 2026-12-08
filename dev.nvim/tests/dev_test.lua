@@ -2092,8 +2092,8 @@ test(":DevTop lists what every agent does, refreshed in place while open, and on
   eq("cargo test --all", got[2]:sub(col), "doing, on one line")
   eq("Read x.lua", got[3]:sub(col), "the subagent's")
   eq("waiting for permission", got[4]:sub(col), "waiting for permission")
-  ok(got[2]:find("OpenCode +opus +working %+1 +1:0[56] +4 +41%% +%$1%.23 +12%.3%% +300M"), "root row: " .. got[2])
-  ok(got[3]:find("^  Explore the tour +0:0[56] +2 +Read x%.lua$"), "subagent row: " .. got[3])
+  ok(got[2]:find("OpenCode +opus +working %+1 +1m0[56]s +4 +41%% +%$1%.23 +12%.3%% +300M"), "root row: " .. got[2])
+  ok(got[3]:find("^  Explore the tour +[56]s +2 +Read x%.lua$"), "subagent row: " .. got[3])
   ok(got[4]:find("^/w/hippo +Claude Code +%- +working +%- +0 +%- +%- +%- +%-"), "other row: " .. got[4])
   local ns = vim.api.nvim_get_namespaces()["dev.top"]
   local function groups(row)
