@@ -215,15 +215,21 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
 }
 
 /// `dev/pr/reviewFile`: `path` in the viewed state and in the snapshot of the last
-/// `dev/pr/review` (taking one if there was none), with the PR's commits that
-/// last touched the lines that differ, or the user for lines not committed.
-pub async fn review_file(root: &Path, repo: &Repo, path: &str) -> Result<Value, RpcError> {
+/// `dev/pr/review` (taking one if there was none, or a new one if `fresh`, which
+/// later ones then read), with the PR's commits that last touched the lines that
+/// differ, or the user for lines not committed.
+pub async fn review_file(
+    root: &Path,
+    repo: &Repo,
+    path: &str,
+    fresh: bool,
+) -> Result<Value, RpcError> {
     let path = changes::relative(path)?;
     let base = merge_base(repo).await?;
     let (snapshot, viewed) = {
         let _lock = lock(repo).await;
         let (_, viewed) = viewed(repo, &base).await?;
-        let kept = reviewing().get(root).cloned();
+        let kept = reviewing().get(root).cloned().filter(|_| !fresh);
         let snapshot = match kept {
             Some(snapshot) => snapshot,
             None => {
@@ -400,7 +406,7 @@ async fn attribute(
 }
 
 /// `dev/pr/approve`: marks `files`' contents viewed, or the work tree's under the
-/// root with `all`; returns the hunks left to review.
+/// root with `all`; returns the hunks and files left to review.
 pub async fn approve(
     repo: &Repo,
     files: Option<Vec<Approved>>,
@@ -440,6 +446,6 @@ pub async fn approve(
         repo.git(&["update-ref", &name, &approval, &commit], &[])
             .await?;
     }
-    let hunks = changes::total(&changes::net(repo, &approved, &snapshot).await?);
-    Ok(json!({ "hunks": hunks }))
+    let left = changes::Review::of(&changes::net(repo, &approved, &snapshot).await?);
+    Ok(json!({ "hunks": left.hunks, "files": left.files }))
 }

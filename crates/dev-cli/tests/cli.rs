@@ -771,4 +771,15 @@ fn review_lists_the_files_waiting() {
         Some("-"),
         "{ps}"
     );
+
+    // REVIEW counts files: here two, of three hunks.
+    client.turn(root, "again\n[write sub/a.txt] A\\nb\\nc\\nD\\n");
+    let (_, stdout, _) = run(fixture.dev(&["review", "-p", root]));
+    assert_eq!(stdout, "M  1  agent_output.txt\nM  2  sub/a.txt\n");
+    let (_, ps, _) = run(fixture.dev(&["ps"]));
+    assert_eq!(
+        ps.lines().nth(1).unwrap().split_whitespace().last(),
+        Some("2"),
+        "{ps}"
+    );
 }

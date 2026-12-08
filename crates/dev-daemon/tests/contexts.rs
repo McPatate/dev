@@ -933,7 +933,7 @@ fn the_pr_review_shows_what_was_not_viewed() {
         "dev/pr/approve",
         json!({ "root": root, "files": [{ "path": "feature.txt", "content": "f1\nf2\n" }] }),
     );
-    assert_eq!(left, json!({ "hunks": 2 }));
+    assert_eq!(left, json!({ "hunks": 2, "files": 1 }));
     let review = client.call("dev/pr/review", json!({ "root": root }));
     assert_eq!(files(&review), ["M lib.txt 2"]);
     let lib = client.call(
@@ -974,7 +974,7 @@ fn the_pr_review_shows_what_was_not_viewed() {
         [(2, 1, by("add feature", "Ada")), (4, 1, by("mine", "Me"))]
     );
     let left = client.call("dev/pr/approve", json!({ "root": root, "all": true }));
-    assert_eq!(left, json!({ "hunks": 0 }));
+    assert_eq!(left, json!({ "hunks": 0, "files": 0 }));
     assert_eq!(
         files(&client.call("dev/pr/review", json!({ "root": root }))),
         Vec::<String>::new()
@@ -1585,6 +1585,61 @@ fn removing_a_context_ends_what_the_daemon_holds_there() {
     assert!(!one.exists());
     assert!(!stored.exists());
     assert_eq!(client.call("dev/roots", json!({})), json!({ "roots": [] }));
+    let log = std::fs::read_to_string(hub.dir.join("daemon.log")).unwrap();
+    assert!(!log.contains("cannot"), "{log}");
+}
+
+#[test]
+fn removing_a_context_with_force_ends_its_turn() {
+    let hub = Hub::new("ctx-force");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let context = one.to_str().unwrap().to_owned();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": context, "raw": true, "note": "[ask]" }),
+    );
+    while client.read()["method"] != "dev/permission" {}
+    let pid = client.call("dev/top", json!({}))["roots"][0]["pid"].to_string();
+    let stored = hub.stored(&one);
+    assert!(stored.join("meta.json").exists());
+
+    let remove = json!({ "root": hub.root(), "number": 1, "force": true });
+    let remove = client.send("dev/context/remove", remove);
+    let (mut removed, mut ended, mut answered) = (false, false, false);
+    while !(removed && answered) {
+        let message = client.read();
+        if message["id"] == remove {
+            assert!(message.get("error").is_none(), "{message}");
+            removed = true;
+        } else if message["id"] == send {
+            answered = true;
+        } else if message["params"]["update"]["kind"] == "turn_ended" {
+            ended = true;
+        }
+    }
+    assert!(ended);
+    assert!(!one.exists());
+    assert!(!stored.exists());
+    assert_eq!(client.call("dev/roots", json!({})), json!({ "roots": [] }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        if state.is_empty() || state.starts_with('Z') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent {pid} is still {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // What the turn's end leaves is not written for a root that is gone.
+    assert!(!stored.exists());
     let log = std::fs::read_to_string(hub.dir.join("daemon.log")).unwrap();
     assert!(!log.contains("cannot"), "{log}");
 }

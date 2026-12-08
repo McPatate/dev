@@ -105,6 +105,9 @@ struct Unqueue {
 #[derive(Deserialize)]
 struct ReviewFile {
     path: String,
+    /// Takes a new snapshot of the work tree first.
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Deserialize)]
@@ -320,8 +323,8 @@ async fn handle(
         }
         "dev/reviewFile" => {
             let root = daemon.root(&root_path(params)?);
-            let ReviewFile { path } = parse(params)?;
-            changes::review_file(daemon, &root, &repo(&root).await?, &path).await?
+            let ReviewFile { path, fresh } = parse(params)?;
+            changes::review_file(daemon, &root, &repo(&root).await?, &path, fresh).await?
         }
         "dev/approve" => {
             let root = daemon.root(&root_path(params)?);
@@ -351,8 +354,8 @@ async fn handle(
         }
         "dev/pr/reviewFile" => {
             let root = root_path(params)?;
-            let ReviewFile { path } = parse(params)?;
-            pr::review_file(&root, &pr_repo(&root).await?, &path).await?
+            let ReviewFile { path, fresh } = parse(params)?;
+            pr::review_file(&root, &pr_repo(&root).await?, &path, fresh).await?
         }
         "dev/pr/approve" => {
             let root = root_path(params)?;

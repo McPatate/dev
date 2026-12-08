@@ -9,7 +9,7 @@ mod store;
 mod turn;
 mod wire;
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -35,8 +35,16 @@ fn main() -> Result<()> {
 
     // Held for the life of the process: whoever holds it owns the socket path,
     // which closes the race between two editors spawning a daemon at once.
+    let running = || std::os::unix::net::UnixStream::connect(&socket).is_ok();
     let lock = File::create(socket.with_extension("lock"))?;
-    if lock.try_lock().is_err() || std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    let lock = match lock.try_lock() {
+        Ok(()) => Some(lock),
+        // The lock of a daemon that just exited can stay held a few milliseconds
+        // after it is gone (seen on macOS).
+        Err(TryLockError::WouldBlock) if !running() => locked_within(lock, Duration::from_secs(1)),
+        Err(_) => None,
+    };
+    if lock.is_none() || running() {
         bail!(
             "another dev-daemon is already running on {}",
             socket.display()
@@ -63,6 +71,17 @@ fn main() -> Result<()> {
     drop(lock);
     runtime.shutdown_background();
     result
+}
+
+/// `lock` once locked, if that happens within `timeout`.
+fn locked_within(lock: File, timeout: Duration) -> Option<File> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if lock.lock().is_ok() {
+            let _ = sender.send(lock);
+        }
+    });
+    receiver.recv_timeout(timeout).ok()
 }
 
 /// How long an agent may sit idle with nobody subscribed before it is stopped:

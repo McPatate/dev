@@ -23,11 +23,11 @@ usage: dev ps
 
 commands:
   ps      list the workspace roots dev-daemon has sessions for, with their
-          model, effort, mode, changes waiting for review and running
+          model, effort, mode, files waiting for review and running
           subagents (each with its name and task)
   top     show what each root's agent and its subagents are doing now: for
           how long, their tool calls, context use, cost, the agent's CPU and
-          memory, the changes waiting for review and the tool call running.
+          memory, the files waiting for review and the tool call running.
           Refreshed every second until interrupted; printed once when stdout
           is not a terminal
   logs    print the conversation of a workspace: the main agent's (NAME
@@ -178,7 +178,7 @@ fn ps() -> Result<()> {
     for root in &roots {
         rows.push(COLUMNS.map(|key| match key {
             "name" => "main".into(),
-            "review" => waiting(&root[key]),
+            "review" => waiting(&root["review_files"]),
             "task" => String::new(),
             _ => field(&root[key]),
         }));
@@ -210,7 +210,7 @@ fn field(value: &Value) -> String {
     }
 }
 
-/// A count of hunks waiting for review as a table cell, `-` for none.
+/// A count of files waiting for review as a table cell, `-` for none.
 fn waiting(review: &Value) -> String {
     match review.as_u64() {
         Some(count) if count > 0 => count.to_string(),
@@ -337,7 +337,7 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
             cost,
             cpu,
             memory,
-            waiting(&root["review"]),
+            waiting(&root["review_files"]),
             activity,
         ]);
         for subagent in root["subagents"].as_array().into_iter().flatten() {

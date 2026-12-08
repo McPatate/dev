@@ -29,7 +29,9 @@
 //! the subagent keeps working until the turn ends. With `[pending]` the subagent's
 //! first inner call stays in progress until the permission is answered, and the
 //! main agent runs a `call-0` that completes while `call-1` waits for it. Each
-//! turn ends with a usage update.
+//! turn ends with a usage update. A line `[start <id>]` starts an `Agent` call
+//! `<id>` left running, a line `[under <id>]` makes a completed call `in-<id>`
+//! of that subagent, before the permission.
 //!
 //! `--config` reports session options in its session responses: a `model`
 //! (grouped choices haiku, sonnet, opus), an `effort` whose levels depend on
@@ -493,6 +495,26 @@ async fn run_turn(
                 .status(ToolCallStatus::Completed)
                 .meta(claude_code(Some("Bash"), Some("ghost-1"))),
         ))?;
+    }
+    for line in prompt.lines() {
+        let Some((what, id)) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']')?.split_once(' '))
+        else {
+            continue;
+        };
+        let call = match what {
+            "start" => ToolCall::new(id.to_owned(), "Agent")
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::InProgress)
+                .meta(claude_code(Some("Agent"), None)),
+            "under" => ToolCall::new(format!("in-{id}"), "echo hi")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed)
+                .meta(claude_code(Some("Bash"), Some(id))),
+            _ => continue,
+        };
+        send(SessionUpdate::ToolCall(call))?;
     }
     send(SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
         "write the file",

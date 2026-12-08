@@ -525,7 +525,7 @@ fn daemon_end_to_end() {
     assert_eq!(
         subscribed["session"],
         json!({
-            "agent": "custom", "state": "idle", "turns": 2, "subagents": [], "review": 2,
+            "agent": "custom", "state": "idle", "turns": 2, "subagents": [], "review": 2, "review_files": 2,
             "usage": { "used": 2000, "size": 200_000, "cost": { "amount": 0.5, "currency": "USD" } },
         })
     );
@@ -556,7 +556,10 @@ fn daemon_end_to_end() {
     // Reset forgets everything but what waits for review.
     assert_eq!(client.call("dev/reset", json!({ "root": root })), json!({}));
     let subscribed = second.call("dev/subscribe", json!({ "root": root }));
-    assert_eq!(subscribed["session"], json!({ "review": 2 }));
+    assert_eq!(
+        subscribed["session"],
+        json!({ "review": 2, "review_files": 2 })
+    );
     assert_eq!(subscribed["events"], json!([]));
 
     assert_eq!(client.call("dev/shutdown", json!({})), json!({}));
@@ -882,7 +885,7 @@ fn roots_lists_active_roots() {
         json!({ "roots": [
             {
                 "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1,
-                "subagents": [], "review": 0,
+                "subagents": [], "review": 0, "review_files": 0,
             },
         ] })
     );
@@ -895,7 +898,7 @@ fn roots_lists_active_roots() {
     let idle = json!({ "roots": [
         {
             "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
-            "subagents": [], "review": 1,
+            "subagents": [], "review": 1, "review_files": 1,
         },
     ] });
     assert_eq!(watcher.call("dev/roots", json!({})), idle);
@@ -1017,7 +1020,7 @@ fn conversation_survives_a_restart() {
     let after = subscribe(&fixture);
     assert_eq!(
         after["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [], "review": 1 })
+        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [], "review": 1, "review_files": 1 })
     );
     assert_eq!(after["events"], before["events"]);
     assert_eq!(
@@ -1045,7 +1048,7 @@ fn conversation_survives_a_restart() {
     assert!(!stored[0].join("transcript.jsonl").exists());
     fixture.restart(false);
     let reset = subscribe(&fixture);
-    assert_eq!(reset["session"], json!({ "review": 1 }));
+    assert_eq!(reset["session"], json!({ "review": 1, "review_files": 1 }));
     assert_eq!(reset["events"], json!([]));
     let (_, notifications) = fixture
         .client()
@@ -1464,11 +1467,18 @@ fn approvals_leave_what_was_not_approved() {
         )
     );
 
+    let listed = &client.call("dev/roots", json!({}))["roots"][0];
+    assert_eq!(
+        (&listed["review"], &listed["review_files"]),
+        (&json!(4), &json!(3))
+    );
+
     // The reviewed notes with the first of the two hunks applied.
     let mut partial = lines.clone();
     partial[1] = "line two\n".into();
     let files = json!([{ "path": "notes.txt", "content": partial.concat() }]);
-    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 3);
+    let approved = client.call("dev/approve", json!({ "root": root, "files": files }));
+    assert_eq!(approved, json!({ "hunks": 3, "files": 3 }));
     assert_eq!(
         review(&mut client, &root),
         (
@@ -1572,10 +1582,16 @@ fn the_review_count_follows_turns_saves_and_approvals() {
     fixture.restart(false);
     assert_eq!(subscribe(&fixture)["session"]["review"], 1);
     fixture.client().call("dev/reset", json!({ "root": root }));
-    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 1 }));
+    assert_eq!(
+        subscribe(&fixture)["session"],
+        json!({ "review": 1, "review_files": 1 })
+    );
     let mut client = fixture.client();
     assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
-    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 0 }));
+    assert_eq!(
+        subscribe(&fixture)["session"],
+        json!({ "review": 0, "review_files": 0 })
+    );
 }
 
 #[test]
@@ -1609,11 +1625,17 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
     );
     let draft = review_file(&mut client, &root, "agent_draft.txt");
     assert_eq!(attributed(&draft), [(1, 1, by_agent(1))]);
+    // A fresh read takes the work tree as it is now, as later reads then do.
     let new = repo.join("agent_new.txt");
     std::fs::write(&new, "new\n").unwrap();
-    review(&mut client, &root);
-    let file = review_file(&mut client, &root, "agent_new.txt");
+    assert_eq!(
+        review_file(&mut client, &root, "agent_new.txt")["after"],
+        json!(null)
+    );
+    let fresh = json!({ "root": root, "path": "agent_new.txt", "fresh": true });
+    let file = client.call("dev/reviewFile", fresh);
     assert_eq!(attributed(&file), [(1, 1, by_agent(1))]);
+    assert_eq!(review_file(&mut client, &root, "agent_new.txt"), file);
     std::fs::remove_file(&new).unwrap();
 
     client.allow(&permission);
@@ -2500,7 +2522,7 @@ fn top_shows_what_runs_now() {
         top,
         json!({
             "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 0,
-            "review": 0,
+            "review": 0, "review_files": 0,
             // The completed call-0 came after call-1, and the subagent's call is not the main agent's.
             "activity": "Write agent_output.txt",
             "permission": true,
@@ -2924,7 +2946,10 @@ fn commands_are_live_and_kept_until_reset() {
     assert!(!transcript.contains("\"commands\""), "{transcript}");
 
     client.call("dev/reset", json!({ "root": root }));
-    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 1 }));
+    assert_eq!(
+        subscribe(&fixture)["session"],
+        json!({ "review": 1, "review_files": 1 })
+    );
 }
 
 #[test]
@@ -3118,4 +3143,96 @@ fn approvals_are_only_for_agents_that_need_them() {
         .client()
         .turn(json!({ "root": root, "raw": true, "note": "hi" }));
     assert_eq!(config_updates(&notifications), [json!([approvals("ask")])]);
+}
+
+#[test]
+fn an_edit_named_by_another_spelling_of_the_root_is_attributed_to_its_call() {
+    let fixture = Fixture::new("spelled");
+    // The root through a symlink, as `/tmp` is `/private/tmp`; the agent names
+    // the file by its real path.
+    let link = fixture.dir.join("link");
+    std::os::unix::fs::symlink(&fixture.repo, &link).unwrap();
+    let root = link.to_str().unwrap().to_owned();
+    let mut client = fixture.client();
+    review(&mut client, &root);
+    let real = fixture.repo.join("real.txt");
+    let note = format!("spelled\n[edit {}] real\\n", real.display());
+    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    review(&mut client, &root);
+    let file = review_file(&mut client, &root, "real.txt");
+    assert_eq!(
+        attributed(&file),
+        [(1, 1, by_tool(1, "edit-1-1"))],
+        "{file}"
+    );
+}
+
+#[test]
+fn subagents_keep_their_names_across_a_restart() {
+    let mut fixture = Fixture::with_agent("names", " --resume");
+    let root = fixture.root().to_owned();
+    // Two calls whose names collide: the second one's gets a suffix.
+    let first = "task-a".to_owned();
+    let name = subagent_name(&first);
+    let twin = (0..)
+        .map(|n| format!("task-b{n}"))
+        .find(|id| subagent_name(id) == name)
+        .unwrap();
+    let names = |fixture: &Fixture| -> Vec<(String, String)> {
+        let listed = listed_subagents(&mut fixture.client());
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["id"].as_str().unwrap().into(),
+                    s["name"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![
+        (first.clone(), name.clone()),
+        (twin.clone(), format!("{name}-2")),
+    ];
+    let mut client = fixture.client();
+    let note = format!("[start {first}]\n[start {twin}]");
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    assert_eq!(names(&fixture), expected);
+    client.allow(&permission);
+    client.response(send);
+    fixture.restart(false);
+
+    // The agent goes on with the second one first: each keeps its name.
+    let mut client = fixture.client();
+    let note = format!("[under {twin}]\n[under {first}]");
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    assert_eq!(names(&fixture), expected);
+    client.allow(&permission);
+    client.response(send);
+    // The log has them, for `dev logs` to find them by the same names.
+    let events = subscribe(&fixture)["events"].clone();
+    let logged: Vec<(String, String)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "tool_call" && e["tool_name"] == "Agent")
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap().into(),
+                e["name"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(logged, expected);
 }

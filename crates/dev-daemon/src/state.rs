@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use crate::changes::Running;
+use crate::changes::{Review, Running};
 use crate::contexts;
 use crate::registry::Registry;
 use crate::session::{self, Session};
@@ -128,6 +128,13 @@ impl Daemon {
         self.changed.notify_one();
     }
 
+    /// Whether `root` is still the daemon's: not forgotten since it was loaded.
+    pub fn holds(&self, root: &Arc<Root>) -> bool {
+        lock(&self.roots)
+            .get(&root.path)
+            .is_some_and(|held| Arc::ptr_eq(held, root))
+    }
+
     pub fn roots(&self) -> Vec<Arc<Root>> {
         lock(&self.roots).values().cloned().collect()
     }
@@ -239,9 +246,9 @@ pub struct RootState {
     next_permission: u64,
     /// The agent turn the work tree's changes are attributed to, once it has started.
     pub running: Option<Running>,
-    /// The hunks waiting for review; `None` until counted, and without change sets.
-    pub review: Option<u64>,
-    /// The snapshot of the work tree the last `dev/review` took.
+    /// What waits for review; `None` until counted, and without change sets.
+    pub review: Option<Review>,
+    /// The snapshot of the work tree the last `dev/review` (or fresh `dev/reviewFile`) took.
     pub reviewing: Option<String>,
     /// The latest `usage` update, without its `kind`.
     usage: Option<Value>,
@@ -316,7 +323,19 @@ pub struct Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         if let Some(root) = self.root.take() {
-            root.hand_off();
+            root.hand_off(&mut root.state());
+        }
+    }
+}
+
+impl Turn {
+    /// Pushes `ended`, the turn's `turn_ended` update, and passes the turn on
+    /// under the lock of `state`, its root's: once the update is out, the root
+    /// is idle or on the next turn.
+    pub fn end(mut self, state: &mut RootState, ended: Value) {
+        if let Some(root) = self.root.take() {
+            state.push(&root.path, ended);
+            root.hand_off(state);
         }
     }
 }
@@ -434,7 +453,7 @@ impl Root {
         self.changed.notify_one();
     }
 
-    pub fn set_review(&self, review: Option<u64>) {
+    pub fn set_review(&self, review: Option<Review>) {
         let mut state = self.state();
         if state.review != review {
             state.review = review;
@@ -484,7 +503,7 @@ impl Root {
             }
             _ => {}
         }
-        let changed = state.track(&update, background);
+        let changed = state.track(&mut update, background);
         state.follow_call(&update);
         state.push(&self.path, update);
         if changed {
@@ -541,9 +560,8 @@ impl Root {
 
     /// Passes the turn on under the lock, so a waiter is either started here or
     /// removed by [`Root::unqueue`]/[`Root::reset`], never both.
-    fn hand_off(self: &Arc<Self>) {
+    fn hand_off(self: &Arc<Self>, state: &mut RootState) {
         self.changed.notify_one();
-        let mut state = self.state();
         while let Some(waiter) = state.queue.pop_front() {
             let turn = Turn {
                 root: Some(self.clone()),
@@ -558,7 +576,7 @@ impl Root {
             }
         }
         state.busy = false;
-        self.settle(&mut state);
+        self.settle(state);
     }
 
     /// Removes the waiting send `id`, failing its request; false if it is not waiting.
@@ -609,10 +627,11 @@ impl Root {
             }
             session
         });
-        if let Some(review) = state.review {
-            session.get_or_insert_with(|| json!({}))["review"] = review.into();
-        } else if let Some(session) = &mut session {
-            session["review"] = 0.into();
+        if state.review.is_some() || session.is_some() {
+            let review = state.review.unwrap_or_default();
+            let session = session.get_or_insert_with(|| json!({}));
+            session["review"] = review.hunks.into();
+            session["review_files"] = review.files.into();
         }
         let result = json!({
             "session": session,
@@ -1183,7 +1202,7 @@ impl RootState {
             && !self.busy
             && self.queue.is_empty()
             && self.log.is_empty()
-            && review == 0
+            && review.hunks == 0
         {
             return None;
         }
@@ -1194,7 +1213,8 @@ impl RootState {
             "turns": self.saved.turns,
             "queued": self.queue.len(),
             "subagents": self.subagents(tools),
-            "review": review,
+            "review": review.hunks,
+            "review_files": review.files,
         });
         if self.compacting() {
             summary["compacting"] = true.into();
@@ -1250,7 +1270,8 @@ impl RootState {
     /// their tasks changed. A subagent ends when its call does, or with the turn
     /// for one in the background (the agent holds the turn until those end). A
     /// tool call made under a finished or unknown one makes it live, in the background.
-    fn track(&mut self, update: &Value, background: bool) -> bool {
+    /// The update starting a subagent's call gets its `name`, so the log keeps it.
+    fn track(&mut self, update: &mut Value, background: bool) -> bool {
         let text = |key: &str| update[key].as_str();
         let mut changed = false;
         if let Some(parent) = text("parent")
@@ -1279,11 +1300,20 @@ impl RootState {
         let (Some(id), Some(kind)) = (text("id"), text("kind")) else {
             return changed;
         };
+        let starts = kind == "tool_call"
+            && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name));
         let index = match self.subagents.iter().position(|s| s.id == id) {
+            // A call the log has from before a restart, which the agent runs again.
+            Some(index) if starts && !self.subagents[index].live => {
+                let subagent = &mut self.subagents[index];
+                subagent.live = true;
+                subagent.background = false;
+                subagent.since = now();
+                changed = true;
+                index
+            }
             Some(index) => index,
-            None if kind == "tool_call"
-                && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name)) =>
-            {
+            None if starts => {
                 self.subagents.push(Subagent {
                     id: id.to_owned(),
                     name: self.free_name(id),
@@ -1299,6 +1329,7 @@ impl RootState {
             None => return changed,
         };
         let subagent = &mut self.subagents[index];
+        let name = starts.then(|| subagent.name.clone());
         subagent.background |= background;
         if let Some(title) = text("title")
             && title != subagent.task
@@ -1312,6 +1343,9 @@ impl RootState {
         {
             subagent.live = false;
             changed = true;
+        }
+        if let Some(name) = name {
+            update["name"] = name.into();
         }
         changed
     }
@@ -1455,6 +1489,28 @@ impl RootState {
             }
             self.retain(update);
         }
+        // Subagents keep their names, should the agent go on with them.
+        let named: Vec<(String, String)> = self
+            .log
+            .iter()
+            .filter(|update| update["kind"] == "tool_call")
+            .filter_map(|update| Some((update["id"].as_str()?, update["name"].as_str()?)))
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .collect();
+        for (id, name) in named {
+            match self.subagents.iter_mut().find(|s| s.id == id) {
+                Some(subagent) => subagent.name = name,
+                None => self.subagents.push(Subagent {
+                    task: self.logged_title(&id),
+                    id,
+                    name,
+                    tools: 0,
+                    background: false,
+                    live: false,
+                    since: now(),
+                }),
+            }
+        }
         let running = self
             .log
             .iter()
@@ -1512,15 +1568,15 @@ mod tests {
             .take(2)
             .collect();
         let mut state = RootState::default();
-        state.track(&started("a"), false);
-        state.track(&started(&twins[0]), false);
+        state.track(&mut started("a"), false);
+        state.track(&mut started(&twins[0]), false);
         let names: Vec<&str> = state.subagents.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, [name.clone(), format!("{name}-2")]);
 
         // Once the first is done, its name is free again.
-        let done = json!({ "kind": "tool_call_update", "id": "a", "status": "completed" });
-        state.track(&done, false);
-        state.track(&started(&twins[1]), false);
+        let mut done = json!({ "kind": "tool_call_update", "id": "a", "status": "completed" });
+        state.track(&mut done, false);
+        state.track(&mut started(&twins[1]), false);
         assert_eq!(state.subagents[2].name, name);
         assert_eq!(state.subagents(false)[0]["task"], "Explore");
     }

@@ -88,7 +88,7 @@ pub async fn send(
         with_client_id(queued, client_id.as_deref())
     });
     drop(gate);
-    let (_turn, queue_id) = match entry {
+    let (held, queue_id) = match entry {
         Entry::Started(turn) => (turn, None),
         Entry::Queued { id, start } => {
             let turn = start
@@ -142,7 +142,9 @@ pub async fn send(
                 .is_some_and(|s| s.generation == generation)
     };
     let mut baseline = None;
+    // A root forgotten meanwhile has nothing left to record in.
     if let Ok(repo) = &repo
+        && daemon.holds(root)
         && let Some(tree) = changes::turn_ended(root, repo).await
         && alive
     {
@@ -151,33 +153,33 @@ pub async fn send(
         }
         baseline = Some(tree);
     }
-    if alive {
-        let mut state = root.state();
-        if state.epoch == epoch {
-            if baseline.is_some() {
-                state.saved.baseline = baseline;
-            }
-            state.saved.turns += 1;
-            state.save();
-        }
-    }
-
-    match result {
+    let (ended, result) = match result {
         Ok(response) => {
             let stop_reason =
                 serde_json::to_value(response.stop_reason).unwrap_or_else(|_| "unknown".into());
-            root.push(json!({ "kind": "turn_ended", "stop_reason": stop_reason }));
-            Ok(json!({ "stop_reason": stop_reason }))
+            let ended = json!({ "kind": "turn_ended", "stop_reason": stop_reason });
+            (ended, Ok(json!({ "stop_reason": stop_reason })))
         }
         Err(error) => {
-            let message = format!("prompt failed: {error}");
-            if alive {
-                root.push(json!({ "kind": "error", "message": message }));
-            }
-            root.push(json!({ "kind": "turn_ended", "stop_reason": "error" }));
-            Err(RpcError::new(message))
+            let ended = json!({ "kind": "turn_ended", "stop_reason": "error" });
+            (ended, Err(RpcError::new(format!("prompt failed: {error}"))))
+        }
+    };
+    // The turn's count, its error and its end are seen at once.
+    let mut state = root.state();
+    if alive && state.epoch == epoch {
+        if baseline.is_some() {
+            state.saved.baseline = baseline;
+        }
+        state.saved.turns += 1;
+        state.save();
+        if let Err(error) = &result {
+            let error = json!({ "kind": "error", "message": error.message });
+            state.push(&root.path, error);
         }
     }
+    held.end(&mut state, ended);
+    result
 }
 
 /// Asks the agent to take `note` into its running turn; true if it did, in which

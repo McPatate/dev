@@ -52,7 +52,8 @@ struct Tool {
 /// A subagent seen in the updates: a call of one of [`SUBAGENT_TOOLS`].
 struct Subagent {
     id: String,
-    /// Its short name, as the daemon gives it.
+    /// Its short name: the one the daemon logged with its call, else made as
+    /// the daemon makes one.
     name: String,
     /// What it was asked to do: its call's title.
     task: String,
@@ -83,9 +84,14 @@ impl Subagents {
             None if text("kind") == Some("tool_call")
                 && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name)) =>
             {
-                let name = dev_socket::unique_name(id, |name| {
-                    self.0.iter().any(|s| !s.done && s.name == name)
-                });
+                let name = text("name").map_or_else(
+                    || {
+                        dev_socket::unique_name(id, |name| {
+                            self.0.iter().any(|s| !s.done && s.name == name)
+                        })
+                    },
+                    str::to_owned,
+                );
                 self.0.push(Subagent {
                     id: id.to_owned(),
                     name,
@@ -613,5 +619,15 @@ mod tests {
         subagents.track(&started(&twin, "two"));
         assert_eq!(subagents.find(&format!("{name}-2")).unwrap(), twin);
         assert_eq!(subagents.find(&name).unwrap(), "call-0");
+    }
+
+    #[test]
+    fn the_name_the_daemon_logged_wins() {
+        let name = dev_socket::subagent_name("call-0");
+        let mut subagents = Subagents::default();
+        let mut call = started("call-0", "one");
+        call["name"] = format!("{name}-2").into();
+        subagents.track(&call);
+        assert_eq!(subagents.find(&format!("{name}-2")).unwrap(), "call-0");
     }
 }

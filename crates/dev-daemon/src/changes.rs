@@ -42,6 +42,23 @@ pub(crate) const IDENTITY: [(&str, &str); 4] = [
     ("GIT_COMMITTER_EMAIL", "dev@localhost"),
 ];
 
+/// What waits for review on a root: the hunks and files of the net diff.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Review {
+    pub hunks: u64,
+    /// Binary and large files included, as `dev/review` lists them.
+    pub files: u64,
+}
+
+impl Review {
+    pub(crate) fn of(changes: &[Change]) -> Self {
+        Self {
+            hunks: total(changes),
+            files: changes.len() as u64,
+        }
+    }
+}
+
 /// The agent turn running on a root, which the work tree's changes are attributed to.
 #[derive(Clone)]
 pub struct Running {
@@ -52,7 +69,11 @@ pub struct Running {
 /// The tool calls of a session that name files, followed until they complete to
 /// tell which files each changed.
 #[derive(Default)]
-pub struct Calls(HashMap<String, Call>);
+pub struct Calls {
+    calls: HashMap<String, Call>,
+    /// The root as the file system resolves it, once a call needed it.
+    canonical: Option<Option<PathBuf>>,
+}
 
 struct Call {
     /// Its kind edits files (`edit`, `delete`, `move`): the files it names are taken
@@ -62,6 +83,9 @@ struct Call {
     /// The files it names under the root, relative to it, with their state when
     /// first named (for a call that does not edit).
     files: Vec<(String, Option<Stamp>)>,
+    /// The other absolute paths a call that edits names: they may be under the
+    /// root spelled another way (`/tmp` for `/private/tmp`, a symlink).
+    elsewhere: Vec<PathBuf>,
 }
 
 type Stamp = Option<(SystemTime, u64)>;
@@ -96,26 +120,36 @@ impl Calls {
                 edits,
                 parent,
                 files: Vec::new(),
+                elsewhere: Vec::new(),
             };
-            self.0.insert(id.to_owned(), call);
+            self.calls.insert(id.to_owned(), call);
         }
-        let call = self.0.get_mut(id)?;
+        let call = self.calls.get_mut(id)?;
         if call.parent.is_none() {
             call.parent = text("parent").map(str::to_owned);
         }
         for location in update["locations"].as_array().into_iter().flatten() {
-            let Some(path) = location["path"].as_str().and_then(|p| under(root, p)) else {
+            let Some(path) = location["path"].as_str() else {
                 continue;
             };
-            if !call.files.iter().any(|(known, _)| *known == path) {
-                let stamp = (!call.edits).then(|| stamp(&root.join(&path)));
-                call.files.push((path, stamp));
+            match under(root, path) {
+                Some(path) if !call.files.iter().any(|(known, _)| *known == path) => {
+                    let stamp = (!call.edits).then(|| stamp(&root.join(&path)));
+                    call.files.push((path, stamp));
+                }
+                None if call.edits
+                    && Path::new(path).is_absolute()
+                    && !call.elsewhere.iter().any(|known| known == Path::new(path)) =>
+                {
+                    call.elsewhere.push(path.into());
+                }
+                _ => {}
             }
         }
         match text("status") {
             Some("completed") => {
-                let call = self.0.remove(id)?;
-                let paths: Vec<String> = call
+                let call = self.calls.remove(id)?;
+                let mut paths: Vec<String> = call
                     .files
                     .into_iter()
                     .filter(|(path, before)| {
@@ -125,6 +159,16 @@ impl Calls {
                     })
                     .map(|(path, _)| path)
                     .collect();
+                for path in &call.elsewhere {
+                    let canonical = self
+                        .canonical
+                        .get_or_insert_with(|| root.canonicalize().ok());
+                    if let Some(path) = canonical.as_deref().and_then(|root| resolved(root, path))
+                        && !paths.contains(&path)
+                    {
+                        paths.push(path);
+                    }
+                }
                 (!paths.is_empty()).then(|| Completed {
                     tool: id.to_owned(),
                     parent: call.parent,
@@ -132,7 +176,7 @@ impl Calls {
                 })
             }
             Some("failed") => {
-                self.0.remove(id);
+                self.calls.remove(id);
                 None
             }
             _ => None,
@@ -150,6 +194,13 @@ fn under(root: &Path, path: &str) -> Option<String> {
         .all(|c| matches!(c, Component::Normal(name) if name != ".git"));
     let relative = relative.to_str()?;
     (plain && !relative.is_empty()).then(|| relative.to_owned())
+}
+
+/// [`under`] the canonical `root` for `path` with its directory resolved, the
+/// file itself being possibly gone.
+fn resolved(root: &Path, path: &Path) -> Option<String> {
+    let directory = path.parent()?.canonicalize().ok()?;
+    under(root, directory.join(path.file_name()?).to_str()?)
 }
 
 /// The edits waiting to be recorded, per root.
@@ -453,8 +504,8 @@ pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
         .map(String::as_str)
         .collect();
     let sizes = sizes(repo, &ids).await?;
-    let hunks = total(&changes);
-    root.set_review(Some(hunks));
+    let review = Review::of(&changes);
+    root.set_review(Some(review));
     let files: Vec<Value> = changes
         .iter()
         .map(|change| {
@@ -473,22 +524,23 @@ pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
             file
         })
         .collect();
-    Ok(json!({ "files": files, "hunks": hunks }))
+    Ok(json!({ "files": files, "hunks": review.hunks }))
 }
 
 /// `dev/reviewFile`: `path` in the reviewed tree and in the snapshot of the last
-/// `dev/review` (taking one if there was none), with the change sets that last
-/// touched the lines that differ.
+/// `dev/review` (taking one if there was none, or a new one if `fresh`, which
+/// later ones then read), with the change sets that last touched the lines that differ.
 pub async fn review_file(
     daemon: &Daemon,
     root: &Root,
     repo: &Repo,
     path: &str,
+    fresh: bool,
 ) -> Result<Value, RpcError> {
     let path = relative(path)?;
     let (snapshot, reviewed) = {
         let _lock = lock(repo).await;
-        let snapshot = root.state().reviewing.clone();
+        let snapshot = root.state().reviewing.clone().filter(|_| !fresh);
         match snapshot {
             Some(snapshot) => (snapshot, reviewed(repo).await?.map(|(_, tree)| tree)),
             None => review_snapshot(root, repo).await?,
@@ -555,7 +607,7 @@ impl Approved {
 }
 
 /// `dev/approve`: gives the reviewed tree `files`' contents, or the work tree's
-/// under the root with `all`; returns the hunks left to review.
+/// under the root with `all`; returns the hunks and files left to review.
 pub async fn approve(
     root: &Root,
     repo: &Repo,
@@ -613,9 +665,9 @@ pub async fn approve(
         ];
         repo.git(&args, &[]).await?;
     }
-    let hunks = total(&net(repo, &approved, &snapshot).await?);
-    root.set_review(Some(hunks));
-    Ok(json!({ "hunks": hunks }))
+    let review = Review::of(&net(repo, &approved, &snapshot).await?);
+    root.set_review(Some(review));
+    Ok(json!({ "hunks": review.hunks, "files": review.files }))
 }
 
 /// `tree` with `files` set to their content, hashed as the work tree's files at
@@ -686,12 +738,12 @@ async fn review_snapshot(root: &Root, repo: &Repo) -> Result<(String, Option<Str
     Ok((snapshot, reviewed))
 }
 
-/// Sets the root's count of hunks waiting for review to the diff from the
-/// reviewed tree to `snapshot`, which is one `git diff` of two trees.
+/// Sets what waits for review on the root to the diff from the reviewed tree to
+/// `snapshot`, which is one `git diff` of two trees.
 async fn recount(root: &Root, repo: &Repo, snapshot: &str) {
     let counted = async {
         match reviewed(repo).await? {
-            Some((_, tree)) => Ok(Some(total(&net(repo, &tree, snapshot).await?))),
+            Some((_, tree)) => Ok(Some(Review::of(&net(repo, &tree, snapshot).await?))),
             None => anyhow::Ok(None),
         }
     }
