@@ -1564,6 +1564,25 @@ fn a_background_subagent_lives_until_its_turn_ends() {
 }
 
 #[test]
+fn a_subagent_this_daemon_did_not_see_start_is_listed() {
+    let fixture = Fixture::new("orphan");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[orphan] go" }),
+    );
+    let permission = client.permission();
+    assert_eq!(
+        listed_subagents(&mut fixture.client()),
+        json!([{ "id": "ghost-1", "name": "subagent", "tools": 1 }])
+    );
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
+}
+
+#[test]
 fn subagents_do_not_outlive_their_session() {
     let mut fixture = Fixture::with_agent("subreset", " --resume");
     let root = fixture.root().to_owned();

@@ -466,6 +466,14 @@ async fn run_turn(
             send(update)?;
         }
     }
+    if prompt.contains("[orphan]") {
+        send(SessionUpdate::ToolCall(
+            ToolCall::new("ghost-call", "echo hi")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed)
+                .meta(claude_code(Some("Bash"), Some("ghost-1"))),
+        ))?;
+    }
     send(SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
         "write the file",
         PlanEntryPriority::High,

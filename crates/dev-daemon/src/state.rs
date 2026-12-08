@@ -1090,19 +1090,30 @@ impl RootState {
     /// Follows the subagents through an agent update; true if the live ones or
     /// their names changed. A subagent ends when its call does, or with the turn
     /// for one in the background (the agent holds the turn until those end). A
-    /// tool call made under a finished one revives it, as one in the background.
+    /// tool call made under a finished or unknown one makes it live, in the background.
     fn track(&mut self, update: &Value, background: bool) -> bool {
         let text = |key: &str| update[key].as_str();
         let mut changed = false;
         if let Some(parent) = text("parent")
             && text("kind") == Some("tool_call")
-            && let Some(subagent) = self.subagents.iter_mut().find(|s| s.id == parent)
         {
-            subagent.tools += 1;
-            if !subagent.live {
-                subagent.live = true;
-                subagent.background = true;
-                changed = true;
+            if !self.subagents.iter().any(|s| s.id == parent) {
+                self.subagents.push(Subagent {
+                    id: parent.to_owned(),
+                    name: self.logged_title(parent),
+                    tools: 0,
+                    background: true,
+                    live: false,
+                    since: now(),
+                });
+            }
+            if let Some(subagent) = self.subagents.iter_mut().find(|s| s.id == parent) {
+                subagent.tools += 1;
+                if !subagent.live {
+                    subagent.live = true;
+                    subagent.background = true;
+                    changed = true;
+                }
             }
         }
         let (Some(id), Some(kind)) = (text("id"), text("kind")) else {
@@ -1142,6 +1153,18 @@ impl RootState {
             changed = true;
         }
         changed
+    }
+
+    /// The last title the log has for tool call `id`, for a subagent that works on
+    /// after the daemon that saw it start is gone.
+    fn logged_title(&self, id: &str) -> String {
+        self.log
+            .iter()
+            .rev()
+            .filter(|entry| entry["id"] == id)
+            .find_map(|entry| entry["title"].as_str())
+            .unwrap_or("subagent")
+            .to_owned()
     }
 
     /// Follows the tool calls through an agent update: which are still open, and
