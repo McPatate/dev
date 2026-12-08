@@ -1,5 +1,6 @@
-// Loaded into pi by pi-acp: asks the ACP client before any tool that is not
-// read-only runs. pi-acp recognises the dialog by its title prefix.
+// Loaded into pi by pi-acp: asks pi-acp before any tool that is not read-only
+// runs. pi-acp recognises the dialog by its title prefix and asks the ACP
+// client, or allows the call itself when the session's mode says so.
 const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
 const alwaysAllowed = new Set<string>();
 

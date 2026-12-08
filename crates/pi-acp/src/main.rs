@@ -1,9 +1,10 @@
 //! An ACP agent on stdio that runs pi (`pi --mode rpc`), one pi per session.
 //!
 //! Tools other than read/grep/find/ls ask for permission through a gate
-//! extension loaded into pi. Sessions resume from pi's own session files; the
-//! model and thinking level are session config options; a prompt sent while a
-//! turn runs can steer it (`_session/steering`).
+//! extension loaded into pi, unless the session's `mode` option bypasses it.
+//! Sessions resume from pi's own session files; the model and thinking level
+//! are session config options; a prompt sent while a turn runs can steer it
+//! (`_session/steering`).
 
 mod pi;
 mod translate;
@@ -34,10 +35,16 @@ use crate::pi::Pi;
 use crate::translate::Translator;
 
 const PERMISSION: &str = "pi-acp:permission ";
+/// The `mode` values; they mean what Claude Code's modes of the same id mean,
+/// since a client may carry a mode preference from one agent to another.
+const ASK: &str = "default";
+const BYPASS: &str = "bypassPermissions";
 
 struct Session {
     pi: Arc<Pi>,
     cwd: PathBuf,
+    /// The gate's questions are answered "allow" without asking the client.
+    bypass: AtomicBool,
     /// A turn is running: a steer goes into it.
     running: AtomicBool,
     cancelled: AtomicBool,
@@ -103,6 +110,7 @@ async fn open(
     let session = Arc::new(Session {
         pi: pi.clone(),
         cwd: cwd.clone(),
+        bypass: AtomicBool::new(false),
         running: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
         settled: Mutex::new(None),
@@ -113,8 +121,8 @@ async fn open(
         .unwrap()
         .sessions
         .insert(id.clone(), session.clone());
-    tokio::spawn(pump(session, cx.clone(), id.clone(), events));
-    Ok((id, options(&pi).await?))
+    tokio::spawn(pump(session.clone(), cx.clone(), id.clone(), events));
+    Ok((id, options(&session).await?))
 }
 
 /// Forwards one session's pi events to the client until pi exits.
@@ -159,6 +167,9 @@ fn dialog(session: &Arc<Session>, cx: &ConnectionTo<Client>, id: &SessionId, req
             .and_then(|title| title.strip_prefix(PERMISSION))
             .and_then(|asked| serde_json::from_str::<Value>(asked).ok());
         let answer = match asked {
+            Some(_) if method == "select" && session.bypass.load(Ordering::Relaxed) => {
+                json!({ "value": "allow_once" })
+            }
             Some(asked) if method == "select" => match ask(&cx, &id, &session.cwd, &asked).await {
                 Some(option) => json!({ "value": option }),
                 None => json!({ "cancelled": true }),
@@ -209,8 +220,9 @@ async fn ask(
     }
 }
 
-/// The model and thinking level as config options.
-async fn options(pi: &Pi) -> anyhow::Result<Vec<SessionConfigOption>> {
+/// The model, thinking level and permission mode as config options.
+async fn options(session: &Session) -> anyhow::Result<Vec<SessionConfigOption>> {
+    let pi = &session.pi;
     let state = pi.call(json!({ "type": "get_state" })).await?;
     let models = pi.call(json!({ "type": "get_available_models" })).await?;
     let levels = pi
@@ -253,6 +265,21 @@ async fn options(pi: &Pi) -> anyhow::Result<Vec<SessionConfigOption>> {
                 .category(SessionConfigOptionCategory::ThoughtLevel),
         );
     }
+    let mode = if session.bypass.load(Ordering::Relaxed) {
+        BYPASS
+    } else {
+        ASK
+    };
+    let modes = vec![
+        SessionConfigSelectOption::new(ASK, "Ask")
+            .description("Ask before any tool that is not a read"),
+        SessionConfigSelectOption::new(BYPASS, "Bypass permissions")
+            .description("Run every tool without asking"),
+    ];
+    options.push(
+        SessionConfigOption::select("mode", "Mode", mode, modes)
+            .category(SessionConfigOptionCategory::Mode),
+    );
     Ok(options)
 }
 
@@ -357,7 +384,12 @@ async fn prompt(
     })
 }
 
-async fn set_option(pi: &Pi, id: &str, value: &str) -> anyhow::Result<Vec<SessionConfigOption>> {
+async fn set_option(
+    session: &Session,
+    id: &str,
+    value: &str,
+) -> anyhow::Result<Vec<SessionConfigOption>> {
+    let pi = &session.pi;
     match id {
         "model" => {
             let (provider, model) = value
@@ -370,9 +402,14 @@ async fn set_option(pi: &Pi, id: &str, value: &str) -> anyhow::Result<Vec<Sessio
             pi.call(json!({ "type": "set_thinking_level", "level": value }))
                 .await?;
         }
+        "mode" => match value {
+            ASK => session.bypass.store(false, Ordering::Relaxed),
+            BYPASS => session.bypass.store(true, Ordering::Relaxed),
+            _ => anyhow::bail!("no such mode: {value}"),
+        },
         _ => anyhow::bail!("unknown config option: {id}"),
     }
-    options(pi).await
+    options(session).await
 }
 
 #[tokio::main]
@@ -507,9 +544,7 @@ async fn main() {
                     cx.spawn(async move {
                         let value = request.value.as_value_id().map(|value| value.0.to_string());
                         let set = match value {
-                            Some(value) => {
-                                set_option(&session.pi, &request.config_id.0, &value).await
-                            }
+                            Some(value) => set_option(&session, &request.config_id.0, &value).await,
                             None => Err(anyhow::anyhow!(
                                 "{} takes a string value",
                                 request.config_id.0

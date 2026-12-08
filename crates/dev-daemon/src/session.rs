@@ -126,6 +126,7 @@ pub fn spawn(
 ) -> Result<(Session, Ready)> {
     let mut child = Command::new(&spec.command[0])
         .args(&spec.command[1..])
+        .envs(spec.env.iter().map(|(key, value)| (key, value)))
         .current_dir(&root.path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

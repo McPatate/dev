@@ -7,6 +7,8 @@ pub struct AgentSpec {
     pub id: String,
     pub name: String,
     pub command: Vec<String>,
+    /// Set in the agent's environment.
+    pub env: Vec<(String, String)>,
 }
 
 pub struct Registry {
@@ -27,6 +29,21 @@ const BUILTIN: &[(&str, &str, &[&str])] = &[
     ("pi", "pi", &["pi-acp"]),
 ];
 
+/// OpenCode allows every tool by default and has no classifier: ask for all
+/// but reads (`.env` files still ask, as in its defaults). OpenCode merges it
+/// after the user's config files, so it shadows their permission rules (the
+/// last matching rule wins); a daemon started with `OPENCODE_CONFIG_CONTENT`
+/// set, even to `{}`, passes that on instead.
+const OPENCODE_ASK: &str = r#"{"permissions":[
+{"action":"*","resource":"*","effect":"ask"},
+{"action":"read","resource":"*","effect":"allow"},
+{"action":"read","resource":"*.env","effect":"ask"},
+{"action":"read","resource":"*.env.*","effect":"ask"},
+{"action":"read","resource":"*.env.example","effect":"allow"},
+{"action":"glob","resource":"*","effect":"allow"},
+{"action":"grep","resource":"*","effect":"allow"},
+{"action":"question","resource":"*","effect":"allow"}]}"#;
+
 impl Registry {
     pub fn from_env() -> Self {
         let mut agents: Vec<AgentSpec> = BUILTIN
@@ -35,6 +52,7 @@ impl Registry {
                 id: (*id).into(),
                 name: (*name).into(),
                 command: command.iter().map(|s| (*s).into()).collect(),
+                env: builtin_env(id),
             })
             .collect();
         let custom = std::env::var("DEV_AGENT_CMD")
@@ -47,6 +65,7 @@ impl Registry {
                 id: "custom".into(),
                 name: "Custom ($DEV_AGENT_CMD)".into(),
                 command,
+                env: Vec::new(),
             });
         }
         Self {
@@ -86,6 +105,14 @@ impl Registry {
     }
 }
 
+fn builtin_env(id: &str) -> Vec<(String, String)> {
+    const CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+    if id == "opencode" && std::env::var_os(CONTENT).is_none() {
+        return vec![(CONTENT.into(), OPENCODE_ASK.into())];
+    }
+    Vec::new()
+}
+
 fn is_executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -99,4 +126,13 @@ pub fn is_available(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|dir| is_executable(&dir.join(program)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_opencode_rules_are_json() {
+        let rules: serde_json::Value = serde_json::from_str(super::OPENCODE_ASK).unwrap();
+        assert_eq!(rules["permissions"][0]["effect"], "ask");
+    }
 }

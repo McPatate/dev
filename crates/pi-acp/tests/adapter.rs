@@ -165,6 +165,7 @@ fn a_turn_asks_for_permission_and_reports_usage() {
         [
             (json!("model"), json!("model"), json!("p/m")),
             (json!("effort"), json!("thought_level"), json!("high")),
+            (json!("mode"), json!("mode"), json!("default")),
         ]
     );
 
@@ -197,6 +198,62 @@ fn a_turn_asks_for_permission_and_reports_usage() {
         json!({ "sessionId": "fake-session", "configId": "model", "value": "p/org/n" }),
     );
     assert!(set["result"]["configOptions"].is_array(), "{set}");
+}
+
+fn set_mode(adapter: &mut Adapter, mode: &str) {
+    let (set, _) = adapter.call(
+        "session/set_config_option",
+        json!({ "sessionId": "fake-session", "configId": "mode", "value": mode }),
+    );
+    let options = set["result"]["configOptions"].as_array().unwrap();
+    let option = options.iter().find(|o| o["id"] == "mode").unwrap();
+    assert_eq!(option["currentValue"], mode);
+}
+
+/// Runs a prompt, allowing once if asked; whether it asked and the turn's text.
+fn turn(adapter: &mut Adapter) -> (bool, String) {
+    let prompt = adapter.send(
+        "session/prompt",
+        json!({ "sessionId": "fake-session", "prompt": [{ "type": "text", "text": "hi" }] }),
+    );
+    let mut asked = false;
+    let mut text = String::new();
+    loop {
+        let message = adapter.read();
+        let update = &message["params"]["update"];
+        if message["method"] == "session/request_permission" {
+            asked = true;
+            adapter.write(json!({
+                "jsonrpc": "2.0", "id": message["id"],
+                "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } },
+            }));
+        } else if update["sessionUpdate"] == "agent_message_chunk" {
+            text.push_str(update["content"]["text"].as_str().unwrap());
+        } else if message["id"] == prompt && message.get("method").is_none() {
+            assert_eq!(message["result"]["stopReason"], "end_turn");
+            return (asked, text);
+        }
+    }
+}
+
+#[test]
+fn bypass_mode_allows_without_asking_until_switched_back() {
+    let (mut adapter, _) = Adapter::open();
+    set_mode(&mut adapter, "bypassPermissions");
+    assert_eq!(
+        turn(&mut adapter),
+        (false, "ECHO:hi\nPERMISSION:allow_once".into())
+    );
+    set_mode(&mut adapter, "default");
+    assert_eq!(
+        turn(&mut adapter),
+        (true, "ECHO:hi\nPERMISSION:allow_once".into())
+    );
+    let (refused, _) = adapter.call(
+        "session/set_config_option",
+        json!({ "sessionId": "fake-session", "configId": "mode", "value": "auto" }),
+    );
+    assert!(refused["error"].is_object(), "{refused}");
 }
 
 #[test]
