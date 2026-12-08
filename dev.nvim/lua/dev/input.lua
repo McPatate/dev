@@ -35,6 +35,12 @@ M.status = function()
   return nil
 end
 
+--- What the bar says of the agent of `root` while it is idle; set by `dev`.
+---@type fun(root: string): string
+M.idle = function()
+  return ""
+end
+
 --- How full the context of the agent of `root` is, e.g. `ctx 41%`, nil when unknown; set by `dev`.
 ---@type fun(root: string): string?
 M.usage = function()
@@ -429,11 +435,11 @@ local function bar(root)
   local subagents = #M.subagents(root)
   local review = M.review(root)
   local follow, unseen = M.follow(root)
-  if not (status or queued > 0 or working or subagents > 0 or M.restart_pending or review or unseen) then
-    return "", false
-  end
-  if not status and usage then
-    left[1] = { "DevInputHint", " " .. usage }
+  if not status then
+    local idle = M.idle(root)
+    left[1] = { "DevInputHint", " ○ " }
+    left[2] = { false, "%<" }
+    left[3] = { "DevInputHint", usage and ("%s · %s"):format(idle, usage) or idle }
   end
   local function add(group, text)
     left[#left + 1] = { group, text }

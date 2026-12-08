@@ -764,7 +764,7 @@ test("panel: conversation, input and no status pane at the bottom", function()
   ok(vim.wo[inp].winfixheight, "input winfixheight")
   ok(not vim.wo[conv].list and not vim.wo[inp].list, "no list chars: trailing spaces of a stream or a draft unmarked")
   vim.o.list = false
-  eq("", vim.wo[inp].winbar, "no winbar: the window separator is the only rule above the input")
+  ok(vim.wo[inp].winbar:find("○", 1, true), "the idle bar above the input")
   eq("ask OpenCode · s send · ↑ history · q close", input_hint(), "hint in the empty input")
   eq(
     "❯ ",
@@ -963,7 +963,7 @@ local function type_and_send(text)
 end
 
 test("a prompt sent during a turn is queued, can be taken back, and runs after the turn", function()
-  eq("", vim.wo[panel.input_win()].winbar, "no bar when idle")
+  ok(input_bar():match("^ ○ "), "the idle bar: " .. input_bar())
   local height = vim.fn.winheight(panel.input_win())
   type_and_send("hold")
   wait(has_line("❯ hold"), "first turn")
@@ -1027,7 +1027,7 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   ok(not input_bar():find("⧗", 1, true), "queue gone from the bar after the start")
   raw_turn_done(answers)
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "bar gone when idle")
 end)
 
@@ -1074,7 +1074,7 @@ test("the bar lists the agents of the other roots while one of them works", func
   local here = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0 }
   roots({ here, { root = "/w/hippo", agent = "claude", state = "idle", turns = 1, queued = 0 } })
   vim.wait(100)
-  eq("", vim.wo[panel.input_win()].winbar, "nothing while every agent is idle")
+  ok(input_bar():match("^ ○ "), "the idle bar while every agent is idle: " .. input_bar())
   roots({
     here,
     { root = "/w/hippo", agent = "claude", state = "idle", turns = 1, queued = 0 },
@@ -1088,7 +1088,7 @@ test("the bar lists the agents of the other roots while one of them works", func
   ok(not bar:find(vim.fs.basename(root), 1, true), "this root is not listed")
   roots({ here })
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "bar gone")
 end)
 
@@ -1226,17 +1226,17 @@ test("the bar counts the tokens the agent streams and shows how full its context
     return not working()
   end, "turn end")
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "no bar when idle")
   local here = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0 }
   local busy = { root = "/w/other", agent = "claude", state = "working", turns = 1, queued = 0 }
   assert(client():request_sync("test/roots", { roots = { here, busy } }, 2000))
   wait(function()
-    return input_bar():match("^ ctx 41%%.*other $")
+    return input_bar():match("^ ○ OpenCode is idle · %d+ turns · ctx 41%%.*other $")
   end, "context while idle, when the bar shows")
   assert(client():request_sync("test/roots", { roots = { here } }, 2000))
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "bar gone")
 end)
 
@@ -1298,24 +1298,24 @@ test("subagents: their work is a count on their tool call line, their tasks are 
     return input_bar():find("2 agents", 1, true)
   end, "agents in the bar")
   local bar = input_bar()
-  eq(" ctx 41%  2 agents running", bar, "a count, no names")
+  ok(bar:match("^ ○ OpenCode is idle · %d+ turns · ctx 41%%  2 agents running$"), "a count, no names: " .. bar)
   ok(vim.api.nvim_strwidth(bar) <= vim.api.nvim_win_get_width(panel.input_win()), "one line: " .. bar)
   assert(
     client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 3, queued = 0 } } }, 2000)
   )
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return not input_bar():find("running", 1, true)
   end, "agents gone")
 
   assert(client():request_sync("test/session", { usage = { used = 1, size = 4 }, subagents = { subagents[2] } }, 2000))
   dev_client.subscribe(root)
   wait(function()
-    return input_bar() == " ctx 25%  1 agent running"
+    return input_bar():match("· ctx 25%%  1 agent running$") ~= nil
   end, "from the subscribed session")
   assert(client():request_sync("test/session", vim.empty_dict(), 2000))
   dev_client.subscribe(root)
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "gone after a new subscribe")
 end)
 
@@ -1418,7 +1418,7 @@ test("a compaction is one line updated in place, its summary folded under it", f
   wait(bar_has("OpenCode is compacting"), "bar while compacting, idle")
   push({ kind = "compaction", id = "c9", status = "completed" }, true)
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "bar gone")
   assert(client():request_sync("test/session", { compacting = true }, 2000))
   dev_client.subscribe(root)
@@ -1426,7 +1426,7 @@ test("a compaction is one line updated in place, its summary folded under it", f
   assert(client():request_sync("test/session", vim.empty_dict(), 2000))
   dev_client.subscribe(root)
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "gone after a new subscribe")
   local other = { root = "/w/other", agent = "claude", state = "idle", turns = 1, queued = 0, compacting = true }
   assert(client():request_sync("test/roots", { roots = { other } }, 2000))
@@ -1434,7 +1434,7 @@ test("a compaction is one line updated in place, its summary folded under it", f
   ok(input_bar():match("[⠀-⣿]+ other $"), "with a spinner: " .. input_bar())
   assert(client():request_sync("test/roots", { roots = {} }, 2000))
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "bar gone again")
   apply({ kind = "note", text = "claude stopped after 10 min of inactivity" })
   eq("· claude stopped after 10 min of inactivity", shown()[#shown()], "a note is one quiet line")
@@ -2790,12 +2790,12 @@ test("the bar says whether the conversation follows its end, and when output lan
   end, "new output")
   set_review(0)
   wait(function()
-    return vim.trim(bar_text()) == "• ↓ new output"
+    return bar_text():find("is idle.*•%s+↓ new output") ~= nil
   end, "the bar shows for it alone: " .. bar_text())
   vim.api.nvim_feedkeys("G", "x", false)
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = conv })
   wait(function()
-    return vim.wo[panel.input_win()].winbar == ""
+    return input_bar():match("^ ○ ") ~= nil
   end, "the end seen: nothing left to show")
   set_review(2)
   wait(function()

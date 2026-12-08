@@ -331,6 +331,18 @@ function input.status(root)
   return text
 end
 
+--- The idle bar: who answers here and how far the conversation is, or a welcome before the
+--- first prompt of the root.
+function input.idle(root)
+  local name = input.agent_name(root)
+  local session = conn.states[root] and conn.states[root].session
+  local turns = session and session.agent and session.turns or 0
+  if turns == 0 then
+    return ("welcome · %s starts with your first prompt"):format(name)
+  end
+  return ("%s is idle · %d turn%s"):format(name, turns, turns == 1 and "" or "s")
+end
+
 function input.usage(root)
   local usage = conn.states[root] and conn.states[root].usage
   local used, size = usage and tonumber(conn.val(usage.used)), usage and tonumber(conn.val(usage.size))
