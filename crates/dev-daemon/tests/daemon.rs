@@ -514,7 +514,7 @@ fn daemon_end_to_end() {
     assert_eq!(
         subscribed["session"],
         json!({
-            "agent": "custom", "state": "idle", "turns": 2, "subagents": [],
+            "agent": "custom", "state": "idle", "turns": 2, "subagents": [], "review": 2,
             "usage": { "used": 2000, "size": 200_000, "cost": { "amount": 0.5, "currency": "USD" } },
         })
     );
@@ -538,14 +538,14 @@ fn daemon_end_to_end() {
     }
     assert_eq!(
         live[0],
-        json!({ "kind": "turn_started", "mode": "raw", "note": "just say hi" })
+        json!({ "kind": "turn_started", "mode": "raw", "note": "just say hi", "turn": 3 })
     );
     assert_eq!(echoed_prompt(&live), "just say hi");
 
-    // Reset forgets everything.
+    // Reset forgets everything but what waits for review.
     assert_eq!(client.call("dev/reset", json!({ "root": root })), json!({}));
     let subscribed = second.call("dev/subscribe", json!({ "root": root }));
-    assert_eq!(subscribed["session"], Value::Null);
+    assert_eq!(subscribed["session"], json!({ "review": 2 }));
     assert_eq!(subscribed["events"], json!([]));
 
     assert_eq!(client.call("dev/shutdown", json!({})), json!({}));
@@ -869,7 +869,7 @@ fn roots_lists_active_roots() {
         json!({ "roots": [
             {
                 "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1,
-                "subagents": [],
+                "subagents": [], "review": 0,
             },
         ] })
     );
@@ -882,7 +882,7 @@ fn roots_lists_active_roots() {
     let idle = json!({ "roots": [
         {
             "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
-            "subagents": [],
+            "subagents": [], "review": 1,
         },
     ] });
     assert_eq!(watcher.call("dev/roots", json!({})), idle);
@@ -1004,7 +1004,7 @@ fn conversation_survives_a_restart() {
     let after = subscribe(&fixture);
     assert_eq!(
         after["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [] })
+        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [], "review": 1 })
     );
     assert_eq!(after["events"], before["events"]);
     assert_eq!(
@@ -1032,7 +1032,7 @@ fn conversation_survives_a_restart() {
     assert!(!stored[0].join("transcript.jsonl").exists());
     fixture.restart(false);
     let reset = subscribe(&fixture);
-    assert_eq!(reset["session"], Value::Null);
+    assert_eq!(reset["session"], json!({ "review": 1 }));
     assert_eq!(reset["events"], json!([]));
     let (_, notifications) = fixture
         .client()
@@ -1227,48 +1227,65 @@ fn a_conversation_whose_agent_is_gone_goes_on_with_the_default_one() {
     );
 }
 
-fn changes(client: &mut Client, root: &str, all: bool) -> Vec<Value> {
-    let result = client.call("dev/changes", json!({ "root": root, "all": all }));
-    result["segments"].as_array().unwrap().clone()
-}
-
-fn change_file(client: &mut Client, root: &str, segment: &Value, path: &str) -> Value {
-    client.call(
-        "dev/changeFile",
-        json!({ "root": root, "id": segment["id"], "path": path }),
-    )
-}
-
-/// The segment's author, agent, turn and title, and its files as `"<status> <path>"`.
-fn summary(segment: &Value) -> (Value, Vec<String>) {
-    assert!(segment["time"].is_u64(), "{segment}");
-    let who = json!([
-        segment["author"],
-        segment["agent"],
-        segment["turn"],
-        segment["title"]
-    ]);
-    let files = segment["files"]
+/// The `dev/review` result's files as `"<status> <path> <hunks>"`, with what was
+/// skipped, and its hunk count.
+fn review(client: &mut Client, root: &str) -> (Vec<String>, u64) {
+    let result = client.call("dev/review", json!({ "root": root }));
+    let files = result["files"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| {
-            format!(
-                "{} {}",
+            let mut file = format!(
+                "{} {} {}",
                 f["status"].as_str().unwrap(),
-                f["path"].as_str().unwrap()
-            )
+                f["path"].as_str().unwrap(),
+                f["hunks"]
+            );
+            if let Some(skipped) = f["skipped"].as_str() {
+                file.push_str(&format!(" {skipped}"));
+            }
+            file
         })
         .collect();
-    (who, files)
+    (files, result["hunks"].as_u64().unwrap())
 }
 
-fn user(files: &[&str]) -> (Value, Vec<String>) {
-    (json!(["user", null, null, null]), to_strings(files))
+fn review_file(client: &mut Client, root: &str, path: &str) -> Value {
+    client.call("dev/reviewFile", json!({ "root": root, "path": path }))
 }
 
-fn agent(turn: u64, title: &str, files: &[&str]) -> (Value, Vec<String>) {
-    (json!(["agent", "custom", turn, title]), to_strings(files))
+/// `dev/approve` with `params` besides the root; returns the hunks left.
+fn approve(client: &mut Client, root: &str, mut params: Value) -> u64 {
+    params["root"] = root.into();
+    client.call("dev/approve", params)["hunks"]
+        .as_u64()
+        .unwrap()
+}
+
+/// The `dev/reviewFile` lines as `(start, count, origin)`.
+fn attributed(file: &Value) -> Vec<(u64, u64, Value)> {
+    file["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let origin = file["origins"][l["origin"].as_u64().unwrap() as usize].clone();
+            (
+                l["start"].as_u64().unwrap(),
+                l["count"].as_u64().unwrap(),
+                origin,
+            )
+        })
+        .collect()
+}
+
+fn by_agent(turn: u64, title: &str) -> Value {
+    json!({ "author": "agent", "agent": "Custom ($DEV_AGENT_CMD)", "turn": turn, "title": title })
+}
+
+fn by_user() -> Value {
+    json!({ "author": "user" })
 }
 
 fn to_strings(items: &[&str]) -> Vec<String> {
@@ -1289,94 +1306,243 @@ fn untouched(repo: &Path) -> Vec<String> {
 }
 
 #[test]
-fn changes_follow_turns_and_user_edits() {
-    let mut fixture = Fixture::new("changes");
+fn review_shows_the_net_diff_with_who_made_it() {
+    let fixture = Fixture::new("review");
     let root = fixture.root().to_owned();
     let repo = fixture.repo.clone();
     let before = untouched(&repo);
     let mut client = fixture.client();
 
-    // The first call starts the chain: the work tree as it is is no segment.
-    assert_eq!(changes(&mut client, &root, false), Vec::<Value>::new());
-    std::fs::write(repo.join("lib.rs"), "pub fn lib() {}\n").unwrap();
-    let note = format!("{}\nmore", "é".repeat(100));
-    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": note }));
-    assert_eq!(response["result"]["stop_reason"], "end_turn");
-    let title = format!("{}…", "é".repeat(79));
-    let segments = changes(&mut client, &root, false);
-    let got: Vec<_> = segments.iter().map(summary).collect();
-    assert_eq!(
-        got,
-        [
-            user(&["A lib.rs"]),
-            agent(1, &title, &["A agent_output.txt"])
-        ]
+    // The first review starts the chain: the work tree as it is waits for nothing.
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+    let note = format!(
+        "{}\nmore\n[write lib.rs] a\\nb\\nc\\n\n[write tmp.txt] scratch\\n",
+        "é".repeat(100)
     );
-    assert!(segments[0].get("agent").is_none(), "{}", segments[0]);
+    let (response, notifications) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let started = updates(&notifications)
+        .into_iter()
+        .find(|u| u["kind"] == "turn_started")
+        .unwrap();
+    assert_eq!(started["turn"], 1);
+    let first = format!("{}…", "é".repeat(79));
 
     std::fs::write(repo.join("main.rs"), "fn main() {\n    hello();\n}\n").unwrap();
-    let (response, _) = client.turn(json!({ "root": root }));
-    assert_eq!(response["result"]["stop_reason"], "end_turn");
-    let segments = changes(&mut client, &root, false);
-    assert_eq!(segments.len(), 4);
+    let note = "second\n[write lib.rs] a\\nB\\nc\\nd\\n\n[remove tmp.txt]";
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    let started = updates(&notifications)
+        .into_iter()
+        .find(|u| u["kind"] == "turn_started")
+        .unwrap();
+    assert_eq!(started["turn"], 2);
+
+    // tmp.txt, made in one turn and removed in the next, is not there.
     assert_eq!(
-        segments[2..].iter().map(summary).collect::<Vec<_>>(),
+        review(&mut client, &root),
+        (
+            to_strings(&["A agent_output.txt 1", "A lib.rs 1", "M main.rs 1"]),
+            3
+        )
+    );
+    let lib = review_file(&mut client, &root, "lib.rs");
+    assert_eq!(
+        (&lib["before"], &lib["after"]),
+        (&json!(null), &json!("a\nB\nc\nd\n"))
+    );
+    assert_eq!(
+        attributed(&lib),
         [
-            user(&["M main.rs"]),
-            agent(2, "sketch", &["M agent_output.txt"])
+            (1, 1, by_agent(1, &first)),
+            (2, 1, by_agent(2, "second")),
+            (3, 1, by_agent(1, &first)),
+            (4, 1, by_agent(2, "second")),
         ]
     );
-    let file = change_file(&mut client, &root, &segments[3], "agent_output.txt");
+    assert_eq!(lib["origins"].as_array().unwrap().len(), 2, "{lib}");
+    let main = review_file(&mut client, &root, "main.rs");
+    assert_eq!(main["before"], "fn main() {\n    // dev: print hello\n}\n");
+    assert_eq!(main["after"], "fn main() {\n    hello();\n}\n");
+    assert_eq!(attributed(&main), [(2, 1, by_user())]);
+
+    // Idle, the user's edits are recorded when reviewed; lines from before the
+    // chain have no origin.
+    std::fs::write(repo.join("lib.rs"), "a\nB\nuser\nd\n").unwrap();
+    std::fs::write(
+        repo.join("main.rs"),
+        "fn main() {\n    hello();\n}\n// end\n",
+    )
+    .unwrap();
+    review(&mut client, &root);
     assert_eq!(
-        file,
-        json!({
-            "before": "written by the agent on turn 1\n",
-            "after": "written by the agent on turn 2\n",
-        })
+        attributed(&review_file(&mut client, &root, "lib.rs")),
+        [
+            (1, 1, by_agent(1, &first)),
+            (2, 1, by_agent(2, "second")),
+            (3, 1, by_user()),
+            (4, 1, by_agent(2, "second")),
+        ]
     );
+    let main = review_file(&mut client, &root, "main.rs");
+    assert_eq!(attributed(&main), [(2, 1, by_user()), (4, 1, by_user())]);
 
-    let toured = json!({ "root": root, "id": segments[3]["id"] });
-    assert_eq!(client.call("dev/toured", toured), json!({}));
-    assert_eq!(changes(&mut client, &root, false), Vec::<Value>::new());
-    let head = git_out(&repo, &["rev-parse", "HEAD"]);
-    let id = client.send("dev/toured", json!({ "root": root, "id": head.trim() }));
-    assert!(error_message(&client.wait(id)).contains("not a change"));
-
-    // Idle, the user's edits since the last turn are a trailing segment.
-    std::fs::remove_file(repo.join("lib.rs")).unwrap();
-    let status = git_out(&repo, &["status", "--porcelain"]);
-    let trailing = changes(&mut client, &root, false);
+    let id = client.send("dev/reviewFile", json!({ "root": root, "path": "../x" }));
+    assert!(error_message(&client.wait(id)).contains("relative"));
+    let missing = review_file(&mut client, &root, "nowhere.txt");
     assert_eq!(
-        trailing.iter().map(summary).collect::<Vec<_>>(),
-        [user(&["D lib.rs"])]
+        missing,
+        json!({ "before": null, "after": null, "origins": [], "lines": [] })
     );
-    assert_eq!(git_out(&repo, &["status", "--porcelain"]), status);
-
-    fixture.restart(false);
-    let mut client = fixture.client();
-    assert_eq!(changes(&mut client, &root, false), trailing);
-    let toured = json!({ "root": root, "id": trailing[0]["id"] });
-    client.call("dev/toured", toured);
-    assert_eq!(changes(&mut client, &root, false), Vec::<Value>::new());
-    let all = changes(&mut client, &root, true);
-    assert_eq!(all.len(), 5);
-    assert_eq!(all[..4], segments[..]);
 
     assert_eq!(untouched(&repo), before);
     assert_eq!(git_out(&repo, &["stash", "list"]), "");
     assert!(!fixture.dir.join("hook-ran").exists());
+    for name in ["refs/dev/changes", "refs/dev/reviewed"] {
+        assert_eq!(
+            git_out(&repo, &["log", "-1", "--format=%an <%ae> %cn %G?", name]),
+            "dev <dev@localhost> dev N\n"
+        );
+    }
+}
+
+#[test]
+fn approvals_leave_what_was_not_approved() {
+    let mut fixture = Fixture::new("approve");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let before = untouched(&repo);
+    let lines: Vec<String> = (1..=8).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(repo.join("notes.txt"), lines.concat()).unwrap();
+    std::fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+    let mut client = fixture.client();
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+
+    let mut edited = lines.clone();
+    edited[1] = "line two\n".into();
+    edited[6] = "line seven\n".into();
+    std::fs::write(repo.join("notes.txt"), edited.concat()).unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
     assert_eq!(
-        git_out(
-            &repo,
-            &[
-                "log",
-                "-1",
-                "--format=%an <%ae> %cn %G?",
-                "refs/dev/changes"
-            ]
-        ),
-        "dev <dev@localhost> dev N\n"
+        review(&mut client, &root),
+        (
+            to_strings(&["D gone.txt 1", "A new.txt 1", "M notes.txt 2"]),
+            4
+        )
     );
+
+    // The reviewed notes with the first of the two hunks applied.
+    let mut partial = lines.clone();
+    partial[1] = "line two\n".into();
+    let files = json!([{ "path": "notes.txt", "content": partial.concat() }]);
+    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 3);
+    assert_eq!(
+        review(&mut client, &root),
+        (
+            to_strings(&["D gone.txt 1", "A new.txt 1", "M notes.txt 1"]),
+            3
+        )
+    );
+    let notes = review_file(&mut client, &root, "notes.txt");
+    assert_eq!(notes["before"], partial.concat());
+    assert_eq!(attributed(&notes), [(7, 1, by_user())]);
+    let files =
+        json!([{ "path": "new.txt", "content": "new\n" }, { "path": "gone.txt", "content": null }]);
+    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 1);
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 1);
+
+    fixture.restart(false);
+    let mut client = fixture.client();
+    assert_eq!(
+        review(&mut client, &root),
+        (to_strings(&["M notes.txt 1"]), 1)
+    );
+    for params in [
+        json!({ "root": root }),
+        json!({ "root": root, "all": true, "files": [] }),
+    ] {
+        let id = client.send("dev/approve", params);
+        assert!(error_message(&client.wait(id)).contains("either"));
+    }
+    let id = client.send(
+        "dev/approve",
+        json!({ "root": root, "files": [{ "path": "/etc/x", "content": "" }] }),
+    );
+    assert!(error_message(&client.wait(id)).contains("relative"));
+
+    std::fs::write(repo.join("later.txt"), "later\n").unwrap();
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+    assert_eq!(client.call("dev/roots", json!({})), json!({ "roots": [] }));
+    assert_eq!(untouched(&repo), before);
+    assert!(!fixture.dir.join("hook-ran").exists());
+}
+
+#[test]
+fn a_subdirectory_root_reviews_its_own_files() {
+    let fixture = Fixture::new("subroot");
+    let repo = fixture.repo.clone();
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let root = sub.to_str().unwrap().to_owned();
+    let top = fixture.root().to_owned();
+    let mut client = fixture.client();
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+    std::fs::write(sub.join("a.txt"), "a\n").unwrap();
+    std::fs::write(repo.join("outside.txt"), "o\n").unwrap();
+    assert_eq!(review(&mut client, &root), (to_strings(&["A a.txt 1"]), 1));
+    let file = review_file(&mut client, &root, "a.txt");
+    assert_eq!(attributed(&file), [(1, 1, by_user())]);
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
+    assert_eq!(
+        review(&mut client, &top),
+        (to_strings(&["A outside.txt 1"]), 1)
+    );
+    let files = json!([{ "path": "outside.txt", "content": "o\n" }]);
+    assert_eq!(approve(&mut client, &top, json!({ "files": files })), 0);
+    std::fs::write(sub.join("a.txt"), "a\nb\n").unwrap();
+    assert_eq!(
+        review(&mut client, &top),
+        (to_strings(&["M sub/a.txt 1"]), 1)
+    );
+}
+
+#[test]
+fn the_review_count_follows_turns_saves_and_approvals() {
+    let mut fixture = Fixture::new("count");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let mut client = fixture.client();
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+
+    // The sketch's edit is the chain's starting point: only the agent's file waits.
+    let (response, _) = client.turn(json!({ "root": root }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 1);
+    assert_eq!(client.call("dev/top", json!({}))["roots"][0]["review"], 1);
+    assert_eq!(subscribe(&fixture)["session"]["review"], 1);
+    watcher.find(|m| m["method"] == "dev/roots" && m["params"]["roots"][0]["review"] == 1);
+
+    let notes = repo.join("notes.txt");
+    std::fs::write(&notes, "a\n").unwrap();
+    let saved = json!({ "root": root, "path": notes, "before": null });
+    assert_eq!(client.call("dev/saved", saved), json!({}));
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 2);
+    watcher.find(|m| m["method"] == "dev/roots" && m["params"]["roots"][0]["review"] == 2);
+
+    let files = json!([{ "path": "notes.txt", "content": "a\n" }]);
+    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 1);
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 1);
+
+    // A new daemon counts a root as it is subscribed, with no session too.
+    fixture.restart(false);
+    assert_eq!(subscribe(&fixture)["session"]["review"], 1);
+    fixture.client().call("dev/reset", json!({ "root": root }));
+    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 1 }));
+    let mut client = fixture.client();
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
+    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 0 }));
 }
 
 #[test]
@@ -1385,7 +1551,7 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
     let root = fixture.root().to_owned();
     let repo = fixture.repo.clone();
     let mut client = fixture.client();
-    changes(&mut client, &root, false);
+    review(&mut client, &root);
 
     let send = client.send(
         "dev/send",
@@ -1401,35 +1567,42 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
     std::fs::write(&notes, "user notes\n").unwrap();
     let saved = json!({ "root": root, "path": notes, "before": null });
     assert_eq!(client.call("dev/saved", saved), json!({}));
+
+    // During the turn, what no segment holds yet is the running turn's.
+    let (files, _) = review(&mut client, &root);
+    assert_eq!(
+        files,
+        to_strings(&["A agent_draft.txt 1", "M main.rs 1", "A notes.txt 1"])
+    );
+    let draft = review_file(&mut client, &root, "agent_draft.txt");
+    assert_eq!(attributed(&draft), [(1, 1, by_agent(1, "draft it"))]);
+    let new = repo.join("agent_new.txt");
+    std::fs::write(&new, "new\n").unwrap();
+    review(&mut client, &root);
+    let file = review_file(&mut client, &root, "agent_new.txt");
+    assert_eq!(attributed(&file), [(1, 1, by_agent(1, "draft it"))]);
+    std::fs::remove_file(&new).unwrap();
+
     client.allow(&permission);
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
-
-    let segments = changes(&mut client, &root, false);
     assert_eq!(
-        segments.iter().map(summary).collect::<Vec<_>>(),
-        [
-            agent(1, "draft it", &["A agent_draft.txt"]),
-            user(&["M main.rs"]),
-            user(&["A notes.txt"]),
-            agent(1, "draft it", &["A agent_output.txt"]),
-        ]
+        review(&mut client, &root).0,
+        to_strings(&[
+            "A agent_draft.txt 1",
+            "A agent_output.txt 1",
+            "M main.rs 1",
+            "A notes.txt 1"
+        ])
     );
-    assert_eq!(
-        change_file(&mut client, &root, &segments[0], "agent_draft.txt"),
-        json!({ "before": null, "after": "draft on turn 1\n" })
-    );
-    assert_eq!(
-        change_file(&mut client, &root, &segments[0], "main.rs"),
-        json!({ "before": old, "after": old })
-    );
-    assert_eq!(
-        change_file(&mut client, &root, &segments[1], "main.rs"),
-        json!({ "before": old, "after": "fn main() { user(); }\n" })
-    );
-    assert_eq!(
-        change_file(&mut client, &root, &segments[2], "notes.txt"),
-        json!({ "before": null, "after": "user notes\n" })
-    );
+    for (path, origin) in [
+        ("agent_draft.txt", by_agent(1, "draft it")),
+        ("agent_output.txt", by_agent(1, "draft it")),
+        ("main.rs", by_user()),
+        ("notes.txt", by_user()),
+    ] {
+        let file = review_file(&mut client, &root, path);
+        assert_eq!(attributed(&file), [(1, 1, origin)], "{path}: {file}");
+    }
 
     // Outside a turn, a save records nothing.
     let tip = git_out(&repo, &["rev-parse", "refs/dev/changes"]);
@@ -1441,45 +1614,55 @@ fn saved_mid_turn_separates_the_user_from_the_agent() {
 }
 
 #[test]
-fn change_files_skip_binary_and_large_contents() {
+fn review_skips_binary_and_large_contents() {
     let fixture = Fixture::new("blobs");
     let root = fixture.root().to_owned();
     let mut client = fixture.client();
-    changes(&mut client, &root, false);
+    review(&mut client, &root);
     std::fs::write(fixture.repo.join("bin.dat"), [0xff, 0xfe, 0, 1]).unwrap();
     std::fs::write(fixture.repo.join("big.txt"), "a".repeat(3 << 20)).unwrap();
-    let segments = changes(&mut client, &root, false);
+    std::fs::write(fixture.repo.join("empty.txt"), "").unwrap();
+    let main = std::fs::read_to_string(fixture.repo.join("main.rs")).unwrap();
+    std::fs::remove_file(fixture.repo.join("main.rs")).unwrap();
     assert_eq!(
-        segments.iter().map(summary).collect::<Vec<_>>(),
-        [user(&["A big.txt", "A bin.dat"])]
+        review(&mut client, &root),
+        (
+            to_strings(&[
+                "A big.txt 1 large",
+                "A bin.dat 1 binary",
+                "A empty.txt 1",
+                "D main.rs 1"
+            ]),
+            4
+        )
     );
     for (path, why) in [("bin.dat", "binary"), ("big.txt", "large")] {
         assert_eq!(
-            change_file(&mut client, &root, &segments[0], path),
-            json!({ "before": null, "after": null, "skipped": why })
+            review_file(&mut client, &root, path),
+            json!({ "before": null, "after": null, "origins": [], "lines": [], "skipped": why })
         );
     }
-    let id = client.send(
-        "dev/changeFile",
-        json!({ "root": root, "id": "0000000", "path": "big.txt" }),
+    assert_eq!(
+        review_file(&mut client, &root, "main.rs"),
+        json!({ "before": main, "after": null, "origins": [], "lines": [] })
     );
-    assert!(error_message(&client.wait(id)).contains("no such change"));
+    assert_eq!(
+        review_file(&mut client, &root, "empty.txt"),
+        json!({ "before": null, "after": "", "origins": [], "lines": [] })
+    );
 }
 
 #[test]
-fn changes_need_a_git_work_tree() {
+fn review_needs_a_git_work_tree() {
     let fixture = Fixture::new("nogit");
     let plain = fixture.dir.join("plain");
     std::fs::create_dir(&plain).unwrap();
     let root = plain.to_str().unwrap();
     let mut client = fixture.client();
     for (method, params) in [
-        ("dev/changes", json!({ "root": root })),
-        (
-            "dev/changeFile",
-            json!({ "root": root, "id": "x", "path": "a" }),
-        ),
-        ("dev/toured", json!({ "root": root, "id": "x" })),
+        ("dev/review", json!({ "root": root })),
+        ("dev/reviewFile", json!({ "root": root, "path": "a" })),
+        ("dev/approve", json!({ "root": root, "all": true })),
         (
             "dev/saved",
             json!({ "root": root, "path": plain.join("a"), "before": null }),
@@ -1494,6 +1677,7 @@ fn changes_need_a_git_work_tree() {
     }
     let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
     assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 0);
 }
 
 #[test]
@@ -1821,25 +2005,20 @@ fn snapshots_keep_a_private_index_and_rebuild_a_broken_one() {
     let repo = fixture.repo.clone();
     let before = untouched(&repo);
     let mut client = fixture.client();
-    changes(&mut client, &root, false);
+    review(&mut client, &root);
     let index = repo.join(".git/dev/index");
     assert!(index.exists());
 
     std::fs::write(&index, "not an index").unwrap();
     std::fs::write(repo.join("lib.rs"), "pub fn lib() {}\n").unwrap();
-    let segments = changes(&mut client, &root, false);
-    assert_eq!(
-        segments.iter().map(summary).collect::<Vec<_>>(),
-        [user(&["A lib.rs"])]
-    );
+    assert_eq!(review(&mut client, &root).0, to_strings(&["A lib.rs 1"]));
     assert_ne!(std::fs::read(&index).unwrap(), b"not an index");
 
     // An ignored file the index holds from before is dropped, as from a fresh index.
     std::fs::write(repo.join(".gitignore"), "lib.rs\n").unwrap();
-    let segments = changes(&mut client, &root, false);
     assert_eq!(
-        segments.iter().map(summary).collect::<Vec<_>>(),
-        [user(&["A lib.rs"]), user(&["A .gitignore", "D lib.rs"])]
+        review(&mut client, &root).0,
+        to_strings(&["A .gitignore 1"])
     );
 
     let leftovers: Vec<_> = std::fs::read_dir(repo.join(".git"))
@@ -2127,6 +2306,7 @@ fn top_shows_what_runs_now() {
         top,
         json!({
             "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 0,
+            "review": 0,
             // The completed call-0 came after call-1, and the subagent's call is not the main agent's.
             "activity": "Write agent_output.txt",
             "permission": true,
@@ -2549,5 +2729,5 @@ fn commands_are_live_and_kept_until_reset() {
     assert!(!transcript.contains("\"commands\""), "{transcript}");
 
     client.call("dev/reset", json!({ "root": root }));
-    assert!(subscribe(&fixture)["session"].is_null());
+    assert_eq!(subscribe(&fixture)["session"], json!({ "review": 1 }));
 }

@@ -240,6 +240,7 @@ fn without_a_daemon_it_fails_and_starts_none() {
         &["top"],
         &["logs", "-p", root],
         &["logs", "-p", root, "-f"],
+        &["review", "-p", root],
     ] {
         let (output, stdout, stderr) = run(dev(&socket, args));
         assert!(!output.status.success(), "{args:?}");
@@ -269,6 +270,9 @@ fn usage() {
         &["logs", "a", "b"],
         &["logs", "-x"],
         &["logs", "-p"],
+        &["review", "x"],
+        &["review", "-x"],
+        &["review", "-p"],
     ] {
         let (output, stdout, stderr) = run(dev(socket, args));
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -303,9 +307,9 @@ fn ps_and_logs() {
         lines,
         [
             vec![
-                "ROOT", "AGENT", "MODEL", "EFFORT", "STATE", "TURNS", "QUEUED"
+                "ROOT", "AGENT", "MODEL", "EFFORT", "STATE", "TURNS", "QUEUED", "REVIEW"
             ],
-            vec![root, "custom", "-", "-", "idle", "1", "0"],
+            vec![root, "custom", "-", "-", "idle", "1", "0", "1"],
         ],
         "{stdout}"
     );
@@ -472,12 +476,15 @@ fn ps_shows_the_model_and_effort() {
             .map(String::from)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ps(), [root, "custom", "Sonnet", "Medium", "idle", "1", "0"]);
+    assert_eq!(
+        ps(),
+        [root, "custom", "Sonnet", "Medium", "idle", "1", "0", "1"]
+    );
     client.call(
         "dev/setConfig",
         json!({ "root": root, "id": "model", "value": "haiku" }),
     );
-    assert_eq!(ps(), [root, "custom", "Haiku", "-", "idle", "1", "0"]);
+    assert_eq!(ps(), [root, "custom", "Haiku", "-", "idle", "1", "0", "1"]);
 }
 
 /// Collects a child's stdout lines on a thread, so a test can wait for one with a timeout.
@@ -597,7 +604,7 @@ fn top_prints_once_when_not_a_terminal() {
         lines[0],
         [
             "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM",
-            "DOING"
+            "REVIEW", "DOING"
         ]
     );
     assert_eq!(
@@ -606,6 +613,7 @@ fn top_prints_once_when_not_a_terminal() {
         "{stdout}"
     );
     assert!(lines[1][8].ends_with('%'), "{stdout}");
+    assert_eq!(lines[1][10], "1", "{stdout}");
 
     let send = client.send(
         "dev/send",
@@ -687,4 +695,42 @@ fn logs_show_compactions_in_one_line() {
     legacy.client().turn(legacy.root(), "/compact");
     let (_, stdout, _) = run(legacy.dev(&["logs", "-p", legacy.root()]));
     assert_eq!(stdout, "❯ /compact\ncontext compacted  412k → 38k\n");
+}
+
+#[test]
+fn review_lists_the_files_waiting() {
+    let fixture = Fixture::new("review");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "edit\n[write sub/a.txt] a\\nb\\n");
+    std::fs::write(fixture.repo.join("bin.dat"), [0, 1, 2]).unwrap();
+
+    let (output, stdout, stderr) = run(fixture.dev(&["review", "-p", root]));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        "A  1  agent_output.txt\nA  1  bin.dat  (binary)\nA  1  sub/a.txt\n"
+    );
+    let mut from_subdir = fixture.dev(&["review"]);
+    from_subdir.current_dir(fixture.repo.join("sub"));
+    let (_, implicit, _) = run(from_subdir);
+    assert_eq!(implicit, stdout);
+
+    let (_, ps, _) = run(fixture.dev(&["ps"]));
+    assert_eq!(
+        ps.lines().nth(1).unwrap().split_whitespace().last(),
+        Some("3"),
+        "{ps}"
+    );
+    let approved = client.call("dev/approve", json!({ "root": root, "all": true }));
+    assert_eq!(approved["result"]["hunks"], 0, "{approved}");
+    let (output, stdout, _) = run(fixture.dev(&["review", "-p", root]));
+    assert!(output.status.success());
+    assert_eq!(stdout, "nothing to review\n");
+    let (_, ps, _) = run(fixture.dev(&["ps"]));
+    assert_eq!(
+        ps.lines().nth(1).unwrap().split_whitespace().last(),
+        Some("-"),
+        "{ps}"
+    );
 }

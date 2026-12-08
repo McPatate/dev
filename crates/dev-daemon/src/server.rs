@@ -102,26 +102,21 @@ struct Unqueue {
 }
 
 #[derive(Deserialize)]
-struct Changes {
-    #[serde(default)]
-    all: bool,
+struct ReviewFile {
+    path: String,
 }
 
 #[derive(Deserialize)]
-struct ChangeFile {
-    id: String,
-    path: String,
+struct Approve {
+    files: Option<Vec<changes::Approved>>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize)]
 struct SetConfig {
     id: String,
     value: String,
-}
-
-#[derive(Deserialize)]
-struct Toured {
-    id: String,
 }
 
 #[derive(Deserialize)]
@@ -156,7 +151,7 @@ fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
     Ok(path.components().collect())
 }
 
-/// The root's git work tree, for the change sets which need one.
+/// The root's git work tree, for the change sets and their review which need one.
 async fn repo(root: &Root) -> Result<Repo, RpcError> {
     Repo::open(&root.path)
         .await
@@ -208,7 +203,9 @@ async fn handle(
             return Ok(None);
         }
         "dev/subscribe" => {
-            daemon.root(&root_path(params)?).subscribe(conn, outbox, id);
+            let root = daemon.root(&root_path(params)?);
+            changes::count(&root).await;
+            root.subscribe(conn, outbox, id);
             return Ok(None);
         }
         "dev/send" => {
@@ -258,21 +255,19 @@ async fn handle(
             }
             json!({})
         }
-        "dev/changes" => {
+        "dev/review" => {
             let root = daemon.root(&root_path(params)?);
-            let Changes { all } = parse(params)?;
-            changes::list(&root, &repo(&root).await?, all).await?
+            changes::review(&root, &repo(&root).await?).await?
         }
-        "dev/changeFile" => {
+        "dev/reviewFile" => {
             let root = daemon.root(&root_path(params)?);
-            let ChangeFile { id, path } = parse(params)?;
-            changes::file(&repo(&root).await?, &id, &path).await?
+            let ReviewFile { path } = parse(params)?;
+            changes::review_file(daemon, &root, &repo(&root).await?, &path).await?
         }
-        "dev/toured" => {
+        "dev/approve" => {
             let root = daemon.root(&root_path(params)?);
-            let Toured { id } = parse(params)?;
-            changes::tour(&repo(&root).await?, &id).await?;
-            json!({})
+            let Approve { files, all } = parse(params)?;
+            changes::approve(&root, &repo(&root).await?, files, all).await?
         }
         "dev/saved" => {
             let root = daemon.root(&root_path(params)?);

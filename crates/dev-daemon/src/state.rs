@@ -190,6 +190,10 @@ pub struct RootState {
     next_permission: u64,
     /// The agent turn the work tree's changes are attributed to, once it has started.
     pub running: Option<Running>,
+    /// The hunks waiting for review; `None` until counted, and without change sets.
+    pub review: Option<u64>,
+    /// The snapshot of the work tree the last `dev/review` took.
+    pub reviewing: Option<String>,
     /// The latest `usage` update, without its `kind`.
     usage: Option<Value>,
     /// The session's options as the latest `config` update lists them.
@@ -378,6 +382,14 @@ impl Root {
         self.changed.notify_one();
     }
 
+    pub fn set_review(&self, review: Option<u64>) {
+        let mut state = self.state();
+        if state.review != review {
+            state.review = review;
+            self.changed.notify_one();
+        }
+    }
+
     pub fn push(&self, update: Value) {
         self.state().push(&self.path, update);
         self.changed.notify_one();
@@ -524,7 +536,7 @@ impl Root {
         let mut state = self.state();
         state.subscribers.insert(conn, outbox.clone());
         self.settle(&mut state);
-        let session = state.agent().map(|agent| {
+        let mut session = state.agent().map(|agent| {
             let mut session = json!({
                 "agent": agent,
                 "state": if state.busy { "working" } else { "idle" },
@@ -545,6 +557,11 @@ impl Root {
             }
             session
         });
+        if let Some(review) = state.review {
+            session.get_or_insert_with(|| json!({}))["review"] = review.into();
+        } else if let Some(session) = &mut session {
+            session["review"] = 0.into();
+        }
         let result = json!({
             "session": session,
             "events": state.log,
@@ -554,7 +571,8 @@ impl Root {
     }
 
     /// The root's `dev/roots` entry, with its subagents' tool counts when `tools`;
-    /// `None` while it has no agent, turn, waiting send nor retained event.
+    /// `None` while it has no agent, turn, waiting send, retained event nor hunk
+    /// waiting for review.
     pub fn summary(&self, tools: bool) -> Option<Value> {
         self.state().summary(&self.path, tools)
     }
@@ -1033,7 +1051,13 @@ impl RootState {
 
     /// [`Root::summary`] of the root at `root`.
     fn summary(&self, root: &Path, tools: bool) -> Option<Value> {
-        if self.agent().is_none() && !self.busy && self.queue.is_empty() && self.log.is_empty() {
+        let review = self.review.unwrap_or_default();
+        if self.agent().is_none()
+            && !self.busy
+            && self.queue.is_empty()
+            && self.log.is_empty()
+            && review == 0
+        {
             return None;
         }
         let mut summary = json!({
@@ -1043,6 +1067,7 @@ impl RootState {
             "turns": self.saved.turns,
             "queued": self.queue.len(),
             "subagents": self.subagents(tools),
+            "review": review,
         });
         if self.compacting() {
             summary["compacting"] = true.into();

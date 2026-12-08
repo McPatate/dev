@@ -14,6 +14,10 @@
 //! `--draft` also writes `agent_draft.txt` before asking for permission, so the
 //! turn has edited the root while it waits.
 //!
+//! Once allowed, each prompt line `[write <path>] <text>` writes `<text>` to
+//! `<path>` in the session cwd, `\n` standing for a newline, and each line
+//! `[remove <path>]` removes that file.
+//!
 //! A prompt containing `[subagent]` runs a subagent as Claude Code's adapter
 //! reports one (an `Agent` call `task-<turn>`, its inner calls `sub-<turn>-<n>`
 //! and its text stamped with `parentToolUseId`): one inner call before the
@@ -44,7 +48,7 @@
 //!
 //! It exits once its stdin closes or its parent goes away.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -540,6 +544,7 @@ async fn run_turn(
         send(chunk("\nsubagent reported"))?;
     }
 
+    edit(&cwd, &prompt).map_err(agent_client_protocol::Error::into_internal_error)?;
     std::fs::write(&file, format!("written by the agent on turn {turn}\n"))
         .map_err(agent_client_protocol::Error::into_internal_error)?;
     send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -551,6 +556,23 @@ async fn run_turn(
             .cost(Cost::new(0.25 * f64::from(turn), "USD")),
     ))?;
     Ok(StopReason::EndTurn)
+}
+
+/// Makes the `[write …]` and `[remove …]` edits of `prompt` in `cwd`.
+fn edit(cwd: &Path, prompt: &str) -> std::io::Result<()> {
+    for line in prompt.lines() {
+        if let Some(rest) = line.strip_prefix("[write ")
+            && let Some((path, text)) = rest.split_once("] ")
+        {
+            std::fs::write(cwd.join(path), text.replace("\\n", "\n"))?;
+        } else if let Some(path) = line
+            .strip_prefix("[remove ")
+            .and_then(|r| r.strip_suffix(']'))
+        {
+            std::fs::remove_file(cwd.join(path))?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]

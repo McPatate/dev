@@ -19,20 +19,24 @@ const USAGE: &str = "\
 usage: dev ps
        dev top
        dev logs [NAME] [-p PATH] [-f|--follow]
+       dev review [-p PATH]
 
 commands:
-  ps     list the workspace roots dev-daemon has sessions for, with their
-         model, effort and running subagents
-  top    show what each root's agent and its subagents are doing now: for
-         how long, their tool calls, context use, cost, the agent's CPU and
-         memory, and the tool call running. Refreshed every second until
-         interrupted; printed once when stdout is not a terminal
-  logs   print the conversation of a workspace: the main agent's (NAME
-         main, the default), where each subagent is one line, or only what
-         the subagent NAME did (its name, or the start of it). The
-         workspace is the nearest ancestor holding .git of the current
-         directory, or of PATH with -p/--project. With -f, keep printing
-         updates as they arrive
+  ps      list the workspace roots dev-daemon has sessions for, with their
+          model, effort, changes waiting for review and running subagents
+  top     show what each root's agent and its subagents are doing now: for
+          how long, their tool calls, context use, cost, the agent's CPU and
+          memory, the changes waiting for review and the tool call running.
+          Refreshed every second until interrupted; printed once when stdout
+          is not a terminal
+  logs    print the conversation of a workspace: the main agent's (NAME
+          main, the default), where each subagent is one line, or only what
+          the subagent NAME did (its name, or the start of it). The
+          workspace is the nearest ancestor holding .git of the current
+          directory, or of PATH with -p/--project. With -f, keep printing
+          updates as they arrive
+  review  list the files of a workspace (as for logs) that changed since
+          the changes last approved, with their status and number of hunks
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
@@ -45,6 +49,9 @@ enum Command {
         name: Option<String>,
         project: Option<PathBuf>,
         follow: bool,
+    },
+    Review {
+        project: Option<PathBuf>,
     },
 }
 
@@ -65,6 +72,7 @@ fn main() -> ExitCode {
             project,
             follow,
         } => logs(name, project, follow),
+        Command::Review { project } => review(project),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -127,6 +135,23 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 follow,
             })
         }
+        Some("review") => {
+            let mut project = None;
+            let mut rest = rest.into_iter();
+            while let Some(arg) = rest.next() {
+                match arg.to_str() {
+                    Some("-p" | "--project") => match rest.next() {
+                        Some(path) => project = Some(PathBuf::from(path)),
+                        None => return Err("-p needs a PATH".into()),
+                    },
+                    Some(option) if option.starts_with('-') => {
+                        return Err(format!("unknown option {option}"));
+                    }
+                    _ => return Err(format!("unexpected argument {}", arg.display())),
+                }
+            }
+            Ok(Command::Review { project })
+        }
         _ => Err(format!("unknown command {}", command.display())),
     }
 }
@@ -139,15 +164,16 @@ fn ps() -> Result<()> {
         writeln!(out, "no sessions")?;
         return Ok(());
     }
-    const COLUMNS: [&str; 7] = [
-        "root", "agent", "model", "effort", "state", "turns", "queued",
+    const COLUMNS: [&str; 8] = [
+        "root", "agent", "model", "effort", "state", "turns", "queued", "review",
     ];
     let mut rows = vec![COLUMNS.map(str::to_uppercase)];
-    rows.extend(
-        roots
-            .iter()
-            .map(|root| COLUMNS.map(|key| field(&root[key]))),
-    );
+    rows.extend(roots.iter().map(|root| {
+        COLUMNS.map(|key| match key {
+            "review" => waiting(&root[key]),
+            _ => field(&root[key]),
+        })
+    }));
     let subagents = [&Value::Null].into_iter().chain(&roots);
     for (line, root) in aligned(&rows).iter().zip(subagents) {
         writeln!(out, "{line}")?;
@@ -170,6 +196,14 @@ fn field(value: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Null => "-".into(),
         other => other.to_string(),
+    }
+}
+
+/// A count of hunks waiting for review as a table cell, `-` for none.
+fn waiting(review: &Value) -> String {
+    match review.as_u64() {
+        Some(count) if count > 0 => count.to_string(),
+        _ => "-".into(),
     }
 }
 
@@ -237,7 +271,8 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let header = [
-        "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "DOING",
+        "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "REVIEW",
+        "DOING",
     ];
     let mut rows = vec![header.map(String::from)];
     for root in roots {
@@ -287,14 +322,15 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
             cost,
             cpu,
             memory,
+            waiting(&root["review"]),
             activity,
         ]);
         for subagent in root["subagents"].as_array().into_iter().flatten() {
-            let mut row: [String; 11] = Default::default();
+            let mut row: [String; 12] = Default::default();
             row[0] = format!("  {}", subagent["name"].as_str().unwrap_or_default());
             row[4] = elapsed(&subagent["since"], now);
             row[5] = field(&subagent["tools"]);
-            row[10] = doing(&subagent["activity"]);
+            row[11] = doing(&subagent["activity"]);
             if subagent["background"] == true {
                 row[3] = "background".into();
             }
@@ -348,12 +384,47 @@ fn bytes(bytes: u64) -> String {
     }
 }
 
-fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<()> {
-    let root = match project {
+/// The workspace `dev logs` and `dev review` are about: that of `project`, else
+/// of the current directory.
+fn workspace(project: Option<PathBuf>) -> Result<PathBuf> {
+    match project {
         Some(path) => workspace_root(&path)
-            .map_err(|error| anyhow!("cannot open the directory {}: {error}", path.display()))?,
-        None => workspace_root(Path::new("."))?,
+            .map_err(|error| anyhow!("cannot open the directory {}: {error}", path.display())),
+        None => Ok(workspace_root(Path::new("."))?),
+    }
+}
+
+fn review(project: Option<PathBuf>) -> Result<()> {
+    let root = workspace(project)?;
+    let Some(root) = root.to_str() else {
+        bail!("{} is not valid UTF-8", root.display());
     };
+    let result = Daemon::connect()?.request("dev/review", json!({ "root": root }))?;
+    let files = result["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = io::stdout().lock();
+    if files.is_empty() {
+        writeln!(out, "nothing to review")?;
+        return Ok(());
+    }
+    let rows: Vec<[String; 3]> = files
+        .iter()
+        .map(|file| {
+            let mut path = field(&file["path"]);
+            if let Some(skipped) = file["skipped"].as_str() {
+                path.push_str(&format!("  ({skipped})"));
+            }
+            [field(&file["status"]), field(&file["hunks"]), path]
+        })
+        .collect();
+    for line in aligned(&rows) {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<()> {
+    let root = workspace(project)?;
     let Some(root_str) = root.to_str() else {
         bail!("{} is not valid UTF-8", root.display());
     };

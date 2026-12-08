@@ -1,28 +1,30 @@
-//! Change sets for the review tour: a chain of commits at `refs/dev/changes`, each
+//! Change sets and their review. `refs/dev/changes` is a chain of commits, each
 //! holding a snapshot of the work tree, so that a commit's diff to its parent is one
-//! segment of work by the agent or by the user. The chain's first commit is its
-//! starting point, not a segment. `refs/dev/toured` is the last segment reviewed.
+//! segment of work by the agent or by the user; they tell who last changed each
+//! line. The chain's first commit is its starting point, not a segment.
+//! `refs/dev/reviewed` is a commit whose tree is what the user approved: the review
+//! is the difference from that tree to the work tree as it is now.
 //!
 //! A segment's message is its title (`user edits` for the user's) followed by the
 //! trailers `Dev-Author: agent|user` and, for the agent's, `Dev-Agent: <id>` and
 //! `Dev-Turn: <n>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::snapshot::Repo;
-use crate::state::Root;
+use crate::state::{Daemon, Root};
 use crate::wire::RpcError;
 
 const CHAIN: &str = "changes";
-const TOURED: &str = "toured";
-const LISTED: &str = "200";
+const REVIEWED: &str = "reviewed";
 const LARGE: u64 = 2 << 20;
 const TITLE: usize = 80;
 
@@ -125,7 +127,8 @@ pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: 
     root.state().running = Some(running);
 }
 
-/// Records the turn's changes and returns the snapshot it took.
+/// Records the turn's changes, counts what waits for review and returns the
+/// snapshot it took.
 pub async fn turn_ended(root: &Root, repo: &Repo) -> Option<String> {
     let _lock = lock(repo).await;
     let running = root.state().running.take();
@@ -139,11 +142,12 @@ pub async fn turn_ended(root: &Root, repo: &Repo) -> Option<String> {
     if let Err(error) = record(repo, &tree, running.as_ref()).await {
         tracing::warn!("cannot record the turn's changes: {error:#}");
     }
+    recount(root, repo, &tree).await;
     Some(tree)
 }
 
 /// `dev/saved`: during a turn, splits the user's write of `path` off the agent's work,
-/// `before` being the file's content before that write.
+/// `before` being the file's content before that write. Recounts the review.
 pub async fn saved(
     root: &Root,
     repo: &Repo,
@@ -159,107 +163,306 @@ pub async fn saved(
         .ok_or_else(|| RpcError::invalid_params("path must be a file under the root"))?;
     let _lock = lock(repo).await;
     let running = root.state().running.clone();
-    let Some(running) = running else {
-        return Ok(());
-    };
     let current = repo.snapshot().await?;
-    let agent = with_content(repo, &current, relative, before).await?;
-    record(repo, &agent, Some(&running)).await?;
-    record(repo, &current, None).await?;
+    if let Some(running) = running {
+        let agent = with_content(repo, &current, relative, before).await?;
+        record(repo, &agent, Some(&running)).await?;
+        record(repo, &current, None).await?;
+    }
+    recount(root, repo, &current).await;
     Ok(())
 }
 
-/// `dev/changes`: the segments after the toured one, or the last ones with `all`.
-/// While no turn runs, the user's edits since the tip are recorded first.
-pub async fn list(root: &Root, repo: &Repo, all: bool) -> Result<Value, RpcError> {
-    let _lock = lock(repo).await;
-    let idle = root.state().running.is_none();
-    if idle {
-        record(repo, &repo.snapshot().await?, None).await?;
+/// Counts what waits for review on a root not counted yet, if it has a chain.
+pub async fn count(root: &Root) {
+    if root.state().review.is_some() {
+        return;
     }
-    let chain = repo.dev_ref(CHAIN);
-    let toured = repo.dev_ref(TOURED);
-    if !resolves(repo, &chain).await {
-        return Ok(json!({ "segments": [] }));
-    }
-    let range = if !all && resolves(repo, &toured).await {
-        format!("{toured}..{chain}")
-    } else {
-        chain
+    let Ok(repo) = Repo::open(&root.path).await else {
+        return;
     };
-    let mut args = vec![
-        "log",
-        "--no-color",
-        "--no-show-signature",
-        "--no-renames",
-        "--relative",
-        "--min-parents=1",
-        "-z",
-        "--name-status",
-        "--format=%x1e%H%x1f%ct%x1f%B",
-    ];
-    if all {
-        args.extend(["-n", LISTED]);
+    let _lock = lock(&repo).await;
+    if !resolves(&repo, &repo.dev_ref(CHAIN)).await {
+        return;
     }
-    args.extend(["--end-of-options", &range]);
-    let log = repo.git(&args, &[]).await?;
-    let mut segments: Vec<Value> = log.split('\x1e').filter_map(segment).collect();
-    segments.reverse();
-    Ok(json!({ "segments": segments }))
+    match repo.snapshot().await {
+        Ok(snapshot) => recount(root, &repo, &snapshot).await,
+        Err(error) => tracing::warn!("cannot snapshot to count the review: {error:#}"),
+    }
 }
 
-/// `dev/changeFile`: `path`'s content before and after segment `id`.
-pub async fn file(repo: &Repo, id: &str, path: &str) -> Result<Value, RpcError> {
-    if path.contains('\n') {
-        return Err(RpcError::invalid_params("path must not contain a newline"));
-    }
-    let commit = commit(repo, id).await?;
-    let sides = [format!("{commit}^:./{path}"), format!("{commit}:./{path}")];
+/// `dev/review`: the files that differ from the reviewed tree to a snapshot of the
+/// work tree, which `dev/reviewFile` then reads.
+pub async fn review(root: &Root, repo: &Repo) -> Result<Value, RpcError> {
+    let _lock = lock(repo).await;
+    let (snapshot, reviewed) = review_snapshot(root, repo).await?;
+    let Some(reviewed) = reviewed else {
+        return Ok(json!({ "files": [], "hunks": 0 }));
+    };
+    let changes = net(repo, &reviewed, &snapshot).await?;
+    let ids: Vec<&str> = changes
+        .iter()
+        .flat_map(|c| c.blobs.iter().flatten())
+        .map(String::as_str)
+        .collect();
+    let sizes = sizes(repo, &ids).await?;
+    let hunks = total(&changes);
+    root.set_review(Some(hunks));
+    let files: Vec<Value> = changes
+        .iter()
+        .map(|change| {
+            let mut file =
+                json!({ "path": change.path, "status": change.status, "hunks": change.hunks });
+            let large = change
+                .blobs
+                .iter()
+                .flatten()
+                .any(|id| sizes.get(id.as_str()).is_some_and(|&size| size > LARGE));
+            if large {
+                file["skipped"] = "large".into();
+            } else if change.binary {
+                file["skipped"] = "binary".into();
+            }
+            file
+        })
+        .collect();
+    Ok(json!({ "files": files, "hunks": hunks }))
+}
+
+/// `dev/reviewFile`: `path` in the reviewed tree and in the snapshot of the last
+/// `dev/review` (taking one if there was none), with the change sets that last
+/// touched the lines that differ.
+pub async fn review_file(
+    daemon: &Daemon,
+    root: &Root,
+    repo: &Repo,
+    path: &str,
+) -> Result<Value, RpcError> {
+    let path = relative(path)?;
+    let (snapshot, reviewed) = {
+        let _lock = lock(repo).await;
+        let snapshot = root.state().reviewing.clone();
+        match snapshot {
+            Some(snapshot) => (snapshot, reviewed(repo).await?.map(|(_, tree)| tree)),
+            None => review_snapshot(root, repo).await?,
+        }
+    };
+    let full = format!("{}{path}", repo.prefix());
+    let sides = [
+        reviewed.map(|tree| format!("{tree}:{full}")),
+        Some(format!("{snapshot}:{full}")),
+    ];
+    let names: Vec<&str> = sides
+        .iter()
+        .map(|side| side.as_deref().unwrap_or("-"))
+        .collect();
     let checked = repo
         .git_stdin(
             &["cat-file", "--batch-check"],
-            format!("{}\n{}\n", sides[0], sides[1]).as_bytes(),
+            format!("{}\n{}\n", names[0], names[1]).as_bytes(),
         )
         .await?;
-    let mut sizes = [None, None];
-    for (size, line) in sizes.iter_mut().zip(checked.lines()) {
-        if let [_, "blob", bytes] = line.split(' ').collect::<Vec<_>>()[..] {
-            *size = bytes.parse::<u64>().ok();
+    let mut blobs = [None, None];
+    for (blob, line) in blobs.iter_mut().zip(checked.lines()) {
+        if let [id, "blob", size] = line.split(' ').collect::<Vec<_>>()[..]
+            && let Ok(size) = size.parse::<u64>()
+        {
+            *blob = Some((id.to_owned(), size));
         }
     }
-    let skipped = |why| json!({ "before": null, "after": null, "skipped": why });
-    if sizes.iter().flatten().any(|&size| size > LARGE) {
+    let skipped =
+        |why| json!({ "before": null, "after": null, "origins": [], "lines": [], "skipped": why });
+    if blobs.iter().flatten().any(|&(_, size)| size > LARGE) {
         return Ok(skipped("large"));
     }
     let mut contents = [None, None];
-    for ((content, side), size) in contents.iter_mut().zip(&sides).zip(sizes) {
-        if size.is_some() {
-            let bytes = repo.git_bytes(&["cat-file", "blob", side]).await?;
+    for (content, blob) in contents.iter_mut().zip(&blobs) {
+        if let Some((id, _)) = blob {
+            let bytes = repo.git_bytes(&["cat-file", "blob", id]).await?;
             match String::from_utf8(bytes) {
                 Ok(text) => *content = Some(text),
                 Err(_) => return Ok(skipped("binary")),
             }
         }
     }
+    let ids = blobs.map(|blob| blob.map(|(id, _)| id));
     let [before, after] = contents;
-    Ok(json!({ "before": before, "after": after }))
+    let (origins, lines) = match &after {
+        Some(after) => attribute(daemon, root, repo, path, &ids, after).await?,
+        None => (Vec::new(), Vec::new()),
+    };
+    Ok(json!({ "before": before, "after": after, "origins": origins, "lines": lines }))
 }
 
-/// `dev/toured`: marks segment `id` as the last one reviewed.
-pub async fn tour(repo: &Repo, id: &str) -> Result<(), RpcError> {
-    let commit = commit(repo, id).await?;
-    let chain = repo.dev_ref(CHAIN);
-    let _lock = lock(repo).await;
-    if repo
-        .git(&["merge-base", "--is-ancestor", &commit, &chain], &[])
-        .await
-        .is_err()
-    {
-        return Err(RpcError::new(format!("{id} is not a change of this root")));
+/// A file's approved content in `dev/approve`; `None` removes it.
+#[derive(Deserialize)]
+pub struct Approved {
+    path: String,
+    content: Option<String>,
+}
+
+/// `dev/approve`: gives the reviewed tree `files`' contents, or the work tree's
+/// under the root with `all`; returns the hunks left to review.
+pub async fn approve(
+    root: &Root,
+    repo: &Repo,
+    files: Option<Vec<Approved>>,
+    all: bool,
+) -> Result<Value, RpcError> {
+    let files = match (files, all) {
+        (Some(_), true) | (None, false) => {
+            return Err(RpcError::invalid_params("give either files or all"));
+        }
+        (files, _) => files.unwrap_or_default(),
+    };
+    for file in &files {
+        relative(&file.path)?;
     }
-    repo.git(&["update-ref", &repo.dev_ref(TOURED), &commit], &[])
-        .await?;
-    Ok(())
+    let _lock = lock(repo).await;
+    let Some((commit, tree)) = reviewed(repo).await? else {
+        return Err(RpcError::new(
+            "nothing to approve: no change was recorded yet",
+        ));
+    };
+    let snapshot = repo.snapshot().await?;
+    let approved = if !all {
+        approve_files(repo, &tree, &snapshot, &files).await?
+    } else if repo.prefix().is_empty() {
+        snapshot.clone()
+    } else {
+        let edits: Vec<Edit> = net(repo, &tree, &snapshot)
+            .await?
+            .into_iter()
+            .map(|change| Edit {
+                path: format!("{}{}", repo.prefix(), change.path),
+                blob: change.blobs[1].clone().map(|id| (change.mode, id)),
+            })
+            .collect();
+        edit_tree(repo, &tree, &edits).await?
+    };
+    if approved != tree {
+        let env = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &approved,
+            "-p",
+            &commit,
+            "-m",
+            "approved",
+        ];
+        let approval = repo.git(&args, &env).await?;
+        let args = [
+            "update-ref",
+            &repo.dev_ref(REVIEWED),
+            approval.trim(),
+            &commit,
+        ];
+        repo.git(&args, &[]).await?;
+    }
+    let hunks = total(&net(repo, &approved, &snapshot).await?);
+    root.set_review(Some(hunks));
+    Ok(json!({ "hunks": hunks }))
+}
+
+/// The reviewed tree with `files` set to their content, hashed as the work tree's
+/// files at their path are. A file keeps its mode in the work tree, else in the
+/// reviewed tree.
+async fn approve_files(
+    repo: &Repo,
+    tree: &str,
+    snapshot: &str,
+    files: &[Approved],
+) -> Result<String, RpcError> {
+    if files.is_empty() {
+        return Ok(tree.to_owned());
+    }
+    let mut modes = HashMap::new();
+    for source in [tree, snapshot] {
+        let mut args = vec!["ls-tree", "-z", "--full-name", source, "--"];
+        args.extend(files.iter().map(|file| file.path.as_str()));
+        let listed = repo.git(&args, &[]).await?;
+        for entry in listed.split_terminator('\0') {
+            if let Some((meta, path)) = entry.split_once('\t') {
+                modes.insert(
+                    path.to_owned(),
+                    meta.split(' ').next().unwrap_or_default().to_owned(),
+                );
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    for file in files {
+        let path = format!("{}{}", repo.prefix(), file.path);
+        let mode = modes.get(&path).map_or("100644", String::as_str);
+        if !matches!(mode, "100644" | "100755" | "120000") {
+            return Err(RpcError::invalid_params(format!(
+                "{} is not a file",
+                file.path
+            )));
+        }
+        let blob = match &file.content {
+            Some(content) => {
+                let at = format!("--path={}", file.path);
+                let id = repo
+                    .git_stdin(&["hash-object", "-w", "--stdin", &at], content.as_bytes())
+                    .await?;
+                Some((mode.to_owned(), id.trim().to_owned()))
+            }
+            None => None,
+        };
+        edits.push(Edit { path, blob });
+    }
+    Ok(edit_tree(repo, tree, &edits).await?)
+}
+
+/// Takes the snapshot `dev/review` and `dev/reviewFile` work on and records the
+/// user's edits up to it while no turn runs; returns it with the reviewed tree,
+/// `None` without a chain.
+async fn review_snapshot(root: &Root, repo: &Repo) -> Result<(String, Option<String>)> {
+    let before = reviewed(repo).await?;
+    let snapshot = repo.snapshot().await?;
+    if root.state().running.is_none() {
+        record(repo, &snapshot, None).await?;
+    }
+    let reviewed = match before {
+        Some((_, tree)) => Some(tree),
+        None => reviewed(repo).await?.map(|(_, tree)| tree),
+    };
+    root.state().reviewing = Some(snapshot.clone());
+    Ok((snapshot, reviewed))
+}
+
+/// Sets the root's count of hunks waiting for review to the diff from the
+/// reviewed tree to `snapshot`, which is one `git diff` of two trees.
+async fn recount(root: &Root, repo: &Repo, snapshot: &str) {
+    let counted = async {
+        match reviewed(repo).await? {
+            Some((_, tree)) => Ok(Some(total(&net(repo, &tree, snapshot).await?))),
+            None => anyhow::Ok(None),
+        }
+    }
+    .await;
+    match counted {
+        Ok(review) => root.set_review(review),
+        Err(error) => tracing::warn!("cannot count the review: {error:#}"),
+    }
+}
+
+/// `path` if it names a path under the root: relative, without `.`, `..` or newlines.
+fn relative(path: &str) -> Result<&str, RpcError> {
+    let plain = !path.is_empty()
+        && !path.contains('\n')
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    if plain {
+        Ok(path)
+    } else {
+        Err(RpcError::invalid_params(
+            "path must be relative to the root",
+        ))
+    }
 }
 
 async fn resolves(repo: &Repo, name: &str) -> bool {
@@ -268,22 +471,36 @@ async fn resolves(repo: &Repo, name: &str) -> bool {
         .is_ok()
 }
 
-async fn commit(repo: &Repo, id: &str) -> Result<String, RpcError> {
-    let commit = format!("{id}^{{commit}}");
-    match repo
-        .git(
-            &["rev-parse", "--verify", "-q", "--end-of-options", &commit],
-            &[],
-        )
-        .await
-    {
-        Ok(commit) => Ok(commit.trim().to_owned()),
-        Err(_) => Err(RpcError::new(format!("no such change: {id}"))),
+/// The commit and tree of `refs/dev/reviewed`, which starts at the chain's tip
+/// when only the chain exists; `None` without a chain.
+async fn reviewed(repo: &Repo) -> Result<Option<(String, String)>> {
+    let (chain, reviewed) = (repo.dev_ref(CHAIN), repo.dev_ref(REVIEWED));
+    let format = "--format=%(refname) %(objectname) %(tree)";
+    let refs = repo
+        .git(&["for-each-ref", format, &chain, &reviewed], &[])
+        .await?;
+    let mut tip = None;
+    for line in refs.lines() {
+        if let [name, commit, tree] = line.split(' ').collect::<Vec<_>>()[..] {
+            let found = Some((commit.to_owned(), tree.to_owned()));
+            if name == reviewed {
+                return Ok(found);
+            }
+            if name == chain {
+                tip = found;
+            }
+        }
     }
+    if let Some((commit, _)) = &tip {
+        repo.git(&["update-ref", &reviewed, commit, ""], &[])
+            .await?;
+    }
+    Ok(tip)
 }
 
 /// Commits `tree` onto the chain as a segment by `agent`, or by the user when `None`,
-/// unless it is the tip's tree. Without a chain, `tree` becomes its starting point.
+/// unless it is the tip's tree. Without a chain, `tree` becomes its starting point
+/// and the reviewed state.
 async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> {
     let chain = repo.dev_ref(CHAIN);
     let tip = repo
@@ -324,7 +541,7 @@ async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> 
     )
     .await?;
     if parent.is_none() {
-        repo.git(&["update-ref", &repo.dev_ref(TOURED), commit], &[])
+        repo.git(&["update-ref", &repo.dev_ref(REVIEWED), commit], &[])
             .await?;
     }
     Ok(())
@@ -347,26 +564,47 @@ async fn with_content(
     let [mode, "blob", _] = meta.split(' ').collect::<Vec<_>>()[..] else {
         return Ok(tree.to_owned());
     };
+    let blob = match content {
+        Some(content) => {
+            let path = format!("--path={path}");
+            let blob = repo
+                .git_stdin(&["hash-object", "-w", "--stdin", &path], content.as_bytes())
+                .await?;
+            Some((mode.to_owned(), blob.trim().to_owned()))
+        }
+        None => None,
+    };
+    let edit = Edit {
+        path: full_path.to_owned(),
+        blob,
+    };
+    edit_tree(repo, tree, &[edit]).await
+}
+
+/// A file of a tree to set to a blob, `(mode, id)`, or to remove.
+struct Edit {
+    /// From the top of the work tree.
+    path: String,
+    blob: Option<(String, String)>,
+}
+
+/// `tree` with `edits` made, through a private index.
+async fn edit_tree(repo: &Repo, tree: &str, edits: &[Edit]) -> Result<String> {
+    let none = "0".repeat(tree.len());
+    let mut info = Vec::new();
+    for edit in edits {
+        let (mode, id) = match &edit.blob {
+            Some((mode, id)) => (mode.as_str(), id.as_str()),
+            None => ("0", none.as_str()),
+        };
+        info.extend_from_slice(format!("{mode} {id}\t{}\0", edit.path).as_bytes());
+    }
     let index = repo.temp_index();
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
     let result = async {
         repo.git(&["read-tree", tree], &env).await?;
-        match content {
-            Some(content) => {
-                let path = format!("--path={path}");
-                let blob = repo
-                    .git_stdin(&["hash-object", "-w", "--stdin", &path], content.as_bytes())
-                    .await?;
-                // `--cacheinfo` takes the path from the top of the work tree.
-                let info = format!("{mode},{},{full_path}", blob.trim());
-                repo.git(&["update-index", "--add", "--cacheinfo", &info], &env)
-                    .await?;
-            }
-            None => {
-                repo.git(&["update-index", "--force-remove", "--", path], &env)
-                    .await?;
-            }
-        }
+        repo.git_stdin_bytes(&["update-index", "-z", "--index-info"], &info, &env)
+            .await?;
         Ok(repo.git(&["write-tree"], &env).await?.trim().to_owned())
     }
     .await;
@@ -374,41 +612,392 @@ async fn with_content(
     result
 }
 
-/// One commit of the `git log` in [`list`], `None` when no file under the root changed.
-fn segment(entry: &str) -> Option<Value> {
-    let (header, files) = entry.split_once('\0')?;
-    let mut fields = header.splitn(3, '\x1f');
-    let (id, time, message) = (fields.next()?, fields.next()?, fields.next()?);
-    let mut names = files.trim_start_matches('\n').split('\0');
-    let mut files = Vec::new();
-    while let (Some(status), Some(path)) = (names.next(), names.next()) {
-        let status = match status {
-            "A" | "D" => status,
-            _ => "M",
+/// A file that differs under the root between two trees.
+struct Change {
+    /// Relative to the root.
+    path: String,
+    status: &'static str,
+    /// The hunks of its diff, one at least: a binary file, an empty one or a mere
+    /// change of mode counts as one.
+    hunks: u64,
+    binary: bool,
+    /// Its blob on each side, if any.
+    blobs: [Option<String>; 2],
+    /// Its mode in the second tree.
+    mode: String,
+}
+
+/// The files that differ under the root from tree `from` to tree `to`, from one
+/// `git diff` with both its raw and its `-U0` patch output.
+async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>> {
+    let out = repo
+        .git_bytes(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--no-renames",
+            "--relative",
+            "--raw",
+            "--no-abbrev",
+            "--patch",
+            "-U0",
+            "-z",
+            from,
+            to,
+        ])
+        .await?;
+    let mut changes = Vec::new();
+    let mut typechanges = Vec::new();
+    let mut rest = &out[..];
+    while let Some(entry) = rest.strip_prefix(b":") {
+        let mut fields = entry.splitn(3, |&b| b == 0);
+        let (Some(meta), Some(path), Some(after)) = (fields.next(), fields.next(), fields.next())
+        else {
+            bail!("unexpected git diff output");
         };
-        files.push(json!({ "path": path, "status": status }));
+        let meta = String::from_utf8_lossy(meta);
+        let [_, mode, old, new, status] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            bail!("unexpected git diff entry: {meta}");
+        };
+        let blob = |id: &str| (!id.bytes().all(|b| b == b'0')).then(|| id.to_owned());
+        typechanges.push(status.starts_with('T'));
+        changes.push(Change {
+            path: String::from_utf8_lossy(path).into_owned(),
+            status: match status {
+                "A" => "A",
+                "D" => "D",
+                _ => "M",
+            },
+            hunks: 0,
+            binary: false,
+            blobs: [blob(old), blob(new)],
+            mode: mode.to_owned(),
+        });
+        rest = after;
     }
-    if files.is_empty() {
-        return None;
+    // The patch has one section per file in the same order, two for a change of type.
+    let patch = rest.strip_prefix(b"\0").unwrap_or(rest);
+    let mut sections = Vec::new();
+    for line in patch.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            sections.push((0, false));
+        } else if let Some((hunks, binary)) = sections.last_mut() {
+            *hunks += u64::from(line.starts_with(b"@@ "));
+            *binary |= line.starts_with(b"Binary files ");
+        }
     }
-    let trailer = |key: &str| {
-        message
-            .lines()
-            .skip(1)
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+    let mut sections = sections.into_iter();
+    for (change, typechange) in changes.iter_mut().zip(typechanges) {
+        for (hunks, binary) in sections.by_ref().take(if typechange { 2 } else { 1 }) {
+            change.hunks += hunks;
+            change.binary |= binary;
+        }
+        change.hunks = change.hunks.max(1);
+    }
+    Ok(changes)
+}
+
+fn total(changes: &[Change]) -> u64 {
+    changes.iter().map(|change| change.hunks).sum()
+}
+
+/// The sizes of the blobs `ids`.
+async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'a str, u64>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let checked = repo
+        .git_stdin(&["cat-file", "--batch-check"], input.as_bytes())
+        .await?;
+    Ok(ids
+        .iter()
+        .zip(checked.lines())
+        .filter_map(|(id, line)| Some((*id, line.rsplit(' ').next()?.parse().ok()?)))
+        .collect())
+}
+
+/// Who last changed the lines of `after` that differ from the blob `ids[0]`:
+/// the origins and `{ start, count, origin }` ranges of `dev/reviewFile`. Lines
+/// the chain's segments do not explain get no range, but those of the turn
+/// running, which no segment holds yet.
+async fn attribute(
+    daemon: &Daemon,
+    root: &Root,
+    repo: &Repo,
+    path: &str,
+    ids: &[Option<String>; 2],
+    after: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let changed = changed_lines(repo, ids, after).await?;
+    if changed.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let blamed = blamed(repo, path, ids, after).await?;
+    let mut known = blamed.origins.clone();
+    let running = root.state().running.clone();
+    let name = |id: &str| {
+        daemon
+            .registry
+            .get(id)
+            .map_or(id, |spec| spec.name.as_str())
+            .to_owned()
     };
-    let mut segment = json!({
-        "id": id,
-        "author": trailer("Dev-Author")?,
-        "time": time.parse::<u64>().ok()?,
-        "files": files,
-    });
-    if segment["author"] == "agent" {
-        segment["agent"] = trailer("Dev-Agent")?.into();
-        segment["turn"] = trailer("Dev-Turn")?.parse::<u64>().ok()?.into();
-        segment["title"] = message.lines().next()?.into();
+    for origin in known.values_mut() {
+        if let Some(agent) = origin["agent"].as_str() {
+            origin["agent"] = name(agent).into();
+        }
     }
-    Some(segment)
+    let uncommitted = running.map(|running| {
+        json!({ "author": "agent", "agent": name(&running.agent), "turn": running.turn, "title": running.title })
+    });
+    let mut origins: Vec<Value> = Vec::new();
+    let mut indices: HashMap<Option<&str>, usize> = HashMap::new();
+    let mut lines: Vec<(u64, u64, usize)> = Vec::new();
+    for (start, count, commit) in &blamed.ranges {
+        let origin = match commit {
+            Some(commit) => known.get(commit.as_str()),
+            None => uncommitted.as_ref(),
+        };
+        let Some(origin) = origin else { continue };
+        let end = start + count;
+        for &(first, length) in &changed {
+            let (from, to) = ((*start).max(first), end.min(first + length));
+            if from >= to {
+                continue;
+            }
+            let index = *indices.entry(commit.as_deref()).or_insert_with(|| {
+                origins.push(origin.clone());
+                origins.len() - 1
+            });
+            match lines.last_mut() {
+                Some((last, length, at)) if *at == index && *last + *length == from => {
+                    *length += to - from
+                }
+                _ => lines.push((from, to - from, index)),
+            }
+        }
+    }
+    let lines = lines
+        .into_iter()
+        .map(|(start, count, origin)| json!({ "start": start, "count": count, "origin": origin }))
+        .collect();
+    Ok((origins, lines))
+}
+
+/// The ranges `(start, count)` of the lines of `after` that differ from the blob
+/// `ids[0]`: all of them when there is none.
+async fn changed_lines(
+    repo: &Repo,
+    ids: &[Option<String>; 2],
+    after: &str,
+) -> Result<Vec<(u64, u64)>> {
+    let [Some(before), Some(id)] = ids else {
+        let count = after.lines().count() as u64;
+        return Ok(if count > 0 {
+            vec![(1, count)]
+        } else {
+            Vec::new()
+        });
+    };
+    let diff = repo
+        .git(
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--text",
+                "-U0",
+                before,
+                id,
+            ],
+            &[],
+        )
+        .await?;
+    let mut changed = Vec::new();
+    for header in diff.lines().filter_map(|line| line.strip_prefix("@@ ")) {
+        let Some(added) = header.split(' ').find_map(|part| part.strip_prefix('+')) else {
+            continue;
+        };
+        let (start, count) = added.split_once(',').unwrap_or((added, "1"));
+        if let (Ok(start), Ok(count)) = (start.parse::<u64>(), count.parse::<u64>())
+            && count > 0
+        {
+            changed.push((start, count));
+        }
+    }
+    Ok(changed)
+}
+
+/// What the chain's segments tell of a file's content.
+struct Blamed {
+    /// `(start, count, commit)` sorted by start, the commit `None` for lines no
+    /// segment holds. Lines from the chain's starting point or before are left out.
+    ranges: Vec<(u64, u64, Option<String>)>,
+    /// The origins of `dev/reviewFile` of the segments by commit, with the
+    /// agent's id where its name goes.
+    origins: HashMap<String, Value>,
+}
+
+/// How many [`Blamed`] are kept.
+const BLAMES: usize = 64;
+
+/// The [`Blamed`] of `after`, the content of the blob `ids[1]` at `path`, kept
+/// by chain tip, path and blob: all it depends on.
+async fn blamed(
+    repo: &Repo,
+    path: &str,
+    ids: &[Option<String>; 2],
+    after: &str,
+) -> Result<Arc<Blamed>> {
+    static KEPT: LazyLock<Mutex<HashMap<[String; 3], Arc<Blamed>>>> = LazyLock::new(Mutex::default);
+    let tip = repo
+        .git(&["rev-parse", "--verify", "-q", &repo.dev_ref(CHAIN)], &[])
+        .await
+        .unwrap_or_default();
+    let key = [
+        tip.trim().to_owned(),
+        path.to_owned(),
+        ids[1].clone().unwrap_or_default(),
+    ];
+    let kept = KEPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(blamed) = kept {
+        return Ok(blamed);
+    }
+    let ranges = blame(repo, &key[0], path, after).await?;
+    let commits: HashSet<&str> = ranges
+        .iter()
+        .filter_map(|(_, _, commit)| commit.as_deref())
+        .collect();
+    let origins = segments(repo, &commits).await?;
+    let blamed = Arc::new(Blamed { ranges, origins });
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.len() >= BLAMES {
+        kept.clear();
+    }
+    kept.insert(key, blamed.clone());
+    Ok(blamed)
+}
+
+/// `git blame` of `after` as `path`'s content over the chain's segments up to
+/// `tip`: the [`Blamed`] ranges.
+async fn blame(
+    repo: &Repo,
+    tip: &str,
+    path: &str,
+    after: &str,
+) -> Result<Vec<(u64, u64, Option<String>)>> {
+    let all = || vec![(1, after.lines().count() as u64, None)];
+    if tip.is_empty() {
+        return Ok(all());
+    }
+    let start = repo.git(&["rev-list", "--max-parents=0", tip], &[]).await?;
+    let Some(start) = start.split_whitespace().next() else {
+        return Ok(all());
+    };
+    let range = format!("{start}..{tip}");
+    let args = [
+        "-c",
+        "blame.ignoreRevsFile=",
+        "blame",
+        "--incremental",
+        "--contents",
+        "-",
+        &range,
+        "--",
+        path,
+    ];
+    // A path the chain's tip lacks is new since it.
+    let Ok(out) = repo.git_stdin_bytes(&args, after.as_bytes(), &[]).await else {
+        return Ok(all());
+    };
+    let out = String::from_utf8_lossy(&out);
+    let mut ranges = Vec::new();
+    let mut boundaries = HashSet::new();
+    let mut header = true;
+    let mut commit = "";
+    for line in out.lines() {
+        if header {
+            header = false;
+            if let [id, _, start, count] = line.split(' ').collect::<Vec<_>>()[..]
+                && let (Ok(start), Ok(count)) = (start.parse::<u64>(), count.parse::<u64>())
+            {
+                commit = id;
+                ranges.push((start, count, id));
+            }
+        } else if line == "boundary" {
+            boundaries.insert(commit);
+        } else if line.starts_with("filename ") {
+            header = true;
+        }
+    }
+    ranges.retain(|(_, _, id)| !boundaries.contains(id));
+    ranges.sort_unstable();
+    Ok(ranges
+        .into_iter()
+        .map(|(start, count, id)| {
+            let committed = !id.bytes().all(|b| b == b'0');
+            (start, count, committed.then(|| id.to_owned()))
+        })
+        .collect())
+}
+
+/// The [`Blamed`] origins of the chain's segments `commits`.
+async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String, Value>> {
+    if commits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let input: String = commits.iter().map(|commit| format!("{commit}\n")).collect();
+    let log = repo
+        .git_stdin(
+            &[
+                "log",
+                "--no-walk=unsorted",
+                "--no-show-signature",
+                "--format=%H%x1f%B%x1e",
+                "--stdin",
+            ],
+            input.as_bytes(),
+        )
+        .await?;
+    let mut origins = HashMap::new();
+    for entry in log.split('\x1e') {
+        let Some((id, message)) = entry.trim_start().split_once('\x1f') else {
+            continue;
+        };
+        if !commits.contains(id) {
+            continue;
+        }
+        let trailer = |key: &str| {
+            message
+                .lines()
+                .skip(1)
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+        };
+        let origin = match trailer("Dev-Author") {
+            Some("user") => json!({ "author": "user" }),
+            Some("agent") => {
+                let (Some(agent), Some(turn)) = (
+                    trailer("Dev-Agent"),
+                    trailer("Dev-Turn").and_then(|t| t.parse::<u64>().ok()),
+                ) else {
+                    continue;
+                };
+                let title = message.lines().next().unwrap_or_default();
+                json!({ "author": "agent", "agent": agent, "turn": turn, "title": title })
+            }
+            _ => continue,
+        };
+        origins.insert(id.to_owned(), origin);
+    }
+    Ok(origins)
 }
 
 #[cfg(test)]

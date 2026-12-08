@@ -20,6 +20,8 @@ pub struct Repo {
     /// Where this work tree's `refs/dev/*` refs go: linked worktrees share their
     /// main one's refs, so each gets its own namespace under `refs/dev/worktrees/`.
     refs: String,
+    /// The root's path from the top of the work tree, with a trailing `/` unless empty.
+    prefix: String,
 }
 
 impl Repo {
@@ -33,6 +35,7 @@ impl Repo {
                 "--absolute-git-dir",
                 "--path-format=absolute",
                 "--git-common-dir",
+                "--show-prefix",
             ],
             &[],
         )
@@ -50,15 +53,21 @@ impl Repo {
             }
             _ => "refs/dev".to_owned(),
         };
+        let prefix = lines.next().unwrap_or_default().to_owned();
         Ok(Self {
             root: root.to_path_buf(),
             git_dir,
             refs,
+            prefix,
         })
     }
 
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// The full name of this work tree's ref `refs/dev/<name>`.
@@ -76,7 +85,17 @@ impl Repo {
     }
 
     pub async fn git_stdin(&self, args: &[&str], input: &[u8]) -> Result<String> {
-        git_stdin(&self.root, args, input).await
+        let out = git_stdin(&self.root, args, input, &[]).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    pub async fn git_stdin_bytes(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>> {
+        git_stdin(&self.root, args, input, env).await
     }
 
     /// A path for a private index, unique to this call; the caller removes it.
@@ -130,10 +149,11 @@ impl Repo {
     }
 
     /// Resets `index` to HEAD (keeping the stat data of the entries HEAD has),
-    /// adds the work tree and writes the tree.
+    /// adds the work tree and writes the tree. `--reset`, as `-m` would refuse
+    /// an entry whose file changed since, dropping the whole stat cache.
     async fn write_snapshot(&self, index: &Path) -> Result<String> {
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        if let Err(error) = self.git(&["read-tree", "-m", "HEAD"], &env).await {
+        if let Err(error) = self.git(&["read-tree", "--reset", "HEAD"], &env).await {
             if self
                 .git(&["rev-parse", "--verify", "-q", "HEAD"], &[])
                 .await
@@ -203,20 +223,36 @@ async fn output(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<Vec
     finish(args, command.output().await?)
 }
 
-async fn git_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<String> {
-    let mut child = Command::new("git")
+async fn git_stdin(
+    cwd: &Path,
+    args: &[&str],
+    input: &[u8],
+    env: &[(&str, &OsStr)],
+) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command
         .current_dir(cwd)
         .args(NO_HOOKS)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().context("git stdin")?;
-    stdin.write_all(input).await?;
-    drop(stdin);
-    let out = finish(args, child.wait_with_output().await?)?;
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    let (written, out) = tokio::join!(
+        async {
+            let written = stdin.write_all(input).await;
+            drop(stdin);
+            written
+        },
+        child.wait_with_output()
+    );
+    let out = finish(args, out?)?;
+    written?;
+    Ok(out)
 }
 
 fn finish(args: &[&str], output: std::process::Output) -> Result<Vec<u8>> {

@@ -118,11 +118,13 @@ pub async fn send(
         started,
         snapshot,
     } = prepared;
+    let turn = root.state().saved.turns + 1;
     if let Ok(repo) = &repo {
-        let turn = root.state().saved.turns + 1;
         let running = Running { agent, turn, title };
         changes::turn_started(root, repo, running, snapshot).await;
     }
+    let mut started = started;
+    started["turn"] = turn.into();
     root.push(started);
     let result = cx
         .send_request(PromptRequest::new(
