@@ -338,13 +338,11 @@ local function approve(files, params)
   return { hunks = hunks_left(files), files = #list(files).files }
 end
 
--- The PR of the root: its files against what was marked viewed (`before`), the commits as
--- origins; `test/pr` sets its `number` and `files`. Until then, a PR context's has no files, and
--- any other root has none.
+-- The GitHub diff of the root: its files against what was marked viewed (`before`), the commits
+-- as origins; `test/pr` sets its `number` and `files`. Until then, there is none.
 local pr
-local function pr_of(root)
-  local n = tonumber(root:match("/%.dev/pr%-(%d+)$"))
-  return pr or n and { number = n, files = {} } or { error = "HEAD is not on a branch: there is no PR to review" }
+local function pr_of()
+  return pr or { error = "not a context" }
 end
 
 local requests = {
@@ -541,7 +539,7 @@ local requests = {
     return vim.empty_dict()
   end,
 }
-dofile(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)) .. "/fake_pr.lua")(requests)
+dofile(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)) .. "/fake_pr.lua")(requests, notify)
 
 local function start_turn(msg)
   local params = msg.params

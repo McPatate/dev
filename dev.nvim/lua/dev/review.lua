@@ -9,9 +9,10 @@ M.MAX_SAVED = 1024 * 1024
 local ns = api.nvim_create_namespace("dev.review")
 local pos_ns = api.nvim_create_namespace("dev.review.pos")
 
---- What can be reviewed, with the same shapes: the changes waiting in the work tree (the agents'
---- and the user's edits against what was approved), and the root's PR against its merge base
---- (minus what was marked viewed). Their requests, and the word for a file done.
+--- The two walks, with the same shapes: the agent walk over the changes waiting in the work tree
+--- (the agents' and the user's edits against what was approved), and in a PR or branch context
+--- the GitHub walk over its diff against its merge base (minus what was marked viewed). Their
+--- requests, and the word for a file done.
 local SOURCES = {
   changes = { list = "dev/review", file = "dev/reviewFile", approve = "dev/approve", done = "approved" },
   pr = { list = "dev/pr/review", file = "dev/pr/reviewFile", approve = "dev/pr/approve", done = "viewed" },
@@ -35,7 +36,7 @@ M.AHEAD = 3
 --- `gone` once dropped.
 local review
 --- The reviews of each root, by source; the source of each root that the user picked or a walk
---- started in; why a root has no PR to review.
+--- started in; why a root has no GitHub diff to review.
 local reviews = {}
 local chosen, no_pr = {}, {}
 --- The files left in the PR of the roots whose PR review is not loaded: `{ files?, number?,
@@ -89,23 +90,17 @@ local function abs(path)
   return review.root .. "/" .. path
 end
 
---- What `root` reviews: the source picked, else its PR in a PR context where no change waits
---- for review, else its changes.
+--- What `root` reviews: the GitHub walk once picked in a PR or branch context, else the agent's
+--- changes.
 local function source_of(root)
-  if chosen[root] then
-    return chosen[root]
-  end
-  local st = conn.states[root]
-  if require("dev.pr.context").number(root) and not no_pr[root] and (st and st.review or 0) == 0 then
+  if chosen[root] == "pr" and require("dev.pr.context").github(root) then
     return "pr"
   end
   return "changes"
 end
 
 local function pr_name(root)
-  local r = reviews[root] and reviews[root].pr
-  local n = r and r.number or pr_left[root] and pr_left[root].number or require("dev.pr.context").number(root)
-  return n and ("PR #%d"):format(n) or "PR"
+  return require("dev.pr.context").walk_name(root)
 end
 
 --- What the messages call review `r`: `review`, or `PR #12`.
@@ -958,10 +953,10 @@ local function fetched(r, files)
   end
 end
 
---- Says once that `root` has no PR to review (`why`), and reviews its changes.
+--- Says once that `root` has no GitHub diff to review (`why`), and reviews its changes.
 local function no_pr_here(root, why)
   if not no_pr[root] then
-    notify(("no PR to review here, the review stays on the changes (%s)"):format(why))
+    notify(("no GitHub diff to walk here, back to the agent's changes (%s)"):format(why))
   end
   no_pr[root], pr_left[root] = why, nil
   if chosen[root] == "pr" then
@@ -1122,10 +1117,13 @@ function M.walk()
   if not r then
     return nil, "no review yet"
   end
+  local title = r.source == "pr" and name(r) or "agent's changes"
   if not r.walk then
-    return nil, r.files and (r.total == 0 and nothing(r) or name(r) .. ": no walk yet") or "loading…", r.root
+    return nil,
+      r.files and (r.total == 0 and title .. ": nothing to review" or title .. ": no walk yet") or "loading…",
+      r.root
   end
-  return { root = r.root, name = name(r), slots = r.walk.slots, n = r.n }
+  return { root = r.root, name = title, slots = r.walk.slots, n = r.n }
 end
 
 --- Starts a walk of the review of `root` (default: the current one) unless one runs.
@@ -1770,25 +1768,44 @@ function M.restart()
   notify(("%s: numbered again at the next move"):format(review and name(review) or "review"))
 end
 
---- Reviews `source` (`changes` or `pr`) in the current root, else the other one than now; each
---- keeps its walk.
-function M.source(source)
+--- Makes `which` (`agent` or `github`, else the other one than now) the walk the review keys
+--- drive in the current root; each keeps its place. The GitHub walk exists in PR and branch
+--- contexts only.
+function M.use_walk(which)
   local root = conn.root()
-  if source and not SOURCES[source] then
-    return notify(("no review source %s: changes or pr"):format(source))
+  local source = which == "agent" and "changes" or which == "github" and "pr" or nil
+  if which and not source then
+    return notify(("no walk %s: agent or github"):format(which))
   end
   source = source or (source_of(root) == "pr" and "changes" or "pr")
   if source == "pr" then
+    if not require("dev.pr.context").github(root) then
+      return notify("only the agent walk here: the GitHub walk is in PR and branch contexts")
+    end
     no_pr[root] = nil
   end
   chosen[root] = source
-  local r = state(root)
-  notify(source == "pr" and "reviewing " .. pr_name(root) or "reviewing the changes")
+  state(root)
+  notify(source == "pr" and "walking the GitHub diff of " .. pr_name(root) or "walking the agent's changes")
   redraw_indicator()
-  if source == "pr" and not r.files then
-    -- Tells now whether there is a PR to review.
-    with_review(function() end)
+  local tree = package.loaded["dev.tree"]
+  if tree and tree.is_open() then
+    M.walk_start(root)
+  elseif source == "pr" then
+    -- Tells now whether there is something to walk.
+    with_review(function() end, nil, root)
   end
+end
+
+--- The context at `root` changed what it is (a branch whose PR now exists): its GitHub walk is
+--- asked again.
+function M.context_changed(root)
+  pr_left[root], no_pr[root] = nil, nil
+  local r = reviews[root] and reviews[root].pr
+  if r then
+    refetch(r)
+  end
+  redraw_indicator()
 end
 
 --- What the bar and the statusline say about the review of `root`: the place in the walk, else
@@ -1802,10 +1819,15 @@ function M.indicator(root)
     return r.walk.unseen > 0 and ("%s · %d new"):format(text, r.walk.unseen) or text
   end
   local n = files_left(root)
+  if source_of(root) == "pr" then
+    -- The bar says which walk the keys drive, also when nothing is left in it.
+    local what = n == nil and "…" or n == 0 and "every file viewed" or count_text(n)
+    return ("%s: %s"):format(pr_name(root), what)
+  end
   if not (n and n > 0) then
     return nil
   end
-  return source_of(root) == "pr" and ("%s: %s"):format(pr_name(root), count_text(n)) or count_text(n)
+  return count_text(n)
 end
 
 --- `entry` as a unified diff with up to 3 lines of context that stay clear of its neighbours.

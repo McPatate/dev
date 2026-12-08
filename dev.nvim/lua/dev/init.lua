@@ -331,7 +331,7 @@ function input.status(root)
 end
 
 --- The idle bar: who answers here and how far the conversation is, or a welcome before the
---- first prompt of the root; after the context it is, `PR #12` or `main`, if any.
+--- first prompt of the root; after the context it is, `acme/widget#12` or `acme/widget:branch`.
 function input.idle(root)
   local name = input.agent_name(root)
   local session = conn.states[root] and conn.states[root].session
@@ -950,14 +950,14 @@ local function commands()
   cmd("DevReviewList", review.list, { desc = "dev: pick a file to review" })
   cmd("DevReviewRestart", review.restart, { desc = "dev: number the files of the review again" })
   cmd("DevReviewOrigin", review.origin, { desc = "dev: the edit that made the review hunk, in the transcript" })
-  cmd("DevReviewSource", function(o)
-    review.source(o.args ~= "" and o.args or nil)
+  cmd("DevReviewWalk", function(o)
+    review.use_walk(o.args ~= "" and o.args or nil)
   end, {
     nargs = "?",
     complete = function()
-      return { "changes", "pr" }
+      return { "agent", "github" }
     end,
-    desc = "dev: review the changes or the PR, without an argument the other one",
+    desc = "dev: the walk the review keys drive: the agent's changes or the GitHub diff, without an argument the other one",
   })
 end
 
@@ -1018,6 +1018,9 @@ local function keymaps()
   end, { desc = "dev: approve the review hunks of the selection" })
   map("<leader>al", review.list, "dev: pick a file to review")
   map("<leader>aj", review.origin, "dev: the edit that made the review hunk, in the transcript")
+  map("<leader>av", function()
+    review.use_walk()
+  end, "dev: switch the review keys between the agent's changes and the GitHub diff")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.

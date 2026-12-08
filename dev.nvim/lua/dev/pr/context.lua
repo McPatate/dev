@@ -5,40 +5,141 @@ local util = require("dev.pr.util")
 local val = conn.val
 local WARN = vim.log.levels.WARN
 
+--- The contexts the daemon owns (a PR, or a branch whose PR does not exist yet, each a worktree of
+--- the daemon's own clone) and the folders with a stored conversation. What is PR-related is
+--- known by the daemon's list alone: never from the working directory or from a buffer's
+--- repository.
 local M = {}
 
 --- The session options of a context's session: what is safe to restore in another directory.
 M.SESSION_OPTIONS = "buffers,curdir,folds,tabpages,winsize"
 
---- PR numbers of the contexts outside `.dev/pr-<n>` (the PR's branch was checked out
---- elsewhere already), by path.
-local numbers = {}
+--- The entries of the last `dev/contexts`, normalized, by path: `{ kind = "pr"|"branch"|"local",
+--- path, repo?, branch?, number?, base?, dirty?, ahead?, behind?, error?, turns?, agent?,
+--- missing?, legacy?, state?, draft? }`, `state` and `draft` as the poller or the PR list told.
+local known = {}
+--- Those entries in the daemon's order; nil before the first answer.
+local listed
+--- Calls waiting for the `dev/contexts` in flight.
+local loading
 
---- Whether each root seen is the main clone of a repository with contexts.
-local mains = {}
+--- The last `dev/prs` answer (`{ prs, fetched, truncated? }`), its error, and whether one is asked.
+local prs, prs_error, prs_asking
 
---- The PR number of the context at `root`, if it is one.
+--- The directory the editor switched to last, and the one before.
+local here, previous
+
+--- Called with no argument when the PR list or the contexts change; set by the open picker.
+M.on_list = nil
+
+--- `owner/name#123` or a PR's URL as the daemon reads them; nil for anything else.
+function M.reference(text)
+  text = vim.trim(text or "")
+  if text:match("^[%w%-]+/[%w%-_.]+#%d+$") or text:match("^%a+://[^/]+/[^/]+/[^/]+/pulls?/%d+") then
+    return text
+  end
+  if text:match("^github%.com/[^/]+/[^/]+/pulls?/%d+") then
+    return text
+  end
+end
+
+--- The root that carries the requests the daemon answers whatever the root: the client of the
+--- current context, else any running dev client, else one started for the current root.
+local function transport()
+  if here and conn.get(here) then
+    return here
+  end
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
+    if not c:is_stopped() then
+      return c.root_dir
+    end
+  end
+  return here or conn.root()
+end
+
+--- Sends `method`, which ignores its root, through any dev client.
+function M.request(method, params, cb, quiet)
+  conn.request(transport(), method, params, cb, quiet)
+end
+
+--- The directory the editor is in: the one it switched to last, else its working directory.
+function M.here()
+  return here or vim.fs.normalize(vim.fn.getcwd(-1, -1))
+end
+
+--- The entry of `path`, if the daemon listed it.
+function M.get(path)
+  return path and known[path]
+end
+
+--- The PR or branch context at `root`, if it is one.
+function M.github(root)
+  local c = root and known[root]
+  return c and c.kind ~= "local" and c or nil
+end
+
+--- The PR number of the context at `root`, if it is one of a PR.
 function M.number(root)
-  return tonumber(root:match("/%.dev/pr%-(%d+)$")) or numbers[root]
+  local c = M.github(root)
+  return c and c.number
 end
 
---- A short label of the context at `root`: `PR #12`, `main` for the main clone of a repository
---- with contexts, else nil.
-function M.label(root)
-  local n = M.number(root)
-  if n then
-    return ("PR #%d"):format(n)
+--- The PR or branch context whose worktree holds the file `path`.
+function M.of_file(path)
+  for p, c in pairs(known) do
+    if c.kind ~= "local" and path:sub(1, #p + 1) == p .. "/" then
+      return c
+    end
   end
-  if mains[root] == nil then
-    mains[root] = vim.uv.fs_stat(root .. "/.dev") ~= nil
-  end
-  return mains[root] and "main" or nil
 end
 
---- The root the editor works in: its working directory's repository.
+--- The context PR commands act on: the one the editor switched to, else that of the file of
+--- the current buffer.
 function M.current()
-  local cwd = vim.fs.normalize(vim.fn.getcwd(-1, -1))
-  return vim.fs.normalize(vim.fs.root(cwd, ".git") or cwd)
+  local c = M.github(here)
+  if c then
+    return c
+  end
+  local buf = api.nvim_get_current_buf()
+  if conn.is_file_buf(buf) then
+    return M.of_file(vim.fs.normalize(api.nvim_buf_get_name(buf)))
+  end
+end
+
+local function state_text(c)
+  if c.state == "MERGED" then
+    return "merged"
+  elseif c.state == "CLOSED" then
+    return "closed"
+  elseif c.draft then
+    return "draft"
+  end
+end
+
+--- A short label of the context at `root`: `acme/widget#12` (with `draft`, `merged` or `closed`
+--- when known), `acme/widget:branch` for a branch without a PR; nil for anything else.
+function M.label(root)
+  local c = M.github(root)
+  if not c then
+    return nil
+  end
+  if not c.number then
+    return ("%s:%s"):format(c.repo, c.branch or "?")
+  end
+  local s = state_text(c)
+  return ("%s#%d%s"):format(c.repo, c.number, s and " " .. s or "")
+end
+
+--- What the GitHub walk of the context at `root` is called: `PR #12`, or `branch → base`.
+function M.walk_name(root)
+  local c = M.github(root)
+  if not c then
+    return "PR"
+  end
+  if c.number then
+    return ("PR #%d"):format(c.number)
+  end
+  return ("%s → %s"):format(c.branch or "?", c.base or "default branch")
 end
 
 local function describe(root)
@@ -46,32 +147,245 @@ local function describe(root)
   return label and ("%s (%s)"):format(label, util.tilde(root)) or util.tilde(root)
 end
 
+local function same_repo(a, b)
+  return a and b and a:lower() == b:lower()
+end
+
+--- The PR of the list that is context `c`'s.
+function M.pr_of(c)
+  for _, pr in ipairs(prs and val(prs.prs) or {}) do
+    if pr.number == c.number and same_repo(pr.repo, c.repo) then
+      return pr
+    end
+  end
+end
+
+local function redraw()
+  require("dev.input").refresh()
+  vim.cmd.redrawstatus()
+end
+
+local function normalize(e)
+  local c = {}
+  for k, v in pairs(e) do
+    c[k] = val(v)
+  end
+  c.path = vim.fs.normalize(c.path)
+  return c
+end
+
+--- Takes in a context the daemon answered, keeping what the poller told of it.
+local function take(e)
+  local c = normalize(e)
+  local old = known[c.path]
+  if old and old.number == c.number then
+    c.state, c.draft = old.state, old.draft
+  end
+  if c.number and c.draft == nil then
+    local pr = M.pr_of(c)
+    c.draft = pr and val(pr.draft) or nil
+  end
+  known[c.path] = c
+  return c
+end
+
+local function list_changed()
+  redraw()
+  if M.on_list then
+    M.on_list()
+  end
+end
+
+--- Asks the daemon for its contexts (no network), then `cb(listed)`.
+function M.load(cb)
+  if loading then
+    loading[#loading + 1] = cb
+    return
+  end
+  loading = { cb }
+  M.request("dev/contexts", vim.empty_dict(), function(err, r)
+    local cbs = loading
+    loading = nil
+    if not err and r then
+      local fresh = {}
+      listed = {}
+      for _, e in ipairs(val(r.contexts) or {}) do
+        local c = take(e)
+        fresh[c.path] = c
+        listed[#listed + 1] = c
+      end
+      known = fresh
+      list_changed()
+      require("dev.pr.threads").contexts_known()
+    end
+    for _, f in ipairs(cbs) do
+      f(listed)
+    end
+  end, true)
+end
+
+--- Loads the contexts once, for the labels; on the first dev client.
+function M.ensure_loaded()
+  if not listed and not loading then
+    M.load()
+  end
+end
+
+--- The last answers: the contexts (nil before any), the PR list (nil before any), its error.
+function M.lists()
+  return listed, prs, prs_error
+end
+
+local function take_prs(r)
+  prs, prs_error = r, nil
+  for _, c in pairs(known) do
+    local pr = c.number and M.pr_of(c)
+    if pr then
+      c.draft = val(pr.draft)
+    end
+  end
+end
+
+--- Asks for the user's PRs across GitHub (the daemon's cache unless `refresh`), which also
+--- subscribes to `dev/prs/changed`; then `cb()`. A call while one without `refresh` is in flight
+--- waits for that one.
+function M.fetch_prs(refresh, cb)
+  if prs_asking and not refresh then
+    prs_asking[#prs_asking + 1] = cb
+    return
+  end
+  local waiting = { cb }
+  prs_asking = waiting
+  M.request("dev/prs", refresh and { refresh = true } or vim.empty_dict(), function(err, r)
+    if prs_asking == waiting then
+      prs_asking = nil
+    end
+    if err then
+      prs_error = err.message or vim.inspect(err)
+    elseif r then
+      take_prs(r)
+    end
+    list_changed()
+    for _, f in ipairs(waiting) do
+      f()
+    end
+  end, true)
+end
+
+--- Whether a `dev/prs` is in flight.
+function M.prs_asking()
+  return prs_asking ~= nil
+end
+
+--- `dev/prs/changed`: the list as the poller fetched it.
+function M.prs_changed(params)
+  take_prs(params)
+  list_changed()
+end
+
+local function has(list, x)
+  return vim.tbl_contains(list or {}, x)
+end
+
+--- `dev/context/changed`: what the poller saw of the PR of a context the editor is subscribed to.
+--- Nothing is pulled: a moved head is only told.
+function M.changed(params)
+  local root = vim.fs.normalize(params.root)
+  local changes = val(params.changes) or {}
+  local c = known[root]
+  local before = c and M.label(root)
+  if c then
+    c.state = val(params.state) or c.state
+    if val(params.draft) ~= nil then
+      c.draft = val(params.draft)
+    end
+    if val(params.number) and c.number ~= val(params.number) then
+      c.number, c.kind = val(params.number), "pr"
+    end
+  end
+  if has(changes, "pr") then
+    util.notify(("%s:%s is %s#%d now"):format(params.repo, c and c.branch or "?", params.repo, params.number or 0))
+    require("dev.pr.threads").reset(root)
+    M.load(function()
+      require("dev.review").context_changed(root)
+      redraw()
+    end)
+  end
+  if has(changes, "head") then
+    local head = val(params.head)
+    util.notify(
+      ("%s: new commits on the PR (head %s); pull them when you want them"):format(
+        before or params.repo,
+        head and head:sub(1, 7) or "?"
+      )
+    )
+  end
+  if (has(changes, "state") or has(changes, "draft")) and c and M.label(root) ~= before then
+    util.notify(("%s is %s now"):format(before, state_text(c) or "open"))
+  end
+  if has(changes, "threads") then
+    require("dev.pr.threads").changed(root)
+  end
+  redraw()
+end
+
+--- `dev/clone/progress`: one progress message per repository, updated in place.
+function M.clone_progress(params)
+  local repo = params.repo or "?"
+  local id = "dev.clone." .. repo
+  if val(params.done) then
+    local err = val(params.error)
+    api.nvim_echo({ { err or ("cloned " .. repo) } }, err ~= nil, {
+      id = id,
+      kind = "progress",
+      source = "dev",
+      title = "dev clone",
+      status = err and "failed" or "success",
+      percent = 100,
+      err = err ~= nil,
+    })
+    return
+  end
+  local percent = tonumber(val(params.percent)) or 0
+  api.nvim_echo({ { ("cloning %s: %s %d%%"):format(repo, params.phase or "", percent) } }, false, {
+    id = id,
+    kind = "progress",
+    source = "dev",
+    title = "dev clone",
+    status = "running",
+    percent = percent,
+  })
+end
+
 function M.session_file(root)
   return ("%s/dev/contexts/%s.vim"):format(vim.fn.stdpath("state"), (root:gsub("[/\\:]", "%%")))
 end
 
---- The file buffers with unsaved changes, under `dir` when given, as names to show.
-local function unsaved(dir)
+--- The file buffers with unsaved changes, under one of `dirs` when given, as names to show.
+local function unsaved(dirs)
   local names = {}
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
-    if conn.is_file_buf(buf) and vim.bo[buf].modified and (not dir or conn.under(dir, name)) then
+    if
+      conn.is_file_buf(buf)
+      and vim.bo[buf].modified
+      and (not dirs or vim.iter(dirs):any(function(d)
+        return conn.under(d, name)
+      end))
+    then
       names[#names + 1] = vim.fn.fnamemodify(name, ":~:.")
     end
   end
   return names
 end
 
---- Says why nothing happens when file buffers (under `dir`) have unsaved changes; true then.
-local function refuse_unsaved(what, dir)
-  local names = unsaved(dir)
+--- Says why nothing happens when file buffers (under `dirs`) have unsaved changes; true then.
+local function refuse_unsaved(what, dirs)
+  local names = unsaved(dirs)
   if #names == 0 then
     return false
   end
-  util.notify(
-    ("%s: unsaved changes in %s; write or undo them first"):format(what, table.concat(names, ", ")),
-    vim.log.levels.WARN
-  )
+  util.notify(("%s: unsaved changes in %s; write or undo them first"):format(what, table.concat(names, ", ")), WARN)
   return true
 end
 
@@ -109,16 +423,18 @@ local function stop_idle_servers(from, target)
   return n
 end
 
---- Switches the editor to the context at `target` from the one at `from` (default: the current
---- one; given when that one's directory may be gone), as reopening a project where it was left:
---- refuses while a file buffer has unsaved changes; saves the session of the context left
---- (the panel and floats closed first), makes `target` the working directory, closes the
---- file buffers of the context left, restores the session of `target` if it has one (else
---- an empty window), and opens the panel again if it was open. False when refused.
+--- Switches the editor to `target` (a context, or a folder of a conversation) from the directory
+--- it is in (`from` when given: that one's directory may be gone), as reopening a project where
+--- it was left: refuses while a file buffer has unsaved changes; saves the session of the
+--- directory left (the panel and floats closed first), makes `target` the working directory,
+--- closes the file buffers left, restores the session of `target` if it has one (else an empty
+--- window), and opens the panel again if it was open. False when refused.
 function M.switch(target, from)
-  target = vim.fs.normalize(target)
-  from = from or M.current()
+  -- One session per directory, however its path is spelled.
+  target = vim.fs.normalize(vim.uv.fs_realpath(target) or target)
+  from = from or M.here()
   if target == from then
+    here = target
     util.notify("already in " .. describe(target))
     return true
   end
@@ -133,7 +449,7 @@ function M.switch(target, from)
       pcall(api.nvim_win_close, w, false)
     end
   end
-  -- Sessions keep the argument list, whose files would come back in every context.
+  -- Sessions keep the argument list, whose files would come back in every directory.
   vim.cmd("silent! %argdelete")
   -- A context removed under the editor has nothing left to come back to.
   local ok, err = true, nil
@@ -159,6 +475,7 @@ function M.switch(target, from)
       pcall(vim.cmd.bdelete, buf)
     end
   end
+  here, previous = target, from
   local file = M.session_file(target)
   local restored = false
   if vim.uv.fs_stat(file) then
@@ -168,18 +485,23 @@ function M.switch(target, from)
     else
       util.notify("the session of " .. describe(target) .. " did not load fully: " .. source_err, WARN)
     end
-    -- The session's own `cd` may have been an older path of the context.
+    -- The session's own `cd` may have been an older path of the directory.
     vim.cmd.cd(vim.fn.fnameescape(target))
   end
   local threads = require("dev.pr.threads")
   threads.reset(target)
-  if M.number(target) then
-    threads.fetch(target, true)
+  if M.github(target) then
+    -- Subscribed, the daemon polls the context's PR and tells what changes.
+    conn.ensure(target)
+    if M.number(target) then
+      threads.fetch(target, false)
+    end
   end
   if had_panel then
     conn.ensure(target)
     panel.open(target)
   end
+  redraw()
   local message = ("now in %s · %s"):format(describe(target), restored and "session restored" or "new session")
   vim.schedule(function()
     local stopped = stop_idle_servers(from, target)
@@ -196,200 +518,39 @@ function M.switch(target, from)
   return true
 end
 
---- The picker entries: the main clone, the contexts, then the PRs without one.
-function M.entries(contexts, prs, current)
-  local by_number = {}
-  for _, pr in ipairs(prs or {}) do
-    by_number[pr.number] = pr
+--- What `spec` of `dev/context/open` names, for the messages.
+local function spec_name(spec)
+  if spec.ref then
+    return spec.ref
+  elseif spec.number then
+    return ("%s#%d"):format(spec.repo, spec.number)
   end
-  local out = {}
-  local main = contexts and val(contexts.main)
-  if main then
-    main = vim.fs.normalize(main)
-    mains[main] = true
-    out[1] =
-      { kind = "main", path = main, text = ("%s main  %s"):format(main == current and "●" or " ", util.tilde(main)) }
-  end
-  local opened = {}
-  for _, c in ipairs(contexts and val(contexts.contexts) or {}) do
-    local path = vim.fs.normalize(c.path)
-    opened[c.number] = true
-    if not path:match("/%.dev/pr%-%d+$") then
-      numbers[path] = c.number
-    end
-    local marks = {}
-    if val(c.error) then
-      marks[#marks + 1] = "[" .. util.first_line(c.error, 40) .. "]"
-    end
-    if val(c.dirty) then
-      marks[#marks + 1] = "[dirty]"
-    end
-    if (tonumber(val(c.ahead)) or 0) > 0 then
-      marks[#marks + 1] = ("[↑%d]"):format(c.ahead)
-    end
-    if (tonumber(val(c.behind)) or 0) > 0 then
-      marks[#marks + 1] = ("[↓%d]"):format(c.behind)
-    end
-    local pr = by_number[c.number]
-    local parts = { ("%s #%d"):format(path == current and "●" or " ", c.number), val(c.branch) or "(detached)" }
-    if pr then
-      parts[#parts + 1] = pr.title
-    end
-    vim.list_extend(parts, marks)
-    out[#out + 1] =
-      { kind = "context", path = path, number = c.number, context = c, pr = pr, text = table.concat(parts, "  ") }
-  end
-  for _, pr in ipairs(prs or {}) do
-    local context = val(pr.context)
-    if not opened[pr.number] and not context then
-      local parts = { ("  #%d"):format(pr.number), pr.title, pr.author }
-      if val(pr.draft) then
-        parts[#parts + 1] = "[draft]"
-      end
-      if val(pr.review_requested) then
-        parts[#parts + 1] = "[review requested]"
-      end
-      out[#out + 1] = { kind = "pr", number = pr.number, pr = pr, text = table.concat(parts, "  ") }
-    end
-  end
-  return out
+  return ("%s:%s"):format(spec.repo, spec.branch)
 end
 
---- The preview of picker entry `e`: the PR's metadata, and the state of a work tree.
-function M.preview(e)
-  local lines = {}
-  local pr = e.pr
-  if pr then
-    lines[#lines + 1] = ("#%d %s"):format(pr.number, pr.title)
-    lines[#lines + 1] = ("by %s · %s → %s"):format(pr.author, pr.branch, pr.base)
-    local flags = {}
-    if val(pr.draft) then
-      flags[#flags + 1] = "draft"
-    end
-    if val(pr.mine) then
-      flags[#flags + 1] = "yours"
-    end
-    if val(pr.review_requested) then
-      flags[#flags + 1] = "review requested"
-    end
-    if #flags > 0 then
-      lines[#lines + 1] = table.concat(flags, " · ")
-    end
-    lines[#lines + 1] = pr.url
-    lines[#lines + 1] = ""
+--- Opens the context of `spec` (`{ ref }`, `{ repo, number }` or `{ repo, branch, base? }`),
+--- which the daemon makes unless it exists (cloning the repository first if needed), then
+--- switches to it; `cb(context?)` after.
+function M.open(spec, cb)
+  cb = cb or function() end
+  local name = spec_name(spec)
+  if refuse_unsaved("not opening " .. name) then
+    return cb()
   end
-  if not e.path then
-    lines[#lines + 1] = "no worktree yet: choosing it creates one, which fetches the branch"
-    return lines
-  end
-  lines[#lines + 1] = (e.kind == "main" and "main clone " or "context ") .. util.tilde(e.path)
-  local r = vim.system({ "git", "-C", e.path, "status", "--short", "--branch" }, { text = true }):wait(2000)
-  if r.code == 0 then
-    vim.list_extend(lines, util.lines(r.stdout))
-  else
-    lines[#lines + 1] = vim.trim(r.stderr or "git status failed")
-  end
-  return lines
-end
-
---- Opens the context of PR `number` (making its worktree if needed), then switches to it.
-local function open(root, number)
-  if refuse_unsaved(("not opening PR #%d"):format(number)) then
-    return
-  end
-  util.notify(("PR #%d: creating the worktree… (it fetches the branch)"):format(number))
-  conn.request(root, "dev/context/open", { root = root, number = number }, function(err, r)
+  util.notify(("opening %s…"):format(name))
+  M.request("dev/context/open", spec, function(err, r)
     if err or not r then
-      return
+      util.notify(("cannot open %s: %s"):format(name, err and err.message or "no answer"), vim.log.levels.ERROR)
+      return cb()
     end
-    local path = vim.fs.normalize(r.path)
-    if not path:match("/%.dev/pr%-%d+$") then
-      numbers[path] = number
+    local c = take(r)
+    if listed and not vim.tbl_contains(listed, c) then
+      listed[#listed + 1] = c
     end
-    M.switch(path)
-  end)
-end
-
-local function choose(root, e)
-  if not e then
-    return
-  end
-  if e.path then
-    M.switch(e.path)
-  else
-    open(root, e.number)
-  end
-end
-
---- Picks one of `entries` with fzf-lua, with a preview of each.
-local function fzf_pick(fzf, entries, prompt, on_choice)
-  local picked, lines = {}, {}
-  for i, e in ipairs(entries) do
-    lines[i] = e.text
-    picked[e.text] = e
-  end
-  local closed = require("dev.permission").displace()
-  fzf.fzf_exec(lines, {
-    prompt = prompt,
-    preview = function(selected)
-      local e = selected and picked[selected[1]]
-      return e and M.preview(e) or {}
-    end,
-    fzf_opts = { ["--tiebreak"] = "index", ["--multi"] = false },
-    actions = {
-      default = function(selected)
-        on_choice(selected and picked[selected[1]])
-      end,
-    },
-    fn_selected = vim.schedule_wrap(function(selected, o)
-      fzf.actions.act(selected, o)
-      closed()
-    end),
-  })
-end
-
---- Lists the main clone, the contexts and the open PRs (yours and those waiting for your
---- review, through `gh`) of the repository of the current root, and switches to the one chosen.
-function M.pick()
-  local root = conn.root()
-  local current = M.current()
-  local contexts, prs, waiting = nil, nil, 2
-  local function show()
-    waiting = waiting - 1
-    if waiting > 0 then
-      return
-    end
-    local entries = M.entries(contexts, prs, current)
-    if #entries == 0 then
-      return
-    end
-    local prompt = ("dev PR (%s)> "):format(M.label(current) or vim.fs.basename(current))
-    local ok, fzf = pcall(require, "fzf-lua")
-    if ok and type(fzf) == "table" and fzf.fzf_exec then
-      return fzf_pick(fzf, entries, prompt, function(e)
-        choose(root, e)
-      end)
-    end
-    require("dev.permission").select(entries, {
-      prompt = prompt,
-      kind = "dev.pr",
-      format_item = function(e)
-        return e.text
-      end,
-    }, function(e)
-      choose(root, e)
-    end)
-  end
-  conn.request(root, "dev/contexts", { root = root }, function(err, r)
-    contexts = not err and r or nil
-    show()
-  end)
-  conn.request(root, "dev/prs", { root = root }, function(err, r)
-    if err then
-      util.notify("PRs: " .. (err.message or vim.inspect(err)), WARN)
-    end
-    prs = not err and r and val(r.prs) or {}
-    show()
+    M.switch(c.path)
+    -- Its state, for the picker.
+    M.load()
+    cb(c)
   end, true)
 end
 
@@ -407,25 +568,46 @@ local function removed(path)
   os.remove(M.session_file(path))
   require("dev.pr.threads").reset(path)
   stop_all_under(path)
+  known[path] = nil
+  if listed then
+    listed = vim.tbl_filter(function(c)
+      return c.path ~= path
+    end, listed)
+  end
 end
 
---- Removes the context of PR `number` at `path` through `main`, once confirmed; a refusal
---- (uncommitted or unpushed work, a running turn, an unsent review) is shown and can be
---- overridden with two more confirmations. The editor leaves the context once it is removed.
-local function remove(main, number, path)
+--- Where the editor goes when the directory it is in is removed.
+local function elsewhere(gone)
+  if previous and previous ~= gone and not within(previous, gone) and vim.uv.fs_stat(previous) then
+    return previous
+  end
+  return vim.fs.normalize(vim.uv.os_homedir())
+end
+
+--- What the messages call the context `c`.
+local function name_of(c)
+  return M.label(c.path) or util.tilde(c.path)
+end
+
+--- Removes the context `c` once confirmed; a refusal (uncommitted or unpushed work, a running
+--- turn, an unsent review) is shown and can be overridden with two more confirmations. The
+--- editor leaves the context once it is removed.
+local function remove(c)
+  local path, name = c.path, name_of(c)
   local function send(force)
     -- Leaving the context checks every buffer.
-    local here = M.current() == path
-    if refuse_unsaved(("not removing PR #%d"):format(number), not here and path or nil) then
+    local inside = within(M.here(), path)
+    if refuse_unsaved("not removing " .. name, not inside and { path } or nil) then
       return
     end
-    conn.request(main, "dev/context/remove", { root = main, number = number, force = force or nil }, function(err)
+    M.request("dev/context/remove", { root = path, force = force or nil }, function(err)
       if not err then
-        if here then
-          M.switch(main, path)
+        if inside then
+          M.switch(elsewhere(path), path)
         end
         removed(path)
-        return util.notify(("removed the context of PR #%d"):format(number))
+        list_changed()
+        return util.notify("removed the context of " .. name)
       end
       local message = err.message or vim.inspect(err)
       if force or not message:find("force", 1, true) then
@@ -435,7 +617,7 @@ local function remove(main, number, path)
       local why = message:gsub("; remove it with force.*$", "")
       util.confirm(("dev: %s. Remove it anyway?"):format(why), "remove anyway", function()
         util.confirm(
-          ("dev: really remove PR #%d's context and lose that? It cannot be undone"):format(number),
+          ("dev: really remove the context of %s and lose that? It cannot be undone"):format(name),
           "yes, lose it",
           function()
             send(true)
@@ -444,42 +626,48 @@ local function remove(main, number, path)
       end)
     end, true)
   end
-  util.confirm(("dev: remove the context of PR #%d (%s)?"):format(number, util.tilde(path)), "remove", function()
+  util.confirm(("dev: remove the context of %s (%s)?"):format(name, util.tilde(path)), "remove", function()
     send(false)
   end)
 end
 
---- Removes the context of PR `number`, else of the current context, else one picked.
-function M.remove(number)
-  local root = conn.root()
-  conn.request(root, "dev/contexts", { root = root }, function(err, r)
-    if err or not r then
-      return
-    end
-    local main = vim.fs.normalize(r.main)
-    local list = val(r.contexts) or {}
-    number = number or M.number(M.current())
-    if number then
-      local c = vim.iter(list):find(function(c)
-        return c.number == number
+--- Whether the entry `c` can be removed with `dev/context/remove`.
+local function removable(c)
+  return c.kind ~= "local" or c.legacy
+end
+
+--- Removes the context named by `arg` (its path, or `owner/name#123`), else the current one,
+--- else one picked.
+function M.remove(arg)
+  M.load(function(list)
+    list = vim.tbl_filter(removable, list or {})
+    local c
+    if arg and arg ~= "" then
+      local path = vim.fs.normalize(vim.fn.fnamemodify(arg, ":p")):gsub("/$", "")
+      c = vim.iter(list):find(function(x)
+        return x.path == path or (x.number and ("%s#%d"):format(x.repo, x.number):lower() == arg:lower())
       end)
       if not c then
-        return util.notify(("there is no context for PR #%d"):format(number), WARN)
+        return util.notify(("there is no context %s"):format(arg), WARN)
       end
-      return remove(main, number, vim.fs.normalize(c.path))
+      return remove(c)
+    end
+    c = M.current() or (known[M.here()] and known[M.here()].legacy and known[M.here()])
+    if c then
+      return remove(c)
     end
     if #list == 0 then
-      return util.notify("there is no PR context to remove")
+      return util.notify("there is no context to remove")
     end
     require("dev.permission").select(list, {
-      prompt = "dev PR context to remove> ",
+      prompt = "dev context to remove> ",
       kind = "dev.pr.remove",
-      format_item = function(c)
-        return ("#%d  %s  %s"):format(c.number, val(c.branch) or "", util.tilde(c.path))
+      format_item = function(x)
+        return ("%s  %s"):format(x.legacy and "legacy" or name_of(x), util.tilde(x.path))
       end,
-    }, function(c)
-      if c then
-        remove(main, c.number, vim.fs.normalize(c.path))
+    }, function(x)
+      if x then
+        remove(x)
       end
     end)
   end)
@@ -487,49 +675,60 @@ end
 
 --- Removes the contexts of merged or closed PRs that hold no work, and says what was kept.
 function M.sweep()
-  local root = conn.root()
-  conn.request(root, "dev/contexts", { root = root }, function(err, r)
-    if err or not r then
+  M.load(function(list)
+    local dirs = vim.tbl_map(
+      function(c)
+        return c.path
+      end,
+      vim.tbl_filter(function(c)
+        return c.kind == "pr"
+      end, list or {})
+    )
+    if refuse_unsaved("not sweeping the PR contexts", dirs) then
       return
-    end
-    local main = vim.fs.normalize(r.main)
-    if refuse_unsaved("not sweeping the PR contexts", main .. "/.dev") then
-      return
-    end
-    local paths = {}
-    for _, c in ipairs(val(r.contexts) or {}) do
-      paths[c.number] = vim.fs.normalize(c.path)
     end
     -- The directory of the current context may be gone after the sweep.
-    local here = M.current()
-    conn.request(main, "dev/context/sweep", { root = main }, function(err2, s)
-      if err2 or not s then
-        return
+    local at = M.here()
+    M.request("dev/context/sweep", vim.empty_dict(), function(err, s)
+      if err or not s then
+        return util.notify("sweep: " .. (err and err.message or "no answer"), vim.log.levels.ERROR)
       end
-      local lines = {}
       local gone = val(s.removed) or {}
-      if vim.tbl_contains(gone, M.number(here)) then
-        M.switch(main, here)
+      local function ref(x)
+        return ("%s#%d"):format(x.repo, x.number)
       end
-      for _, n in ipairs(gone) do
-        if paths[n] then
-          removed(paths[n])
+      for _, x in ipairs(gone) do
+        local path = vim.fs.normalize(x.path)
+        if within(at, path) then
+          M.switch(elsewhere(path), at)
         end
+        removed(path)
       end
-      lines[1] = #gone == 0 and "no context removed"
-        or "removed the contexts of "
-          .. table.concat(
-            vim.tbl_map(function(n)
-              return "#" .. n
-            end, gone),
-            ", "
-          )
+      list_changed()
+      local lines = {
+        #gone == 0 and "no context removed" or "removed the contexts of " .. table.concat(vim.tbl_map(ref, gone), ", "),
+      }
       for _, k in ipairs(val(s.kept) or {}) do
-        lines[#lines + 1] = ("kept #%d: %s"):format(k.number, k.reason)
+        lines[#lines + 1] = ("kept %s: %s"):format(ref(k), k.reason)
       end
       util.notify(table.concat(lines, "\n"))
-    end)
+    end, true)
   end)
+end
+
+--- Fetches everything PR-related anew: the PR list from GitHub, the contexts, and the threads
+--- of the current context.
+function M.refresh()
+  M.fetch_prs(true, function()
+    if prs_error then
+      util.notify("PRs: " .. prs_error, WARN)
+    end
+  end)
+  M.load()
+  local c = M.current()
+  if c and c.number then
+    require("dev.pr.threads").refresh(c.path)
+  end
 end
 
 return M

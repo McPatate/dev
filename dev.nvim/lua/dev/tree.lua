@@ -1,8 +1,9 @@
 local api = vim.api
 
---- A tree of the files of the review being walked, on the left of the editor windows: each file
---- with its number in the walk and its state, the file the walk is at marked. It follows the
---- walk, and never narrows the panel, which keeps the whole width under it.
+--- A tree of the files of the walk in use (the agent's changes, or the GitHub diff), on the left
+--- of the editor windows: each file with its number in the walk and its state, the file the walk
+--- is at marked, the walk named on top. It follows the walk, and never narrows the panel, which
+--- keeps the whole width under it.
 local M = {}
 
 M.WIDTH = 32
@@ -34,6 +35,7 @@ local function is_open()
     and api.nvim_win_is_valid(view.win)
     and api.nvim_win_get_tabpage(view.win) == api.nvim_get_current_tabpage()
 end
+M.is_open = is_open
 
 --- The directory tree of `slots`: `{ dirs = { [name] = node }, files = { { name, slot } } }`.
 local function build(slots)

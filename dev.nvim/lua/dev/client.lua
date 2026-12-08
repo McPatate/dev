@@ -249,6 +249,8 @@ local function on_init(client)
   for _, fn in ipairs(queue) do
     fn(client)
   end
+  -- For the labels: which roots are contexts.
+  require("dev.pr.context").ensure_loaded()
 end
 
 local warned = false
@@ -274,7 +276,20 @@ function M.config()
         on_dir(M.root(buf))
       end
     end,
-    handlers = { ["dev/update"] = on_update, ["dev/permission"] = on_permission, ["dev/roots"] = on_roots },
+    handlers = {
+      ["dev/update"] = on_update,
+      ["dev/permission"] = on_permission,
+      ["dev/roots"] = on_roots,
+      ["dev/prs/changed"] = function(_, params)
+        require("dev.pr.context").prs_changed(params)
+      end,
+      ["dev/context/changed"] = function(_, params)
+        require("dev.pr.context").changed(params)
+      end,
+      ["dev/clone/progress"] = function(_, params)
+        require("dev.pr.context").clone_progress(params)
+      end,
+    },
     on_init = on_init,
     on_exit = function(_, _, client_id)
       local client = vim.lsp.get_client_by_id(client_id)

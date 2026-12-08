@@ -17,6 +17,8 @@ local base = vim.fn.tempname()
 vim.fn.mkdir(base, "p")
 base = assert(vim.uv.fs_realpath(base))
 vim.env.XDG_STATE_HOME = base .. "/state"
+-- The fake daemon's contexts and PRs (tests/fake_pr.lua): none until a test writes it.
+vim.env.DEV_FAKE_PR = base .. "/pr.json"
 local root = base .. "/proj"
 vim.fn.mkdir(root .. "/.git", "p")
 vim.fn.mkdir(root .. "/src", "p")
@@ -1433,6 +1435,12 @@ test("the agents strip shows beside the conversation while subagents run, or as 
     "● brave-otter         0s",
     "  3 tools · map the rev…",
   }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), "main first, then the subagents")
+  -- The daemon says when a subagent started: its time counts from then, not from when it was seen.
+  roots_with({ { id = "a1", name = "brave-otter", task = "map the review code", tools = 3, since = os.time() - 3725 } })
+  wait(function()
+    local line = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 2, 3, false)[1]
+    return line:match("^● brave%-otter +1h02m0[5-7]s$") ~= nil
+  end, "the time since the daemon's start")
   eq(true, vim.wo[w].winfixbuf, "keeps its buffer")
   ok(panel.owns(w), "a panel window")
   ok(panel.editor_win(w) ~= w, "no file goes there")
@@ -3542,7 +3550,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
     return shown()[1]:find("left", 1, true) ~= nil
   end, "the walk")
   eq({
-    " review · 3 of 3 left",
+    " agent's changes · 3 of 3 left",
     " ▾ src/",
     "   ▾ deep/only/",
     "     ○ 2 g.lua",
@@ -3581,7 +3589,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
   wait(function()
     return shown()[5] == "   ✓ 1 f1.lua"
   end, "approved")
-  eq(" review · 2 of 3 left", shown()[1], "the count")
+  eq(" agent's changes · 2 of 3 left", shown()[1], "the count")
   wait(function()
     return marked() == "     ○ 2 g.lua"
   end, "on to the next file")
@@ -3590,7 +3598,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
   vim.api.nvim_win_set_cursor(win, { 3, 0 })
   vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   eq(
-    { " review · 2 of 3 left", " ▾ src/", "   ▸ deep/only/", "   ✓ 1 f1.lua", " ○ 3 top.lua" },
+    { " agent's changes · 2 of 3 left", " ▾ src/", "   ▸ deep/only/", "   ✓ 1 f1.lua", " ○ 3 top.lua" },
     shown(),
     "closed"
   )
@@ -3891,37 +3899,44 @@ test("the first <leader>n of a walk goes to file 1, wherever the cursor is", fun
   set_review(0)
 end)
 
-local pr_review = { "dev: no PR to review here, the review stays on the changes" }
 local c1 =
   { author = "commit", sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", title = "fix the parser", who = "Ada" }
 local c2 =
   { author = "commit", sha = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", title = "add the feature", who = "Bob" }
 local p1, p2 = root .. "/src/p1.lua", root .. "/src/p2.lua"
 
-test(":DevReviewSource pr says when there is no PR, and the review stays on the changes", function()
+--- Makes the fake daemon list `contexts` (`{ path, repo, branch, number?, base? }`), and waits
+--- for the plugin to know them.
+local function as_context(...)
+  local contexts = { ... }
+  local f = assert(io.open(vim.env.DEV_FAKE_PR, "w"))
+  f:write(vim.json.encode({ contexts = contexts, prs = {}, threads = {}, pending = {}, next = 0 }))
+  f:close()
+  local context = require("dev.pr.context")
+  local loaded = false
+  context.load(function()
+    loaded = true
+  end)
+  wait(function()
+    return loaded
+  end, "the contexts")
+end
+
+test("outside a PR or branch context only the agent walk exists", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(e_file)
   notifications = {}
-  vim.cmd("DevReviewSource pr")
-  wait(function()
-    return #notifications == 2
-  end, "the answer")
-  eq({
-    "dev: reviewing PR",
-    pr_review[1] .. " (HEAD is not on a branch: there is no PR to review)",
-  }, messages(), "said once")
-  eq(
-    { { root = root } },
-    vim.tbl_map(function(m)
-      return m.params
-    end, received("dev/pr/review")),
-    "asked once"
-  )
+  local before = #received("dev/pr/review")
+  vim.cmd("DevReviewWalk github")
+  eq({ "dev: only the agent walk here: the GitHub walk is in PR and branch contexts" }, messages(), "said")
+  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+  eq(before, #received("dev/pr/review"), "nothing asked")
   ok(not dev.status():find("PR", 1, true), "the changes: " .. dev.status())
 end)
 
-test("the PR is a second source: its own walk and numbers, commits as origins, files viewed", function()
+test("in a PR context the GitHub walk is a second walk: its own numbers, commits as origins, files viewed", function()
   vim.api.nvim_set_current_win(main_win)
+  as_context({ path = root, repo = "acme/widget", branch = "feature", number = 12, base = "main" })
   -- The changes, walked first.
   local after = "e1\nE2\ne3\ne4\ne5\nE6\n"
   new_review({
@@ -3958,8 +3973,8 @@ test("the PR is a second source: its own walk and numbers, commits as origins, f
   }
   assert(client():request_sync("test/pr", { number = 12, files = files }, 2000))
   notifications = {}
-  vim.cmd("DevReviewSource")
-  eq({ "dev: reviewing PR" }, messages(), "toggled, and said which")
+  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+  eq({ "dev: walking the GitHub diff of PR #12" }, messages(), "toggled, and said which")
   local pr_reviews = #received("dev/pr/review")
   review_step("1DevReviewNext", "PR #12 · 1/2 · hunk 1/2 · a1b2c3d fix the parser")
   eq(p1, vim.api.nvim_buf_get_name(0), "p1")
@@ -4025,77 +4040,56 @@ test("the PR is a second source: its own walk and numbers, commits as origins, f
 
   -- Each source keeps its walk.
   notifications = {}
-  vim.cmd("DevReviewSource changes")
-  eq({ "dev: reviewing the changes" }, messages(), "said")
+  vim.cmd("DevReviewWalk agent")
+  eq({ "dev: walking the agent's changes" }, messages(), "said")
   eq(nil, review_header(), "the PR's header gone")
   vim.cmd.edit(e_file)
   eq("OpenCode idle · review 1/1", dev.status(), "the changes' walk")
   review_step("DevReviewHunk", "review 1/1 · hunk 2/2 · Claude Code")
-  vim.cmd("DevReviewSource pr")
+  vim.cmd("DevReviewWalk github")
   vim.cmd.edit(p2)
   eq("OpenCode idle · PR #12 · 2/2", dev.status(), "the PR's walk, where it was")
   review_step("1DevReviewNext", "PR #12 · 1/2 · viewed")
-  vim.cmd("DevReviewSource changes")
-  vim.cmd.edit(main)
 end)
 
-test("a PR context reviews its PR unless changes wait, and says how many files are left", function()
-  local ctx = root .. "/.dev/pr-7"
-  vim.fn.mkdir(ctx .. "/.git", "p")
-  vim.fn.mkdir(ctx .. "/src", "p")
-  vim.fn.writefile({ "q1", "Q2" }, ctx .. "/src/q.lua")
-  vim.api.nvim_set_current_win(main_win)
-  vim.cmd.edit(ctx .. "/src/q.lua")
-  local c
-  wait(function()
-    c = dev_client.get(ctx)
-    return c and c.initialized
-  end, "the context's client")
-  local files = {
-    {
-      path = "src/q.lua",
-      status = "M",
-      before = "q1\nq2\n",
-      after = "q1\nQ2\n",
-      origins = { c1 },
-      lines = { { start = 2, count = 1, origin = 0 } },
-    },
-  }
-  assert(c:request_sync("test/pr", { number = 7, files = files }, 2000))
-  -- Entering the root asks again.
-  vim.cmd.edit(main)
-  vim.cmd.edit(ctx .. "/src/q.lua")
-  wait(function()
-    return dev.status() == "PR #7: 1 file to review"
-  end, "the PR's count")
-  local function waiting(hunks, files)
-    local entry = { root = ctx, state = "idle", turns = 0, queued = 0, review = hunks, review_files = files }
-    assert(c:request_sync("test/roots", { roots = { entry } }, 2000))
-  end
-  waiting(3, 2)
-  wait(function()
-    return dev.status() == "2 files to review"
-  end, "changes wait: the changes")
-  local lists = vim.tbl_filter(function(m)
-    return m.method == "dev/review"
-  end, c:request_sync("test/received", {}, 2000).result)
-  eq({}, lists, "the daemon's count, no list asked")
-  waiting(0, 0)
-  wait(function()
-    return dev.status() == "PR #7: 1 file to review"
-  end, "none: the PR again")
-  review_step("1DevReviewNext", "PR #7 · 1/1 · hunk 1/1 · a1b2c3d fix the parser")
-  vim.cmd("DevReviewApprove")
-  wait(function()
-    return #vim.tbl_filter(function(m)
-      return m.method == "dev/pr/approve"
-    end, c:request_sync("test/received", {}, 2000).result) == 1
-  end, "viewed")
+test("the bar and the tree say which walk the keys drive, and follow a toggle", function()
+  local tree = require("dev.tree")
   vim.cmd.edit(e_file)
-  eq("OpenCode idle · review 1/1", dev.status(), "the walk of the other root kept")
+  vim.cmd("DevReviewWalk github")
+  tree.open()
+  local function title()
+    local buf = vim.fn.bufnr("dev://review-tree")
+    return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+  end
+  wait(function()
+    return title() == " PR #12 · 1 of 2 left"
+  end, "the GitHub walk in the tree")
+  vim.cmd.wincmd("p")
+  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+  wait(function()
+    return title() == " agent's changes · 1 of 1 left"
+  end, "the agent walk in the tree")
+  vim.api.nvim_feedkeys(vim.keycode("\\av"), "x", false)
+  wait(function()
+    return title() == " PR #12 · 1 of 2 left"
+  end, "back")
+  tree.close()
+  -- Everything viewed: the bar still names the walk.
+  assert(client():request_sync("test/pr", { number = 12, files = {} }, 2000))
+  vim.cmd("DevReviewRestart")
+  require("dev.review").refresh(root)
   vim.cmd.edit(main)
-  c:stop(true)
-  vim.fn.delete(root .. "/.dev", "rf")
+  wait(function()
+    return dev.status():find("PR #12: every file viewed", 1, true) ~= nil
+  end, "the walk named with nothing left: " .. dev.status())
+  -- A branch context: its walk is the branch against its base.
+  as_context({ path = root, repo = "acme/widget", branch = "feat", base = "main" })
+  eq("feat → main", require("dev.pr.context").walk_name(root))
+  -- No longer a context: the agent walk.
+  as_context()
+  wait(function()
+    return not dev.status():find("PR", 1, true)
+  end, "the agent walk: " .. dev.status())
 end)
 
 test("no deprecated API was called", function()

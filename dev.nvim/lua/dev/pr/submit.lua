@@ -44,11 +44,17 @@ end
 
 local post
 
---- Submits the pending review of the current root: shows what it posts, offers to edit its
+--- Submits the pending review of the current context: shows what it posts, offers to edit its
 --- summary, asks which kind of review, then asks once more naming the repository and the PR;
 --- only that answer sends `dev/pr/submit` with `confirm`.
 function M.submit(root)
-  root = root or conn.root()
+  if not root then
+    local c = require("dev.pr.context").current()
+    if not (c and c.number) then
+      return util.notify(c and "this branch has no PR yet: no review to submit" or "not in a PR context")
+    end
+    root = c.path
+  end
   threads.ensure(root, function()
     threads.reload_pending(root, function(s)
       local repo, number = M.repo_of(s.url)

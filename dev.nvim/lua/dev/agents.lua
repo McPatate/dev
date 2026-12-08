@@ -19,8 +19,8 @@ local bufs = {}
 ---@type table<integer, string>
 local shown = {}
 
---- When this editor first saw each subagent, by id (`vim.uv.now()`): `dev/roots` does not say
---- when they started.
+--- When this editor first saw each subagent, by id (`vim.uv.now()`): their start for a daemon
+--- whose `dev/roots` does not say it (`since`).
 local seen = {}
 
 local retrying = false
@@ -104,7 +104,9 @@ local function render(root, subagents)
     local tools = math.max(tonumber(conn.val(a.tools)) or 0, activity.tool_calls(root, a.id))
     local task = conn.val(a.task)
     local text = task and ("%s · %s"):format(tools_text(tools), task) or tools_text(tools)
-    entry(out, hls, "●", "DevRunning", a.name or "agent", elapsed(seen[a.id]), text)
+    local since = tonumber(conn.val(a.since))
+    local time = since and require("dev.top").duration(math.max(0, os.time() - since)) or elapsed(seen[a.id])
+    entry(out, hls, "●", "DevRunning", a.name or "agent", time, text)
   end
   return out, hls
 end

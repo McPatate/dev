@@ -199,17 +199,17 @@ local function clear(buf)
   groups[buf] = nil
 end
 
---- `root` and the path from it of file buffer `buf`, if it lies under its root.
+--- The context and the path in it of file buffer `buf`, if it lies in a PR or branch context.
 local function file_of(buf)
   if not conn.is_file_buf(buf) then
     return nil
   end
-  local root = conn.root(buf)
   local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
-  if not conn.under(root, name) then
+  local c = require("dev.pr.context").of_file(name)
+  if not c then
     return nil
   end
-  return root, name:sub(#root + 2)
+  return c.path, name:sub(#c.path + 2)
 end
 
 local function draw(buf, list, moves, old)
@@ -407,6 +407,14 @@ function M.refresh(root)
       )
     end
   end)
+end
+
+--- The threads of `root` changed on GitHub, and the daemon's cache with them: fetched again if
+--- they were.
+function M.changed(root)
+  if prs[root] then
+    M.fetch(root, false)
+  end
 end
 
 --- Forgets the PR of `root`: it is fetched again at the next need.
@@ -762,7 +770,7 @@ function M.open_at_cursor()
   if not g then
     return util.notify("no thread on this line")
   end
-  M.show(conn.root(buf), g.threads, g.pending)
+  M.show((file_of(buf)), g.threads, g.pending)
 end
 
 --- `lines` in a GitHub suggestion block, its fence longer than any run of backticks in them.
@@ -788,7 +796,10 @@ function M.comment(first, last, suggest)
   local buf = api.nvim_get_current_buf()
   local root, path = file_of(buf)
   if not root then
-    return util.notify("comments go on lines of a file of the PR")
+    return util.notify("comments go on lines of a file of a PR context")
+  end
+  if not require("dev.pr.context").number(root) then
+    return util.notify("this branch has no PR yet: create it first (:DevPRCreate)")
   end
   head_text(root, path, function(head)
     if not head then
@@ -854,10 +865,14 @@ local function go_to(root, t)
   end)
 end
 
---- Lists every thread of the PR of the current root to jump to; an outdated one opens its
+--- Lists every thread of the PR of the current context to jump to; an outdated one opens its
 --- conversation.
 function M.list()
-  local root = conn.root()
+  local c = require("dev.pr.context").current()
+  if not (c and c.number) then
+    return util.notify(c and "this branch has no PR yet: no thread" or "not in a PR context: pick one with :DevPR")
+  end
+  local root = c.path
   M.ensure(root, function(s)
     if not s.threads then
       return util.notify("no PR threads here" .. (s.error and ": " .. s.error or ""))
@@ -898,6 +913,17 @@ function M.list()
       go_to(root, t)
     end)
   end)
+end
+
+--- Fetches the threads of the PR contexts whose files are loaded and that were never fetched:
+--- for buffers read before the daemon's list of contexts came.
+function M.contexts_known()
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    local root = api.nvim_buf_is_loaded(buf) and file_of(buf)
+    if root and not prs[root] and require("dev.pr.context").number(root) then
+      M.fetch(root, false)
+    end
+  end
 end
 
 function M.setup(group)

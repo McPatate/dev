@@ -1,12 +1,16 @@
 local api = vim.api
-local conn = require("dev.client")
 
 local M = {}
 
---- A short label of the context of `root` (default: the current root): `PR #12`, `main` for
---- the main clone of a repository with PR contexts, else nil.
+--- A short label of the context at `root` (default: the current one): `acme/widget#12`,
+--- `acme/widget:branch` for a branch without a PR, else nil.
 function M.label(root)
-  return require("dev.pr.context").label(root or conn.root())
+  local context = require("dev.pr.context")
+  if root then
+    return context.label(root)
+  end
+  local c = context.current()
+  return c and context.label(c.path)
 end
 
 function M.highlights()
@@ -32,14 +36,33 @@ local function commands()
   local context = require("dev.pr.context")
   local threads = require("dev.pr.threads")
   local cmd = api.nvim_create_user_command
-  cmd("DevPR", context.pick, { desc = "dev: switch to the main clone, a PR context, or a PR to open" })
+  cmd("DevPR", function(o)
+    require("dev.pr.picker").pick(o.args)
+  end, {
+    nargs = "?",
+    desc = "dev: switch to a context, a PR or a conversation; with owner/name#123 or a PR URL, open that PR",
+  })
+  cmd("DevPRCreate", function()
+    require("dev.pr.create").create()
+  end, { desc = "dev: push the branch of this branch context and open a draft PR, once confirmed" })
   cmd("DevPRRemove", function(o)
-    context.remove(tonumber(o.args))
-  end, { nargs = "?", desc = "dev: remove the context of PR [number] (default: the current one), once confirmed" })
+    context.remove(o.args)
+  end, {
+    nargs = "?",
+    complete = function()
+      local listed = require("dev.pr.context").lists() or {}
+      local out = {}
+      for _, c in ipairs(listed) do
+        if c.kind ~= "local" or c.legacy then
+          out[#out + 1] = c.number and ("%s#%d"):format(c.repo, c.number) or c.path
+        end
+      end
+      return out
+    end,
+    desc = "dev: remove the context [path or owner/name#123] (default: the current one), once confirmed",
+  })
   cmd("DevPRSweep", context.sweep, { desc = "dev: remove the contexts of merged or closed PRs that hold no work" })
-  cmd("DevPRRefresh", function()
-    threads.refresh(conn.root())
-  end, { desc = "dev: fetch the PR's review threads again" })
+  cmd("DevPRRefresh", context.refresh, { desc = "dev: fetch the PR list, the contexts and the threads anew" })
   cmd("DevPRThreads", threads.list, { desc = "dev: pick a review thread of the PR" })
   cmd("DevPRThread", threads.open_at_cursor, { desc = "dev: the conversation on the cursor line" })
   cmd("DevPRComment", function(o)
@@ -58,7 +81,8 @@ local function keymaps()
   local map = function(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, { desc = desc })
   end
-  map("<leader>aP", "<Cmd>DevPR<CR>", "dev: switch PR context")
+  map("<leader>aP", "<Cmd>DevPR<CR>", "dev: switch context, open a PR or start a branch")
+  map("<leader>aC", "<Cmd>DevPRCreate<CR>", "dev: create the draft PR of this branch context")
   map("<leader>ao", threads.open_at_cursor, "dev: the PR conversation on the cursor line")
   map("<leader>aw", function()
     local line = api.nvim_win_get_cursor(0)[1]

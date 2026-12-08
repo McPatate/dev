@@ -97,9 +97,31 @@ local function git(dir, ...)
   return r.stdout
 end
 
--- The main clone: `main` with src/a.lua (a1..a20); `feature` (PR #12) changes line 5, adds two
--- lines after line 10 and removes a18; `other` (PR #7) has a context already.
-local root = base .. "/proj"
+-- Every input asked: `{ prompt, default }`; `inputs` holds the answers, in order.
+local inputs, input_asked = {}, {}
+vim.ui.input = function(opts, cb)
+  input_asked[#input_asked + 1] = { prompt = opts.prompt, default = opts.default }
+  local a = table.remove(inputs, 1)
+  vim.schedule(function()
+    cb(a)
+  end)
+end
+
+-- Every progress message, as the `Progress` event tells it: `{ id, text, status, percent }`.
+local progress = {}
+api.nvim_create_autocmd("Progress", {
+  callback = function(ev)
+    local d = ev.data
+    progress[#progress + 1] = { id = d.id, text = d.text[1], status = d.status, percent = d.percent, source = d.source }
+  end,
+})
+
+-- dev's clone of acme/widget: `main` with src/a.lua (a1..a20); `feature` (PR #12) changes line
+-- 5, adds two lines after line 10 and removes a18; `other` (PR #7) has a context already; `old`
+-- is closed PR #1's.
+local clone = base .. "/data/repos/acme/widget"
+local worktrees = base .. "/data/worktrees"
+local root = clone
 vim.fn.mkdir(root .. "/src", "p")
 git(root, "init", "-q", "-b", "main")
 git(root, "config", "user.email", "t@example.com")
@@ -126,9 +148,19 @@ git(root, "commit", "-q", "-am", "feature")
 git(root, "config", "branch.feature.gh-merge-base", "main")
 git(root, "checkout", "-q", "main")
 git(root, "branch", "-q", "other")
-vim.fn.writefile({ "/.dev/" }, root .. "/.git/info/exclude")
-local ctx7, ctx12 = root .. "/.dev/pr-7", root .. "/.dev/pr-12"
+git(root, "branch", "-q", "old")
+git(root, "branch", "-q", "gadget")
+local ctx7 = worktrees .. "/acme/widget/pr-7"
+local ctx12 = worktrees .. "/acme/widget/pr-12"
+local ctx1 = worktrees .. "/acme/widget/pr-1"
+local gadget3 = worktrees .. "/acme/gadget/pr-3"
+local feat = worktrees .. "/acme/widget/feat-x"
 git(root, "worktree", "add", "-q", ctx7, "other")
+-- A folder with a conversation, where the editor starts; and a context of old, in a clone of the user's.
+local proj = base .. "/proj"
+vim.fn.mkdir(proj, "p")
+local legacy = base .. "/mine/.dev/pr-3"
+vim.fn.mkdir(legacy, "p")
 
 local URL = "https://github.com/acme/widget/pull/12"
 local function comment(id, author, body)
@@ -136,45 +168,67 @@ local function comment(id, author, body)
 end
 
 local fake = {
-  main = root,
-  contexts = { { number = 7, path = ctx7, branch = "other", dirty = true, ahead = 2, behind = 0 } },
+  clone = clone,
+  worktrees = worktrees,
+  cloned = { ["acme/widget"] = true },
+  contexts = {
+    {
+      number = 7,
+      path = ctx7,
+      repo = "acme/widget",
+      branch = "other",
+      base = "main",
+      dirty = true,
+      ahead = 2,
+      behind = 0,
+    },
+  },
+  locals = {
+    { kind = "local", path = proj, turns = 3, agent = "claude" },
+    { kind = "local", path = legacy, turns = 1, legacy = true },
+  },
   prs = {
     {
+      repo = "acme/widget",
       number = 12,
       title = "Add the feature",
       author = "alice",
       branch = "feature",
       base = "main",
       draft = false,
-      mine = false,
-      review_requested = true,
+      roles = { "review_requested" },
       updated = "2026-12-02T00:00:00Z",
       url = URL,
     },
     {
+      repo = "acme/widget",
       number = 7,
       title = "Other work",
       author = "me",
       branch = "other",
       base = "main",
       draft = false,
-      mine = true,
-      review_requested = false,
+      roles = { "authored" },
       updated = "2026-12-01T00:00:00Z",
       url = "https://github.com/acme/widget/pull/7",
     },
     {
+      repo = "acme/gadget",
       number = 15,
       title = "Draft thing",
       author = "me",
       branch = "draft",
       base = "main",
       draft = true,
-      mine = true,
-      review_requested = false,
+      roles = { "authored", "assigned" },
       updated = "2026-11-01T00:00:00Z",
-      url = "https://github.com/acme/widget/pull/15",
+      url = "https://github.com/acme/gadget/pull/15",
     },
+  },
+  fetched = 1765000000,
+  closed = {
+    ["acme/widget#1"] = { repo = "acme/widget", number = 1, branch = "old", base = "main" },
+    ["acme/gadget#3"] = { repo = "acme/gadget", number = 3, branch = "gadget", base = "main" },
   },
   number = 12,
   url = URL,
@@ -219,15 +273,20 @@ local fake = {
   },
   pending = { { id = "p1", path = "src/a.lua", line = 15, side = "RIGHT", body = "my pending note" } },
   next = 1,
+  next_pr = 40,
   diff = { ["src/a.lua"] = { 2, 14 } },
-  remove_refusal = "the context of PR #7 is kept: it has uncommitted changes; remove it with force to lose that",
-  sweep = { removed = { 7 }, kept = { { number = 12, reason = "open" } } },
+  remove_refusal = "the context at "
+    .. ctx7
+    .. " is kept: it has uncommitted changes; remove it with force to lose that",
+  sweep = { removed = {}, kept = {} },
 }
 
 local function write_fake()
-  local f = assert(io.open(vim.env.DEV_FAKE_PR, "w"))
+  local tmp = vim.env.DEV_FAKE_PR .. ".test"
+  local f = assert(io.open(tmp, "w"))
   f:write(vim.json.encode(fake))
   f:close()
+  assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
 end
 
 local function read_fake()
@@ -238,13 +297,15 @@ local function read_fake()
 end
 
 write_fake()
-vim.cmd.cd(root)
+-- Where the editor runs says nothing of PRs: a folder of a conversation, no repository.
+vim.cmd.cd(proj)
 
 local dev = require("dev")
 local conn = require("dev.client")
 local panel = require("dev.panel")
 local pr = require("dev.pr")
 local context = require("dev.pr.context")
+local picker = require("dev.pr.picker")
 local threads = require("dev.pr.threads")
 
 dev.setup({ cmd = { vim.v.progpath, "--clean", "-l", plugin .. "/tests/fake_server.lua" }, statusline = false })
@@ -260,6 +321,26 @@ local function received(r, method)
       return m.method == method
     end, res.result)
   )
+end
+
+--- The params of every `method` that any dev client carried.
+local function received_any(method)
+  local out = {}
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
+    local res = c:request_sync("test/received", {}, 2000)
+    for _, m in ipairs(res and res.result or {}) do
+      if m.method == method then
+        out[#out + 1] = m.params
+      end
+    end
+  end
+  return out
+end
+
+--- Sends `method` to the editor as the daemon would.
+local function daemon_says(method, params)
+  local c = vim.lsp.get_clients({ name = "dev" })[1]
+  assert(c:request_sync("test/notify", { method = method, params = params }, 2000))
 end
 
 local function edit(path)
@@ -301,55 +382,152 @@ local function close_floats()
   end
 end
 
-test("the label names the context", function()
-  eq("main", pr.label(root))
-  eq("PR #7", pr.label(ctx7))
-  eq(nil, pr.label(base))
+local function tilde(p)
+  return vim.fn.fnamemodify(p, ":~")
+end
+
+local function got_any(method, params)
+  return vim.iter(received_any(method)):any(function(p)
+    return vim.deep_equal(p, params)
+  end)
+end
+
+local function loaded()
+  local done = false
+  context.load(function()
+    done = true
+  end)
+  wait(function()
+    return done
+  end, "the contexts")
+end
+
+test("the label names the context, from the daemon's list alone", function()
+  loaded()
+  eq("acme/widget#7", pr.label(ctx7))
+  eq(nil, pr.label(proj), "a folder of a conversation")
+  eq(nil, pr.label(clone), "the clone itself")
   local input = require("dev.input")
-  ok(vim.startswith(input.idle(ctx7), "PR #7 · "), "the idle bar after the context: " .. input.idle(ctx7))
-  ok(vim.startswith(input.idle(root), "main · "), "the main clone's: " .. input.idle(root))
-  ok(vim.startswith(input.idle(base), "welcome · "), "none elsewhere: " .. input.idle(base))
+  ok(vim.startswith(input.idle(ctx7), "acme/widget#7 · "), "the idle bar after the context: " .. input.idle(ctx7))
+  ok(vim.startswith(input.idle(proj), "welcome · "), "none elsewhere: " .. input.idle(proj))
 end)
 
-test("the picker lists the main clone, the contexts, then the PRs without one", function()
-  edit(root .. "/src/a.lua")
+local items = {
+  "  acme/widget#7  other  Other work  [dirty]  [↑2]",
+  "  acme/widget#12  Add the feature  alice  [review requested]",
+  "  acme/gadget#15  Draft thing  me  [yours]  [assigned]  [draft]",
+  "● " .. tilde(proj) .. "  local · 3 turns  claude",
+  "  " .. tilde(legacy) .. "  local · 1 turn  [legacy]",
+  picker.REF,
+  picker.NEW,
+}
+
+test("the picker lists the contexts, the PRs across GitHub, then the conversations", function()
   vim.cmd("DevPR")
   wait(function()
     return last_asked("dev.pr") ~= nil
   end, "the picker")
   local q = last_asked("dev.pr")
-  eq("dev PR (main)> ", q.prompt)
-  eq({
-    "● main  " .. vim.fn.fnamemodify(root, ":~"),
-    "  #7  other  Other work  [dirty]  [↑2]",
-    "  #12  Add the feature  alice  [review requested]",
-    "  #15  Draft thing  me  [draft]",
-  }, q.items)
-  eq(root, vim.fn.getcwd(), "nothing chosen, nothing changes")
+  eq("dev PR> ", q.prompt)
+  eq(items, q.items)
+  eq({ vim.empty_dict() }, received_any("dev/prs"), "the daemon's cache, which subscribes")
+  eq(proj, vim.fn.getcwd(), "nothing chosen, nothing changes")
+end)
+
+test("the PR list is fetched once, while the picker shows at once what is known", function()
+  local listed = context.lists()
+  local shown = picker.entries(listed, nil, nil, proj)
+  eq(picker.LOADING, shown[2].text, "a line while the PRs come")
+  shown = picker.entries(listed, nil, "gh: not logged in", proj)
+  eq("  PRs: gh: not logged in", shown[2].text, "the error in its place")
+  vim.cmd("DevPR")
+  wait(function()
+    return #asked >= 2
+  end, "the picker again")
+  eq(1, #received_any("dev/prs"), "from the cache already fetched")
+end)
+
+test("dev/prs/changed updates the list, and an open fzf-lua picker reloads in place", function()
+  local fzf_opts, fzf_lines
+  package.loaded["fzf-lua"] = {
+    fzf_exec = function(lines, o)
+      fzf_lines, fzf_opts = lines, o
+    end,
+    actions = {
+      act = function(selected, o)
+        fzf_opts.actions.default(selected, o)
+      end,
+    },
+  }
+  vim.cmd("DevPR")
+  wait(function()
+    return fzf_opts ~= nil
+  end, "fzf")
+  eq(items, fzf_lines, "the same entries")
+  local sock = fzf_opts.fzf_opts["--listen"]
+  ok(sock and sock:match("%.sock$"), "fzf listens on a socket: " .. tostring(sock))
+  local got = ""
+  local server = assert(vim.uv.new_pipe(false))
+  assert(server:bind(sock))
+  server:listen(8, function()
+    local c = assert(vim.uv.new_pipe(false))
+    server:accept(c)
+    c:read_start(function(_, data)
+      if data then
+        got = got .. data
+      else
+        c:close()
+      end
+    end)
+  end)
+  local f = read_fake()
+  local newer = vim.deepcopy(f.prs[1])
+  newer.number, newer.title, newer.roles = 21, "Brand new", { "assigned" }
+  table.insert(f.prs, 1, newer)
+  daemon_says("dev/prs/changed", { prs = f.prs, fetched = 1765000300 })
+  wait(function()
+    return got:find("reload(cat ", 1, true) ~= nil
+  end, "the reload sent to fzf")
+  ok(got:find("^POST / HTTP/1.1\r\n"), "an HTTP request: " .. got)
+  local file = got:match("reload%(cat '([^']+)'%)")
+  local lines = vim.fn.readfile(file)
+  eq("  acme/widget#21  Brand new  alice  [assigned]", lines[2], "the new PR in place")
+  server:close()
+  -- A reference typed opens that PR, listed or not.
+  fzf_opts.fn_selected({}, { last_query = "acme/widget#1" })
+  wait(function()
+    return vim.fn.getcwd() == ctx1
+  end, "the switch to the closed PR #1")
+  ok(got_any("dev/context/open", { ref = "acme/widget#1" }), "opened by its reference")
+  package.loaded["fzf-lua"] = nil
 end)
 
 test("choosing a PR opens its context and switches to it, the panel with it", function()
-  -- As if the editor was started on that file.
-  vim.cmd.argadd(vim.fn.fnameescape(root .. "/src/a.lua"))
-  local buf = edit(root .. "/src/a.lua")
-  api.nvim_win_set_cursor(0, { 3, 0 })
+  ok(context.switch(proj), "back in the folder")
+  -- As if the editor was started on a file.
+  vim.fn.writefile({ "notes" }, proj .. "/notes.md")
+  vim.cmd.argadd(vim.fn.fnameescape(proj .. "/notes.md"))
+  local buf = edit(proj .. "/notes.md")
   dev.toggle()
-  ok(panel.is_open(root), "the panel is open on the main clone")
+  ok(panel.is_open(proj), "the panel is open on the folder")
   vim.cmd.wincmd("t")
-  answers["dev.pr"] = { 3 }
+  answers["dev.pr"] = { "  acme/widget#12  Add the feature  alice  [review requested]" }
   vim.cmd("DevPR")
   wait(function()
     return vim.fn.getcwd() == ctx12
   end, "the switch to PR #12")
-  ok(notified("PR #12: creating the worktree"), "says it creates the worktree")
-  eq({ { root = root, number = 12 } }, received(root, "dev/context/open"))
-  ok(vim.uv.fs_stat(context.session_file(root)), "the session of the main clone is saved")
-  ok(not api.nvim_buf_is_loaded(buf), "the main clone's buffers are closed")
+  ok(notified("opening acme/widget#12…"), "says it opens it")
+  ok(got_any("dev/context/open", { repo = "acme/widget", number = 12 }), "opened by its number")
+  ok(vim.uv.fs_stat(context.session_file(proj)), "the session of the folder is saved")
+  ok(not api.nvim_buf_is_loaded(buf), "the folder's buffers are closed")
   ok(panel.is_open(ctx12), "the panel is open again, on the context")
   wait(function()
-    return notified("now in PR #12")
+    return notified("now in acme/widget#12")
   end, "the switch message")
-  eq("PR #12", pr.label())
+  eq("acme/widget#12", pr.label())
+  wait(function()
+    return conn.get(ctx12) ~= nil
+  end, "the context's client: subscribed, the daemon polls its PR")
 end)
 
 test("switching back restores each session where it was left", function()
@@ -357,16 +535,15 @@ test("switching back restores each session where it was left", function()
   vim.cmd.wincmd("t")
   edit(ctx12 .. "/src/a.lua")
   api.nvim_win_set_cursor(0, { 7, 0 })
-  answers["dev.pr"] = { 1 }
+  answers["dev.pr"] = { "  " .. tilde(proj) .. "  local · 3 turns  claude" }
   vim.cmd("DevPR")
   wait(function()
-    return vim.fn.getcwd() == root
-  end, "the switch to main")
-  eq(root .. "/src/a.lua", api.nvim_buf_get_name(0))
-  eq(3, api.nvim_win_get_cursor(0)[1], "the cursor where it was")
-  ok(panel.is_open(root), "the panel follows")
+    return vim.fn.getcwd() == proj
+  end, "the switch to the folder")
+  eq(proj .. "/notes.md", api.nvim_buf_get_name(0))
+  ok(panel.is_open(proj), "the panel follows")
   vim.cmd.wincmd("t")
-  answers["dev.pr"] = { 3 }
+  answers["dev.pr"] = { "  acme/widget#12  feature  Add the feature" }
   vim.cmd("DevPR")
   wait(function()
     return vim.fn.getcwd() == ctx12
@@ -376,9 +553,8 @@ test("switching back restores each session where it was left", function()
   local listed = vim.tbl_filter(function(b)
     return vim.bo[b].buflisted and api.nvim_buf_get_name(b) ~= ""
   end, api.nvim_list_bufs())
-  eq({ ctx12 .. "/src/a.lua" }, vim.tbl_map(api.nvim_buf_get_name, listed), "no file of main came along")
-  -- The panel is not part of any session.
-  local f = assert(io.open(context.session_file(root)))
+  eq({ ctx12 .. "/src/a.lua" }, vim.tbl_map(api.nvim_buf_get_name, listed), "no file of the folder came along")
+  local f = assert(io.open(context.session_file(proj)))
   local session = f:read("*a")
   f:close()
   ok(not session:find("dev://", 1, true), "no panel buffer in the session")
@@ -389,9 +565,9 @@ test("a switch is refused while a file buffer has unsaved changes", function()
   local buf = edit(ctx12 .. "/src/a.lua")
   api.nvim_buf_set_lines(buf, 0, 0, false, { "unsaved" })
   local before = vim.uv.fs_stat(context.session_file(ctx12)).mtime.sec
-  context.switch(root)
+  context.switch(proj)
   eq(ctx12, vim.fn.getcwd())
-  ok(notified("unsaved changes in .dev/pr-12/src/a.lua") or notified("unsaved changes in src/a.lua"), "lists them")
+  ok(notified("unsaved changes in src/a.lua"), "lists them")
   eq("unsaved", api.nvim_buf_get_lines(buf, 0, 1, false)[1], "the change is kept")
   eq(before, vim.uv.fs_stat(context.session_file(ctx12)).mtime.sec, "no session written")
   vim.cmd("silent edit!")
@@ -735,41 +911,252 @@ test("a failed submit says nothing local is lost", function()
   end
 end)
 
+test("the poller's news: threads drawn anew, a moved head told, the label follows the PR's state", function()
+  vim.cmd.wincmd("t")
+  ok(context.switch(ctx12), "in PR #12")
+  local buf = abuf
+  api.nvim_buf_call(buf, function()
+    vim.cmd("silent edit!")
+  end)
+  api.nvim_set_current_buf(buf)
+  wait(function()
+    return dots(buf)[5] ~= nil
+  end, "the dots")
+  local before = #received(ctx12, "dev/pr/threads")
+  fake = read_fake()
+  table.insert(fake.threads, {
+    id = "T5",
+    path = "src/a.lua",
+    line = 3,
+    side = "RIGHT",
+    resolved = false,
+    outdated = false,
+    comments = { comment("C5", "dan", "New here") },
+  })
+  write_fake()
+  local head = git(ctx12, "rev-parse", "HEAD")
+  daemon_says("dev/context/changed", { root = ctx12, repo = "acme/widget", number = 12, changes = { "threads" } })
+  wait(function()
+    return dots(buf)[3] ~= nil
+  end, "the new thread's dot")
+  eq({ root = ctx12 }, received(ctx12, "dev/pr/threads")[before + 1], "the daemon's cache, fresh already")
+  daemon_says(
+    "dev/context/changed",
+    { root = ctx12, repo = "acme/widget", number = 12, changes = { "head" }, head = "abcdef1234567" }
+  )
+  wait(function()
+    return notified("acme/widget#12: new commits on the PR (head abcdef1); pull them when you want them")
+  end, "the head told")
+  eq(head, git(ctx12, "rev-parse", "HEAD"), "nothing pulled")
+  daemon_says(
+    "dev/context/changed",
+    { root = ctx12, repo = "acme/widget", number = 12, changes = { "draft" }, draft = true }
+  )
+  wait(function()
+    return pr.label() == "acme/widget#12 draft"
+  end, "the label: draft")
+  ok(notified("acme/widget#12 is draft now"), "told once")
+  daemon_says(
+    "dev/context/changed",
+    { root = ctx12, repo = "acme/widget", number = 12, changes = { "state", "draft" }, state = "MERGED", draft = false }
+  )
+  wait(function()
+    return pr.label() == "acme/widget#12 merged"
+  end, "the label: merged")
+  daemon_says(
+    "dev/context/changed",
+    { root = ctx12, repo = "acme/widget", number = 12, changes = { "state" }, state = "OPEN" }
+  )
+  wait(function()
+    return pr.label() == "acme/widget#12"
+  end, "open again")
+  fake = read_fake()
+  table.remove(fake.threads)
+  write_fake()
+  threads.fetch(ctx12, false)
+end)
+
+test("a branch context: started from the picker, no thread, then its draft PR once confirmed", function()
+  answers["dev.pr"] = { picker.NEW }
+  inputs = { "acme/widget", "feat-x", "" }
+  vim.cmd("DevPR")
+  wait(function()
+    return vim.fn.getcwd() == feat
+  end, "the switch to the branch")
+  eq("acme/widget", input_asked[1].default, "the repository of the context the editor was in")
+  eq("dev new branch: branch name> ", input_asked[2].prompt)
+  ok(got_any("dev/context/open", { repo = "acme/widget", branch = "feat-x" }), "opened as a branch")
+  eq("acme/widget:feat-x", pr.label())
+  eq("feat-x → main", context.walk_name(feat), "its GitHub walk: the branch against its base")
+  vim.cmd("DevPRThreads")
+  ok(notified("this branch has no PR yet: no thread"), "no thread without a PR")
+  vim.cmd("DevPRCreate")
+  local _, win = float_lines()
+  ok(win, "the editor")
+  eq(" draft PR of acme/widget:feat-x → main · first line: title ", api.nvim_win_get_config(win).title[1][1])
+  vim.cmd.stopinsert()
+  api.nvim_buf_set_lines(0, 0, -1, false, { "Add feat-x", "", "Why it matters." })
+  answers["dev.confirm"] = { "cancel" }
+  vim.cmd.write()
+  wait(function()
+    return #answers["dev.confirm"] == 0
+  end, "the confirmation")
+  eq("dev: push feat-x to acme/widget and open a draft PR feat-x → main?", last_asked("dev.confirm").prompt)
+  eq({ "push and open the draft PR", "cancel" }, last_asked("dev.confirm").items)
+  wait(function()
+    return (api.nvim_win_get_config(win).footer or { {} })[1][1]:find("not created", 1, true) ~= nil
+  end, "said in the editor")
+  eq({}, received_any("dev/context/createPr"), "nothing sent without the answer")
+  eq({ "Add feat-x", "", "Why it matters." }, (float_lines()), "the text kept")
+  answers["dev.confirm"] = { "push and open the draft PR" }
+  api.nvim_set_current_win(win)
+  vim.cmd.write()
+  wait(function()
+    return #received_any("dev/context/createPr") == 1
+  end, "the creation")
+  eq(
+    { root = feat, title = "Add feat-x", body = "Why it matters.", confirm = true },
+    received_any("dev/context/createPr")[1]
+  )
+  wait(function()
+    return pr.label() == "acme/widget#40 draft"
+  end, "the context is the PR now")
+  ok(notified("opened the draft PR acme/widget#40: https://github.com/acme/widget/pull/40"), "told")
+  eq("PR #40", context.walk_name(feat))
+  eq(nil, float_lines(), "the editor gone")
+  vim.cmd.stopinsert()
+end)
+
+test("a branch context whose PR was opened elsewhere becomes that PR", function()
+  local featy = worktrees .. "/acme/widget/feat-y"
+  local opened = false
+  context.open({ repo = "acme/widget", branch = "feat-y" }, function()
+    opened = true
+  end)
+  wait(function()
+    return opened and vim.fn.getcwd() == featy
+  end, "the branch context")
+  fake = read_fake()
+  for _, c in ipairs(fake.contexts) do
+    if c.path == featy then
+      c.number = 41
+    end
+  end
+  write_fake()
+  daemon_says("dev/context/changed", { root = featy, repo = "acme/widget", number = 41, changes = { "pr" } })
+  wait(function()
+    return pr.label() == "acme/widget#41"
+  end, "the label")
+  ok(notified("acme/widget:feat-y is acme/widget#41 now"), "told")
+end)
+
+test("a PR by reference: its repository cloned first, the progress in one message", function()
+  progress = {}
+  vim.cmd("DevPR acme/gadget#3")
+  wait(function()
+    return vim.fn.getcwd() == gadget3
+  end, "the switch to acme/gadget#3")
+  eq({
+    {
+      id = "dev.clone.acme/gadget",
+      text = "cloning acme/gadget: Receiving objects 40%",
+      status = "running",
+      percent = 40,
+      source = "dev",
+    },
+    {
+      id = "dev.clone.acme/gadget",
+      text = "cloning acme/gadget: Receiving objects 100%",
+      status = "running",
+      percent = 100,
+      source = "dev",
+    },
+    { id = "dev.clone.acme/gadget", text = "cloned acme/gadget", status = "success", percent = 100, source = "dev" },
+  }, progress)
+  vim.cmd("DevPR https://github.com/acme/widget/pull/1")
+  wait(function()
+    return vim.fn.getcwd() == ctx1
+  end, "a URL")
+  vim.cmd("DevPR acme/widget#nope")
+  wait(function()
+    return notified("cannot open acme/widget#nope: acme/widget#nope is no PR reference")
+  end, "a bad reference")
+  eq(ctx1, vim.fn.getcwd(), "nothing changed")
+end)
+
+test("nothing PR-related depends on the working directory or a buffer's repository", function()
+  local listed, prs, err = context.lists()
+  local before = picker.entries(listed, prs, err, context.here())
+  local label = pr.label()
+  -- The clone is acme/widget's, on main: what it is says nothing.
+  vim.cmd.cd(clone)
+  local buf = edit(clone .. "/src/a.lua")
+  eq(
+    vim.tbl_map(function(e)
+      return e.text
+    end, before),
+    vim.tbl_map(function(e)
+      return e.text
+    end, picker.entries(listed, prs, err, context.here())),
+    "the same picker"
+  )
+  eq(label, pr.label(), "the same label")
+  eq({}, dots(buf), "no thread")
+  threads.comment(3, 3)
+  ok(notified("comments go on lines of a file of a PR context"), "no comment")
+  vim.cmd.cd(ctx1)
+  vim.cmd("bwipeout")
+end)
+
 test("removing a context asks, shows a refusal, and forces only after two more answers", function()
   answers["dev.confirm"] = { "remove", "remove anyway", "cancel" }
-  vim.cmd("DevPRRemove 7")
+  vim.cmd("DevPRRemove acme/widget#7")
   wait(function()
     return #answers["dev.confirm"] == 0
   end, "the questions")
   vim.wait(50)
-  eq("dev: remove the context of PR #7 (" .. vim.fn.fnamemodify(ctx7, ":~") .. ")?", asked[#asked - 2].prompt)
-  eq("dev: the context of PR #7 is kept: it has uncommitted changes. Remove it anyway?", asked[#asked - 1].prompt)
-  eq({ { root = root, number = 7 } }, received(root, "dev/context/remove"))
+  eq("dev: remove the context of acme/widget#7 (" .. tilde(ctx7) .. ")?", asked[#asked - 2].prompt)
+  eq(
+    "dev: the context at " .. ctx7 .. " is kept: it has uncommitted changes. Remove it anyway?",
+    asked[#asked - 1].prompt
+  )
+  eq({ { root = ctx7 } }, received_any("dev/context/remove"))
   answers["dev.confirm"] = { "remove", "remove anyway", "yes, lose it" }
-  vim.cmd("DevPRRemove 7")
+  vim.cmd("DevPRRemove acme/widget#7")
   wait(function()
-    return #received(root, "dev/context/remove") == 3
+    return got_any("dev/context/remove", { root = ctx7, force = true })
   end, "the forced removal")
-  eq({ root = root, number = 7, force = true }, received(root, "dev/context/remove")[3])
   wait(function()
-    return notified("removed the context of PR #7")
+    return notified("removed the context of acme/widget#7")
   end, "the removal")
+  ok(not vim.uv.fs_stat(ctx7), "gone")
 end)
 
-test("sweep refuses with unsaved changes in a context, then says what went and what stayed", function()
+test("a context of old is listed as legacy, and removed the same way", function()
+  answers["dev.confirm"] = { "remove" }
+  vim.cmd("DevPRRemove " .. vim.fn.fnameescape(legacy))
+  wait(function()
+    return notified("removed the context of " .. tilde(legacy))
+  end, "the removal")
+  ok(got_any("dev/context/remove", { root = legacy }), "by its path")
+  eq("dev: remove the context of " .. tilde(legacy) .. " (" .. tilde(legacy) .. ")?", last_asked("dev.confirm").prompt)
+end)
+
+test("sweep refuses with unsaved changes in a PR context, then says what went and what stayed", function()
+  ok(context.switch(ctx12), "in PR #12")
+  local buf = edit(ctx12 .. "/src/a.lua")
+  api.nvim_buf_set_lines(buf, 0, 0, false, { "unsaved" })
   vim.cmd("DevPRSweep")
   wait(function()
     return notified("not sweeping the PR contexts: unsaved changes in")
   end, "the refusal")
-  api.nvim_buf_call(abuf, function()
-    vim.cmd("silent edit!")
-  end)
+  vim.cmd("silent edit!")
   fake = read_fake()
-  fake.sweep = { removed = {}, kept = { { number = 12, reason = "open" } } }
+  fake.sweep = { removed = {}, kept = { { repo = "acme/widget", number = 12, path = ctx12, reason = "open" } } }
   write_fake()
   vim.cmd("DevPRSweep")
   wait(function()
-    return notified("no context removed\nkept #12: open")
+    return notified("no context removed\nkept acme/widget#12: open")
   end, "the sweep report")
 end)
 
@@ -782,9 +1169,9 @@ test("leaving a context stops its language servers left without a buffer, not de
   wait(function()
     return vim.lsp.get_client_by_id(id).initialized
   end, "the server")
-  ok(context.switch(root), "switched")
+  ok(context.switch(proj), "switched")
   wait(function()
-    return notified("stopped 1 language server of PR #12")
+    return notified("stopped 1 language server of acme/widget#12")
   end, "the message")
   wait(function()
     return vim.lsp.get_client_by_id(id) == nil or vim.lsp.get_client_by_id(id):is_stopped()
@@ -792,10 +1179,10 @@ test("leaving a context stops its language servers left without a buffer, not de
   ok(conn.get(ctx12) ~= nil, "dev's client of the context runs on")
 end)
 
-test("a sweep that removes the current context goes back to the main clone", function()
+test("a sweep that removes the current context goes back where the editor was before", function()
   ok(context.switch(ctx12), "in PR #12")
   fake = read_fake()
-  fake.sweep = { removed = { 12 }, kept = {} }
+  fake.sweep = { removed = { { repo = "acme/widget", number = 12, path = ctx12 } }, kept = {} }
   write_fake()
   local function errors()
     return #vim.tbl_filter(function(n)
@@ -805,40 +1192,49 @@ test("a sweep that removes the current context goes back to the main clone", fun
   local before = errors()
   vim.cmd("DevPRSweep")
   wait(function()
-    return notified("removed the contexts of #12")
+    return notified("removed the contexts of acme/widget#12")
   end, "the sweep report")
-  eq(root, vim.fn.getcwd())
+  eq(proj, vim.fn.getcwd())
   ok(not vim.uv.fs_stat(ctx12), "the context is gone")
   ok(not vim.uv.fs_stat(context.session_file(ctx12)), "and its session")
   eq(before, errors(), "no error")
 end)
 
 test("removing the current context leaves it only once it is removed", function()
-  answers["dev.pr"] = { "  #12  Add the feature  alice  [review requested]" }
-  vim.cmd("DevPR")
+  vim.cmd("DevPR acme/widget#1")
   wait(function()
-    return vim.fn.getcwd() == ctx12
-  end, "back in PR #12")
+    return vim.fn.getcwd() == ctx1
+  end, "in PR #1")
   fake = read_fake()
-  fake.remove_refusal = "the context of PR #12 is kept: it has uncommitted changes; remove it with force to lose that"
+  fake.remove_refusal = "the context at "
+    .. ctx1
+    .. " is kept: it has uncommitted changes; remove it with force to lose that"
   write_fake()
-  local before = #received(root, "dev/context/remove")
   answers["dev.confirm"] = { "remove", "cancel" }
   vim.cmd("DevPRRemove")
   wait(function()
     return #answers["dev.confirm"] == 0
   end, "the questions")
   vim.wait(50)
-  eq(before + 1, #received(root, "dev/context/remove"), "asked the daemon")
-  eq(ctx12, vim.fn.getcwd(), "refused, then cancelled: still where he was")
-  ok(vim.uv.fs_stat(ctx12), "the context is there")
+  ok(got_any("dev/context/remove", { root = ctx1 }), "asked the daemon")
+  eq(ctx1, vim.fn.getcwd(), "refused, then cancelled: still where he was")
+  ok(vim.uv.fs_stat(ctx1), "the context is there")
   answers["dev.confirm"] = { "remove", "remove anyway", "yes, lose it" }
   vim.cmd("DevPRRemove")
   wait(function()
-    return notified("removed the context of PR #12")
+    return notified("removed the context of acme/widget#1")
   end, "the removal")
-  eq(root, vim.fn.getcwd(), "back in the main clone")
-  ok(not vim.uv.fs_stat(ctx12), "the context is gone")
+  eq(proj, vim.fn.getcwd(), "back where the editor was before")
+  ok(not vim.uv.fs_stat(ctx1), "the context is gone")
+end)
+
+test(":DevPRRefresh fetches the list from GitHub, the contexts, and the threads", function()
+  local before = #received_any("dev/prs")
+  vim.cmd("DevPRRefresh")
+  wait(function()
+    return got_any("dev/prs", { refresh = true })
+  end, "a forced fetch")
+  ok(#received_any("dev/prs") == before + 1, "once")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

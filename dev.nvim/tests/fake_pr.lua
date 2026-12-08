@@ -1,87 +1,232 @@
 -- PR handlers of the fake dev-ls, for tests/pr_test.lua. GitHub and the daemon's contexts are a
 -- JSON file at $DEV_FAKE_PR that the test writes and the fake of every root reads and updates:
--- `{ main, contexts, prs, prs_error?, number, url, viewer, threads, pending, body?, next,
--- diff = { [path] = { first, last } }, remove_refusal?, sweep?, submit_error? }`.
+-- `{ clone, worktrees, contexts, locals, prs, prs_error?, fetched, closed = { [ref] = pr },
+-- cloned = { [repo] = true }, number, url, viewer, threads, pending, body?, next, next_pr,
+-- diff = { [path] = { first, last } }, remove_refusal?, sweep?, submit_error?, create_error? }`.
+-- `clone` is a real repository whose branches the contexts check out as worktrees under
+-- `worktrees`. Without the file, there is no context and no PR.
 
 local function load()
-  local f = assert(io.open(assert(vim.env.DEV_FAKE_PR), "r"))
+  local f = vim.env.DEV_FAKE_PR and io.open(vim.env.DEV_FAKE_PR, "r")
+  if not f then
+    return nil
+  end
   local s = vim.json.decode(f:read("*a"))
   f:close()
   return s
 end
 
+-- Atomic: the fakes of other roots read it meanwhile.
 local function save(s)
-  local f = assert(io.open(vim.env.DEV_FAKE_PR, "w"))
+  local tmp = vim.env.DEV_FAKE_PR .. "." .. vim.uv.os_getpid()
+  local f = assert(io.open(tmp, "w"))
   f:write(vim.json.encode(s))
   f:close()
+  assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
 end
 
-local function find(list, field, value)
-  for i, x in ipairs(list) do
-    if x[field] == value then
+local function find(list, fn)
+  for i, x in ipairs(list or {}) do
+    if fn(x) then
       return x, i
     end
   end
 end
 
+local function by_path(path)
+  return function(c)
+    return c.path == path
+  end
+end
+
+local function pr_ref(repo, number)
+  return function(x)
+    return x.repo:lower() == repo:lower() and x.number == number
+  end
+end
+
+local function entry(c)
+  return {
+    kind = c.number and "pr" or "branch",
+    path = c.path,
+    repo = c.repo,
+    branch = c.branch,
+    number = c.number,
+    base = c.base,
+  }
+end
+
 local handlers = {}
 
-handlers["dev/prs"] = function(s)
+local function decorated(s)
+  for _, pr in ipairs(s.prs) do
+    local c = find(s.contexts, pr_ref(pr.repo, pr.number))
+    pr.context = c and c.path or nil
+  end
+  return { prs = s.prs, fetched = s.fetched }
+end
+
+handlers["dev/prs"] = function(s, p, notify)
   if s.prs_error then
     return nil, s.prs_error
   end
-  for _, pr in ipairs(s.prs) do
-    local c = find(s.contexts, "number", pr.number)
-    pr.context = c and c.path or nil
+  if p.refresh and s.refreshed then
+    s.prs = s.refreshed
+    s.refreshed = nil
+    notify("dev/prs/changed", decorated(s))
   end
-  return { prs = s.prs }
+  return decorated(s)
 end
 
 handlers["dev/contexts"] = function(s)
-  return { main = s.main, contexts = s.contexts }
+  local out = {}
+  for _, c in ipairs(s.contexts) do
+    local e = entry(c)
+    e.dirty, e.ahead, e.behind = c.dirty or false, c.ahead or 0, c.behind or 0
+    out[#out + 1] = e
+  end
+  vim.list_extend(out, s.locals or {})
+  return { contexts = out }
 end
 
-handlers["dev/context/open"] = function(s, p)
-  local c = find(s.contexts, "number", p.number)
+local function add_worktree(s, path, branch, base)
+  local cmd = { "git", "-C", s.clone, "worktree", "add", "-q" }
+  if base then
+    vim.list_extend(cmd, { "-b", branch, path, base })
+  else
+    vim.list_extend(cmd, { path, branch })
+  end
+  local r = vim.system(cmd, { text = true }):wait()
+  return r.code == 0, r.stderr
+end
+
+local function clone(s, repo, notify)
+  s.cloned = s.cloned or {}
+  if s.cloned[repo] then
+    return
+  end
+  s.cloned[repo] = true
+  notify("dev/clone/progress", { repo = repo, phase = "Receiving objects", percent = 40 })
+  notify("dev/clone/progress", { repo = repo, phase = "Receiving objects", percent = 100 })
+  notify("dev/clone/progress", { repo = repo, done = true })
+end
+
+handlers["dev/context/open"] = function(s, p, notify)
+  local repo, number = p.repo, p.number
+  if p.ref then
+    repo, number = p.ref:match("^([^#]+)#(%d+)$")
+    if not repo then
+      repo, number = p.ref:match("^https://github%.com/([^/]+/[^/]+)/pull/(%d+)")
+    end
+    if not repo then
+      return nil, p.ref .. " is no PR reference: give owner/name#123 or the PR's URL"
+    end
+    number = tonumber(number)
+  end
+  if number then
+    local c = find(s.contexts, pr_ref(repo, number))
+    if c then
+      return entry(c)
+    end
+    local pr = find(s.prs, pr_ref(repo, number)) or (s.closed or {})[("%s#%d"):format(repo, number)]
+    if not pr then
+      return nil, ("GraphQL: Could not resolve to a PullRequest with the number of %d."):format(number)
+    end
+    clone(s, repo, notify)
+    local path = ("%s/%s/pr-%d"):format(s.worktrees, repo, number)
+    local ok, err = add_worktree(s, path, pr.branch)
+    if not ok then
+      return nil, err
+    end
+    c = { path = path, repo = repo, branch = pr.branch, number = number, base = pr.base }
+    table.insert(s.contexts, c)
+    return entry(c)
+  end
+  local c = find(s.contexts, function(x)
+    return x.repo == repo and x.branch == p.branch
+  end)
   if c then
-    return { path = c.path }
+    return entry(c)
   end
-  local pr = find(s.prs, "number", p.number)
-  local path = ("%s/.dev/pr-%d"):format(s.main, p.number)
-  local r = vim.system({ "git", "-C", s.main, "worktree", "add", "-q", path, pr.branch }):wait()
-  if r.code ~= 0 then
-    return nil, r.stderr
+  clone(s, repo, notify)
+  local path = ("%s/%s/%s"):format(s.worktrees, repo, p.branch)
+  local ok, err = add_worktree(s, path, p.branch, p.base or "main")
+  if not ok then
+    return nil, err
   end
-  table.insert(s.contexts, { number = p.number, path = path, branch = pr.branch, dirty = false, ahead = 0, behind = 0 })
-  return { path = path }
+  c = { path = path, repo = repo, branch = p.branch, base = p.base or "main" }
+  table.insert(s.contexts, c)
+  return entry(c)
+end
+
+handlers["dev/context/createPr"] = function(s, p)
+  if p.confirm ~= true then
+    return nil,
+      "creating the PR pushes the branch and opens a draft PR on GitHub: ask the user, then send confirm: true"
+  end
+  local c = find(s.contexts, by_path(p.root))
+  if not c then
+    return nil, p.root .. " is not a context"
+  end
+  if c.number then
+    return nil, ("this context is PR #%d already"):format(c.number)
+  end
+  if s.create_error then
+    return nil, s.create_error
+  end
+  c.number = s.next_pr
+  s.next_pr = s.next_pr + 1
+  s.created = { title = p.title, body = p.body }
+  return { number = c.number, url = ("https://github.com/%s/pull/%d"):format(c.repo, c.number), path = c.path }
 end
 
 handlers["dev/context/remove"] = function(s, p)
-  local c, i = find(s.contexts, "number", p.number)
+  local c, i = find(s.contexts, by_path(p.root))
   if not c then
-    return nil, ("there is no context for PR #%d"):format(p.number)
+    local l, j = find(s.locals, by_path(p.root))
+    if l and l.legacy then
+      table.remove(s.locals, j)
+      return vim.empty_dict()
+    end
+    return nil, ("there is no context at %s"):format(p.root)
   end
   if s.remove_refusal and not p.force then
     return nil, s.remove_refusal
   end
-  vim.system({ "git", "-C", s.main, "worktree", "remove", "--force", c.path }):wait()
+  vim.system({ "git", "-C", s.clone, "worktree", "remove", "--force", c.path }):wait()
   table.remove(s.contexts, i)
   return vim.empty_dict()
 end
 
 handlers["dev/context/sweep"] = function(s)
-  for _, n in ipairs(s.sweep.removed) do
-    local c, i = find(s.contexts, "number", n)
+  for _, x in ipairs(s.sweep.removed) do
+    local c, i = find(s.contexts, by_path(x.path))
     if i then
-      vim.system({ "git", "-C", s.main, "worktree", "remove", "--force", c.path }):wait()
+      vim.system({ "git", "-C", s.clone, "worktree", "remove", "--force", c.path }):wait()
       table.remove(s.contexts, i)
     end
   end
   return s.sweep
 end
 
-handlers["dev/pr/threads"] = function(s)
-  return { number = s.number, url = s.url, viewer = s.viewer, threads = s.threads, reviews = {} }
+--- The PR context at `root`, or why GitHub has nothing for it.
+local function pr_at(s, root)
+  local c = find(s.contexts, by_path(root))
+  if not c then
+    return nil, "not a context"
+  end
+  if not c.number then
+    return nil, "this context has no PR yet: create it with dev/context/createPr"
+  end
+  return c
+end
+
+handlers["dev/pr/threads"] = function(s, p)
+  local c, err = pr_at(s, p.root)
+  if not c then
+    return nil, err
+  end
+  return { number = c.number, url = s.url, viewer = s.viewer, threads = s.threads, reviews = {} }
 end
 
 handlers["dev/pr/pending"] = function(s)
@@ -109,17 +254,25 @@ handlers["dev/pr/comment"] = function(s, p)
 end
 
 handlers["dev/pr/reply"] = function(s, p)
-  local t = find(s.threads, "id", p.thread)
+  local t = find(s.threads, function(x)
+    return x.id == p.thread
+  end)
   return add(s, { path = t.path, line = t.line, side = t.side, body = p.body, in_reply_to = t.id })
 end
 
+local function pending(s, id)
+  return find(s.pending, function(x)
+    return x.id == id
+  end)
+end
+
 handlers["dev/pr/edit"] = function(s, p)
-  find(s.pending, "id", p.id).body = p.body
+  pending(s, p.id).body = p.body
   return vim.empty_dict()
 end
 
 handlers["dev/pr/discard"] = function(s, p)
-  local _, i = find(s.pending, "id", p.id)
+  local _, i = pending(s, p.id)
   table.remove(s.pending, i)
   return vim.empty_dict()
 end
@@ -144,17 +297,30 @@ handlers["dev/pr/resolve"] = function(s, p)
   if p.confirm ~= true then
     return nil, "resolving a thread changes it on GitHub: ask the user, then send confirm: true"
   end
-  find(s.threads, "id", p.thread).resolved = p.resolved
+  find(s.threads, function(x)
+    return x.id == p.thread
+  end).resolved = p.resolved
   return vim.empty_dict()
 end
 
-return function(requests)
+return function(requests, notify)
   for method, fn in pairs(handlers) do
     requests[method] = function(params)
       local s = load()
-      local result, err = fn(s, params)
+      if not s then
+        if method == "dev/contexts" then
+          return { contexts = {} }
+        end
+        return nil, "no fake GitHub here"
+      end
+      local result, err = fn(s, params, notify)
       save(s)
       return result, err
     end
+  end
+  -- Sends `{ method, params }` to the editor, as the daemon's poller would.
+  requests["test/notify"] = function(params)
+    notify(params.method, params.params)
+    return vim.empty_dict()
   end
 end
