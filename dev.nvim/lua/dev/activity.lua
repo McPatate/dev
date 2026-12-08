@@ -180,7 +180,7 @@ end
 
 local function reset(v)
   v.tools, v.marks, v.perms = {}, {}, {}
-  v.plan, v.stream, v.empty = nil, nil, true
+  v.plan, v.stream, v.empty, v.work_above = nil, nil, true, nil
   v.blocks, v.block, v.folds = {}, nil, nil
   v.prompts, v.pending, v.expanded = {}, {}, nil
   v.regions = {}
@@ -392,11 +392,12 @@ local function view(root)
   local buf = v.buf
   api.nvim_buf_set_name(buf, "dev://activity" .. root)
   vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].filetype = "markdown"
+  -- Before the filetype: a `vim.treesitter.start` of the user's on FileType then keeps these.
   local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
   if ok and parser then
     pcall(vim.treesitter.highlighter.new, parser, { queries = { markdown_inline = inline_query() } })
   end
+  vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_root = root
   vim.keymap.set("n", "<CR>", function()
@@ -678,16 +679,18 @@ local function close_stream(v)
 end
 
 local function stream(v, kind, text)
-  local parts = vim.split(text, "\n", { plain = true })
   local first
   if v.stream == kind then
     local row = api.nvim_buf_line_count(v.buf) - 1
     local len = #api.nvim_buf_get_lines(v.buf, row, row + 1, false)[1]
-    api.nvim_buf_set_text(v.buf, row, len, row, len, parts)
+    api.nvim_buf_set_text(v.buf, row, len, row, len, vim.split(text, "\n", { plain = true }))
     first = row + 1
   else
+    -- The empty lines around a block of text are the view's, not the agent's.
+    local parts = vim.split(text:gsub("^\n+", ""), "\n", { plain = true })
     -- An empty line between the agent's text and a work block, either way round.
-    local gap = kind == "thought" and v.stream == "message" or kind ~= "thought" and v.block ~= nil
+    local gap = kind == "thought" and v.stream == "message" or kind ~= "thought" and (v.block ~= nil or v.work_above)
+    v.work_above = nil
     close_stream(v)
     if kind ~= "thought" then
       block_end(v)
@@ -919,8 +922,12 @@ local function plan(v, entries)
     end
     v.plan.count = #lines
   elseif #lines > 0 then
+    local gap = v.stream == "message"
     close_stream(v)
     block_end(v)
+    if gap then
+      append(v, { "" })
+    end
     row = append(v, lines)
     -- Left gravity so that replacing the plan's own lines does not push the mark past them.
     v.plan = {
@@ -987,6 +994,7 @@ local function prompt(v, u)
   local lines = prompt_lines(prompt_text(val(u.note), u.mode))
   close_stream(v)
   block_end(v)
+  v.work_above = nil
   if not v.empty then
     append(v, { "" })
   end
@@ -1222,6 +1230,8 @@ function M.permission(root, p)
   flush(v)
   edit(v, function()
     close_stream(v)
+    -- The line is not replayed: the text after it is set apart as it is in a replay.
+    v.work_above = v.work_above or v.block ~= nil
     block_end(v)
     local row = append(v, { "? permission: " .. oneline(p.title or "") })
     v.perms[p.id] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})

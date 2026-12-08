@@ -239,7 +239,7 @@ function M.restore(root, text, seq)
 end
 
 --- Appends `lines` to the input of `root` after its text and an empty line, followed by an
---- empty line; returns the number of that last empty line.
+--- empty line and one for the cursor; returns the number of that last line.
 function M.append(root, lines)
   local buf = M.buf(root)
   local text = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -250,7 +250,8 @@ function M.append(root, lines)
     text[#text + 1] = ""
   end
   vim.list_extend(text, lines)
-  text[#text + 1] = ""
+  -- An empty line ends the block: a line right after a quote would still be in it.
+  vim.list_extend(text, { "", "" })
   set_text(root, text)
   return #text
 end
@@ -525,7 +526,11 @@ function M.setup_win(win)
     -- The editor's `list` would mark the space just typed at the end of the prompt.
     list = false,
     winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root, api.nvim_win_get_width(win))),
-    statuscolumn = "%#DevInputPrompt#%{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
+    -- A fixed width: measured again without line 1 on screen, the column came out a cell
+    -- narrower and the text moved.
+    statuscolumn = "%#DevInputPrompt#%-2.2{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
+    -- Whole lines: a line partly scrolled out shows `<<<` over its start.
+    smoothscroll = false,
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end

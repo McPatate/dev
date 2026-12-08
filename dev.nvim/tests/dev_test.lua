@@ -330,6 +330,90 @@ test("a long conversation is parsed in parts that a change re-parses one at a ti
   ok(raw(vim.api.nvim_buf_line_count(buf) - 1, 6), "last turn highlighted")
 end)
 
+test("the end of a streamed message is highlighted once the stream stops", function()
+  local r = base .. "/streamend"
+  local events = {}
+  for t = 1, 40 do
+    events[#events + 1] = { kind = "turn_started", mode = "raw", note = "turn " .. t }
+    events[#events + 1] = { kind = "message", text = ("See `a.rs`, **it**.\n\n"):rep(10) }
+    events[#events + 1] = { kind = "turn_ended", stop_reason = "end_turn" }
+  end
+  panel.open(r)
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  local win = vim.fn.win_findbuf(activity.buf(r))[1]
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  local chunks = {}
+  for i = 1, 30 do
+    chunks[#chunks + 1] = ("Line %d has `code` and **bold** text.\n\n"):format(i)
+  end
+  chunks[#chunks + 1] = "The last one, `done` and **end**."
+  for _, c in ipairs(chunks) do
+    activity.apply(r, { kind = "message", text = c }, true)
+    vim.wait(activity.FRAME + 10)
+    vim.cmd.redraw()
+  end
+  vim.wait(300, function()
+    vim.cmd.redraw()
+    return false
+  end, 20)
+  local pos = vim.fn.win_screenpos(win)
+  local shown = {}
+  for row = pos[1], pos[1] + vim.api.nvim_win_get_height(win) - 1 do
+    local chars = {}
+    for col = pos[2], pos[2] + vim.api.nvim_win_get_width(win) - 1 do
+      chars[#chars + 1] = vim.fn.screenstring(row, col)
+    end
+    shown[#shown + 1] = vim.trim(table.concat(chars))
+  end
+  local raw = vim.tbl_filter(function(l)
+    return l:find("[`*]")
+  end, shown)
+  eq({}, raw, "raw markdown on screen: " .. vim.inspect(shown))
+  panel.open(root)
+end)
+
+test("a plan follows prose after an empty line, and a replay shows the lines the live view did", function()
+  local r = base .. "/gaps"
+  local events = {
+    { kind = "turn_started", mode = "raw", note = "go" },
+    { kind = "message", text = "ECHO:go" },
+    { kind = "message", text = "\nworking on it" },
+    { kind = "plan", entries = { { content = "write the file", status = "in_progress" } } },
+    { kind = "tool_call", id = "c1", title = "Write", tool_kind = "edit", status = "pending" },
+    { kind = "message", text = "\nPERMISSION:allow" },
+    { kind = "tool_call_update", id = "c1", status = "completed" },
+    { kind = "message", text = "\n\ndone" },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+  }
+  for i, u in ipairs(events) do
+    if i == 6 then
+      activity.permission(r, { root = r, id = "p", title = "Write" })
+    end
+    activity.apply(r, vim.deepcopy(u), true)
+  end
+  activity.apply(r, { kind = "note", text = "flush" }, true)
+  local live = vim.tbl_filter(function(l)
+    return not l:find("permission")
+  end, vim.api.nvim_buf_get_lines(activity.buf(r), 0, -1, false))
+  eq({
+    "❯ go",
+    "",
+    "ECHO:go",
+    "working on it",
+    "",
+    "  ● write the file",
+    "✓ edit  Write",
+    "",
+    "PERMISSION:allow",
+    "",
+    "done",
+    "· flush",
+  }, live, "live")
+  activity.rebuild(r, vim.list_extend(vim.deepcopy(events), { { kind = "note", text = "flush" } }))
+  eq(live, vim.api.nvim_buf_get_lines(activity.buf(r), 0, -1, false), "replay")
+end)
+
 test("replaying over a shown conversation does not parse the old trees again", function()
   local r = base .. "/replay"
   local events = {}
@@ -358,7 +442,15 @@ end)
 
 test("bracketed text keeps its brackets, links stay concealed, in the conversation only", function()
   local r = base .. "/brackets"
+  -- As nvim-treesitter's setups do.
+  local started = vim.api.nvim_create_autocmd("FileType", {
+    pattern = "markdown",
+    callback = function(ev)
+      vim.treesitter.start(ev.buf, "markdown")
+    end,
+  })
   panel.open(r)
+  vim.api.nvim_del_autocmd(started)
   activity.rebuild(r, {
     { kind = "turn_started", mode = "raw", note = "Stream something [slow]" },
     { kind = "message", text = "See arr[i] and [the docs](https://x.org)." },
@@ -670,6 +762,28 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq("markdown.dev-input", vim.bo[vim.api.nvim_win_get_buf(inp)].filetype, "input filetype")
   eq("acwrite", vim.bo[vim.api.nvim_win_get_buf(inp)].buftype, "input buftype")
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
+end)
+
+test("the input scrolls by whole lines and its status column keeps its width", function()
+  local w = panel.input_win()
+  eq(false, vim.wo[w].smoothscroll, "no smooth scrolling: no <<< over a line scrolled in part")
+  ok(vim.wo[w].statuscolumn:find("%-2.2{", 1, true), "fixed width: " .. vim.wo[w].statuscolumn)
+  local buf = input.buf(root)
+  local text = {}
+  for i = 1, 12 do
+    text[i] = ("paragraph %d "):format(i) .. ("word "):rep(40)
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, text)
+  local offsets = {}
+  for _, cmd in ipairs({ "normal! G", "$put =''", "normal! gg" }) do
+    vim.api.nvim_win_call(w, function()
+      vim.cmd(cmd)
+    end)
+    vim.cmd.redraw()
+    offsets[#offsets + 1] = vim.fn.getwininfo(w)[1].textoff
+  end
+  eq({ 2, 2, 2 }, offsets, "status column width")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
 end)
 
 test("ask without text focuses the input in insert mode at the end", function()
@@ -2366,24 +2480,25 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
     " l4",
     "```",
     "",
+    "",
   }
   local lines, entered = ask_keys("\\aa")
   eq(patch, lines, "hunk as a patch at the top of the empty input")
-  eq({ panel.input_win(), { #patch, 0 } }, entered, "insert mode on the empty line after it")
+  eq({ panel.input_win(), { #patch, 0 } }, entered, "insert mode after an empty line after it")
   ok(vim.fn.winheight(panel.input_win()) > 3, "input grew")
-  eq(vim.list_slice(patch, 1, #patch - 1), vim.fn.readfile(draft), "draft persisted")
+  eq(vim.list_slice(patch, 1, #patch - 2), vim.fn.readfile(draft), "draft persisted")
 
   vim.api.nvim_set_current_win(main_win)
   vim.api.nvim_win_set_cursor(0, { 10, 0 })
   lines = ask_keys("\\aa")
   eq(
     { "```", "", "```diff", "--- a/src/a.lua", "+++ b/src/a.lua", "@@ -3,6 +3,5 @@" },
-    vim.list_slice(lines, #patch - 1, #patch + 4),
+    vim.list_slice(lines, #patch - 2, #patch + 3),
     "deletion appended after an empty line"
   )
   eq(
-    { " l3", " l4", "-l5", " l6", " l7", " l8", "```", "" },
-    vim.list_slice(lines, #patch + 5),
+    { " l3", " l4", "-l5", " l6", " l7", " l8", "```", "", "" },
+    vim.list_slice(lines, #patch + 4),
     "deletion with context"
   )
 
@@ -2394,10 +2509,10 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "about this:", "" })
   vim.api.nvim_win_set_cursor(0, { 1, 6 })
   lines, entered = ask_keys("vj$\\aa")
-  local expected = { "about this:", "", "src/q.lua:1-2", "````lua", "s = [[", "```x```", "````", "" }
+  local expected = { "about this:", "", "src/q.lua:1-2", "````lua", "s = [[", "```x```", "````", "", "" }
   eq(expected, lines, "charwise selection with its place, after the text, in a longer fence")
   eq({ panel.input_win(), { #expected, 0 } }, entered, "insert mode below")
-  eq(vim.list_slice(expected, 1, #expected - 1), vim.fn.readfile(draft), "draft persisted")
+  eq(vim.list_slice(expected, 1, #expected - 2), vim.fn.readfile(draft), "draft persisted")
 
   activity.apply(root, { kind = "turn_started", mode = "raw", note = "quote me" }, false)
   activity.apply(root, { kind = "message", text = "first `x`\n\nthird\n" }, false)
@@ -2406,17 +2521,17 @@ test("<leader>aa appends the tour hunk, then a selection, to the input", functio
   vim.api.nvim_win_set_cursor(0, { first, 0 })
   local quoted
   quoted, entered = ask_keys("V2j\\aa")
-  local quote = { "> first `x`", ">", "> third", "" }
-  eq(quote, vim.list_slice(quoted, #expected + 1), "transcript lines as a blockquote, after an empty line")
-  eq("", quoted[#expected], "the empty line")
-  eq({ panel.input_win(), { #expected + #quote, 0 } }, entered, "insert mode below the quote")
+  local quote = { "> first `x`", ">", "> third", "", "" }
+  eq(quote, vim.list_slice(quoted, #expected), "transcript lines as a blockquote, after an empty line")
+  eq("", quoted[#expected - 1], "the empty line")
+  eq({ panel.input_win(), { #expected + #quote - 1, 0 } }, entered, "insert mode out of the quote")
 
   local scratch = vim.api.nvim_create_buf(true, true)
   vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "plain", "text" })
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
   vim.api.nvim_set_current_win(main_win)
   vim.api.nvim_win_set_buf(0, scratch)
-  eq({ "> lain", "> te", "" }, (ask_keys("lvj\\aa")), "charwise scratch selection at the top of the empty input")
+  eq({ "> lain", "> te", "", "" }, (ask_keys("lvj\\aa")), "charwise scratch selection at the top of the empty input")
 
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(q)
