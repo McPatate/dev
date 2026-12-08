@@ -5,7 +5,8 @@ local M = {}
 ---@type table<string, string[]>
 local cache = {}
 
---- File of `kind` ("prompts" or "drafts") for `root`, under the state directory.
+--- File of `kind` ("prompts" or "drafts") for `root` (a root, or a session's draft id), under
+--- the state directory.
 local function path(kind, root)
   local dir = vim.fs.joinpath(vim.fn.stdpath("state"), "dev", kind)
   vim.fn.mkdir(dir, "p")
@@ -65,6 +66,14 @@ function M.save_draft(root, text)
     return
   end
   return write(file, "w", text, false)
+end
+
+--- Moves the stored draft of `from` to `to`, replacing any; for a session renamed.
+function M.move_draft(from, to)
+  local file = path("drafts", from)
+  if uv.fs_stat(file) then
+    uv.fs_rename(file, path("drafts", to))
+  end
 end
 
 --- The stored draft of `root`, nil without one.

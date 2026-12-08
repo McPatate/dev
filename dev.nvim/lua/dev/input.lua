@@ -1,6 +1,9 @@
 local api = vim.api
 local history = require("dev.history")
+local sessions = require("dev.sessions")
 
+--- The input of each conversation: its buffer, its draft and its bar. Keyed by conversation
+--- key (see `dev.sessions`); the functions `dev` sets get that key too.
 local M = {}
 
 M.MIN_HEIGHT = 3
@@ -11,49 +14,50 @@ M.DRAFT_DELAY = 300
 
 M.SPINNER_INTERVAL = 100
 
---- Called with `(root, text)` when the input of `root` is sent, after `text` went to the
---- prompt history; set by `dev`.
----@type fun(root: string, text: string)
+--- Called with `(key, text)` when the input of `key` is sent, after `text` went to the prompt
+--- history of its root; set by `dev`.
+---@type fun(key: string, text: string)
 M.on_send = function() end
 
---- Display name of the agent `root` sends to; set by `dev`.
----@type fun(root: string): string
+--- Display name of the agent `key` sends to; set by `dev`.
+---@type fun(key: string): string
 M.agent_name = function()
   return "agent"
 end
 
---- The model, effort and permission mode of the agent of `root`, e.g. `opus 5.5 · medium ·
+--- The model, effort and permission mode of the agent of `key`, e.g. `opus 5.5 · medium ·
 --- plan`, nil when unknown; set by `dev`.
----@type fun(root: string): string?
+---@type fun(key: string): string?
 M.settings = function()
   return nil
 end
 
---- What the agent of `root` is doing while a turn runs, nil when idle; set by `dev`.
----@type fun(root: string): string?
+--- What the agent of `key` is doing while a turn runs, nil when idle; set by `dev`.
+---@type fun(key: string): string?
 M.status = function()
   return nil
 end
 
---- What the bar says of the agent of `root` while it is idle; set by `dev`.
----@type fun(root: string): string
+--- What the bar says of the agent of `key` while it is idle; set by `dev`.
+---@type fun(key: string): string
 M.idle = function()
   return ""
 end
 
---- How full the context of the agent of `root` is, e.g. `ctx 41%`, nil when unknown; set by `dev`.
----@type fun(root: string): string?
+--- How full the context of the agent of `key` is, e.g. `ctx 41%`, nil when unknown; set by `dev`.
+---@type fun(key: string): string?
 M.usage = function()
   return nil
 end
 
---- The live subagents of the agent of `root`: `{ id, name }[]`; set by `dev`.
----@type fun(root: string): table[]
+--- The live subagents of the agent of `key`: `{ id, name }[]`; set by `dev`.
+---@type fun(key: string): table[]
 M.subagents = function()
   return {}
 end
 
---- The other roots the daemon has agents on, as `dev/roots` reports them; set by `dev`.
+--- The other roots the daemon has agents on than `root`, as `dev/roots` reports them; set by
+--- `dev`.
 ---@type fun(root: string): table[]
 M.others = function()
   return {}
@@ -66,9 +70,9 @@ M.review = function()
   return nil
 end
 
---- Whether the conversation of `root` follows its end, and whether output landed below while
+--- Whether the conversation of `key` follows its end, and whether output landed below while
 --- it did not; nil while no window shows it; set by `dev`.
----@type fun(root: string): boolean?, boolean?
+---@type fun(key: string): boolean?, boolean?
 M.follow = function()
   return nil
 end
@@ -90,11 +94,11 @@ local spinner
 
 local ns = api.nvim_create_namespace("dev.input")
 
---- Number of sends waiting for the running turn to end, by root.
+--- Number of sends waiting for the running turn to end, by key.
 ---@type table<string, integer>
 local queues = {}
 
---- Prompts put back at the top of the input by `restore`, by root, in send order:
+--- Prompts put back at the top of the input by `restore`, by key, in send order:
 --- `{ seq, lines }[]`; forgotten once the input no longer starts with them.
 ---@type table<string, table[]>
 local restored = {}
@@ -113,6 +117,9 @@ function M.highlights()
     DevInputSpinner = "DiagnosticWarn",
     DevInputPrompt = "DevPromptMark",
     DevInputReview = "DiagnosticWarn",
+    DevInputAttention = "DiagnosticInfo",
+    DevInputDone = "DiagnosticOk",
+    DevInputSession = "Title",
   }
   require("dev.attach").highlights()
   for group, link in pairs(links) do
@@ -234,16 +241,16 @@ local function refold(buf)
   end
 end
 
---- Shows who the input goes to and the keys while the input of `root` is empty.
-function M.hint(root)
-  local buf = bufs[root]
+--- Shows who the input goes to and the keys while the input of `key` is empty.
+function M.hint(key)
+  local buf = bufs[key]
   if not (buf and api.nvim_buf_is_valid(buf)) then
     return
   end
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   if api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
-    local settings = M.settings(root)
-    local agent = settings and ("%s · %s"):format(M.agent_name(root), settings) or M.agent_name(root)
+    local settings = M.settings(key)
+    local agent = settings and ("%s · %s"):format(M.agent_name(key), settings) or M.agent_name(key)
     local text = ("ask %s · s send · ↑ history · q close"):format(agent)
     api.nvim_buf_set_extmark(buf, ns, 0, 0, {
       virt_text = { { text, "DevInputHint" } },
@@ -256,45 +263,69 @@ local function text_of(buf)
   return vim.trim(table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
 end
 
---- Writes the unsent text of `root` to disk now, dropping a pending delayed write.
-function M.save_draft(root)
-  local timer = timers[root]
+--- Writes the unsent text of `key` to disk now, dropping a pending delayed write.
+function M.save_draft(key)
+  local timer = timers[key]
   if timer then
     timer:stop()
   end
-  local buf = bufs[root]
+  local buf = bufs[key]
   if buf and api.nvim_buf_is_valid(buf) then
-    history.save_draft(root, text_of(buf))
+    history.save_draft(sessions.draft_id(key), text_of(buf))
   end
 end
 
-local function save_draft_soon(root)
-  local timer = timers[root]
+--- The unsent text of `key`, whose session was deleted, nil when empty; its input buffer and
+--- its stored draft go.
+function M.take(key)
+  local buf = bufs[key]
+  local text
+  if buf and api.nvim_buf_is_valid(buf) then
+    text = text_of(buf)
+    bufs[key] = nil
+    pcall(api.nvim_buf_delete, buf, { force = true })
+  else
+    text = history.draft(sessions.draft_id(key)) or ""
+  end
+  local timer = timers[key]
+  timers[key] = nil
+  if timer then
+    timer:stop()
+    timer:close()
+  end
+  history.save_draft(sessions.draft_id(key), "")
+  browsing[key], restored[key], queues[key] = nil, nil, nil
+  text = vim.trim(text)
+  return text ~= "" and text or nil
+end
+
+local function save_draft_soon(key)
+  local timer = timers[key]
   if not timer then
     timer = assert(vim.uv.new_timer())
-    timers[root] = timer
+    timers[key] = timer
   end
   timer:start(
     M.DRAFT_DELAY,
     0,
     vim.schedule_wrap(function()
-      M.save_draft(root)
+      M.save_draft(key)
     end)
   )
 end
 
-local function set_text(root, lines)
-  local buf = bufs[root]
+local function set_text(key, lines)
+  local buf = bufs[key]
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modified = false
   refold(buf)
   resize_all(buf)
-  M.hint(root)
-  M.save_draft(root)
+  M.hint(key)
+  M.save_draft(key)
 end
 
-function M.is_empty(root)
-  return text_of(M.buf(root)) == ""
+function M.is_empty(key)
+  return text_of(M.buf(key)) == ""
 end
 
 --- `entries` (`{ seq, lines }[]`) as one text, with an empty line between them.
@@ -309,13 +340,13 @@ local function joined(entries)
   return lines
 end
 
---- Puts `text`, the prompt sent `seq`th, back at the top of the input of `root`, with an empty
+--- Puts `text`, the prompt sent `seq`th, back at the top of the input of `key`, with an empty
 --- line between it and what the input holds. Prompts put back one after the other keep their
 --- send order, whatever order they come back in.
-function M.restore(root, text, seq)
-  local buf = M.buf(root)
-  local lines = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
-  local top = restored[root] or {}
+function M.restore(key, text, seq)
+  local buf = M.buf(key)
+  local lines = M.is_empty(key) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
+  local top = restored[key] or {}
   local prefix = joined(top)
   local n = #prefix
   if n == 0 or not vim.deep_equal(prefix, vim.list_slice(lines, 1, n)) or (lines[n + 1] or "") ~= "" then
@@ -327,20 +358,20 @@ function M.restore(root, text, seq)
     i = i - 1
   end
   table.insert(top, i, { seq = seq, lines = vim.split(text, "\n", { plain = true }) })
-  restored[root] = top
+  restored[key] = top
   local out = joined(top)
   if #rest > 0 then
     out[#out + 1] = ""
     vim.list_extend(out, rest)
   end
-  set_text(root, out)
+  set_text(key, out)
 end
 
---- Appends `lines` to the input of `root` after its text and an empty line, followed by an
+--- Appends `lines` to the input of `key` after its text and an empty line, followed by an
 --- empty line and one for the cursor; returns the number of that last line.
-function M.append(root, lines)
-  local buf = M.buf(root)
-  local text = M.is_empty(root) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
+function M.append(key, lines)
+  local buf = M.buf(key)
+  local text = M.is_empty(key) and {} or api.nvim_buf_get_lines(buf, 0, -1, false)
   while #text > 0 and vim.trim(text[#text]) == "" do
     text[#text] = nil
   end
@@ -350,34 +381,34 @@ function M.append(root, lines)
   vim.list_extend(text, lines)
   -- An empty line ends the block: a line right after a quote would still be in it.
   vim.list_extend(text, { "", "" })
-  set_text(root, text)
+  set_text(key, text)
   return #text
 end
 
-local function submit(root)
-  local buf = bufs[root]
+local function submit(key)
+  local buf = bufs[key]
   local text = text_of(buf)
   if text == "" then
     vim.notify("dev: nothing to send", vim.log.levels.WARN)
     return
   end
-  local err = history.add(root, text)
+  local err = history.add(sessions.root_of(key), text)
   if err then
     vim.notify("dev: prompt not saved to the history: " .. err, vim.log.levels.ERROR)
   end
-  browsing[root] = nil
+  browsing[key] = nil
   vim.cmd.stopinsert()
-  set_text(root, {})
-  M.on_send(root, text)
+  set_text(key, {})
+  M.on_send(key, text)
 end
 
---- Replaces the input with the prompt `step` entries away in the history of `root` (-1 =
+--- Replaces the input with the prompt `step` entries away in the history of its root (-1 =
 --- older). Going past the newest one brings back what was being typed; a recalled prompt
 --- that was edited counts as being typed.
-local function browse(root, step)
-  local list = history.list(root)
-  local lines = api.nvim_buf_get_lines(bufs[root], 0, -1, false)
-  local b = browsing[root]
+local function browse(key, step)
+  local list = history.list(sessions.root_of(key))
+  local lines = api.nvim_buf_get_lines(bufs[key], 0, -1, false)
+  local b = browsing[key]
   if b and table.concat(lines, "\n") ~= list[b.index] then
     b = nil
   end
@@ -387,27 +418,28 @@ local function browse(root, step)
   end
   b = b or { draft = lines }
   if index == #list + 1 then
-    browsing[root] = nil
-    set_text(root, b.draft)
+    browsing[key] = nil
+    set_text(key, b.draft)
     return
   end
   b.index = index
-  browsing[root] = b
-  set_text(root, vim.split(list[index], "\n", { plain = true }))
+  browsing[key] = b
+  set_text(key, vim.split(list[index], "\n", { plain = true }))
 end
 
---- The input buffer of `root`, created on first use (with the draft left by an earlier
---- session, if any) and kept afterwards.
-function M.buf(root)
-  local buf = bufs[root]
+--- The input buffer of `key`, created on first use (with the draft left by an earlier
+--- editor session, if any) and kept afterwards.
+function M.buf(key)
+  local buf = bufs[key]
   if buf and api.nvim_buf_is_valid(buf) then
     return buf
   end
   -- Gone with `:bdelete` or `:bwipeout`: back from the draft saved as it went.
   buf = api.nvim_create_buf(false, true)
-  bufs[root] = buf
-  require("dev.activity").free_name("dev://input" .. root, buf)
-  api.nvim_buf_set_name(buf, "dev://input" .. root)
+  bufs[key] = buf
+  local name = sessions.bufname("dev://input", key)
+  require("dev.activity").free_name(name, buf)
+  api.nvim_buf_set_name(buf, name)
   vim.b[buf].dev_panel = true
   vim.bo[buf].buftype = "acwrite"
   vim.bo[buf].bufhidden = "hide"
@@ -415,16 +447,17 @@ function M.buf(root)
   -- Markdown for the highlighting; the second part scopes blink.cmp's sources to the `@`
   -- mentions, the only completion in the prompt.
   vim.bo[buf].filetype = "markdown." .. require("dev.mention").FILETYPE
-  vim.b[buf].dev_root = root
+  vim.b[buf].dev_root = sessions.root_of(key)
+  vim.b[buf].dev_conv = key
   pad(buf)
-  require("dev.mention").attach(buf, root)
-  local draft = history.draft(root)
+  require("dev.mention").attach(buf, sessions.root_of(key))
+  local draft = history.draft(sessions.draft_id(key))
   if draft then
     api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(draft, "\n", { plain = true }))
     vim.bo[buf].modified = false
   end
   local function send()
-    submit(root)
+    submit(key)
   end
   api.nvim_create_autocmd("BufWriteCmd", { buf = buf, callback = send })
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
@@ -438,26 +471,26 @@ function M.buf(root)
       end
       refold(buf)
       resize_all(buf)
-      M.hint(root)
-      save_draft_soon(root)
+      M.hint(key)
+      save_draft_soon(key)
     end,
   })
   api.nvim_create_autocmd({ "InsertLeave", "BufLeave", "BufHidden" }, {
     buf = buf,
     callback = function()
       vim.bo[buf].modified = false
-      M.save_draft(root)
+      M.save_draft(key)
     end,
   })
   api.nvim_create_autocmd("BufUnload", {
     buf = buf,
     callback = function()
       attachments[buf], refolded[buf] = nil, nil
-      if bufs[root] ~= buf then
+      if bufs[key] ~= buf then
         return
       end
-      M.save_draft(root)
-      bufs[root] = nil
+      M.save_draft(key)
+      bufs[key] = nil
       vim.schedule(function()
         if api.nvim_buf_is_valid(buf) and vim.v.exiting == vim.NIL then
           pcall(api.nvim_buf_delete, buf, { force = true })
@@ -469,7 +502,7 @@ function M.buf(root)
   api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
     buf = buf,
     callback = function()
-      M.hint(root)
+      M.hint(key)
     end,
   })
   -- Opening or closing a fold changes the height of the text, which no event tells.
@@ -498,7 +531,7 @@ function M.buf(root)
   vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send" })
   for lhs, step in pairs({ ["<Up>"] = -1, ["<Down>"] = 1 }) do
     vim.keymap.set("n", lhs, function()
-      browse(root, step)
+      browse(key, step)
     end, { buf = buf, desc = "dev: prompt history" })
   end
   vim.keymap.set("n", "q", function()
@@ -513,8 +546,8 @@ end
 
 --- Writes every unsent text to disk; for when the editor exits.
 function M.save_drafts()
-  for root in pairs(bufs) do
-    M.save_draft(root)
+  for key in pairs(bufs) do
+    M.save_draft(key)
   end
 end
 
@@ -531,21 +564,42 @@ local function render(chunks)
   return table.concat(out)
 end
 
---- Winbar of the input of `root`: a spinner with what the agent is doing while a turn runs, the
---- number of its subagents, of the sends waiting for that turn, the review, whether the
---- conversation follows its end, and on the right the agents of the other roots. Empty while no
---- agent works anywhere and nothing waits or is unseen. Also returns whether it shows a spinner.
-local function bar(root)
+--- What the other sessions of the context of `key` have for the user: `? oak waits for
+--- permission`, `✓ cedar is done`; as bar chunks.
+local function attention(key, add)
+  local root = sessions.root_of(key)
+  local by = { waiting = {}, done = {} }
+  for _, a in ipairs(sessions.attention(root)) do
+    table.insert(by[a.what], a.name)
+  end
+  if #by.waiting > 0 then
+    add(
+      "DevInputAttention",
+      ("  ? %s %s for permission"):format(table.concat(by.waiting, ", "), #by.waiting == 1 and "waits" or "wait")
+    )
+  end
+  if #by.done > 0 then
+    add("DevInputDone", ("  ✓ %s %s done"):format(table.concat(by.done, ", "), #by.done == 1 and "is" or "are"))
+  end
+end
+
+--- Winbar of the input of `key`: a spinner with what the agent is doing while a turn runs, the
+--- number of its subagents, of the sends waiting for that turn, what the other sessions of its
+--- context have for the user, the review, whether the conversation follows its end, and on the
+--- right the agents of the other roots. Also returns whether it shows a spinner, which runs
+--- while an agent works anywhere (the strip shows the time of every session).
+local function bar(key)
   local left = {}
-  local status, usage = M.status(root), M.usage(root)
+  local status, usage = M.status(key), M.usage(key)
   if status then
     left[1] = { "DevInputSpinner", (" %s "):format(FRAMES[frame]) }
-    -- Too long for the window, the text is cut after the spinner.
+    -- Too long for the window, the text is cut after the spinner and the session's name.
     left[2] = { false, "%<" }
     left[3] = { "DevInputHint", usage and ("%s · %s"):format(status, usage) or status }
   end
-  local queued = queues[root] or 0
-  local right, working = {}, false
+  local queued = queues[key] or 0
+  local root = sessions.root_of(key)
+  local right, working = {}, sessions.several(root) and sessions.busy(root)
   for _, r in ipairs(M.others(root)) do
     local busy = r.state == "working" or r.compacting == true
     working = working or busy
@@ -561,14 +615,18 @@ local function bar(root)
       right[#right + 1] = { "DevInputHint", "○ " .. name }
     end
   end
-  local subagents = #M.subagents(root)
+  local subagents = #M.subagents(key)
   local review = M.review(root)
-  local follow, unseen = M.follow(root)
+  local follow, unseen = M.follow(key)
   if not status then
-    local idle = M.idle(root)
+    local idle = M.idle(key)
     left[1] = { "DevInputHint", " ○ " }
     left[2] = { false, "%<" }
     left[3] = { "DevInputHint", usage and ("%s · %s"):format(idle, usage) or idle }
+  end
+  local name = sessions.name_of(key)
+  if name and name ~= sessions.MAIN then
+    table.insert(left, 2, { "DevInputSession", name .. " · " })
   end
   local function add(group, text)
     left[#left + 1] = { group, text }
@@ -579,6 +637,7 @@ local function bar(root)
   if queued > 0 then
     add("DevInputQueue", ("  ⧗ %d"):format(queued))
   end
+  attention(key, add)
   if review then
     add("DevInputReview", "  " .. review)
   end
@@ -602,10 +661,10 @@ end
 --- Updates the winbar of every input window; returns whether one of them shows a spinner.
 local function update_bars()
   local running = false
-  for root, buf in pairs(bufs) do
+  for key, buf in pairs(bufs) do
     if api.nvim_buf_is_valid(buf) then
       for _, w in ipairs(vim.fn.win_findbuf(buf)) do
-        local text, spinning = bar(root)
+        local text, spinning = bar(key)
         running = running or spinning
         local old = vim.wo[w].winbar
         if old ~= text then
@@ -640,9 +699,9 @@ function M.refresh()
   end
 end
 
---- Sets the number of sends of `root` that wait for the running turn to end.
-function M.set_queue(root, count)
-  queues[root] = count
+--- Sets the number of sends of `key` that wait for the running turn to end.
+function M.set_queue(key, count)
+  queues[key] = count
   M.refresh()
 end
 
@@ -658,7 +717,7 @@ function M.setup_win(win)
     linebreak = true,
     -- The editor's `list` would mark the space just typed at the end of the prompt.
     list = false,
-    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root)),
+    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_conv)),
     -- A fixed width: measured again without line 1 on screen, the column came out a cell
     -- narrower and the text moved.
     statuscolumn = "%#DevInputPrompt#%-2.2{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",

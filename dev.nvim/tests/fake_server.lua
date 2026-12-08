@@ -51,14 +51,70 @@ local function notify(method, params)
   write({ jsonrpc = "2.0", method = method, params = params })
 end
 
+-- The sessions of the root besides `main`, in the order they were made: `{ name, agent, turns,
+-- closed?, created, origin, retained, seq, busy?, release?, waiters, perms }`. `test/nosessions`
+-- makes the fake an older daemon, which knows no session.
+local others = {}
+local sessions_on = true
+
+local function other(name)
+  for i, o in ipairs(others) do
+    if o.name == name then
+      return o, i
+    end
+  end
+end
+
+local function session_list()
+  local main = {
+    name = "main",
+    agent = #retained > 0 and "opencode" or vim.NIL,
+    state = busy and "working" or "idle",
+    turns = 1,
+    queued = #queued,
+    subagents = {},
+  }
+  local list = { main }
+  for _, o in ipairs(others) do
+    list[#list + 1] = {
+      name = o.name,
+      agent = o.agent,
+      state = o.closed and "closed" or next(o.waiters) and "waiting" or o.busy and "working" or "idle",
+      since = o.busy and o.since or nil,
+      turns = o.turns,
+      queued = 0,
+      subagents = o.subagents or {},
+      created = o.created,
+      origin = o.origin,
+    }
+  end
+  return list
+end
+
+local function sessions_changed(root, event)
+  if sessions_on and (event or #others > 0) then
+    notify("dev/sessions/changed", { root = root, sessions = session_list(), event = event })
+  end
+end
+
 local function update(root, u)
   if u.kind == "turn_started" then
     u.queue_id, u.client_id = queue_id, client_id
     queue_id, client_id = nil, nil
   end
   seq = seq + 1
-  local params = { root = root, seq = seq, update = u }
+  local params = { root = root, seq = seq, update = u, session = sessions_on and "main" or nil }
   retained[#retained + 1] = params
+  notify("dev/update", params)
+  if u.kind == "turn_started" or u.kind == "turn_ended" then
+    sessions_changed(root)
+  end
+end
+
+local function session_update(root, o, u)
+  o.seq = o.seq + 1
+  local params = { root = root, session = o.name, seq = o.seq, update = u }
+  o.retained[#o.retained + 1] = params
   notify("dev/update", params)
 end
 
@@ -430,6 +486,20 @@ local requests = {
     }
   end,
   ["dev/subscribe"] = function(params)
+    if sessions_on and params.session and params.session ~= "main" then
+      local o = other(params.session)
+      if not o then
+        return nil, ("there is no session %s in %s"):format(params.session, params.root)
+      end
+      local session = o.agent ~= vim.NIL
+          and { agent = o.agent, state = o.busy and "working" or "idle", turns = o.turns, subagents = {} }
+        or vim.NIL
+      local perms = {}
+      for _, p in pairs(o.perms) do
+        perms[#perms + 1] = p
+      end
+      return { session = session, events = o.retained, permissions = perms, sessions = session_list() }
+    end
     local session = vim.NIL
     if session_extra.only then
       session = session_extra.only
@@ -437,7 +507,7 @@ local requests = {
       session =
         vim.tbl_extend("force", { agent = "opencode", state = busy and "working" or "idle", turns = 1 }, session_extra)
     end
-    return { session = session, events = retained, permissions = {} }
+    return { session = session, events = retained, permissions = {}, sessions = sessions_on and session_list() or nil }
   end,
   ["dev/watch"] = function()
     return { roots = {} }
@@ -564,6 +634,205 @@ local requests = {
 }
 dofile(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)) .. "/fake_pr.lua")(requests, notify)
 
+local TREES = { "oak", "cedar", "birch", "maple" }
+
+local function session_requests()
+  local function refuse_main(name, what)
+    if name == "main" then
+      return ("the main session cannot be %s"):format(what)
+    end
+  end
+  local function entry(o)
+    for _, e in ipairs(session_list()) do
+      if e.name == o.name then
+        return e
+      end
+    end
+  end
+  return {
+    ["dev/session/list"] = function(params)
+      return { root = params.root, sessions = session_list() }
+    end,
+    ["dev/session/create"] = function(params)
+      local name = params.name
+      if not name then
+        for _, t in ipairs(TREES) do
+          if not other(t) then
+            name = t
+            break
+          end
+        end
+      elseif other(name) or name == "main" then
+        return nil, ("a session of this context is named %s already"):format(name)
+      end
+      local from = params.source or "main"
+      local origin = params.mode == "blank" and { how = "blank" }
+        or { from = from, how = "as_is", chars = 40, tokens = 10, cut = false }
+      local o = {
+        name = name,
+        agent = params.agent or "opencode",
+        turns = 0,
+        created = os.time(),
+        origin = origin,
+        retained = {},
+        seq = 0,
+        waiters = {},
+        perms = {},
+      }
+      others[#others + 1] = o
+      if params.mode ~= "blank" then
+        session_update(params.root, o, {
+          kind = "note",
+          text = ("forked from %s: its conversation goes ahead of the first prompt, ~10 tokens"):format(from),
+          fork = origin,
+        })
+      end
+      sessions_changed(params.root, { kind = "created", session = name })
+      return entry(o)
+    end,
+    ["dev/session/rename"] = function(params)
+      local refused = refuse_main(params.session, "renamed")
+      if refused then
+        return nil, refused
+      end
+      local o = other(params.session)
+      if not o then
+        return nil, "there is no session " .. params.session
+      end
+      o.name = params.name
+      sessions_changed(params.root, { kind = "renamed", session = params.name, from = params.session })
+      return vim.empty_dict()
+    end,
+    ["dev/session/close"] = function(params)
+      local refused = refuse_main(params.session, "closed")
+      if refused then
+        return nil, refused
+      end
+      local o = other(params.session)
+      if not o then
+        return nil, ("there is no session %s in %s"):format(params.session, params.root)
+      end
+      if o.busy and not params.force then
+        return nil, "a turn is running: cancel it first, or give force: true"
+      end
+      o.closed, o.busy = true, false
+      sessions_changed(params.root, { kind = "closed", session = o.name })
+      return vim.empty_dict()
+    end,
+    ["dev/session/open"] = function(params)
+      local o = other(params.session)
+      if not o then
+        return nil, ("there is no session %s in %s"):format(params.session, params.root)
+      end
+      if o.closed then
+        o.closed = nil
+        sessions_changed(params.root, { kind = "opened", session = o.name })
+      end
+      return entry(o)
+    end,
+    ["dev/session/delete"] = function(params)
+      if not params.confirm then
+        return nil, "deleting the session loses its conversation: ask the user, then send confirm: true"
+      end
+      local refused = refuse_main(params.session, "deleted: reset it instead")
+      if refused then
+        return nil, refused
+      end
+      local o, i = other(params.session)
+      if not o then
+        return nil, ("there is no session %s in %s"):format(params.session, params.root)
+      end
+      if o.busy and not params.force then
+        return nil, "a turn is running: cancel it first, or give force: true"
+      end
+      table.remove(others, i)
+      sessions_changed(params.root, { kind = "deleted", session = o.name })
+      return vim.empty_dict()
+    end,
+    -- An update in session `session`, kept for its replays.
+    ["test/sessionUpdate"] = function(params)
+      session_update(params.root, assert(other(params.session)), params.update)
+      return vim.empty_dict()
+    end,
+    -- Renames, closes or deletes a session as another editor or the CLI would.
+    ["test/sessionEvent"] = function(params)
+      local o, i = other(params.session)
+      if params.kind == "renamed" then
+        o.name = params.name
+        sessions_changed(params.root, { kind = "renamed", session = params.name, from = params.session })
+      elseif params.kind == "deleted" then
+        table.remove(others, i)
+        sessions_changed(params.root, { kind = "deleted", session = params.session })
+      elseif params.kind == "closed" then
+        o.closed = true
+        sessions_changed(params.root, { kind = "closed", session = params.session })
+      end
+      return vim.empty_dict()
+    end,
+    ["test/nosessions"] = function()
+      sessions_on = false
+      return vim.empty_dict()
+    end,
+  }
+end
+
+-- A turn of session `o`: a raw prompt `hold` runs until `dev/cancel` or `test/release` names
+-- the session, `perm` asks a permission first, anything else answers at once.
+local function session_turn(msg, o)
+  local params, root = msg.params, msg.params.root
+  if o.closed then
+    o.closed = nil
+    sessions_changed(root, { kind = "opened", session = o.name })
+  end
+  o.busy, o.since = true, os.time()
+  local steps = {
+    function()
+      session_update(root, o, { kind = "turn_started", mode = "raw", note = params.note, client_id = params.client_id })
+      sessions_changed(root)
+    end,
+    function()
+      session_update(root, o, { kind = "message", text = "answer in " .. o.name })
+    end,
+  }
+  if params.note == "hold" then
+    steps[#steps + 1] = {
+      wait = function(k)
+        o.release = k
+      end,
+    }
+  elseif params.note == "perm" then
+    steps[#steps + 1] = function()
+      local p = {
+        root = root,
+        session = o.name,
+        id = 1,
+        title = "Edit in " .. o.name,
+        options = {
+          { id = "allow", name = "Allow once", kind = "allow_once" },
+          { id = "reject", name = "Reject", kind = "reject_once" },
+        },
+      }
+      o.perms[1] = p
+      notify("dev/permission", p)
+    end
+    steps[#steps + 1] = {
+      wait = function(k)
+        o.waiters[1] = k
+        sessions_changed(root)
+      end,
+    }
+  end
+  steps[#steps + 1] = function()
+    o.busy, o.since = false, nil
+    o.turns = o.turns + 1
+    session_update(root, o, { kind = "turn_ended", stop_reason = "end_turn" })
+    sessions_changed(root)
+  end
+  script(steps, function()
+    respond(msg.id, { stop_reason = "end_turn" })
+  end)
+end
+
 local function start_turn(msg)
   local params = msg.params
   busy = true
@@ -589,6 +858,30 @@ local function handle(msg)
       exit = true
     end
     return
+  end
+  local session = sessions_on and type(msg.params) == "table" and msg.params.session
+  if session and session ~= "main" then
+    local o = other(session)
+    if not o then
+      return respond_error(msg.id, ("there is no session %s in %s"):format(session, msg.params.root))
+    end
+    if msg.method == "dev/send" then
+      return session_turn(msg, o)
+    elseif msg.method == "dev/cancel" or msg.method == "test/release" then
+      local k = o.release
+      o.release = nil
+      if k then
+        vim.schedule(k)
+      end
+      return respond(msg.id, vim.empty_dict())
+    elseif msg.method == "dev/permissionReply" then
+      local k = o.waiters[msg.params.id]
+      o.waiters[msg.params.id], o.perms[msg.params.id] = nil, nil
+      if k then
+        vim.schedule(k)
+      end
+      return respond(msg.id, vim.empty_dict())
+    end
   end
   if msg.method == "dev/send" then
     local params = msg.params
@@ -625,7 +918,10 @@ local function handle(msg)
     end
     return respond_error(msg.id, "no such queued send")
   end
-  local fn = requests[msg.method]
+  local fn = requests[msg.method] or sessions_on and session_requests()[msg.method]
+  if not sessions_on and msg.method:match("^test/session") then
+    fn = session_requests()[msg.method]
+  end
   if fn then
     local result, err = fn(msg.params)
     if holding[msg.method] then

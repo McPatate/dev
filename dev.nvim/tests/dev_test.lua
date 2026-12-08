@@ -77,6 +77,12 @@ end
 local selects = { agent = 0, permission = {} }
 local open_selects, overlapped = 0, false
 vim.ui.select = function(items, opts, cb)
+  if opts.kind and opts.kind:match("^dev%.session") then
+    -- Answers what `selects.session(items, opts)` returns, the items shown in `selects.session_shown`.
+    selects.session_shown = { prompt = opts.prompt, items = vim.tbl_map(opts.format_item or tostring, items) }
+    cb(selects.session and selects.session(items, opts))
+    return
+  end
   if opts.kind == "dev.agent" then
     selects.agent = selects.agent + 1
     selects.agent_shown = vim.tbl_map(opts.format_item, items)
@@ -1508,14 +1514,14 @@ test("the agents strip is open beside the conversation with the panel, <leader>a
   eq({
     "○ main",
     "  idle",
-    "● brave-otter         0s",
-    "  3 tools · map the rev…",
-  }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), "main first, then the subagents")
+    "  ● brave-otter       0s",
+    "    3 tools · map the r…",
+  }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), "main first, then its subagents under it")
   -- The daemon says when a subagent started: its time counts from then, not from when it was seen.
   roots_with({ { id = "a1", name = "brave-otter", task = "map the review code", tools = 3, since = os.time() - 3725 } })
   wait(function()
     local line = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 2, 3, false)[1]
-    return line:match("^● brave%-otter +1h02m0[5-7]s$") ~= nil
+    return line:match("^  ● brave%-otter +1h02m0[5-7]s$") ~= nil
   end, "the time since the daemon's start")
   eq(true, vim.wo[w].winfixbuf, "keeps its buffer")
   ok(panel.owns(w), "a panel window")
@@ -4183,6 +4189,35 @@ test("a subagent's task in the header is cut to what fits after the code, at mos
   vim.api.nvim_set_current_win(main_win)
 end)
 
+test("review origins name the session that made the edit but for main, and its subagent", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("silent only")
+  local text = "e1\nE2\ne3\nE4\n"
+  local oak_agent = { author = "agent", agent = "Claude Code", turn = 2, tool = "t9", session = "oak" }
+  local oak_bison = vim.tbl_extend("force", bison, { session = "oak" })
+  new_review({
+    {
+      path = "src/e.lua",
+      status = "M",
+      before = "e1\ne2\ne3\ne4\n",
+      after = text,
+      origins = { oak_agent, oak_bison },
+      lines = { { start = 2, count = 1, origin = 0 }, { start = 4, count = 1, origin = 1 } },
+    },
+  }, e_file, text)
+  vim.cmd("1DevReviewNext")
+  local header = review_header()
+  ok(vim.endswith(header, " · oak"), "the session, not the agent: " .. header)
+  vim.cmd("DevReviewHunk")
+  header = review_header()
+  ok(header:find(" · oak/lucky-bison · map the review code", 1, true), "session/subagent: " .. header)
+  local before = #notifications
+  vim.cmd("DevReviewOrigin")
+  eq("dev: review: session oak that made it is gone", messages()[#messages()], "a session this context lacks")
+  eq(before + 1, #notifications, "one line")
+  set_review(0)
+end)
+
 test("the review list is fzf-lua's when it is installed, the file previewed at the hunk", function()
   local nbsp = "\u{2002}"
   local shown
@@ -4942,6 +4977,486 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
   ok(has_line("✗ permission: not answered")() and not has_line("? permission: Third")(), "its line says so")
   st.session, st.streamed = session, streamed
   vim.ui.select = real
+end)
+
+-- Sessions, in a context of their own: its fake starts with `main` alone.
+local sessions = require("dev.sessions")
+local history = require("dev.history")
+local sroot = base .. "/sess"
+vim.fn.mkdir(sroot .. "/.git", "p")
+local sfile = sroot .. "/a.lua"
+vim.fn.writefile({ "s1", "s2", "s3" }, sfile)
+
+local function sclient()
+  return dev_client.get(sroot)
+end
+
+local function sreceived(method)
+  local res = assert(assert(sclient(), "no client"):request_sync("test/received", {}, 2000))
+  return vim.tbl_filter(function(m)
+    return m.method == method
+  end, res.result)
+end
+
+local function srequest(method, params)
+  params = params or {}
+  params.root = sroot
+  assert(sclient():request_sync(method, params, 2000))
+end
+
+local function key_of(name)
+  return sessions.key(sroot, name)
+end
+
+local function conv_lines(name)
+  return vim.api.nvim_buf_get_lines(activity.buf(key_of(name)), 0, -1, false)
+end
+
+local function input_lines_of(key)
+  return vim.api.nvim_buf_get_lines(input.buf(key), 0, -1, false)
+end
+
+local function strip_lines()
+  local buf = vim.fn.bufnr("dev://agents" .. sroot)
+  return buf > 0 and vim.api.nvim_buf_get_lines(buf, 0, -1, false) or {}
+end
+
+--- Has the session pickers answer, in turn, what each of `picks` returns for their items.
+local function choose(...)
+  local picks = { ... }
+  selects.session = function(items, opts)
+    return table.remove(picks, 1)(items, opts)
+  end
+end
+
+local function named(name)
+  return function(items)
+    return vim.iter(items):find(function(it)
+      local e = it.session or it
+      return type(e) == "table" and e.name == name
+    end)
+  end
+end
+
+local function item(field, value)
+  return function(items)
+    return vim.iter(items):find(function(it)
+      return type(it) == "table" and (it[field] == value or it[1] == value)
+    end)
+  end
+end
+
+local function editor_win()
+  local w = panel.editor_win()
+  vim.api.nvim_set_current_win(w)
+  return w
+end
+
+test("sessions: a context with only main looks as before, the strip listing main", function()
+  vim.cmd("only")
+  vim.cmd.edit(sfile)
+  wait(function()
+    local c = sclient()
+    return c and c.initialized
+  end, "client of the context")
+  wait(function()
+    return #sreceived("dev/subscribe") == 1
+  end, "subscribed")
+  eq({ root = sroot }, sreceived("dev/subscribe")[1].params, "main subscribed to without a session")
+  wait(function()
+    return sessions.supported(sroot) == true
+  end, "sessions told")
+  dev.toggle()
+  ok(panel.is_open(sroot), "panel")
+  eq(sroot, panel.key(), "main shown")
+  require("dev.agents").set(true)
+  wait(function()
+    return strip_lines()[1] == "○ main"
+  end, "strip")
+  eq({ "○ main", "  idle" }, strip_lines(), "main alone")
+  local bar = input_bar()
+  ok(bar:match("^ ○ welcome · OpenCode starts") ~= nil, "no session named in the bar: " .. bar)
+  eq("dev://input" .. sroot, vim.api.nvim_buf_get_name(input.buf(sroot)), "the input named as before")
+  eq("dev://activity" .. sroot, vim.api.nvim_buf_get_name(activity.buf(sroot)), "the conversation too")
+end)
+
+test("sessions: <leader>an forks the current session and shows it, subscribed to once", function()
+  local w = editor_win()
+  vim.api.nvim_feedkeys(vim.keycode("\\an"), "x", false)
+  wait(function()
+    return panel.key() == key_of("oak")
+  end, "oak shown")
+  eq(w, vim.api.nvim_get_current_win(), "the cursor stays")
+  eq({ root = sroot, mode = "fork" }, sreceived("dev/session/create")[1].params, "a fork of main")
+  local note = "· forked from main: its conversation goes ahead of the first prompt, ~10 tokens"
+  wait(function()
+    return vim.tbl_contains(conv_lines("oak"), note)
+  end, "the note of the fork")
+  local subs = vim.tbl_filter(function(m)
+    return m.params.session == "oak"
+  end, sreceived("dev/subscribe"))
+  eq(1, #subs, "subscribed to oak once")
+  wait(function()
+    return strip_lines()[3] == "○ oak"
+  end, "oak in the strip")
+  eq({ "○ main", "  idle", "○ oak", "  idle" }, strip_lines(), "main, then oak")
+  local sbuf = vim.fn.bufnr("dev://agents" .. sroot)
+  local function current_rows()
+    local rows = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(sbuf, -1, 0, -1, { details = true })) do
+      if m[4].line_hl_group == "DevAgentsCurrent" then
+        rows[#rows + 1] = m[2]
+      end
+    end
+    return rows
+  end
+  eq({ 2, 3 }, current_rows(), "the current session highlighted")
+  ok(input_bar():find("oak · welcome · OpenCode", 1, true), "the bar names the session: " .. input_bar())
+  eq("dev://input" .. sroot .. "#oak", vim.api.nvim_buf_get_name(input.buf(key_of("oak"))), "an input of its own")
+  -- <CR> on main in the strip shows it.
+  local strip = vim.fn.win_findbuf(sbuf)[1]
+  vim.api.nvim_set_current_win(strip)
+  vim.api.nvim_win_set_cursor(strip, { 2, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq(sroot, panel.key(), "main shown from the strip")
+  eq({ 0, 1 }, current_rows(), "main highlighted")
+  vim.api.nvim_win_set_cursor(strip, { 3, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq(key_of("oak"), panel.key(), "oak again")
+end)
+
+test("sessions: two stream at once, only the one shown drawn live; each keeps its view and draft", function()
+  local oak = key_of("oak")
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_buf_set_lines(input.buf(oak), 0, -1, false, { "hold" })
+  vim.api.nvim_feedkeys("s", "x", false)
+  wait(function()
+    return vim.tbl_contains(conv_lines("oak"), "answer in oak")
+  end, "oak's turn")
+  local sent = sreceived("dev/send")
+  eq("oak", sent[#sent].params.session, "sent to oak")
+  vim.api.nvim_feedkeys(vim.keycode("\\a["), "x", false)
+  eq(sroot, panel.key(), "main shown")
+  eq(input.buf(sroot), vim.api.nvim_win_get_buf(panel.input_win()), "main's input")
+  vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, { "hold" })
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_feedkeys("s", "x", false)
+  wait(function()
+    return vim.tbl_contains(conv_lines("main"), "❯ hold")
+  end, "main's turn")
+  sent = sreceived("dev/send")
+  eq(nil, sent[#sent].params.session, "main's send names no session")
+  local long = {}
+  for i = 1, 80 do
+    long[i] = "oak line " .. i
+  end
+  srequest("test/sessionUpdate", { session = "oak", update = { kind = "message", text = table.concat(long, "\n") } })
+  wait(function()
+    return vim.tbl_contains(conv_lines("oak"), "oak line 80")
+  end, "oak's buffer takes its stream")
+  eq({}, vim.fn.win_findbuf(activity.buf(oak)), "which no window draws")
+  local conv = panel.conv_of(panel.input_win())
+  eq(activity.buf(sroot), vim.api.nvim_win_get_buf(conv), "main is drawn")
+  wait(function()
+    return (strip_lines()[1] or ""):match("^● main") and (strip_lines()[3] or ""):match("^● oak +%d+s$")
+  end, "both working in the strip, oak's time")
+  ok(input_bar():match("^ [^ ]+ OpenCode is working") ~= nil, "main's bar: " .. input_bar())
+
+  vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, { "draft of main" })
+  input.save_draft(sroot)
+  local subs = #sreceived("dev/subscribe")
+  vim.api.nvim_feedkeys(vim.keycode("\\a]"), "x", false)
+  eq(oak, panel.key(), "oak again")
+  eq(subs, #sreceived("dev/subscribe"), "no replay: its view is built")
+  eq(input.buf(oak), vim.api.nvim_win_get_buf(panel.input_win()), "its input")
+  eq({ "" }, input_lines_of(oak), "its own draft, empty")
+  eq(vim.api.nvim_buf_line_count(activity.buf(oak)), vim.api.nvim_win_get_cursor(conv)[1], "it followed the end")
+  eq("expr", vim.wo[conv].foldmethod, "the conversation's options")
+  eq(true, vim.wo[conv].winfixbuf, "keeps its buffer")
+
+  -- Scrolled up in oak, away and back: where it was.
+  vim.api.nvim_set_current_win(conv)
+  vim.api.nvim_win_set_cursor(conv, { 3, 0 })
+  activity.update_follow(oak)
+  eq(false, (activity.follow(oak)), "not following")
+  vim.api.nvim_buf_set_lines(input.buf(oak), 0, -1, false, { "draft of oak" })
+  input.save_draft(oak)
+  sessions.cycle(sroot, 1)
+  eq({ "draft of main" }, input_lines_of(sroot), "main's draft")
+  eq("draft of oak", history.draft(sroot .. "@oak"), "oak's on disk")
+  eq("draft of main", history.draft(sroot), "main's on disk")
+  sessions.cycle(sroot, 1)
+  eq(3, vim.api.nvim_win_get_cursor(conv)[1], "oak where it was left")
+
+  srequest("test/release", { session = "oak" })
+  wait(function()
+    return (strip_lines()[3] or ""):match("^○ oak") ~= nil
+  end, "oak's turn over")
+  srequest("test/release")
+  wait(function()
+    return (strip_lines()[1] or ""):match("^✓ main") ~= nil
+  end, "main done while oak is shown")
+  ok(input_bar():find("✓ main is done", 1, true), "the bar says so: " .. input_bar())
+  sessions.cycle(sroot, 1)
+  wait(function()
+    return (strip_lines()[1] or ""):match("^○ main") ~= nil
+  end, "seen once shown")
+  ok(not input_bar():find("done", 1, true), "the bar no longer says it: " .. input_bar())
+end)
+
+test("sessions: <leader>ai adds the selection to the draft of a session picked, the panel staying", function()
+  eq(sroot, panel.key(), "main shown")
+  local w = editor_win()
+  vim.cmd.edit(sfile)
+  vim.api.nvim_win_set_cursor(w, { 2, 0 })
+  choose(named("oak"))
+  local before = #notifications
+  vim.api.nvim_feedkeys("V" .. vim.keycode("\\ai"), "x", false)
+  eq("dev add to session> ", selects.session_shown.prompt, "the picker")
+  eq({ "▸ ○ main  idle", "  ○ oak  idle" }, selects.session_shown.items, "the sessions, main marked")
+  eq(sroot, panel.key(), "main still shown")
+  eq(w, vim.api.nvim_get_current_win(), "the cursor stays")
+  eq("n", vim.fn.mode(), "visual mode ended")
+  local block = { "draft of oak", "", "a.lua:2-2", "```lua", "s2", "```", "", "" }
+  eq(block, input_lines_of(key_of("oak")), "in oak's draft")
+  eq(vim.trim(table.concat(block, "\n")), history.draft(sroot .. "@oak"), "stored at once")
+  eq(before + 1, #notifications, "one line")
+  eq("dev: added to the prompt of oak", messages()[#messages()], "saying where")
+
+  choose(named("main"))
+  vim.api.nvim_win_set_cursor(w, { 3, 0 })
+  vim.api.nvim_feedkeys("V" .. vim.keycode("\\ai"), "x", false)
+  eq(panel.input_win(), vim.api.nvim_get_current_win(), "the session shown: as <leader>aa")
+  eq({ "draft of main", "", "a.lua:3-3", "```lua", "s3", "```", "", "" }, input_lines_of(sroot), "in main's input")
+  vim.cmd.stopinsert()
+  vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, { "draft of main" })
+end)
+
+test("sessions: a permission in a session not shown waits, marked in the strip and the bar, asked there", function()
+  eq(sroot, panel.key(), "main shown")
+  local asked = #selects.permission
+  local before = #notifications
+  sclient():request("dev/send", { root = sroot, session = "oak", note = "perm", raw = true }, function() end)
+  wait(function()
+    return (strip_lines()[3] or ""):match("^%? oak") ~= nil
+  end, "oak marked")
+  vim.wait(require("dev.permission").PAUSE + 100)
+  eq(asked, #selects.permission, "not asked while main is shown")
+  ok(input_bar():find("? oak waits for permission", 1, true), "the bar says so: " .. input_bar())
+  eq(before, #notifications, "no notification")
+  ok(vim.tbl_contains(conv_lines("oak"), "? permission: Edit in oak"), "its line in oak")
+  vim.api.nvim_feedkeys(vim.keycode("\\ap"), "x", false)
+  eq(key_of("oak"), panel.key(), "<leader>ap goes to oak")
+  wait(function()
+    return #selects.permission == asked + 1
+  end, "asked there")
+  eq("dev: Edit in oak", selects.permission[#selects.permission], "its request")
+  wait(function()
+    local replies = sreceived("dev/permissionReply")
+    return #replies > 0 and replies[#replies].params.session == "oak"
+  end, "answered to oak")
+  wait(function()
+    return (strip_lines()[3] or ""):match("^○ oak") ~= nil
+  end, "its turn over")
+
+  -- A turn that ends in a session not shown: marked, no notification.
+  sessions.cycle(sroot, 1)
+  sclient():request("dev/send", { root = sroot, session = "oak", note = "plain", raw = true }, function() end)
+  wait(function()
+    return (strip_lines()[3] or ""):match("^✓ oak") ~= nil
+  end, "oak done")
+  ok(input_bar():find("✓ oak is done", 1, true), "the bar says so: " .. input_bar())
+  eq(before, #notifications, "still no notification")
+end)
+
+test("sessions: renamed elsewhere while shown it is followed; deleted, back to main with one line", function()
+  sessions.switch(sroot, "oak")
+  local oak = key_of("oak")
+  eq(oak, panel.key(), "oak shown")
+  vim.api.nvim_buf_set_lines(input.buf(oak), 0, -1, false, { "keep me" })
+  input.save_draft(oak)
+  srequest("test/sessionEvent", { session = "oak", kind = "renamed", name = "elm" })
+  wait(function()
+    return sessions.current_name(sroot) == "elm"
+  end, "rename followed")
+  eq(oak, panel.key(), "the same view")
+  eq(oak, key_of("elm"), "the same key")
+  eq("dev://input" .. sroot .. "#elm", vim.api.nvim_buf_get_name(input.buf(oak)), "the input renamed")
+  eq("keep me", history.draft(sroot .. "@elm"), "the draft moved")
+  eq(nil, history.draft(sroot .. "@oak"), "from the old name")
+  eq(-1, vim.fn.bufnr("dev://input" .. sroot .. "#oak"), "no buffer left of the old name")
+  wait(function()
+    return strip_lines()[3] == "○ elm"
+  end, "the strip")
+  ok(input_bar():find("elm · OpenCode is idle", 1, true), "the bar: " .. input_bar())
+
+  local before = #notifications
+  srequest("test/sessionEvent", { session = "elm", kind = "deleted" })
+  wait(function()
+    return panel.key() == sroot
+  end, "back to main")
+  eq(before + 1, #notifications, "one line")
+  eq(
+    "dev: session elm was deleted, back to main; its unsent text is in main's input",
+    messages()[#messages()],
+    "saying so"
+  )
+  eq({ "draft of main", "", "keep me", "", "" }, input_lines_of(sroot), "the draft kept in main's")
+  eq(nil, history.draft(sroot .. "@elm"), "its stored draft gone")
+  eq(-1, vim.fn.bufnr("dev://input" .. sroot .. "#elm"), "its input gone")
+  eq({ "○ main", "  idle" }, strip_lines(), "main alone again")
+  vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, {})
+end)
+
+test("sessions: the picker makes, closes, reopens and deletes; delete confirms", function()
+  vim.cmd("DevSessionNew! cedar")
+  wait(function()
+    return panel.key() == key_of("cedar")
+  end, "cedar shown")
+  local creates = sreceived("dev/session/create")
+  eq({ root = sroot, mode = "blank", name = "cedar" }, creates[#creates].params, "blank, named")
+
+  choose(item("manage", true), named("cedar"), item(1, "close"))
+  vim.api.nvim_feedkeys(vim.keycode("\\ab"), "x", false)
+  wait(function()
+    return sessions.state(key_of("cedar")) == "closed"
+  end, "closed")
+  wait(function()
+    return strip_lines()[#strip_lines() - 1] == "◌ cedar"
+  end, "dimmed at the end")
+  ok(input_bar():find("cedar · closed · your next prompt opens it again", 1, true), "the bar: " .. input_bar())
+
+  sessions.cycle(sroot, 1)
+  eq(sroot, panel.key(), "main")
+  sessions.cycle(sroot, 1)
+  eq(sroot, panel.key(), "no cycling to a closed session")
+  choose(named("cedar"))
+  vim.api.nvim_feedkeys(vim.keycode("\\ab"), "x", false)
+  wait(function()
+    return panel.key() == key_of("cedar")
+  end, "reopened and shown")
+  eq("cedar", sreceived("dev/session/open")[1].params.session, "opened again")
+  wait(function()
+    return sessions.state(key_of("cedar")) == "idle"
+  end, "open")
+
+  selects.confirm = "yes"
+  choose(item("manage", true), named("cedar"), item(1, "delete"))
+  vim.api.nvim_feedkeys(vim.keycode("\\ab"), "x", false)
+  eq("dev: delete session cedar? its conversation is removed", selects.confirm_shown[1], "confirmed first")
+  wait(function()
+    return panel.key() == sroot
+  end, "back to main")
+  local deletes = sreceived("dev/session/delete")
+  eq({ root = sroot, session = "cedar", confirm = true }, deletes[1].params, "deleted")
+  wait(function()
+    return #strip_lines() == 2
+  end, "gone from the strip")
+end)
+
+test("sessions: a restart subscribes again to the sessions looked at; one gone falls back to main", function()
+  sessions.create(sroot, { name = "birch" })
+  wait(function()
+    return panel.key() == key_of("birch")
+  end, "birch shown")
+  local old = sclient()
+  old:stop()
+  wait(function()
+    return old:is_stopped()
+  end, "stopped")
+  dev_client.ensure(sroot)
+  wait(function()
+    local c = sclient()
+    return c and c.initialized and c ~= old
+  end, "a new client")
+  wait(function()
+    return panel.key() == sroot
+  end, "back to main")
+  local subs = vim.tbl_map(function(m)
+    return m.params.session or "main"
+  end, sreceived("dev/subscribe"))
+  table.sort(subs)
+  eq({ "birch", "main" }, subs, "both subscribed to again")
+  eq("dev: session birch was deleted, back to main", messages()[#messages()], "the new daemon has no birch")
+end)
+
+test("sessions: an older daemon without sessions works as before, with main alone", function()
+  local oroot = base .. "/old"
+  vim.fn.mkdir(oroot .. "/.git", "p")
+  vim.fn.writefile({ "o1" }, oroot .. "/o.lua")
+  editor_win()
+  vim.cmd.edit(oroot .. "/o.lua")
+  wait(function()
+    local c = dev_client.get(oroot)
+    return c and c.initialized
+  end, "client")
+  local c = dev_client.get(oroot)
+  assert(c:request_sync("test/nosessions", {}, 2000))
+  dev_client.subscribe(oroot)
+  wait(function()
+    return sessions.supported(oroot) == false
+  end, "no sessions")
+  dev.toggle()
+  wait(function()
+    local buf = vim.fn.bufnr("dev://agents" .. oroot)
+    return buf > 0 and vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "○ main"
+  end, "the strip with main")
+  local before = #notifications
+  vim.api.nvim_feedkeys(vim.keycode("\\an"), "x", false)
+  eq("dev: this daemon has no sessions: update it and :DevRestart", messages()[#messages()], "said once")
+  eq(before + 1, #notifications, "one line")
+  local res = assert(c:request_sync("test/received", {}, 2000)).result
+  ok(not vim.iter(res):any(function(m)
+    return m.method:match("^dev/session/")
+  end), "no session request")
+  dev.ask("hi")
+  wait(function()
+    return vim.tbl_contains(vim.api.nvim_buf_get_lines(activity.buf(oroot), 0, -1, false), "answer")
+  end, "a turn as before")
+  vim.cmd("DevSessionNext")
+  eq(oroot, panel.key(), "main stays")
+  for _, l in ipairs(vim.api.nvim_buf_get_lines(activity.buf(oroot), 0, -1, false)) do
+    ok(not l:find("error", 1, true) or l == "✗ error: something went wrong", "no session error: " .. l)
+  end
+end)
+
+test(":DevTop lists the sessions of a context under it, their subagents indented", function()
+  editor_win()
+  vim.cmd.edit(main)
+  set_top({
+    {
+      root = root,
+      agent = "opencode",
+      state = "working",
+      turns = 1,
+      queued = 0,
+      sessions = {
+        { name = "main", agent = "opencode", state = "working", turns = 1, queued = 0, tools = 3, subagents = {} },
+        {
+          name = "oak",
+          agent = "claude",
+          state = "waiting",
+          turns = 0,
+          queued = 0,
+          tools = 1,
+          subagents = { { id = "s1", name = "lucky-bison", task = "map it", tools = 2 } },
+        },
+        { name = "cedar", state = "closed", turns = 2, queued = 0, subagents = {} },
+      },
+    },
+  })
+  vim.cmd("DevTop")
+  local buf = vim.api.nvim_get_current_buf()
+  wait(function()
+    return vim.api.nvim_buf_line_count(buf) == 5
+  end, "rows")
+  local rows = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  ok(rows[2]:match("^~?%S+%s+main%s+OpenCode%s+%-%s+working") ~= nil, "main first, with the root: " .. rows[2])
+  ok(rows[3]:match("^%s+oak%s+Claude Code%s+%-%s+waiting.*waiting for permission$") ~= nil, "oak: " .. rows[3])
+  ok(rows[4]:match("^%s+  lucky%-bison%s") ~= nil, "its subagent indented: " .. rows[4])
+  ok(rows[5]:match("^%s+cedar%s+%-%s+%-%s+closed") ~= nil, "cedar: " .. rows[5])
+  vim.cmd("DevTop")
+  set_top({})
 end)
 
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do

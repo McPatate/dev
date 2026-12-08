@@ -550,6 +550,12 @@ end
 --- Who made origin `o`: `you`, `Claude Code`, a subagent and its task, `lucky-bison · map the
 --- review code`, or a commit, `a1b2c3d fix the parser`. The task or the subject is cut to what
 --- is left of `room` cells, within TASK_MIN..TASK_MAX.
+--- The session that made origin `o` but `main`, as origins name it: `oak`; nil for `main`'s.
+local function session_of(o)
+  local session = conn.val(o.session)
+  return session ~= "main" and session or nil
+end
+
 local function origin_label(o, room)
   if o.author == "user" then
     return "you"
@@ -557,11 +563,11 @@ local function origin_label(o, room)
   if o.author == "commit" then
     return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, room)
   end
-  local sub = conn.val(o.subagent)
+  local sub, session = conn.val(o.subagent), session_of(o)
   if not sub then
-    return conn.val(o.agent) or require("dev.input").agent_name(review.root)
+    return session or conn.val(o.agent) or require("dev.input").agent_name(review.root)
   end
-  return prefixed(sub.name .. " · ", sub.task, room)
+  return prefixed((session and session .. "/" or "") .. sub.name .. " · ", sub.task, room)
 end
 
 local function entry_label(e, room)
@@ -1583,9 +1589,10 @@ local function origin_name(o)
   if o.author == "commit" then
     return prefixed(tostring(o.sha):sub(1, 7) .. " ", o.title, TASK_MIN)
   end
-  local sub = conn.val(o.subagent)
+  local sub, session = conn.val(o.subagent), session_of(o)
   return o.author == "user" and "you"
-    or sub and sub.name
+    or sub and (session and session .. "/" or "") .. sub.name
+    or session
     or conn.val(o.agent)
     or require("dev.input").agent_name(review.root)
 end
@@ -1783,27 +1790,40 @@ function M.origin()
   if o.author == "commit" then
     return show_commit(root, o, e.file.path)
   end
-  local activity = require("dev.activity")
-  local sub, tool, turn = conn.val(o.subagent), conn.val(o.tool), tonumber(conn.val(o.turn))
-  local row
-  if tool then
-    row = activity.tool_row(root, sub and sub.id or tool)
-    if not row then
-      return notify("review: that edit is no longer in the transcript")
-    end
-  else
-    row = turn and activity.prompt_row(root, turn)
-    if not row then
-      return notify(("review: turn %s is no longer in the transcript"):format(turn or "?"))
-    end
+  local sessions = require("dev.sessions")
+  local session = conn.val(o.session) or sessions.MAIN
+  local known = vim.iter(sessions.list(root)):any(function(s)
+    return s.name == session
+  end)
+  if not known then
+    return notify(("review: session %s that made it is gone"):format(session))
   end
-  local panel = require("dev.panel")
-  panel.open(root)
-  local win = panel.conv_of(panel.input_win())
-  api.nvim_set_current_win(win)
-  vim.cmd("normal! m'")
-  api.nvim_win_set_cursor(win, { row, 0 })
-  vim.cmd("normal! zvzt")
+  -- In the transcript of the session that made it, shown first (its replay comes first when
+  -- it was never shown).
+  sessions.switch(root, session, function()
+    local key = sessions.key(root, session)
+    local activity = require("dev.activity")
+    local sub, tool, turn = conn.val(o.subagent), conn.val(o.tool), tonumber(conn.val(o.turn))
+    local row
+    if tool then
+      row = activity.tool_row(key, sub and sub.id or tool)
+      if not row then
+        return notify("review: that edit is no longer in the transcript")
+      end
+    else
+      row = turn and activity.prompt_row(key, turn)
+      if not row then
+        return notify(("review: turn %s is no longer in the transcript"):format(turn or "?"))
+      end
+    end
+    local panel = require("dev.panel")
+    panel.open(root)
+    local win = panel.conv_of(panel.input_win())
+    api.nvim_set_current_win(win)
+    vim.cmd("normal! m'")
+    api.nvim_win_set_cursor(win, { row, 0 })
+    vim.cmd("normal! zvzt")
+  end)
 end
 
 --- The path of the file of review `r` that `buf` shows, false if none; cached, the bar asks at
@@ -1943,8 +1963,7 @@ end
 local saving = {}
 
 local function working(root)
-  local st = conn.states[root]
-  return st and st.session and st.session.state == "working"
+  return require("dev.sessions").busy(root)
 end
 
 --- Reports saves of files under a root whose turn is running to the daemon (`dev/saved`), so

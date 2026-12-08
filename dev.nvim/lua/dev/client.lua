@@ -2,7 +2,9 @@ local api = vim.api
 
 local M = {}
 
---- Per-root state: session (as reported by the daemon), seq of the last update applied,
+--- Per-conversation state, by conversation key (see `dev.sessions`; the root for `main`, whose
+--- state also holds what belongs to the root): session (as reported by the daemon), seq of the
+--- last update applied,
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
@@ -12,11 +14,11 @@ local M = {}
 ---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, files?: integer, queue: function[]}>
 M.states = {}
 
---- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
----@type fun(root: string, u: table)
+--- Called with `(key, update)` for each live update, before it is rendered; set by `dev`.
+---@type fun(key: string, u: table)
 M.on_update = function() end
 
---- Called with `(root, agent)` when the conversation of `root` goes on with another agent.
+--- Called with `(key, agent)` when the conversation `key` goes on with another agent.
 M.on_switch = function() end
 
 --- Called with each entry of a `dev/roots` notification; set by `dev`.
@@ -131,8 +133,14 @@ local STREAMED = {
 }
 
 local function on_update(_, params)
+  local sessions = require("dev.sessions")
   local root = params.root
-  local st = M.state(root)
+  local key = sessions.key(root, val(params.session))
+  -- Sent to a connection that sent to a session it does not show: nothing shows it.
+  if key ~= root and not sessions.is_subscribed(key) then
+    return
+  end
+  local st = M.state(key)
   if params.seq and st.seq and params.seq <= st.seq then
     return
   end
@@ -147,7 +155,7 @@ local function on_update(_, params)
     return
   elseif kind == "config" then
     st.config = val(u.options)
-    require("dev.input").hint(root)
+    require("dev.input").hint(key)
     return
   elseif kind == "commands" then
     st.commands = val(u.commands)
@@ -155,7 +163,7 @@ local function on_update(_, params)
   elseif kind == "compaction" then
     st.compacting = u.status == "started"
   elseif kind == "note" and val(u.switch) then
-    M.on_switch(root, val(u.switch.to))
+    M.on_switch(key, val(u.switch.to))
   elseif kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
     st.session.agent = val(u.agent) or st.session.agent
@@ -168,11 +176,12 @@ local function on_update(_, params)
       st.session.state = "idle"
       st.session.turns = (st.session.turns or 0) + 1
     end
-    require("dev.permission").drop(root)
+    sessions.turn_ended(key)
+    require("dev.permission").drop(key)
     require("dev.review").refresh(root)
   end
-  M.on_update(root, u)
-  require("dev.activity").apply(root, u, true)
+  M.on_update(key, u)
+  require("dev.activity").apply(key, u, true)
   if kind == "turn_ended" or ((kind == "tool_call" or kind == "tool_call_update") and u.status == "completed") then
     pcall(vim.cmd.checktime)
   end
@@ -198,19 +207,47 @@ local function on_roots(_, params)
 end
 
 local function on_permission(_, params)
+  local sessions = require("dev.sessions")
+  params.key = sessions.key(params.root, val(params.session))
+  if params.key ~= params.root and not sessions.is_subscribed(params.key) then
+    return
+  end
   require("dev.permission").push(params)
 end
 
---- Subscribes to `root` and rebuilds the activity view from the replayed events.
-function M.subscribe(root)
-  M.request(root, "dev/subscribe", { root = root }, function(err, result)
+--- Subscribes to the conversation `key` and rebuilds its view from the replayed events; then
+--- calls `done()`, if given.
+function M.subscribe(key, done)
+  local sessions = require("dev.sessions")
+  local root, name = sessions.split(key)
+  -- An older daemon would answer with `main`'s conversation.
+  if name ~= sessions.MAIN and sessions.supported(root) == false then
+    return
+  end
+  sessions.set_subscribed(key, true)
+  M.request(root, "dev/subscribe", sessions.params(key, {}), function(err, result)
     if err or not result then
+      if name == sessions.MAIN then
+        return
+      elseif err and (err.message or ""):find("there is no session", 1, true) then
+        sessions.lost(key)
+      else
+        sessions.set_subscribed(key, false)
+        M.notify_error(err and err.message or "dev/subscribe: no answer")
+      end
       return
     end
-    local st = M.state(root)
+    if val(result.sessions) then
+      sessions.set_list(root, result.sessions)
+    elseif name == sessions.MAIN then
+      sessions.unsupported(root)
+    end
+    local st = M.state(key)
     local session = val(result.session)
-    st.review = session and tonumber(val(session.review)) or st.review
-    st.files = session and tonumber(val(session.review_files)) or st.files
+    if key == root then
+      st.review = session and tonumber(val(session.review)) or st.review
+      st.files = session and tonumber(val(session.review_files)) or st.files
+    end
     -- Without an agent, the session only carries the review count.
     st.session = session and val(session.agent) and session or nil
     st.turn_started = nil
@@ -233,26 +270,33 @@ function M.subscribe(root)
         st.streamed = st.streamed + #(u.text or "")
       end
     end
-    require("dev.activity").rebuild(root, events)
+    require("dev.activity").rebuild(key, events)
     local live = {}
     for _, a in ipairs(st.subagents) do
       live[a.id] = true
     end
-    require("dev.activity").live(root, live)
+    require("dev.activity").live(key, live)
     for _, p in ipairs(val(result.permissions) or {}) do
       p.root, p.replayed = p.root or root, true
+      p.key = key
       require("dev.permission").push(p)
     end
     require("dev.input").refresh()
-    require("dev.input").hint(root)
+    require("dev.input").hint(key)
     require("dev.statusline").update(root)
     vim.cmd.redrawstatus()
-  end)
+    if done then
+      done()
+    end
+  end, name ~= sessions.MAIN)
 end
 
 local function on_init(client)
   local st = M.state(client.root_dir)
-  M.subscribe(client.root_dir)
+  -- After a restart, again the sessions this editor looked at.
+  for _, key in ipairs(require("dev.sessions").subscribed(client.root_dir)) do
+    M.subscribe(key)
+  end
   client:request("dev/agents", {}, function(err, result)
     if not err and result then
       for _, a in ipairs(result.agents or {}) do
@@ -301,6 +345,9 @@ function M.config()
       ["dev/update"] = on_update,
       ["dev/permission"] = on_permission,
       ["dev/roots"] = on_roots,
+      ["dev/sessions/changed"] = function(_, params)
+        require("dev.sessions").changed(params)
+      end,
       ["dev/prs/changed"] = function(_, params)
         require("dev.pr.context").prs_changed(params)
       end,
@@ -321,8 +368,11 @@ function M.config()
       vim.schedule(function()
         require("dev.pr.context").client_gone(client_id)
         if root and not M.get(root) then
-          M.state(root).session = nil
-          M.state(root).compacting = nil
+          for key, st in pairs(M.states) do
+            if require("dev.sessions").root_of(key) == root then
+              st.session, st.compacting = nil, nil
+            end
+          end
           M.on_exit(root)
           require("dev.input").refresh()
           vim.cmd.redrawstatus()

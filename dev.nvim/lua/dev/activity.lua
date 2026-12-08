@@ -15,10 +15,11 @@ local function val(x)
   return x
 end
 
+--- The views by conversation key (see `dev.sessions`); every function below takes one.
 ---@type table<string, table>
 local views = {}
 
---- The roots whose view went with its buffer.
+--- The conversations whose view went with its buffer.
 local gone = {}
 
 --- Wipes the buffer named `name` but `keep`, if any: one unloaded by `:bdelete` keeps its name.
@@ -151,10 +152,10 @@ local tool_hl = {
   stopped = "DevFooter",
 }
 
---- The answers to the permission requests of each root, which the daemon does not replay: by
---- root, by the tool call asked about, `{ id, text }[]`.
+--- The answers to the permission requests of each conversation, which the daemon does not
+--- replay: by key, by the tool call asked about, `{ id, text }[]`.
 local answered = {}
---- The tool call each permission request shown is about, by root and request id.
+--- The tool call each permission request shown is about, by key and request id.
 local asked_about = {}
 
 -- How far the background of the user's prompts goes from Normal's background to its
@@ -385,7 +386,7 @@ end
 
 --- 'foldexpr' of a conversation window.
 function M.foldexpr()
-  local v = views[vim.b.dev_root]
+  local v = views[vim.b.dev_conv]
   local f = v and fold_at(v, vim.v.lnum)
   if not f then
     return "0"
@@ -395,7 +396,7 @@ end
 
 --- 'foldtext' of a conversation window: what the folded part of a work block did.
 function M.foldtext()
-  local v = views[vim.b.dev_root]
+  local v = views[vim.b.dev_conv]
   local fold = v and fold_at(v, vim.v.foldstart)
   if not (fold and fold[1] == vim.v.foldstart) then
     return vim.fn.foldtext()
@@ -450,8 +451,8 @@ local function tool_at_cursor(v)
   return tool
 end
 
-local function open_location(root)
-  local v = views[root]
+local function open_location(v)
+  local root = v.root
   local tool = tool_at_cursor(v)
   local loc = tool and tool.locations and tool.locations[1]
   if not loc then
@@ -475,34 +476,36 @@ local function open_location(root)
   end
 end
 
---- The view of `root` is gone with its buffer: the next one is rebuilt from the daemon's replay.
+--- The view of `v.key` is gone with its buffer: the next one is rebuilt from the daemon's replay.
 local function lost(v)
-  if views[v.root] ~= v then
+  if views[v.key] ~= v then
     return
   end
-  views[v.root], gone[v.root] = nil, true
+  views[v.key], gone[v.key] = nil, true
   v.chunks = nil
   if v.timer and not v.timer:is_closing() then
     v.timer:close()
   end
 end
 
-local function view(root)
-  local v = views[root]
+local function view(key)
+  local v = views[key]
   if v and api.nvim_buf_is_loaded(v.buf) then
     return v
   end
   if v then
     lost(v)
   end
-  local replay = v ~= nil or gone[root]
-  gone[root] = nil
-  v = { root = root, buf = api.nvim_create_buf(false, true) }
+  local replay = v ~= nil or gone[key]
+  gone[key] = nil
+  local root = require("dev.sessions").root_of(key)
+  v = { key = key, root = root, buf = api.nvim_create_buf(false, true) }
   reset(v)
-  views[root] = v
+  views[key] = v
   local buf = v.buf
-  free_name("dev://activity" .. root, buf)
-  api.nvim_buf_set_name(buf, "dev://activity" .. root)
+  local name = require("dev.sessions").bufname("dev://activity", key)
+  free_name(name, buf)
+  api.nvim_buf_set_name(buf, name)
   vim.bo[buf].bufhidden = "hide"
   vim.b[buf].dev_panel = true
   api.nvim_create_autocmd("BufUnload", {
@@ -519,7 +522,7 @@ local function view(root)
   })
   if replay then
     vim.schedule(function()
-      require("dev.client").subscribe(root)
+      require("dev.client").subscribe(key)
     end)
   end
   -- Before the filetype: a `vim.treesitter.start` of the user's on FileType then keeps these.
@@ -534,11 +537,12 @@ local function view(root)
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_root = root
+  vim.b[buf].dev_conv = key
   vim.keymap.set("n", "<CR>", function()
     if vim.fn.foldclosed(".") ~= -1 then
       vim.cmd("normal! zo")
     else
-      open_location(root)
+      open_location(v)
     end
   end, { buf = buf, desc = "dev: open the fold or the tool call location" })
   vim.keymap.set("n", "<Tab>", function()
@@ -611,22 +615,60 @@ local function view(root)
     end,
   })
   vim.keymap.set("n", "[[", function()
-    M.jump(root, -vim.v.count1)
+    M.jump(key, -vim.v.count1)
   end, { buf = buf, desc = "dev: previous prompt" })
   vim.keymap.set("n", "]]", function()
-    M.jump(root, vim.v.count1)
+    M.jump(key, vim.v.count1)
   end, { buf = buf, desc = "dev: next prompt" })
   return v
 end
 
-function M.buf(root)
-  return view(root).buf
+function M.buf(key)
+  return view(key).buf
 end
 
---- Whether the conversation of `root` follows its end (`on`) and output landed below while it
+--- What window `win` showed of `key` as the panel goes to another session: back to it, the
+--- view is where it was, or at the end when it followed the end.
+function M.leave(key, win)
+  local v = views[key]
+  if v and api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == v.buf then
+    v.left = { view = api.nvim_win_call(win, vim.fn.winsaveview), follow = v.following ~= false }
+  end
+end
+
+--- Puts window `win`, now showing `key`, where `M.leave` left it, else at the end.
+function M.enter(key, win)
+  local v = view(key)
+  local left = v.left
+  v.left = nil
+  if left and not left.follow then
+    api.nvim_win_call(win, function()
+      vim.fn.winrestview(left.view)
+    end)
+  else
+    api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(v.buf), 0 })
+    align(win, true)
+  end
+  v.unseen = nil
+  update_follow(v)
+end
+
+--- Drops the view of `key`, whose session was deleted.
+function M.drop(key)
+  local v = views[key]
+  views[key], gone[key], answered[key], asked_about[key] = nil, nil, nil, nil
+  if v then
+    lost(v)
+    if api.nvim_buf_is_valid(v.buf) then
+      pcall(api.nvim_buf_delete, v.buf, { force = true })
+    end
+  end
+end
+
+--- Whether the conversation of `key` follows its end (`on`) and output landed below while it
 --- did not (`unseen`); nil while no window shows it.
-function M.follow(root)
-  local v = views[root]
+function M.follow(key)
+  local v = views[key]
   if not v then
     return nil
   end
@@ -636,31 +678,31 @@ function M.follow(root)
   return v.following, v.unseen
 end
 
---- Looks again whether the conversation of `root` follows its end; for a window opened on it.
-function M.update_follow(root)
-  if views[root] then
-    update_follow(views[root])
+--- Looks again whether the conversation of `key` follows its end; for a window opened on it.
+function M.update_follow(key)
+  if views[key] then
+    update_follow(views[key])
   end
 end
 
---- The line of the prompt of turn `turn` of `root`, nil when the conversation does not hold it.
-function M.prompt_row(root, turn)
-  local v = views[root]
+--- The line of the prompt of turn `turn` of `key`, nil when the conversation does not hold it.
+function M.prompt_row(key, turn)
+  local v = views[key]
   local mark = v and v.turns[turn]
   return mark and mark_row(v, mark) + 1
 end
 
---- The line of tool call `id` of `root`, nil when the conversation does not show it.
-function M.tool_row(root, id)
-  local v = views[root]
+--- The line of tool call `id` of `key`, nil when the conversation does not show it.
+function M.tool_row(key, id)
+  local v = views[key]
   local mark = v and v.tool_marks[id]
   return mark and mark_row(v, mark) + 1
 end
 
 --- Moves the cursor of the current window `count` prompts down (up when negative) and puts
 --- that prompt at the top of the window.
-function M.jump(root, count)
-  local v = view(root)
+function M.jump(key, count)
+  local v = view(key)
   local rows = {}
   for i, mark in ipairs(v.prompts) do
     rows[i] = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1] + 1
@@ -698,12 +740,12 @@ end
 -- Order of the pending prompts, across roots.
 local pending_seq = 0
 
---- The sends of `root` waiting for the running turn to end, in send order:
+--- The sends of `key` waiting for the running turn to end, in send order:
 --- `{ id, seq, client_id?, note?, mode }[]`.
-function M.queue(root)
+function M.queue(key)
   return vim.tbl_filter(function(p)
     return p.id ~= nil
-  end, view(root).pending)
+  end, view(key).pending)
 end
 
 local draw_pending
@@ -1123,7 +1165,7 @@ end
 
 --- Puts back the answered permissions about tool call `id` under its line, in a replay.
 local function replay_answers(v, id)
-  for _, a in ipairs(answered[v.root] and answered[v.root][id] or {}) do
+  for _, a in ipairs(answered[v.key] and answered[v.key][id] or {}) do
     if not v.perms[a.id] then
       answer_hl(v, permission_line(v, a.id, a.text), a.text)
     end
@@ -1289,10 +1331,10 @@ function draw_pending(v)
     local row = api.nvim_buf_line_count(v.buf) - 1
     v.pending_mark = api.nvim_buf_set_extmark(v.buf, pending_ns, row, 0, { id = v.pending_mark, virt_lines = virt })
   end
-  local queued = #M.queue(v.root)
+  local queued = #M.queue(v.key)
   if queued ~= v.queued then
     v.queued = queued
-    require("dev.input").set_queue(v.root, queued)
+    require("dev.input").set_queue(v.key, queued)
   end
 end
 
@@ -1405,7 +1447,8 @@ local function show(v, u, live)
   elseif kind == "note" then
     footer(v, "· " .. oneline(u.text or ""), "DevFooter")
   end
-  if live and kind == "turn_started" then
+  -- A session the user does not look at stays in the background.
+  if live and kind == "turn_started" and require("dev.sessions").is_current(v.key) then
     require("dev.panel").open(v.root)
   end
 end
@@ -1426,12 +1469,12 @@ end
 
 --- Renders one `dev/update` payload; `live` is false while replaying retained events. Live
 --- text chunks are written together once per FRAME, and before anything else.
-function M.apply(root, u, live)
+function M.apply(key, u, live)
   local kind = u.kind
   if kind == "compaction_summary" then
     return
   end
-  local v = view(root)
+  local v = view(key)
   if kind == "message" or kind == "thought" then
     if val(u.parent) then
       return
@@ -1478,9 +1521,9 @@ local MID_TURN = {
   compaction_summary = true,
 }
 
---- Clears the view of `root` and replays `events` (update payloads or full notification params).
-function M.rebuild(root, events)
-  local v = view(root)
+--- Clears the view of `key` and replays `events` (update payloads or full notification params).
+function M.rebuild(key, events)
+  local v = view(key)
   -- Sends the daemon has not answered yet stay pending, unless the events took them.
   local unanswered = vim.tbl_filter(function(p)
     return p.id == nil
@@ -1510,10 +1553,10 @@ function M.rebuild(root, events)
   parse_regions(v)
 end
 
---- Shows the prompt of a send of `root` as pending until the daemon reports it taken (by
+--- Shows the prompt of a send of `key` as pending until the daemon reports it taken (by
 --- `client_id`); returns its place in the send order.
-function M.pend(root, client_id, note, mode)
-  local v = view(root)
+function M.pend(key, client_id, note, mode)
+  local v = view(key)
   pending_seq = pending_seq + 1
   v.pending[#v.pending + 1] = { seq = pending_seq, client_id = client_id, note = note, mode = mode }
   edit(v, function()
@@ -1522,26 +1565,26 @@ function M.pend(root, client_id, note, mode)
   return pending_seq
 end
 
---- Drops the pending prompt of the send `client_id` of `root`, which failed.
-function M.unpend(root, client_id)
-  local v = view(root)
+--- Drops the pending prompt of the send `client_id` of `key`, which failed.
+function M.unpend(key, client_id)
+  local v = view(key)
   edit(v, function()
     take(v, client_id)
   end)
 end
 
---- Forgets the pending prompts of `root`, which the daemon dropped with the session.
-function M.clear_queue(root)
-  local v = view(root)
+--- Forgets the pending prompts of `key`, which the daemon dropped with the session.
+function M.clear_queue(key)
+  local v = view(key)
   v.pending = {}
   draw_pending(v)
 end
 
 --- Shows `label` (`brave-otter · its task`, or nil for the tool call's title) and `settings`
 --- (its model and effort where they differ from its session's, or nil) on the line of the tool
---- call `id` that runs a subagent of `root`.
-function M.subagent(root, id, label, settings)
-  local v = view(root)
+--- call `id` that runs a subagent of `key`.
+function M.subagent(key, id, label, settings)
+  local v = view(key)
   local t = tool_of(v, id)
   if not t then
     t = { id = id, agent = true }
@@ -1559,10 +1602,10 @@ function M.subagent(root, id, label, settings)
   end
 end
 
---- The number of tool calls the running (else the last) turn of `root` made, those of its
+--- The number of tool calls the running (else the last) turn of `key` made, those of its
 --- subagents aside; with `id`, of those the subagent run by tool call `id` made.
-function M.tool_calls(root, id)
-  local v = views[root]
+function M.tool_calls(key, id)
+  local v = views[key]
   if not v then
     return 0
   end
@@ -1577,10 +1620,10 @@ function M.tool_calls(root, id)
   return n
 end
 
---- Shows the tool calls of `root` that run the live subagents `ids` (a set) as running, and
+--- Shows the tool calls of `key` that run the live subagents `ids` (a set) as running, and
 --- the others as their status says.
-function M.live(root, ids)
-  local v = views[root]
+function M.live(key, ids)
+  local v = views[key]
   if not v then
     return
   end
@@ -1617,10 +1660,10 @@ function M.live(root, ids)
 end
 
 --- Shows permission request `p` unless the view already does; returns whether it did not.
-function M.permission(root, p)
-  local v = view(root)
-  asked_about[root] = asked_about[root] or {}
-  asked_about[root][p.id] = val(p.tool_call_id)
+function M.permission(key, p)
+  local v = view(key)
+  asked_about[key] = asked_about[key] or {}
+  asked_about[key][p.id] = val(p.tool_call_id)
   if v.perms[p.id] then
     return false
   end
@@ -1631,18 +1674,18 @@ function M.permission(root, p)
   return true
 end
 
---- Shows at the end of the line of permission `id` that `key` asks it, or nothing when nil.
-function M.permission_hint(root, id, key)
-  local v = view(root)
+--- Shows at the end of the line of permission `id` that `keys` ask it, or nothing when nil.
+function M.permission_hint(key, id, keys)
+  local v = view(key)
   local mark = v.perms[id]
   if not mark then
     return
   end
   local row = api.nvim_buf_get_extmark_by_id(v.buf, ns, mark, {})[1]
   range_hl(v, row, 1, "DevPermission")
-  if key then
+  if keys then
     api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, {
-      virt_text = { { ("· %s to answer"):format(key), "DevPermissionHint" } },
+      virt_text = { { ("· %s to answer"):format(keys), "DevPermissionHint" } },
       virt_text_pos = "eol",
     })
   end
@@ -1650,17 +1693,17 @@ end
 
 --- Marks permission `id` as answered with `option`, which a rebuild shows again under the line
 --- of the tool call it was about.
-function M.permission_done(root, id, option)
-  local v = view(root)
+function M.permission_done(key, id, option)
+  local v = view(key)
   local text = ("%s permission: %s"):format(
     option.kind and option.kind:match("^reject") and "✗" or "✓",
     option.name
   )
-  local tool = asked_about[root] and asked_about[root][id]
+  local tool = asked_about[key] and asked_about[key][id]
   if tool then
-    answered[root] = answered[root] or {}
-    answered[root][tool] = answered[root][tool] or {}
-    table.insert(answered[root][tool], { id = id, text = text })
+    answered[key] = answered[key] or {}
+    answered[key][tool] = answered[key][tool] or {}
+    table.insert(answered[key][tool], { id = id, text = text })
   end
   local mark = v.perms[id]
   if not mark then
@@ -1674,10 +1717,10 @@ function M.permission_done(root, id, option)
   end)
 end
 
---- Clears the view of `root` for a new conversation, which `text` announces.
-function M.clear(root, text)
-  answered[root], asked_about[root] = nil, nil
-  M.rebuild(root, { { kind = "note", text = text } })
+--- Clears the view of `key` for a new conversation, which `text` announces.
+function M.clear(key, text)
+  answered[key], asked_about[key] = nil, nil
+  M.rebuild(key, { { kind = "note", text = text } })
 end
 
 return M

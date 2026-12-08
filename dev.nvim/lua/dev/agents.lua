@@ -1,9 +1,11 @@
 local api = vim.api
 local conn = require("dev.client")
+local sessions = require("dev.sessions")
 
---- A strip right of the conversation window listing the agents of its root: `main` and its
---- state, then its live subagents, two lines each. Open with the panel unless the user closed
---- it, which holds for the editor session.
+--- A strip right of the conversation window listing the sessions of its context, each with its
+--- state and its live subagents under it, two lines each: the current session highlighted, the
+--- closed ones dimmed at the end; `<CR>` on a session shows it. Open with the panel unless the
+--- user closed it, which holds for the editor session.
 local M = {}
 
 M.WIDTH = 24
@@ -18,6 +20,9 @@ local ns = api.nvim_create_namespace("dev.agents")
 local bufs = {}
 ---@type table<integer, string>
 local shown = {}
+--- The session of each line of each strip buffer, by buffer and 1-based line.
+---@type table<integer, table<integer, string>>
+local rows = {}
 
 --- When this editor first saw each subagent, by id (`vim.uv.now()`): their start for a daemon
 --- whose `dev/roots` does not say it (`since`).
@@ -26,7 +31,15 @@ local seen = {}
 local retrying = false
 
 function M.highlights()
-  api.nvim_set_hl(0, "DevAgentsDetail", { link = "Comment", default = true })
+  local links = {
+    DevAgentsDetail = "Comment",
+    DevAgentsSession = "Title",
+    DevAgentsCurrent = "CursorLine",
+    DevAgentsClosed = "Comment",
+  }
+  for group, link in pairs(links) do
+    api.nvim_set_hl(0, group, { link = link, default = true })
+  end
 end
 
 local function buffer(root)
@@ -48,6 +61,12 @@ local function buffer(root)
   vim.keymap.set("n", "<C-o>", function()
     require("dev.panel").back()
   end, { buf = buf, desc = "dev: back to the editor window" })
+  vim.keymap.set("n", "<CR>", function()
+    local name = rows[buf] and rows[buf][api.nvim_win_get_cursor(0)[1]]
+    if name then
+      sessions.go(root, name)
+    end
+  end, { buf = buf, desc = "dev: show the session under the cursor" })
   return buf
 end
 
@@ -67,52 +86,124 @@ local function tools_text(n)
   return ("%d tool%s"):format(n, n == 1 and "" or "s")
 end
 
---- Two lines for an agent: `icon name … elapsed`, then `detail`; and their highlights.
-local function entry(out, hls, icon, group, name, time, detail)
-  local room = M.WIDTH - api.nvim_strwidth(icon) - 1
+--- Two lines for an agent, indented by `indent` columns: `icon name … elapsed`, then `detail`;
+--- and their highlights, the name's in `name_group` when given.
+local function entry(out, hls, indent, icon, group, name, time, detail, name_group)
+  local pad0 = (" "):rep(indent)
+  local room = M.WIDTH - indent - api.nvim_strwidth(icon) - 1
   local head = cut(name, room - (time ~= "" and #time + 1 or 0))
   local pad = room - api.nvim_strwidth(head) - #time
   local row = #out
-  out[row + 1] = ("%s %s%s"):format(icon, head, time ~= "" and (" "):rep(math.max(1, pad)) .. time or "")
-  out[row + 2] = "  " .. cut(detail, M.WIDTH - 2)
-  hls[#hls + 1] = { row, 0, #icon, group }
+  out[row + 1] = ("%s%s %s%s"):format(pad0, icon, head, time ~= "" and (" "):rep(math.max(1, pad)) .. time or "")
+  out[row + 2] = pad0 .. "  " .. cut(detail, M.WIDTH - indent - 2)
+  hls[#hls + 1] = { row, indent, indent + #icon, group }
+  if name_group then
+    hls[#hls + 1] = { row, indent + #icon + 1, indent + #icon + 1 + #head, name_group }
+  end
   hls[#hls + 1] = { row, #out[row + 1] - #time, #out[row + 1], "DevAgentsDetail" }
   hls[#hls + 1] = { row + 1, 0, #out[row + 2], "DevAgentsDetail" }
 end
 
---- The lines of the strip of `root` and their highlights.
-local function render(root, subagents)
-  local st = conn.states[root] or {}
-  local activity = require("dev.activity")
-  local working = st.session and st.session.state == "working"
-  local permission = require("dev.permission").pending(root) > 0
-  local icon, group, state
-  if permission then
-    icon, group, state = "?", "DevPermission", "permission"
-  elseif st.compacting then
-    icon, group, state = "◇", "DevCompaction", "compacting"
-  elseif working then
-    icon, group, state = "●", "DevRunning", "working"
-  else
-    icon, group, state = "○", "DevPending", "idle"
+local STATES = {
+  waiting = { "?", "DevPermission", "permission" },
+  compacting = { "◇", "DevCompaction", "compacting" },
+  working = { "●", "DevRunning", "working" },
+  idle = { "○", "DevPending", "idle" },
+  closed = { "◌", "DevAgentsClosed", "closed" },
+}
+
+--- The live subagents of session `key` (its entry `e`), noting when each was first seen.
+local function subagents_of(key, e, live)
+  local st = conn.states[key]
+  local list = st and (key == sessions.root_of(key) or sessions.is_subscribed(key)) and st.subagents
+    or e and conn.val(e.subagents)
+    or {}
+  for _, a in ipairs(list) do
+    live[a.id] = true
+    seen[a.id] = seen[a.id] or vim.uv.now()
   end
-  local out, hls = {}, {}
-  local busy = working or permission or st.compacting
-  local detail = busy and ("%s · %s"):format(state, tools_text(activity.tool_calls(root))) or state
-  entry(out, hls, icon, group, "main", working and elapsed(st.turn_started) or "", detail)
-  for _, a in ipairs(subagents) do
-    local tools = math.max(tonumber(conn.val(a.tools)) or 0, activity.tool_calls(root, a.id))
-    local task = conn.val(a.task)
-    local text = task and ("%s · %s"):format(tools_text(tools), task) or tools_text(tools)
-    local since = tonumber(conn.val(a.since))
-    local time = since and require("dev.top").duration(math.max(0, os.time() - since)) or elapsed(seen[a.id])
-    entry(out, hls, "●", "DevRunning", a.name or "agent", time, text)
-  end
-  return out, hls
+  return list
 end
 
-local function draw(buf, lines, hls)
-  local text = table.concat(lines, "\n")
+--- The lines of the strip of `root`, their highlights, and the session of each line.
+local function render(root, live)
+  local activity = require("dev.activity")
+  local list = sessions.list(root)
+  local several = #list > 1
+  local main_agent = conn.val(list[1].agent)
+  local order = {}
+  for _, e in ipairs(list) do
+    if e.state ~= "closed" then
+      order[#order + 1] = e
+    end
+  end
+  for _, e in ipairs(list) do
+    if e.state == "closed" then
+      order[#order + 1] = e
+    end
+  end
+  local out, hls, at = {}, {}, {}
+  local current = sessions.current_name(root)
+  for _, e in ipairs(order) do
+    local key = sessions.key(root, e.name)
+    local st = conn.states[key]
+    local state = sessions.state(key)
+    local icon, group, word = unpack(STATES[state] or STATES.idle)
+    local attention = several
+      and e.name ~= current
+      and not sessions.at_work(state)
+      and vim.iter(sessions.attention(root)):any(function(a)
+        return a.name == e.name
+      end)
+    if attention then
+      icon, group, word = "✓", "DevDone", "done"
+    end
+    local working = state == "working" or state == "waiting" or state == "compacting"
+    local detail = working and ("%s · %s"):format(word, tools_text(activity.tool_calls(key))) or word
+    local agent = conn.val(e.agent)
+    if several and agent and main_agent and agent ~= main_agent then
+      detail = ("%s · %s"):format(detail, conn.agents[agent] and conn.agents[agent].name or agent)
+    end
+    local time = ""
+    if working then
+      local since = tonumber(conn.val(e.since))
+      time = st and st.turn_started and elapsed(st.turn_started)
+        or since and require("dev.top").duration(math.max(0, os.time() - since))
+        or ""
+    end
+    local first = #out
+    entry(out, hls, 0, icon, group, e.name, time, detail, several and "DevAgentsSession" or nil)
+    for _, a in ipairs(state == "closed" and {} or subagents_of(key, e, live)) do
+      local tools = math.max(tonumber(conn.val(a.tools)) or 0, activity.tool_calls(key, a.id))
+      local task = conn.val(a.task)
+      local text = task and ("%s · %s"):format(tools_text(tools), task) or tools_text(tools)
+      local since = tonumber(conn.val(a.since))
+      local t = since and require("dev.top").duration(math.max(0, os.time() - since)) or elapsed(seen[a.id])
+      entry(out, hls, 2, "●", "DevRunning", a.name or "agent", t, text)
+    end
+    for row = first + 1, #out do
+      at[row] = e.name
+      if state == "closed" then
+        hls[#hls + 1] = { row - 1, 0, #out[row], "DevAgentsClosed" }
+      end
+    end
+    if several and e.name == current then
+      for row = first, #out - 1 do
+        hls[#hls + 1] = { row, 0, nil, "DevAgentsCurrent" }
+      end
+    end
+  end
+  return out, hls, at
+end
+
+local function draw(buf, lines, hls, at)
+  rows[buf] = at
+  -- The highlights change without the text: the current session, a state of the same width.
+  local parts = { table.concat(lines, "\n") }
+  for _, h in ipairs(hls) do
+    parts[#parts + 1] = ("%d,%d,%s,%s"):format(h[1], h[2], h[3] or "", h[4])
+  end
+  local text = table.concat(parts, ";")
   if shown[buf] == text then
     return
   end
@@ -122,7 +213,9 @@ local function draw(buf, lines, hls)
   vim.bo[buf].modifiable = false
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(hls) do
-    if h[3] > h[2] then
+    if not h[3] then
+      api.nvim_buf_set_extmark(buf, ns, h[1], 0, { line_hl_group = h[4] })
+    elseif h[3] > h[2] then
       api.nvim_buf_set_extmark(buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
     end
   end
@@ -136,22 +229,17 @@ function M.refresh()
   if not root then
     return
   end
-  local st = conn.states[root]
-  local subagents = st and st.subagents or {}
-  local live = {}
-  for _, a in ipairs(subagents) do
-    live[a.id] = true
-    seen[a.id] = seen[a.id] or vim.uv.now()
-  end
-  for id in pairs(seen) do
-    if not live[id] then
-      seen[id] = nil
-    end
-  end
   local buf
   if M.open then
     buf = buffer(root)
-    draw(buf, render(root, subagents))
+    local live = {}
+    local lines, hls, at = render(root, live)
+    for id in pairs(seen) do
+      if not live[id] then
+        seen[id] = nil
+      end
+    end
+    draw(buf, lines, hls, at)
   end
   -- Not while an autocmd forbids changing the layout: once it is done, once.
   if not pcall(panel.strip, buf, M.WIDTH) and not retrying then

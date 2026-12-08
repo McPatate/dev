@@ -6,15 +6,45 @@ M.opts = { height = 0.4 }
 
 local MIN_HEIGHT = 10
 
---- Open panels by tabpage: `{ root, conv, input, status?, strip?, autocmds, closing? }`.
+--- Open panels by tabpage: `{ root, key, conv, input, status?, strip?, bufs, autocmds, closing? }`,
+--- `key` being the conversation shown, the current session of `root` (see `dev.sessions`).
 ---@type table<integer, table>
 local panels = {}
 
 local function wo(win, opts)
   for name, value in pairs(opts) do
-    api.nvim_set_option_value(name, value, { scope = "local", win = win })
+    -- Only on a change: setting 'foldmethod' again closes the folds the user opened.
+    if vim.wo[win][name] ~= value then
+      api.nvim_set_option_value(name, value, { scope = "local", win = win })
+    end
   end
 end
+
+local CONV_OPTIONS = {
+  winfixheight = true,
+  number = false,
+  relativenumber = false,
+  signcolumn = "no",
+  statuscolumn = "",
+  winbar = "",
+  wrap = true,
+  linebreak = true,
+  -- The editor's `list` would mark the trailing space of every streamed chunk.
+  list = false,
+  conceallevel = 2,
+  foldmethod = "expr",
+  foldexpr = "v:lua.require'dev.activity'.foldexpr()",
+  foldtext = "v:lua.require'dev.activity'.foldtext()",
+  foldenable = true,
+  foldlevel = 0,
+  foldminlines = 1,
+  foldcolumn = "0",
+  -- The rows under the end of the conversation are empty, not `~`.
+  fillchars = "fold: ,eob: ",
+  winhighlight = "Folded:DevFold",
+  -- Whole lines: a line partly scrolled out shows `<<<` over its start.
+  smoothscroll = false,
+}
 
 local function panel_wins(p)
   local wins = { p.conv, p.input }
@@ -165,6 +195,47 @@ function M.root()
   return p and p.root
 end
 
+--- The conversation key the panel of the current tabpage shows, if open.
+function M.key()
+  local p = current()
+  return p and p.key
+end
+
+--- Puts the conversation `key` (a session of the panel's root) in the windows of panel `p`: the
+--- conversation where it was left, the input with its draft.
+local function swap(p, key)
+  local activity, input = require("dev.activity"), require("dev.input")
+  activity.leave(p.key, p.conv)
+  local bufs = { [p.conv] = activity.buf(key), [p.input] = input.buf(key) }
+  p.key = key
+  for win, buf in pairs(bufs) do
+    p.bufs[win] = buf
+    api.nvim_set_option_value("winfixbuf", false, { scope = "local", win = win })
+    api.nvim_win_set_buf(win, buf)
+    api.nvim_set_option_value("winfixbuf", true, { scope = "local", win = win })
+  end
+  -- Window options are the buffer's: those of one not shown in the window yet are not these.
+  wo(p.conv, CONV_OPTIONS)
+  input.setup_win(p.input)
+  input.resize(p.input)
+  activity.enter(key, p.conv)
+  require("dev.agents").refresh()
+end
+
+--- Shows the current session of `root` in every panel of `root`.
+function M.sync(root)
+  local key = require("dev.sessions").current(root)
+  for tab, p in pairs(panels) do
+    if p.root == root and p.key ~= key then
+      if api.nvim_win_is_valid(p.conv) and api.nvim_win_is_valid(p.input) then
+        swap(p, key)
+      else
+        teardown(tab)
+      end
+    end
+  end
+end
+
 -- No 'winfixheight': beside the conversation it has its height anyway, and a row with every
 -- window fixed takes no lines from an input that shrinks.
 local STRIP_OPTIONS = {
@@ -190,7 +261,7 @@ local function keep_view(p, fn)
     api.nvim_win_call(p.conv, function()
       vim.fn.winrestview(view)
     end)
-    require("dev.activity").update_follow(p.root)
+    require("dev.activity").update_follow(p.key)
   end
 end
 
@@ -279,54 +350,34 @@ function M.fit()
   p.fitting = nil
 end
 
---- Opens the panel of `root` at the bottom of the current tabpage without focusing it; a
---- panel showing another root is replaced.
+--- Opens the panel of `root` at the bottom of the current tabpage without focusing it, on the
+--- current session of `root`; a panel showing another root is replaced.
 function M.open(root)
   local p, tab = current()
+  local key = require("dev.sessions").current(root)
   if p and p.root == root then
+    if p.key ~= key then
+      swap(p, key)
+    end
     return
   end
   teardown(tab)
   local input = require("dev.input")
   local height = math.max(MIN_HEIGHT, math.floor(vim.o.lines * M.opts.height))
-  local conv = api.nvim_open_win(require("dev.activity").buf(root), false, {
+  local conv = api.nvim_open_win(require("dev.activity").buf(key), false, {
     split = "below",
     win = -1,
     height = height,
   })
-  wo(conv, {
-    winfixheight = true,
-    number = false,
-    relativenumber = false,
-    signcolumn = "no",
-    statuscolumn = "",
-    winbar = "",
-    wrap = true,
-    linebreak = true,
-    -- The editor's `list` would mark the trailing space of every streamed chunk.
-    list = false,
-    conceallevel = 2,
-    foldmethod = "expr",
-    foldexpr = "v:lua.require'dev.activity'.foldexpr()",
-    foldtext = "v:lua.require'dev.activity'.foldtext()",
-    foldenable = true,
-    foldlevel = 0,
-    foldminlines = 1,
-    foldcolumn = "0",
-    -- The rows under the end of the conversation are empty, not `~`.
-    fillchars = "fold: ,eob: ",
-    winhighlight = "Folded:DevFold",
-    -- Whole lines: a line partly scrolled out shows `<<<` over its start.
-    smoothscroll = false,
-  })
-  local input_win = api.nvim_open_win(input.buf(root), false, {
+  wo(conv, CONV_OPTIONS)
+  local input_win = api.nvim_open_win(input.buf(key), false, {
     split = "below",
     win = conv,
     height = input.MIN_HEIGHT,
   })
   input.setup_win(input_win)
   local status = require("dev.statusline").open(input_win, root)
-  p = { root = root, conv = conv, input = input_win, status = status }
+  p = { root = root, key = key, conv = conv, input = input_win, status = status }
   for _, w in ipairs(panel_wins(p)) do
     M.own(w)
   end
@@ -342,7 +393,7 @@ function M.open(root)
   -- the stream.
   api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
   require("dev.activity").align(conv, true)
-  require("dev.activity").update_follow(root)
+  require("dev.activity").update_follow(key)
   local pattern = vim.tbl_map(tostring, panel_wins(p))
   local closed = api.nvim_create_autocmd("WinClosed", {
     pattern = pattern,
@@ -359,6 +410,7 @@ function M.open(root)
   if status then
     bufs[status.win] = api.nvim_win_get_buf(status.win)
   end
+  p.bufs = bufs
   -- A picker or `:edit` run from a panel window puts its buffer there: the panel is rebuilt
   -- and the buffer goes to an editor window instead.
   local entered = api.nvim_create_autocmd("BufWinEnter", {
@@ -418,6 +470,12 @@ local function guard()
   end
   local root = vim.b[buf].dev_root
   if root and api.nvim_buf_is_valid(buf) then
+    local sessions = require("dev.sessions")
+    local key = vim.b[buf].dev_conv
+    -- The buffer of another session than the one shown: that session is shown.
+    if key and not sessions.is_current(key) then
+      sessions.switch(root, sessions.name_of(key))
+    end
     M.open(root)
     for _, w in ipairs(vim.fn.win_findbuf(buf)) do
       if vim.w[w].dev_panel then

@@ -87,10 +87,10 @@ local function cut(text, width)
   return api.nvim_strwidth(text) > width and vim.fn.strcharpart(text, 0, width - 1) .. "…" or text
 end
 
---- The slash commands of the agent of `root` matching `query`, typed after the `/` that starts
+--- The slash commands of the agent of conversation `key` matching `query`, typed after the `/` that starts
 --- the prompt, as completion items replacing `range`.
-local function commands(root, query, range)
-  local list = conn.states[root] and conn.states[root].commands or {}
+local function commands(key, query, range)
+  local list = conn.states[key] and conn.states[key].commands or {}
   local names = vim.tbl_map(function(c)
     return c.name
   end, list)
@@ -138,7 +138,8 @@ local function complete(root, params, callback)
     local command = row == 0 and line:sub(1, col):match("^/([^%s@/]*)$")
     if command then
       local range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = col } }
-      return callback(nil, commands(root, command, range))
+      -- The commands of the session of the input buffer: its agent's.
+      return callback(nil, commands(vim.b[buf].dev_conv or root, command, range))
     end
     return callback(nil, empty)
   end

@@ -9,6 +9,7 @@ local statusline = require("dev.statusline")
 local top = require("dev.top")
 local review = require("dev.review")
 local agents = require("dev.agents")
+local sessions = require("dev.sessions")
 
 local M = {}
 
@@ -96,15 +97,22 @@ local function pick_agent(list, cb, current)
   end)
 end
 
---- The agent of the conversation of `root`, if it has one.
-local function current_agent(root)
-  local st = conn.states[root]
+--- The agent of the conversation `key`, if it has one.
+local function current_agent(key)
+  local st = conn.states[key]
   if st and st.session and st.session.agent then
     return st.session.agent
   end
-  for _, r in ipairs(conn.roots) do
-    if r.root == root and conn.val(r.agent) then
-      return conn.val(r.agent)
+  if key == sessions.root_of(key) then
+    for _, r in ipairs(conn.roots) do
+      if r.root == key and conn.val(r.agent) then
+        return conn.val(r.agent)
+      end
+    end
+  else
+    local e = sessions.entry(key)
+    if e and conn.val(e.agent) then
+      return conn.val(e.agent)
     end
   end
   return st and st.agent
@@ -113,13 +121,13 @@ end
 --- Calls `cb(agent_id_or_nil)` with the agent to send to; asks once if nothing was chosen yet
 --- and several agents are available. Calls `dismissed()` instead if the user dismisses that
 --- question.
-local function resolve_agent(root, cb, dismissed)
+local function resolve_agent(key, cb, dismissed)
   -- The conversation goes on with its agent: the daemon refuses a send to another one.
-  local id = current_agent(root) or picked or M.opts.agent or saved_agent()
+  local id = current_agent(key) or picked or M.opts.agent or saved_agent()
   if id then
     return cb(id)
   end
-  available_agents(root, function(list)
+  available_agents(sessions.root_of(key), function(list)
     if #list <= 1 then
       return cb(nil)
     end
@@ -198,21 +206,22 @@ local UNQUEUED = "removed from the queue"
 
 local sends = 0
 
---- Sends not taken yet by the agent, by `client_id`: `{ root, note?, seq }`, `note` being the
---- text the user typed (a raw prompt, or the note of a sketch).
+--- Sends not taken yet by the agent, by `client_id`: `{ key, note?, seq }`, `note` being the
+--- text the user typed (a raw prompt, or the note of a sketch), `key` the conversation's.
 ---@type table<string, table>
 local unsent = {}
 
---- Waiting sends of other clients the user took back here, by root and queue id.
+--- Waiting sends of other clients the user took back here, by conversation key and queue id.
 ---@type table<string, table<any, true>>
 local taking = {}
 
---- Puts the prompt of send `client_id` back in the input box, once.
+--- Puts the prompt of send `client_id` back in the input box, once; in `main`'s when its
+--- session was deleted.
 local function give_back(client_id)
   local s = unsent[client_id]
   unsent[client_id] = nil
   if s and s.note then
-    input.restore(s.root, s.note, s.seq)
+    input.restore(sessions.alive(s.key) and s.key or sessions.root_of(s.key), s.note, s.seq)
     return true
   end
   return false
@@ -221,33 +230,34 @@ end
 --- Sends `params` as a turn; the daemon queues it behind a running turn. The text of a send
 --- that does not get its turn (failed, taken out of the queue, dropped by a cancel) goes back
 --- to the input box; it is in the prompt history either way.
-local function send(root, params)
+local function send(key, params)
   sends = sends + 1
   local client_id = ("%d-%d"):format(vim.fn.getpid(), sends)
   params.client_id = client_id
-  local seq = activity.pend(root, client_id, params.note, params.raw and "raw" or "sketch")
-  unsent[client_id] = { root = root, note = params.note, seq = seq }
+  sessions.params(key, params)
+  local seq = activity.pend(key, client_id, params.note, params.raw and "raw" or "sketch")
+  unsent[client_id] = { key = key, note = params.note, seq = seq }
   local function failed(message)
     if message then
       conn.notify_error(message)
     end
-    activity.unpend(root, client_id)
+    activity.unpend(key, client_id)
     if give_back(client_id) then
       vim.notify("dev: your prompt is back in the input box")
     end
   end
-  resolve_agent(root, function(agent)
+  resolve_agent(key, function(agent)
     params.agent = agent
-    conn.state(root).agent = agent
-    conn.request(root, "dev/send", params, function(err)
+    conn.state(key).agent = agent
+    conn.request(params.root, "dev/send", params, function(err)
       if not err then
         unsent[client_id] = nil
-        activity.unpend(root, client_id)
+        activity.unpend(key, client_id)
         return
       end
       local message = err.message or vim.inspect(err)
       if message:find(UNQUEUED, 1, true) then
-        activity.unpend(root, client_id)
+        activity.unpend(key, client_id)
         give_back(client_id)
       else
         failed(message)
@@ -261,8 +271,8 @@ end
 local function reclaim(root)
   local n = 0
   for client_id, s in pairs(unsent) do
-    if root == nil or s.root == root then
-      activity.unpend(s.root, client_id)
+    if root == nil or sessions.root_of(s.key) == root then
+      activity.unpend(s.key, client_id)
       if give_back(client_id) then
         n = n + 1
       end
@@ -276,7 +286,7 @@ conn.on_exit = function(root)
   reclaim(root)
 end
 
-conn.on_update = function(root, u)
+conn.on_update = function(key, u)
   local client_id = conn.val(u.client_id)
   if u.kind == "turn_started" or u.kind == "steered" then
     if client_id then
@@ -285,13 +295,13 @@ conn.on_update = function(root, u)
   elseif u.kind == "unqueued" then
     if client_id and unsent[client_id] then
       give_back(client_id)
-    elseif taking[root] and taking[root][u.id] then
-      taking[root][u.id] = nil
-      local p = vim.iter(activity.queue(root)):find(function(q)
+    elseif taking[key] and taking[key][u.id] then
+      taking[key][u.id] = nil
+      local p = vim.iter(activity.queue(key)):find(function(q)
         return q.id == u.id
       end)
       if p and p.note then
-        input.restore(root, p.note, p.seq)
+        input.restore(key, p.note, p.seq)
       end
     end
   end
@@ -313,40 +323,44 @@ function M.send(note)
   if note and note ~= "" then
     remember(root, note)
   end
-  send(root, {
-    root = root,
+  send(sessions.current(root), {
     note = note ~= "" and note or nil,
     diagnostics = diagnostics ~= "" and diagnostics or nil,
   })
 end
 
-input.on_send = function(root, text)
-  send(root, { root = root, note = text, raw = true })
+input.on_send = function(key, text)
+  send(key, { note = text, raw = true })
 end
 
---- Name of the agent the next send of `root` goes to, as far as known.
-function input.agent_name(root)
-  local st = conn.states[root]
-  local id = st and (st.session and st.session.agent or st.agent) or picked or M.opts.agent or saved_agent()
+--- Name of the agent the next send of `key` goes to, as far as known.
+function input.agent_name(key)
+  local id = current_agent(key) or picked or M.opts.agent or saved_agent()
   local agent = id and conn.agents[id]
   return agent and agent.name or id or "agent"
 end
 
 local compact = activity.compact
 
---- What the agent of `root` is doing while a turn or a compaction runs, with the seconds since
+--- `text` after the name of the session of `key` but for `main`'s: `oak · Claude Code idle`.
+local function named(key, text)
+  local name = sessions.name_of(key)
+  return name == sessions.MAIN and text or ("%s · %s"):format(name, text)
+end
+
+--- What the agent of `key` is doing while a turn or a compaction runs, with the seconds since
 --- the turn started when known; nil when idle.
-function input.status(root)
-  local st = conn.states[root]
+function input.status(key)
+  local st = conn.states[key]
   local working = st and st.session and st.session.state == "working"
   if not (working or st and st.compacting) then
     return nil
   end
-  local doing = permission.unprompted(root) and (" is waiting for permission · %s to answer"):format(permission.key())
-    or permission.pending(root) > 0 and " is waiting for permission"
+  local doing = permission.unprompted(key) and (" is waiting for permission · %s to answer"):format(permission.key())
+    or permission.pending(key) > 0 and " is waiting for permission"
     or st.compacting and " is compacting"
     or " is working"
-  local text = input.agent_name(root) .. doing
+  local text = input.agent_name(key) .. doing
   if working and st.turn_started then
     text = ("%s · %s"):format(text, top.duration((vim.uv.now() - st.turn_started) / 1000))
   end
@@ -358,19 +372,26 @@ function input.status(root)
 end
 
 --- The idle bar: who answers here and how far the conversation is, or a welcome before the
---- first prompt of the root; after the context it is, `acme/widget#12` or `acme/widget:branch`.
-function input.idle(root)
-  local name = input.agent_name(root)
-  local session = conn.states[root] and conn.states[root].session
+--- first prompt of the conversation; after the context it is, `acme/widget#12` or
+--- `acme/widget:branch`.
+function input.idle(key)
+  local name = input.agent_name(key)
+  local session = conn.states[key] and conn.states[key].session
   local turns = session and session.agent and session.turns or 0
-  local text = turns == 0 and ("welcome · %s starts with your first prompt"):format(name)
-    or ("%s is idle"):format(name)
-  local where = require("dev.pr").label(root)
+  local text
+  if sessions.state(key) == "closed" then
+    text = ("closed · your next prompt opens it again with %s"):format(name)
+  elseif turns == 0 then
+    text = ("welcome · %s starts with your first prompt"):format(name)
+  else
+    text = ("%s is idle"):format(name)
+  end
+  local where = require("dev.pr").label(sessions.root_of(key))
   return where and ("%s · %s"):format(where, text) or text
 end
 
-function input.usage(root)
-  local usage = conn.states[root] and conn.states[root].usage
+function input.usage(key)
+  local usage = conn.states[key] and conn.states[key].usage
   local used, size = usage and tonumber(conn.val(usage.used)), usage and tonumber(conn.val(usage.size))
   if not (used and size and size > 0) then
     return nil
@@ -378,9 +399,9 @@ function input.usage(root)
   return ("ctx %d%%"):format(math.floor(used / size * 100 + 0.5))
 end
 
---- The config option `id` of the session of `root`, else its first option of `category`, if given.
-local function config_option(root, id, category)
-  local options = conn.states[root] and conn.states[root].config or {}
+--- The config option `id` of the session of `key`, else its first option of `category`, if given.
+local function config_option(key, id, category)
+  local options = conn.states[key] and conn.states[key].config or {}
   for _, o in ipairs(options) do
     if o.id == id then
       return o
@@ -408,24 +429,24 @@ local function chosen(o)
   end
 end
 
---- The model, effort and permission mode of the session of `root`, by display name.
-local function model_effort(root)
-  local entry = vim.iter(conn.roots):find(function(r)
-    return r.root == root
-  end) or {}
-  return chosen(config_option(root, "model", "model")) or conn.val(entry.model),
-    chosen(config_option(root, "effort", "thought_level")) or conn.val(entry.effort),
-    chosen(config_option(root, "mode", "mode")) or conn.val(entry.mode)
+--- The model, effort and permission mode of the session of `key`, by display name.
+local function model_effort(key)
+  local entry = key == sessions.root_of(key) and vim.iter(conn.roots):find(function(r)
+    return r.root == key
+  end) or sessions.entry(key) or {}
+  return chosen(config_option(key, "model", "model")) or conn.val(entry.model),
+    chosen(config_option(key, "effort", "thought_level")) or conn.val(entry.effort),
+    chosen(config_option(key, "mode", "mode")) or conn.val(entry.mode)
 end
 
 --- The model agent `a` (a `dev/agents` entry) runs, as far as this editor knows: its session's
 --- here, else the one it runs at another root, else what the daemon says of it.
 function model_of(a)
-  local root = conn.root()
-  local st = conn.states[root]
+  local key = sessions.current(conn.root())
+  local st = conn.states[key]
   local here = st and (st.session and st.session.agent or st.agent)
   if here == a.id then
-    local model = model_effort(root)
+    local model = model_effort(key)
     if model then
       return model
     end
@@ -438,16 +459,17 @@ function model_of(a)
   return conn.val(a.model)
 end
 
---- The settings the input of each root showed when the daemon restarted: `{ agent, text? }`.
---- The daemon tells a session's options once its agent runs again, and keeps the choices.
+--- The settings the input of each conversation showed when the daemon restarted: `{ agent,
+--- text? }`. The daemon tells a session's options once its agent runs again, and keeps the
+--- choices.
 local carried = {}
 
-function input.settings(root)
-  local st = conn.states[root]
+function input.settings(key)
+  local st = conn.states[key]
   if st and st.config then
-    carried[root] = nil
+    carried[key] = nil
   end
-  local model, effort, mode = model_effort(root)
+  local model, effort, mode = model_effort(key)
   local all, parts = { model, effort, mode }, {}
   for i = 1, 3 do
     parts[#parts + 1] = all[i]
@@ -455,14 +477,14 @@ function input.settings(root)
   if #parts > 0 then
     return table.concat(parts, " · ")
   end
-  local c = carried[root]
-  return c and c.agent == input.agent_name(root) and c.text or nil
+  local c = carried[key]
+  return c and c.agent == input.agent_name(key) and c.text or nil
 end
 
---- The model and effort of subagent `a` of `root` where they differ from its session's,
+--- The model and effort of subagent `a` of `key` where they differ from its session's,
 --- e.g. `haiku · low`; nil when they do not.
-local function subagent_settings(root, a)
-  local model, effort = model_effort(root)
+local function subagent_settings(key, a)
+  local model, effort = model_effort(key)
   local parts = {}
   for _, p in ipairs({ { conn.val(a.model), model }, { conn.val(a.effort), effort } }) do
     if p[1] and p[1] ~= p[2] then
@@ -472,8 +494,8 @@ local function subagent_settings(root, a)
   return #parts > 0 and table.concat(parts, " · ") or nil
 end
 
-function input.subagents(root)
-  local st = conn.states[root]
+function input.subagents(key)
+  local st = conn.states[key]
   return st and st.subagents or {}
 end
 
@@ -483,6 +505,9 @@ input.on_bars = agents.refresh
 
 conn.on_roots = function(entry)
   input.hint(entry.root)
+  if conn.val(entry.sessions) then
+    sessions.set_list(entry.root, entry.sessions)
+  end
   local st = conn.state(entry.root)
   local count, files = tonumber(conn.val(entry.review)), tonumber(conn.val(entry.review_files))
   if count ~= st.review or files ~= st.files then
@@ -500,12 +525,12 @@ conn.on_roots = function(entry)
   activity.live(entry.root, live)
 end
 
---- Asks for the choice of config option `id` (else the first of `category`) of the session of
---- the current root, and sets it; `label` names it for the user, `missing` says why there is
---- no such option.
+--- Asks for the choice of config option `id` (else the first of `category`) of the current
+--- session of the current root, and sets it; `label` names it for the user, `missing` says why
+--- there is no such option.
 local function pick_config(id, category, label, missing)
-  local root = conn.root()
-  local option = config_option(root, id, category)
+  local key = sessions.current(conn.root())
+  local option = config_option(key, id, category)
   if not option then
     vim.notify(
       "dev: " .. (missing or ("no %s to choose from yet: the agent tells them once a session runs"):format(label))
@@ -524,10 +549,11 @@ local function pick_config(id, category, label, missing)
     if not choice or choice.value == option.value then
       return
     end
-    conn.request(root, "dev/setConfig", { root = root, id = option.id, value = choice.value }, function(err)
+    local params = sessions.params(key, { id = option.id, value = choice.value })
+    conn.request(params.root, "dev/setConfig", params, function(err)
       if not err then
         option.value = choice.value
-        input.hint(root)
+        input.hint(key)
       end
     end)
   end)
@@ -604,81 +630,117 @@ end
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box, after appending the visual selection or, in
 --- normal mode, the review hunk under the cursor.
-function M.ask(text)
-  local root = conn.root()
-  if text and text ~= "" then
-    remember(root, text)
-    send(root, { root = root, note = text, raw = true })
-    return
-  end
-  local block
+--- What `<leader>aa` adds to a prompt: the visual selection or, in normal mode, the review hunk
+--- under the cursor; nil when there is neither.
+local function attachment(root)
   if vim.fn.mode():find("^[vV\22]") then
-    block = selection(root)
-  else
-    local hunk = review.hunk_at_cursor()
-    block = hunk and fenced(review.patch(hunk), "diff")
+    return selection(root)
   end
+  local hunk = review.hunk_at_cursor()
+  return hunk and fenced(review.patch(hunk), "diff")
+end
+
+--- Opens the panel of `root` if needed, on its current session, and starts insert mode at the
+--- end of its input box, after appending `block` when given.
+local function focus_input(root, block)
   -- Without a file buffer nothing started the client yet, and the panel would stay empty.
   conn.ensure(root)
   panel.open(root)
   local win = panel.input_win()
   api.nvim_set_current_win(win)
   local buf = api.nvim_win_get_buf(win)
-  local line = block and input.append(root, block) or api.nvim_buf_line_count(buf)
+  local line = block and input.append(sessions.current(root), block) or api.nvim_buf_line_count(buf)
   api.nvim_win_set_cursor(win, { line, 0 })
   vim.cmd.startinsert({ bang = true })
 end
 
---- Cancels the running turn of the current root. The daemon drops the waiting sends too: their
---- prompts come back in the input box.
-function M.cancel()
+--- Sends `text` as a plain prose prompt to the current session; without text, opens the panel
+--- if needed and starts insert mode at the end of its input box, after appending the visual
+--- selection or, in normal mode, the review hunk under the cursor.
+function M.ask(text)
   local root = conn.root()
-  taking[root] = taking[root] or {}
-  for _, p in ipairs(activity.queue(root)) do
-    if not (p.client_id and unsent[p.client_id]) then
-      taking[root][p.id] = true
-    end
+  if text and text ~= "" then
+    remember(root, text)
+    send(sessions.current(root), { note = text, raw = true })
+    return
   end
-  conn.request(root, "dev/cancel", { root = root })
+  focus_input(root, attachment(root))
 end
 
---- Drops the session of the current root and clears its conversation; `done()` runs first
---- once the daemon did.
-function M.reset(done)
+--- As `M.ask` without text, into the input of a session asked for first: one the panel does not
+--- show gets the selection or hunk in its draft, and the panel stays where it is.
+function M.ask_in()
   local root = conn.root()
-  conn.request(root, "dev/reset", { root = root }, function(err)
+  local block = attachment(root)
+  if sessions.supported(root) == false then
+    return focus_input(root, block)
+  end
+  sessions.pick_session(root, "dev add to session> ", function(name)
+    if name == sessions.current_name(root) then
+      return focus_input(root, block)
+    elseif not block then
+      return sessions.go(root, name, function()
+        focus_input(root)
+      end)
+    end
+    input.append(sessions.key(root, name), block)
+    vim.notify(("dev: added to the prompt of %s"):format(name))
+  end)
+end
+
+--- Cancels the running turn of the current session. The daemon drops the waiting sends too:
+--- their prompts come back in the input box.
+function M.cancel()
+  local key = sessions.current(conn.root())
+  taking[key] = taking[key] or {}
+  for _, p in ipairs(activity.queue(key)) do
+    if not (p.client_id and unsent[p.client_id]) then
+      taking[key][p.id] = true
+    end
+  end
+  local params = sessions.params(key, {})
+  conn.request(params.root, "dev/cancel", params)
+end
+
+--- Drops the agent session of the current session and clears its conversation; `done()` runs
+--- first once the daemon did.
+function M.reset(done)
+  local key = sessions.current(conn.root())
+  local params = sessions.params(key, {})
+  conn.request(params.root, "dev/reset", params, function(err)
     if not err then
       if done then
         done()
       end
       -- The options, usage and commands were the dropped session's; the next send says which
       -- agent it goes to.
-      local st = conn.state(root)
+      local st = conn.state(key)
       st.session, st.config, st.usage, st.commands, st.agent = nil, nil, nil, nil, nil
-      activity.clear_queue(root)
-      activity.clear(root, ("a new conversation starts with %s"):format(input.agent_name(root)))
-      input.hint(root)
+      activity.clear_queue(key)
+      activity.clear(key, ("a new conversation starts with %s"):format(input.agent_name(key)))
+      input.hint(key)
       input.refresh()
       vim.cmd.redrawstatus()
     end
   end)
 end
 
---- Takes the last prompt waiting behind the running turn out of the queue and puts it back at
---- the top of the input box.
+--- Takes the last prompt waiting behind the running turn of the current session out of the
+--- queue and puts it back at the top of the input box.
 function M.unqueue()
-  local root = conn.root()
-  local queue = activity.queue(root)
+  local key = sessions.current(conn.root())
+  local queue = activity.queue(key)
   local last = queue[#queue]
   if not last then
     vim.notify("dev: nothing is queued")
     return
   end
   if not (last.client_id and unsent[last.client_id]) then
-    taking[root] = taking[root] or {}
-    taking[root][last.id] = true
+    taking[key] = taking[key] or {}
+    taking[key][last.id] = true
   end
-  conn.request(root, "dev/unqueue", { root = root, id = last.id })
+  local params = sessions.params(key, { id = last.id })
+  conn.request(params.root, "dev/unqueue", params)
 end
 
 --- Opens or closes the panel of the current root, without moving the cursor into it.
@@ -718,39 +780,58 @@ local function handover_text(h, from, to)
   return text
 end
 
---- Shows that the conversation of `root` goes on with agent `to`: its options, commands and
---- usage were the previous agent's; the new one tells its own once it runs.
-local function switched(root, to)
-  local st = conn.state(root)
+--- Shows that the conversation `key` goes on with agent `to`: its options, commands and usage
+--- were the previous agent's; the new one tells its own once it runs.
+local function switched(key, to)
+  local st = conn.state(key)
   if st.session then
     st.session.agent = to
   end
   st.agent = to
   st.config, st.commands, st.usage = nil, nil, nil
-  for _, r in ipairs(conn.roots) do
-    if r.root == root then
+  local entry = sessions.entry(key)
+  if entry then
+    entry.agent, entry.model, entry.effort, entry.mode = to, nil, nil, nil
+  end
+  for _, r in ipairs(key == sessions.root_of(key) and conn.roots or {}) do
+    if r.root == key then
       r.agent, r.model, r.effort, r.mode = to, nil, nil, nil
     end
   end
-  carried[root] = nil
-  input.hint(root)
+  carried[key] = nil
+  input.hint(key)
   input.refresh()
   vim.cmd.redrawstatus()
 end
 
 conn.on_switch = switched
 
---- Asks which agent to go on with and switches the conversation of the current root to it, once
---- confirmed when that hands the conversation over; the choice is also the agent of the roots
---- without one yet.
-function M.select_agent()
-  local root = conn.root()
+--- Asks for one of the available agents, the current session's of `root` marked; `cb(id)`.
+function M.pick_agent_for(root, cb)
   available_agents(root, function(list)
     if #list == 0 then
       conn.notify_error("no agent available")
       return
     end
-    local current = session_agent(root) or conn.states[root] and conn.states[root].agent
+    pick_agent(list, function(id)
+      if id then
+        cb(id)
+      end
+    end, session_agent(sessions.current(root)))
+  end)
+end
+
+--- Asks which agent to go on with and switches the current session to it, once confirmed when
+--- that hands the conversation over; the choice is also the agent of the roots without one yet.
+function M.select_agent()
+  local root = conn.root()
+  local key = sessions.current(root)
+  available_agents(root, function(list)
+    if #list == 0 then
+      conn.notify_error("no agent available")
+      return
+    end
+    local current = session_agent(key) or conn.states[key] and conn.states[key].agent
     pick_agent(list, function(id)
       if not id then
         return
@@ -760,13 +841,13 @@ function M.select_agent()
         return
       end
       local function switch()
-        conn.request(root, "dev/switch", { root = root, agent = id }, function(err, r)
+        conn.request(root, "dev/switch", sessions.params(key, { agent = id }), function(err, r)
           if not err and r and r.switched then
-            switched(root, id)
+            switched(key, id)
           end
         end)
       end
-      conn.request(root, "dev/switch", { root = root, agent = id, dry_run = true }, function(err, r)
+      conn.request(root, "dev/switch", sessions.params(key, { agent = id, dry_run = true }), function(err, r)
         local h = not err and r and conn.val(r.handover)
         if err or not r then
           return
@@ -841,8 +922,8 @@ end
 local function restart_now()
   local clients = vim.lsp.get_clients({ name = "dev" })
   wait_restart(false)
-  for root in pairs(conn.states) do
-    carried[root] = { agent = input.agent_name(root), text = input.settings(root) }
+  for key in pairs(conn.states) do
+    carried[key] = { agent = input.agent_name(key), text = input.settings(key) }
   end
   local n = reclaim()
   if n > 0 then
@@ -855,11 +936,19 @@ local function restart_now()
   restart_daemon(clients)
 end
 
---- The `dev/roots` or `dev/top` entries of `roots` that run a turn or a compaction, or have
---- sends waiting.
+--- Whether the `dev/roots` or `dev/top` entry (or session entry) `r` runs a turn or a
+--- compaction, or has sends waiting.
+local function at_work(r)
+  return r.state == "working"
+    or r.state == "waiting"
+    or conn.val(r.compacting) == true
+    or (tonumber(conn.val(r.queued)) or 0) > 0
+end
+
+--- The `dev/roots` or `dev/top` entries of `roots` of which a session is at work.
 local function active(roots)
   return vim.tbl_filter(function(r)
-    return r.state == "working" or conn.val(r.compacting) == true or (tonumber(conn.val(r.queued)) or 0) > 0
+    return at_work(r) or vim.iter(conn.val(r.sessions) or {}):any(at_work)
   end, roots)
 end
 
@@ -868,11 +957,12 @@ conn.on_roots_changed = function(roots)
   for _, r in ipairs(roots) do
     listed[r.root] = true
   end
-  for root, st in pairs(conn.states) do
+  for key, st in pairs(conn.states) do
+    local root = sessions.root_of(key)
     if not listed[root] then
-      activity.live(root, {})
+      activity.live(key, {})
     end
-    if st.review and not listed[root] then
+    if key == root and st.review and not listed[root] then
       st.review, st.files = nil, nil
       review.refresh(root)
       vim.cmd.redrawstatus()
@@ -884,23 +974,29 @@ conn.on_roots_changed = function(roots)
   end
 end
 
---- What the `dev/top` entries `roots` are doing, one line each, their subagents under them.
+--- What the `dev/top` entries `roots` are doing, one line each (one per session at work for a
+--- context with several), their subagents under them.
 local function describe(roots)
   local lines = {}
   for _, r in ipairs(roots) do
-    local doing = conn.val(r.permission) and "waiting for permission"
-      or conn.val(r.compacting) and "compacting"
-      or conn.val(r.activity)
-      or r.state
-    local line = ("%s: %s"):format(vim.fn.fnamemodify(r.root, ":~"), (tostring(doing):gsub("%s+", " ")))
-    local queued = tonumber(conn.val(r.queued)) or 0
-    if queued > 0 then
-      line = ("%s · %d queued"):format(line, queued)
-    end
-    lines[#lines + 1] = line
-    for _, a in ipairs(conn.val(r.subagents) or {}) do
-      local what = conn.val(a.activity) or conn.val(a.task)
-      lines[#lines + 1] = ("  ↳ %s%s"):format(a.name, what and " · " .. what:gsub("%s+", " ") or "")
+    local where = vim.fn.fnamemodify(r.root, ":~")
+    local list = conn.val(r.sessions)
+    for _, s in ipairs(list and vim.tbl_filter(at_work, list) or { r }) do
+      local doing = (conn.val(s.permission) or s.state == "waiting") and "waiting for permission"
+        or conn.val(s.compacting) and "compacting"
+        or conn.val(s.activity)
+        or s.state
+      local who = list and ("%s %s"):format(where, s.name) or where
+      local line = ("%s: %s"):format(who, (tostring(doing):gsub("%s+", " ")))
+      local queued = tonumber(conn.val(s.queued)) or 0
+      if queued > 0 then
+        line = ("%s · %d queued"):format(line, queued)
+      end
+      lines[#lines + 1] = line
+      for _, a in ipairs(conn.val(s.subagents) or {}) do
+        local what = conn.val(a.activity) or conn.val(a.task)
+        lines[#lines + 1] = ("  ↳ %s%s"):format(a.name, what and " · " .. what:gsub("%s+", " ") or "")
+      end
     end
   end
   return table.concat(lines, "\n")
@@ -950,10 +1046,12 @@ function M.restart(force)
   end)
 end
 
---- Short description of the session of the current root for a statusline; empty without one.
+--- Short description of the current session of the current root for a statusline, after its
+--- name but for `main`; empty without one.
 function M.status()
   local root = conn.root()
-  local st = conn.states[root]
+  local key = sessions.current(root)
+  local st = conn.states[key]
   local session = st and st.session
   local changes = review.indicator(root)
   if not session then
@@ -962,15 +1060,16 @@ function M.status()
   local agent = conn.agents[session.agent or ""]
   local name = agent and agent.name or session.agent or "agent"
   local state = session.state or "idle"
-  if permission.pending(root) > 0 then
+  if permission.pending(key) > 0 then
     state = "waiting for permission"
   end
-  return changes and ("%s %s · %s"):format(name, state, changes) or name .. " " .. state
+  local text = named(key, name .. " " .. state)
+  return changes and ("%s · %s"):format(text, changes) or text
 end
 
 function M.show_status()
   local root = conn.root()
-  local st = conn.states[root]
+  local st = conn.states[sessions.current(root)]
   local session = st and st.session
   if not session then
     vim.notify("dev: no session for " .. root)
@@ -1010,7 +1109,37 @@ local function commands()
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
-  cmd("DevAgents", agents.toggle, { desc = "dev: show or hide the agents strip beside the conversation" })
+  cmd("DevAgents", agents.toggle, { desc = "dev: show or hide the sessions strip beside the conversation" })
+  cmd("DevSession", function(o)
+    local root = conn.root()
+    if o.args == "" then
+      return sessions.pick(root)
+    end
+    local known = vim.iter(sessions.list(root)):any(function(e)
+      return e.name == o.args
+    end)
+    if not known then
+      return conn.notify_error(("there is no session %s here"):format(o.args))
+    end
+    sessions.go(root, o.args)
+  end, {
+    nargs = "?",
+    complete = function()
+      return vim.tbl_map(function(e)
+        return e.name
+      end, sessions.list(conn.root()))
+    end,
+    desc = "dev: show session {name}, or pick a session to show, make, rename, close, reopen or delete",
+  })
+  cmd("DevSessionNew", function(o)
+    sessions.create(conn.root(), { blank = o.bang, name = o.args ~= "" and o.args or nil })
+  end, { nargs = "?", bang = true, desc = "dev: new session [name], a fork of the current one; with ! blank" })
+  cmd("DevSessionNext", function()
+    sessions.cycle(conn.root(), 1)
+  end, { desc = "dev: show the next session" })
+  cmd("DevSessionPrev", function()
+    sessions.cycle(conn.root(), -1)
+  end, { desc = "dev: show the previous session" })
   cmd("DevReviewTree", function()
     require("dev.tree").toggle()
   end, { desc = "dev: toggle the tree of the files of the review" })
@@ -1071,6 +1200,24 @@ local function keymaps()
   vim.keymap.set({ "n", "x" }, "<leader>aa", function()
     M.ask()
   end, { desc = "dev: ask in the panel, about the selection or review hunk" })
+  vim.keymap.set({ "n", "x" }, "<leader>ai", function()
+    M.ask_in()
+  end, { desc = "dev: add the selection or review hunk to the prompt of a session picked" })
+  map("<leader>an", function()
+    sessions.create(conn.root())
+  end, "dev: new session, a fork of the current one")
+  map("<leader>aN", function()
+    sessions.new_with_agent(conn.root())
+  end, "dev: new session, fork or blank, with the agent picked")
+  map("<leader>ab", function()
+    sessions.pick(conn.root())
+  end, "dev: pick a session to show, make, rename, close, reopen or delete")
+  map("<leader>a]", function()
+    sessions.cycle(conn.root(), 1)
+  end, "dev: next session")
+  map("<leader>a[", function()
+    sessions.cycle(conn.root(), -1)
+  end, "dev: previous session")
   map("<leader>ac", M.cancel, "dev: cancel")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
   map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the waiting permission")
@@ -1091,7 +1238,7 @@ local function keymaps()
     review.hunk(-1)
   end, "dev: previous hunk of the file to review")
   map("<leader>at", top.toggle, "dev: what every agent is doing")
-  map("<leader>ag", agents.toggle, "dev: show or hide the agents strip")
+  map("<leader>ag", agents.toggle, "dev: show or hide the sessions strip")
   map("<leader>af", function()
     require("dev.tree").toggle()
   end, "dev: toggle the tree of the files of the review")
@@ -1133,7 +1280,7 @@ local function claude_statusline()
 end
 
 local function status_context(root)
-  local st = conn.state(root)
+  local st = conn.state(sessions.current(root))
   local id = st.session and st.session.agent or st.agent
   return {
     hook_event_name = "Status",
@@ -1153,10 +1300,7 @@ function M.setup(opts)
       command = own.command or command,
       interval = own.interval or interval or 1,
       context = status_context,
-      working = function(root)
-        local st = conn.states[root]
-        return st and st.session and st.session.state == "working" or false
-      end,
+      working = sessions.busy,
     }
   end
   vim.o.autoread = true

@@ -77,11 +77,12 @@ local function doing(text, width)
 end
 
 --- The table rows of the `dev/top` `roots`: `{ cells, root?, current?, group? }[]`, a root's
---- subagents under it. A subagent's task shows while it does nothing else.
+--- sessions under it when it has several (each named, its subagents indented under it), else
+--- its subagents. A subagent's task shows while it does nothing else.
 local function rows(roots, current)
   local now = os.time()
   local out = { { cells = HEADER, header = true } }
-  for _, r in ipairs(roots) do
+  local function agent_row(r, root, name)
     local id = conn.val(r.agent)
     local agent = id and conn.agents[id] and conn.agents[id].name or id
     local state = field(r.state)
@@ -93,12 +94,12 @@ local function rows(roots, current)
     local cost = conn.val(r.cost)
     local amount = cost and tonumber(conn.val(cost.amount))
     local cpu = tonumber(conn.val(r.cpu))
-    local permission = conn.val(r.permission) == true
+    local permission = conn.val(r.permission) == true or r.state == "waiting"
     local compacting = conn.val(r.compacting) == true
     out[#out + 1] = {
       cells = {
-        vim.fn.fnamemodify(r.root, ":~"),
-        "main",
+        root and vim.fn.fnamemodify(root, ":~") or "",
+        name,
         agent or "-",
         field(r.model),
         state,
@@ -112,14 +113,17 @@ local function rows(roots, current)
         bytes(r.rss),
         permission and "waiting for permission" or compacting and "compacting…" or doing(r.activity),
       },
-      current = r.root == current,
-      working = r.state == "working" or compacting,
+      current = root ~= nil and root == current,
+      working = r.state == "working" or r.state == "waiting" or compacting,
       permission = permission,
+      closed = r.state == "closed",
     }
+  end
+  local function subagent_rows(r, indent)
     for _, a in ipairs(conn.val(r.subagents) or {}) do
       local cells = {
         "",
-        doing(a.name, NAME_WIDTH),
+        indent .. doing(a.name, NAME_WIDTH - #indent),
         "",
         "",
         "",
@@ -135,6 +139,19 @@ local function rows(roots, current)
         cells[STATE] = "background"
       end
       out[#out + 1] = { cells = cells }
+    end
+  end
+  for _, r in ipairs(roots) do
+    local list = conn.val(r.sessions)
+    if list and #list > 0 then
+      for i, s in ipairs(list) do
+        agent_row(s, i == 1 and r.root or nil, s.name)
+        out[#out].current = r.root == current and s.name == require("dev.sessions").current_name(r.root)
+        subagent_rows(s, "  ")
+      end
+    else
+      agent_row(r, r.root, "main")
+      subagent_rows(r, "")
     end
   end
   return out
@@ -155,6 +172,7 @@ local function layout(list)
       local text = i < #row.cells and cell .. (" "):rep(widths[i] - api.nvim_strwidth(cell) + 2) or cell
       local group = i == STATE and not row.header and cell ~= "" and (row.working and "DevTopWorking" or "DevTopIdle")
         or i == DOING and row.permission and "DevTopPermission"
+        or row.closed and i == 2 and "DevTopIdle"
       if group then
         hls[#hls + 1] = { n - 1, col, col + #cell, group }
       end
