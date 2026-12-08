@@ -12,7 +12,7 @@ use crate::handover::{self, How};
 use crate::registry::{self, AgentSpec};
 use crate::session;
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Entry, Root, RootState, UNQUEUED, with_client_id};
+use crate::state::{Daemon, Entry, Plan, Root, RootState, UNQUEUED, with_client_id};
 use crate::wire::RpcError;
 
 const DIFF_LIMIT: usize = 200_000;
@@ -388,7 +388,7 @@ async fn hand_over(
     prompt: String,
 ) -> Result<(String, Option<(u64, Value)>), RpcError> {
     let budget = handover::budget();
-    let (seq, rendered, compactor) = {
+    let (seq, rendered, plan) = {
         let mut state = root.state();
         let Some(seq) = state.saved.handover else {
             return Ok((prompt, None));
@@ -401,17 +401,17 @@ async fn hand_over(
             state.save();
             return Ok((prompt, None));
         };
-        let compactor = state.compactor(&spec.id);
-        (seq, rendered, compactor)
+        let plan = state.plan(&rendered, &spec.id, |id| name(daemon, id));
+        (seq, rendered, plan)
     };
     let mut failure = None;
-    let ready = rendered
-        .as_is(budget)
-        .or_else(|| rendered.summary_stored(budget));
-    let handover = match (ready, compactor) {
-        (Some(handover), _) => handover,
-        (None, None) => rendered.cut(budget),
-        (None, Some((agent, session_id, seen))) => {
+    let handover = match plan {
+        Plan::Ready(handover) => handover,
+        Plan::Compact {
+            agent,
+            session_id,
+            seen,
+        } => {
             let by = name(daemon, &agent);
             root.push(json!({
                 "kind": "note",
@@ -424,11 +424,17 @@ async fn hand_over(
             let cancelled = root.cancel_handover.notified();
             tokio::select! {
                 summary = summarize(daemon, root, &agent, session_id) => match summary {
-                    Ok(summary) => rendered.with_summary(&summary, &by, seen, budget),
+                    Ok(summary) => rendered.with_summary(
+                        &summary,
+                        &by,
+                        seen,
+                        budget,
+                        How::SummaryByCompaction,
+                    ),
                     Err(error) => {
                         tracing::warn!(root = %root.path.display(), "{error}");
                         failure = Some(format!("{by} could not summarise it ({error})"));
-                        rendered.cut(budget)
+                        rendered.bounded(budget)
                     }
                 },
                 () = cancelled => {
@@ -446,18 +452,18 @@ async fn hand_over(
         handover.tokens(),
         spec.name
     );
-    match (handover.how, &failure) {
-        (How::SummaryStored, _) => {
+    match handover.how {
+        How::SummaryStored => {
             text.push_str(": a stored compaction summary stands for the earlier part");
         }
-        (How::SummaryByCompaction, _) => {
+        How::SummaryByCompaction => {
             text.push_str(": a summary by the previous agent stands for the earlier part");
         }
-        (How::Cut, Some(failure)) => {
-            text.push_str(&format!(": {failure}, so earlier parts were left out"));
-        }
-        (How::Cut, None) => text.push_str(": earlier parts were left out"),
-        (How::AsIs, _) => {}
+        How::Cut => text.push_str(": earlier parts were left out"),
+        How::AsIs => {}
+    }
+    if let Some(failure) = &failure {
+        text.push_str(&format!(" ({failure})"));
     }
     let mut estimate = handover.estimate();
     estimate["agent"] = spec.id.as_str().into();

@@ -14,7 +14,7 @@ use tokio::task::AbortHandle;
 
 use crate::changes::{Review, Running};
 use crate::contexts::poll::GitHub;
-use crate::handover::{self, Rendered};
+use crate::handover::{self, Handover, How, Rendered};
 use crate::registry::{self, Registry};
 use crate::replay::{Kept, Log};
 use crate::session::{self, Session};
@@ -231,6 +231,18 @@ impl Daemon {
             root.settle(&mut state);
         }
     }
+}
+
+/// How a handover is to be made.
+pub enum Plan {
+    Ready(Handover),
+    /// `agent` is to compact its native session `session_id`, which saw the
+    /// transcript up to `seen`.
+    Compact {
+        agent: String,
+        session_id: String,
+        seen: u64,
+    },
 }
 
 pub struct Root {
@@ -1093,24 +1105,61 @@ impl RootState {
         (self.saved.compacts.get(&agent) == Some(&true)).then_some((agent, session_id, seen))
     }
 
+    /// How `rendered` goes to `to`: as it is when short; else summarised by
+    /// the [`RootState::compactor`], with its stored summary when it compacted
+    /// and no turn ran since; else [`Rendered::bounded`].
+    pub fn plan(&self, rendered: &Rendered, to: &str, name: impl Fn(&str) -> String) -> Plan {
+        let budget = handover::budget();
+        if rendered.size() <= handover::as_is_chars() {
+            return Plan::Ready(rendered.bounded(budget));
+        }
+        let Some((agent, session_id, seen)) = self.compactor(to) else {
+            return Plan::Ready(rendered.bounded(budget));
+        };
+        if let Some((summary, seq)) = self.fresh_summary() {
+            let by = name(&agent);
+            let handover = rendered.with_summary(summary, &by, seq, budget, How::SummaryStored);
+            return Plan::Ready(handover);
+        }
+        Plan::Compact {
+            agent,
+            session_id,
+            seen,
+        }
+    }
+
+    /// The text and `seq` of the latest compaction summary of the transcript,
+    /// if no turn started after it.
+    fn fresh_summary(&self) -> Option<(&str, u64)> {
+        for entry in self.log.iter().rev() {
+            if entry.get("parent").is_some_and(Value::is_string) {
+                continue;
+            }
+            match entry["kind"].as_str() {
+                Some("turn_started") => return None,
+                Some("compaction_summary") => {
+                    let text = entry["text"].as_str().filter(|t| !t.trim().is_empty())?;
+                    return Some((text, entry["seq"].as_u64()?));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// What a switch to `to` would hand over with the next prompt, as the
     /// `dev/switch` result tells it; `None` for nothing.
     pub fn handover_estimate(&self, to: &str, name: impl Fn(&str) -> String) -> Option<Value> {
-        let rendered = self.render(self.unseen_by(to), name)?;
-        let budget = handover::budget();
-        if let Some(handover) = rendered
-            .as_is(budget)
-            .or_else(|| rendered.summary_stored(budget))
-        {
-            return Some(handover.estimate());
+        let rendered = self.render(self.unseen_by(to), &name)?;
+        match self.plan(&rendered, to, &name) {
+            Plan::Ready(handover) => Some(handover.estimate()),
+            Plan::Compact { agent, .. } => {
+                let context = (self.agent() == Some(agent.as_str()))
+                    .then(|| self.usage.as_ref()?["used"].as_u64())
+                    .flatten();
+                Some(handover::compaction_estimate(handover::budget(), context))
+            }
         }
-        if let Some((agent, _, _)) = self.compactor(to) {
-            let context = (self.agent() == Some(agent.as_str()))
-                .then(|| self.usage.as_ref()?["used"].as_u64())
-                .flatten();
-            return Some(handover::compaction_estimate(budget, context));
-        }
-        Some(rendered.cut(budget).estimate())
     }
 
     /// The `seq` after which `agent` has not seen the transcript, were the

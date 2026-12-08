@@ -3341,12 +3341,12 @@ fn subagents_keep_their_names_across_a_restart() {
 /// A fixture whose daemon also has pi installed: the fake agent again, under its
 /// command's name, both resuming their sessions.
 fn two_agents(tag: &str) -> Fixture {
-    two_agents_with(tag, "", None)
+    two_agents_with(tag, "", &[])
 }
 
-/// [`two_agents`], the agents also given `flags`, and with a handover budget of
-/// `budget` characters.
-fn two_agents_with(tag: &str, flags: &str, budget: Option<&str>) -> Fixture {
+/// [`two_agents`], the agents also given `flags`, and `env` set in the daemon's
+/// environment.
+fn two_agents_with(tag: &str, flags: &str, env: &[(&str, &str)]) -> Fixture {
     let mut fixture = Fixture::with_agent(tag, " --resume --no-steering");
     let bin = fixture.dir.join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -3359,10 +3359,8 @@ fn two_agents_with(tag: &str, flags: &str, budget: Option<&str>) -> Fixture {
             format!("--resume --no-steering {flags}"),
         ),
     ];
-    if let Some(budget) = budget {
-        fixture
-            .env
-            .push(("DEV_HANDOVER_CHARS".into(), budget.into()));
+    for (key, value) in env {
+        fixture.env.push(((*key).into(), (*value).into()));
     }
     fixture.restart(false);
     fixture
@@ -3566,9 +3564,52 @@ fn handover_note(updates: &[Value]) -> Value {
         .expect("no handover note")
 }
 
+/// A conversation goes as it is only when shorter than this.
+const SHORT: &[(&str, &str)] = &[("DEV_HANDOVER_AS_IS_CHARS", "50")];
+
+#[test]
+fn a_short_conversation_goes_as_it_is_without_a_compaction() {
+    let fixture = two_agents_with("switchshort", "--commands", &[]);
+    raw_turn(&fixture, "first");
+    assert_eq!(switch(&fixture, "pi")["handover"]["how"], "as_is");
+    let second = raw_turn(&fixture, "second");
+    assert!(echoed_prompt(&second).contains("User: first"));
+    let notes: Vec<&Value> = second
+        .iter()
+        .filter(|u| u.get("handover").is_some())
+        .collect();
+    assert_eq!(notes.len(), 1, "no compaction: {notes:#?}");
+    assert_eq!(notes[0]["handover"]["how"], "as_is");
+}
+
+#[test]
+fn a_compaction_with_no_turn_since_is_taken_as_it_is() {
+    let fixture = two_agents_with("switchfresh", "--commands", SHORT);
+    raw_turn(&fixture, "first");
+    let (response, _) = fixture
+        .client()
+        .turn(json!({ "root": fixture.root(), "raw": true, "note": "/compact" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    assert_eq!(switch(&fixture, "pi")["handover"]["how"], "summary_stored");
+    let second = raw_turn(&fixture, "second");
+    let echoed = echoed_prompt(&second);
+    let body = echoed.split("\n\n").nth(1).unwrap();
+    assert_eq!(
+        body,
+        "Summary of the conversation so far, by Custom ($DEV_AGENT_CMD):\nThe user said hi.\n\
+         (switched from Custom ($DEV_AGENT_CMD) to pi)\n</conversation_so_far>"
+    );
+    let notes: Vec<&Value> = second
+        .iter()
+        .filter(|u| u.get("handover").is_some())
+        .collect();
+    assert_eq!(notes.len(), 1, "no compaction: {notes:#?}");
+    assert_eq!(notes[0]["handover"]["how"], "summary_stored");
+}
+
 #[test]
 fn over_the_budget_a_stored_compaction_summary_stands_for_the_start() {
-    let fixture = two_agents_with("switchstored", "", Some("200"));
+    let fixture = two_agents_with("switchstored", "", &[("DEV_HANDOVER_CHARS", "200")]);
     raw_turn(&fixture, "first");
     let (response, _) = fixture
         .client()
@@ -3587,8 +3628,8 @@ fn over_the_budget_a_stored_compaction_summary_stands_for_the_start() {
 }
 
 #[test]
-fn over_the_budget_the_previous_agent_summarises_with_the_next_prompt() {
-    let fixture = two_agents_with("switchcompact", "--commands", Some("150"));
+fn the_previous_agent_summarises_with_the_next_prompt() {
+    let fixture = two_agents_with("switchcompact", "--commands", SHORT);
     raw_turn(&fixture, "first");
     let to_pi = switch(&fixture, "pi");
     assert_eq!(to_pi["handover"]["how"], "summary_by_compaction", "{to_pi}");
@@ -3631,7 +3672,11 @@ fn over_the_budget_the_previous_agent_summarises_with_the_next_prompt() {
 
 #[test]
 fn a_failed_summary_falls_back_to_the_most_recent_part() {
-    let fixture = two_agents_with("switchfail", "--commands --fail-compact", Some("150"));
+    let fixture = two_agents_with(
+        "switchfail",
+        "--commands --fail-compact",
+        &[SHORT[0], ("DEV_HANDOVER_CHARS", "150")],
+    );
     raw_turn(&fixture, "first");
     switch(&fixture, "pi");
     let second = raw_turn(&fixture, "second");
@@ -3651,7 +3696,7 @@ fn a_failed_summary_falls_back_to_the_most_recent_part() {
 
 #[test]
 fn cancelling_while_the_previous_agent_summarises_gives_the_prompt_back() {
-    let fixture = two_agents_with("switchcancel", "--commands --slow-compact", Some("150"));
+    let fixture = two_agents_with("switchcancel", "--commands --slow-compact", SHORT);
     raw_turn(&fixture, "first");
     switch(&fixture, "pi");
     let mut client = fixture.client();

@@ -1,9 +1,11 @@
 //! The conversation handed over to an agent that has not seen all of it: the
-//! transcript after the `seq` it last saw, rendered as text, ahead of the
-//! user's next prompt to that agent. Within the budget it goes as it is; over
-//! it, a summary stands for its earlier part: the latest compaction summary of
-//! the transcript, else one the previous agent makes by compacting its session
-//! (run by the caller), else the earlier part is left out.
+//! transcript after the `seq` it last saw, ahead of the user's next prompt to
+//! that agent. A short one goes rendered as it is. Otherwise the previous agent
+//! summarises it by compacting its session (run by the caller), as its summary
+//! keeps what it learned from tool output, which the rendering drops; its
+//! compaction summary is taken as it is when nothing happened since. Without
+//! that summary, the rendering goes within the budget, else the latest stored
+//! compaction summary and what follows it, else its most recent part.
 
 use std::collections::HashMap;
 
@@ -11,6 +13,10 @@ use serde_json::{Value, json};
 
 /// The default budget in characters, ~20k tokens: a tenth of a 200k context.
 const BUDGET: usize = 80_000;
+
+/// The default size in characters under which a rendering goes as it is,
+/// rather than having the previous agent compact a session that holds little.
+const AS_IS: usize = 8_000;
 
 /// Characters per token, for an estimate.
 const CHARS_PER_TOKEN: usize = 4;
@@ -77,6 +83,15 @@ pub fn budget() -> usize {
         .ok()
         .and_then(|chars| chars.parse().ok())
         .unwrap_or(BUDGET)
+}
+
+/// The size under which a rendering goes as it is: `$DEV_HANDOVER_AS_IS_CHARS`,
+/// else [`AS_IS`].
+pub fn as_is_chars() -> usize {
+    std::env::var("DEV_HANDOVER_AS_IS_CHARS")
+        .ok()
+        .and_then(|chars| chars.parse().ok())
+        .unwrap_or(AS_IS)
 }
 
 /// The estimate of a handover the previous agent's compaction is to make:
@@ -215,6 +230,20 @@ fn size(lines: &[Line]) -> usize {
 }
 
 impl Rendered {
+    /// Its size in characters.
+    pub fn size(&self) -> usize {
+        size(&self.lines)
+    }
+
+    /// Without a summary by the previous agent: the whole of it within
+    /// `budget`, else its latest stored summary and what follows if that
+    /// fits, else its most recent part.
+    pub fn bounded(&self, budget: usize) -> Handover {
+        self.as_is(budget)
+            .or_else(|| self.summary_stored(budget))
+            .unwrap_or_else(|| self.cut(budget))
+    }
+
     /// The whole of it, if it fits `budget`.
     pub fn as_is(&self, budget: usize) -> Option<Handover> {
         (size(&self.lines) <= budget).then(|| self.compose(None, &self.lines, How::AsIs))
@@ -228,8 +257,16 @@ impl Rendered {
     }
 
     /// The previous agent's `summary` of the conversation as it saw it up to
-    /// `seq`, then what came after, the most recent part within `budget`.
-    pub fn with_summary(&self, summary: &str, by: &str, seq: u64, budget: usize) -> Handover {
+    /// `seq`, then what came after, the most recent part within `budget`;
+    /// `how` tells whether the summary was made for it or stored.
+    pub fn with_summary(
+        &self,
+        summary: &str,
+        by: &str,
+        seq: u64,
+        budget: usize,
+        how: How,
+    ) -> Handover {
         let summary = format!(
             "Summary of the conversation so far, by {by}:\n{}",
             summary.trim()
@@ -243,7 +280,7 @@ impl Rendered {
             text.push('\n');
             text.push_str(line);
         }
-        self.compose(Some(text), &[], How::SummaryByCompaction)
+        self.compose(Some(text), &[], how)
     }
 
     /// The most recent part within `budget`, saying the rest was left out.
@@ -394,7 +431,13 @@ mod tests {
     #[test]
     fn a_compaction_summary_comes_with_what_followed() {
         let rendered = render(log().iter(), 0, name).unwrap();
-        let handover = rendered.with_summary("All of it.", "Claude Code", 7, BUDGET);
+        let handover = rendered.with_summary(
+            "All of it.",
+            "Claude Code",
+            7,
+            BUDGET,
+            How::SummaryByCompaction,
+        );
         assert_eq!(
             body(&handover),
             [
