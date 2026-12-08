@@ -53,6 +53,20 @@ M.others = function()
   return {}
 end
 
+--- What the review of `root` is at, e.g. `16 changes to review`, nil when nothing waits; set
+--- by `dev`.
+---@type fun(root: string): string?
+M.review = function()
+  return nil
+end
+
+--- Whether the conversation of `root` follows its end, and whether output landed below while
+--- it did not; nil while no window shows it; set by `dev`.
+---@type fun(root: string): boolean?, boolean?
+M.follow = function()
+  return nil
+end
+
 --- Whether a restart of the daemon waits for the agents to be idle; set by `dev`.
 M.restart_pending = false
 
@@ -88,6 +102,7 @@ function M.highlights()
     DevInputQueue = "DiagnosticInfo",
     DevInputSpinner = "DiagnosticWarn",
     DevInputPrompt = "DevPromptMark",
+    DevInputReview = "DiagnosticWarn",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -372,45 +387,20 @@ local function escape(text)
   return (text:gsub("%%", "%%%%"))
 end
 
---- `chunks` (`{ group, text }[]`, `{ false, item }` for a statusline item) as statusline text,
---- and their width.
+--- `chunks` (`{ group, text }[]`, `{ false, item }` for a statusline item) as statusline text.
 local function render(chunks)
-  local out, width = {}, 0
+  local out = {}
   for i, c in ipairs(chunks) do
-    if c[1] then
-      out[i] = ("%%#%s#%s"):format(c[1], escape(c[2]))
-      width = width + api.nvim_strwidth(c[2])
-    else
-      out[i] = c[2]
-    end
+    out[i] = c[1] and ("%%#%s#%s"):format(c[1], escape(c[2])) or c[2]
   end
-  return table.concat(out), width
+  return table.concat(out)
 end
 
---- `2 agents: Daemon change sets… · Tour and ask-about…` for the subagents in `list`, in
---- `width` cells at most; nil when that does not fit the count.
-local function agents(list, width)
-  local head = ("  %d agent%s"):format(#list, #list == 1 and "" or "s")
-  local share = math.floor((width - api.nvim_strwidth(head) - 2 - 3 * (#list - 1)) / #list)
-  if share < 4 then
-    return api.nvim_strwidth(head) <= width and head or nil
-  end
-  local names = {}
-  for i, a in ipairs(list) do
-    local name = vim.trim((tostring(a.name or "agent"):gsub("%s+", " ")))
-    if api.nvim_strwidth(name) > share then
-      name = vim.fn.strcharpart(name, 0, share - 1) .. "…"
-    end
-    names[i] = name
-  end
-  return head .. ": " .. table.concat(names, " · ")
-end
-
---- Winbar of an input window `width` cells wide: a spinner with what the agent is doing while
---- a turn runs, its subagents, the number of sends waiting for that turn, and on the right the
---- agents of the other roots. Empty while no agent works anywhere and nothing is queued. Also
---- returns whether it shows a spinner.
-local function bar(root, width)
+--- Winbar of the input of `root`: a spinner with what the agent is doing while a turn runs, the
+--- number of its subagents, of the sends waiting for that turn, the review, whether the
+--- conversation follows its end, and on the right the agents of the other roots. Empty while no
+--- agent works anywhere and nothing waits or is unseen. Also returns whether it shows a spinner.
+local function bar(root)
   local left = {}
   local status, usage = M.status(root), M.usage(root)
   if status then
@@ -436,31 +426,38 @@ local function bar(root, width)
       right[#right + 1] = { "DevInputHint", "○ " .. name }
     end
   end
-  local subagents = M.subagents(root)
-  if not (status or queued > 0 or working or #subagents > 0 or M.restart_pending) then
+  local subagents = #M.subagents(root)
+  local review = M.review(root)
+  local follow, unseen = M.follow(root)
+  if not (status or queued > 0 or working or subagents > 0 or M.restart_pending or review or unseen) then
     return "", false
   end
   if not status and usage then
     left[1] = { "DevInputHint", " " .. usage }
   end
-  local tail = queued > 0 and { "DevInputQueue", ("  ⧗ %d"):format(queued) }
+  local function add(group, text)
+    left[#left + 1] = { group, text }
+  end
+  if subagents > 0 then
+    add("DevInputHint", ("  %d agent%s running"):format(subagents, subagents == 1 and "" or "s"))
+  end
+  if queued > 0 then
+    add("DevInputQueue", ("  ⧗ %d"):format(queued))
+  end
+  if review then
+    add("DevInputReview", "  " .. review)
+  end
   if M.restart_pending then
-    tail = { "DevInputQueue", (tail and tail[2] or "") .. "  ↻ restart pending" }
+    add("DevInputQueue", "  ↻ restart pending")
   end
-  local text, used = render(left)
-  local others, others_width = render(right)
-  if #right > 0 then
-    others_width = others_width + 1
-  end
-  if #subagents > 0 then
-    local line = agents(subagents, width - used - others_width - (tail and api.nvim_strwidth(tail[2]) or 0))
-    if line then
-      text = text .. render({ { "DevInputHint", line } })
+  if follow ~= nil then
+    add(follow and "DevFollowOn" or "DevFollowOff", "  •")
+    if unseen then
+      add("DevInputHint", " ↓ new output")
     end
   end
-  if tail then
-    text = text .. render({ tail })
-  end
+  local text = render(left)
+  local others = render(right)
   if #right > 0 then
     text = ("%s%%=%s "):format(text, others)
   end
@@ -473,7 +470,7 @@ local function update_bars()
   for root, buf in pairs(bufs) do
     if api.nvim_buf_is_valid(buf) then
       for _, w in ipairs(vim.fn.win_findbuf(buf)) do
-        local text, spinning = bar(root, api.nvim_win_get_width(w))
+        local text, spinning = bar(root)
         running = running or spinning
         local old = vim.wo[w].winbar
         if old ~= text then
@@ -525,7 +522,7 @@ function M.setup_win(win)
     linebreak = true,
     -- The editor's `list` would mark the space just typed at the end of the prompt.
     list = false,
-    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root, api.nvim_win_get_width(win))),
+    winbar = (bar(vim.b[api.nvim_win_get_buf(win)].dev_root)),
     -- A fixed width: measured again without line 1 on screen, the column came out a cell
     -- narrower and the text moved.
     statuscolumn = "%#DevInputPrompt#%-2.2{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",

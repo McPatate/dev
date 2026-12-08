@@ -7,7 +7,7 @@ local input = require("dev.input")
 local panel = require("dev.panel")
 local statusline = require("dev.statusline")
 local top = require("dev.top")
-local tour = require("dev.tour")
+local review = require("dev.review")
 
 local M = {}
 
@@ -396,14 +396,21 @@ end
 
 function input.subagents(root)
   local st = conn.states[root]
-  return vim.tbl_map(function(a)
-    local settings = subagent_settings(root, a)
-    return settings and vim.tbl_extend("force", a, { name = ("%s (%s)"):format(a.name, settings) }) or a
-  end, st and st.subagents or {})
+  return st and st.subagents or {}
 end
+
+input.review = review.indicator
+input.follow = activity.follow
 
 conn.on_roots = function(entry)
   input.hint(entry.root)
+  local st = conn.state(entry.root)
+  local count = tonumber(conn.val(entry.review))
+  if count ~= st.review then
+    st.review = count
+    review.refresh(entry.root)
+    vim.cmd.redrawstatus()
+  end
   for _, a in ipairs(conn.val(entry.subagents) or {}) do
     activity.subagent_settings(entry.root, a.id, subagent_settings(entry.root, a))
   end
@@ -493,7 +500,7 @@ end
 
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box, after appending the visual selection or, in
---- normal mode, the change tour hunk under the cursor.
+--- normal mode, the review hunk under the cursor.
 function M.ask(text)
   local root = conn.root()
   if text and text ~= "" then
@@ -505,8 +512,8 @@ function M.ask(text)
   if vim.fn.mode():find("^[vV\22]") then
     block = selection(root)
   else
-    local hunk = tour.hunk_at_cursor()
-    block = hunk and fenced(tour.patch(hunk), "diff")
+    local hunk = review.hunk_at_cursor()
+    block = hunk and fenced(review.patch(hunk), "diff")
   end
   -- Without a file buffer nothing started the client yet, and the panel would stay empty.
   conn.ensure(root)
@@ -655,6 +662,17 @@ local function active(roots)
 end
 
 conn.on_roots_changed = function(roots)
+  local listed = {}
+  for _, r in ipairs(roots) do
+    listed[r.root] = true
+  end
+  for root, st in pairs(conn.states) do
+    if st.review and not listed[root] then
+      st.review = nil
+      review.refresh(root)
+      vim.cmd.redrawstatus()
+    end
+  end
   if restart_waiting and #active(roots) == 0 then
     vim.notify("dev: every agent is idle, restarting the daemon")
     restart_now()
@@ -732,8 +750,9 @@ function M.status()
   local root = conn.root()
   local st = conn.states[root]
   local session = st and st.session
+  local changes = review.indicator(root)
   if not session then
-    return ""
+    return changes or ""
   end
   local agent = conn.agents[session.agent or ""]
   local name = agent and agent.name or session.agent or "agent"
@@ -741,7 +760,7 @@ function M.status()
   if permission.pending(root) > 0 then
     state = "waiting for permission"
   end
-  return name .. " " .. state
+  return changes and ("%s %s · %s"):format(name, state, changes) or name .. " " .. state
 end
 
 function M.show_status()
@@ -782,13 +801,29 @@ local function commands()
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
-  cmd("DevTourNext", function(o)
-    tour.go(1, o.count)
-  end, { count = 0, desc = "dev: next hunk of the change tour, or hunk number {count}" })
-  cmd("DevTourPrev", function()
-    tour.go(-1)
-  end, { desc = "dev: previous hunk of the change tour" })
-  cmd("DevTourDiff", tour.toggle_diff, { desc = "dev: toggle the inline diff of the tour hunk" })
+  cmd("DevReviewNext", function(o)
+    review.go(1, o.count)
+  end, { count = 0, desc = "dev: next hunk to review, or hunk number {count}" })
+  cmd("DevReviewPrev", function()
+    review.go(-1)
+  end, { desc = "dev: previous hunk to review" })
+  cmd("DevReviewDiff", review.toggle_diff, { desc = "dev: toggle the inline diff of the review hunk" })
+  cmd("DevReviewApprove", function(o)
+    if o.bang then
+      review.approve_file()
+    elseif o.range > 0 then
+      review.approve(o.line1, o.line2)
+    else
+      review.approve()
+    end
+  end, {
+    bang = true,
+    range = true,
+    desc = "dev: approve the review hunk under the cursor, those of the range, or with ! the whole file",
+  })
+  cmd("DevReviewApproveAll", review.approve_all, { desc = "dev: approve every change, once confirmed" })
+  cmd("DevReviewList", review.list, { desc = "dev: pick a hunk to review" })
+  cmd("DevReviewOrigin", review.origin, { desc = "dev: the prompt that made the review hunk, in the transcript" })
 end
 
 local function keymaps()
@@ -807,20 +842,31 @@ local function keymaps()
   end, "dev: send sketch with a note")
   vim.keymap.set({ "n", "x" }, "<leader>aa", function()
     M.ask()
-  end, { desc = "dev: ask in the panel, about the selection or tour hunk" })
+  end, { desc = "dev: ask in the panel, about the selection or review hunk" })
   map("<leader>ac", M.cancel, "dev: cancel")
   map("<leader>au", M.unqueue, "dev: unqueue the last prompt")
   map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the waiting permission")
   map("<leader>am", M.model, "dev: choose the model")
   map("<leader>ae", M.effort, "dev: choose the effort")
   map("<leader>n", function()
-    tour.go(1, vim.v.count)
-  end, "dev: next hunk of the change tour, or hunk number {count}")
+    review.go(1, vim.v.count)
+  end, "dev: next hunk to review, or hunk number {count}")
   map("<leader>N", function()
-    tour.go(-1)
-  end, "dev: previous hunk of the change tour")
+    review.go(-1)
+  end, "dev: previous hunk to review")
   map("<leader>at", top.toggle, "dev: what every agent is doing")
-  map("<leader>ad", tour.toggle_diff, "dev: toggle the inline diff of the tour hunk")
+  map("<leader>ad", review.toggle_diff, "dev: toggle the inline diff of the review hunk")
+  map("<leader>ay", function()
+    review.approve()
+  end, "dev: approve the review hunk under the cursor")
+  vim.keymap.set("x", "<leader>ay", function()
+    local first, last = vim.fn.line("v"), vim.fn.line(".")
+    vim.cmd("normal! \27")
+    review.approve(math.min(first, last), math.max(first, last))
+  end, { desc = "dev: approve the review hunks of the selection" })
+  map("<leader>aY", review.approve_file, "dev: approve every change of the file")
+  map("<leader>al", review.list, "dev: pick a hunk to review")
+  map("<leader>aj", review.origin, "dev: the prompt that made the review hunk, in the transcript")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -869,14 +915,14 @@ function M.setup(opts)
   local function highlights()
     activity.highlights()
     input.highlights()
-    tour.highlights()
+    review.highlights()
     top.highlights()
   end
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
-  tour.setup(group)
+  review.setup(group)
   conn.setup(M.opts.cmd)
   commands()
   if M.opts.keys then

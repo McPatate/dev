@@ -151,6 +151,8 @@ function M.highlights()
     DevFold = "Comment",
     DevPendingPrompt = "Comment",
     DevCompaction = "DiagnosticHint",
+    DevFollowOn = "DiagnosticOk",
+    DevFollowOff = "DiagnosticWarn",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -183,6 +185,8 @@ local function reset(v)
   v.plan, v.stream, v.empty, v.work_above = nil, nil, true, nil
   v.blocks, v.block, v.folds = {}, nil, nil
   v.prompts, v.pending, v.expanded = {}, {}, nil
+  -- The marks of `v.prompts` by the number of the turn they started.
+  v.turns = {}
   v.regions = {}
   v.compactions = {}
 end
@@ -345,7 +349,7 @@ function M.foldtext()
   return chunks
 end
 
-local expand
+local expand, update_follow
 
 --- The tool call on the cursor line of the current window, if any.
 local function tool_at_cursor(v)
@@ -419,6 +423,31 @@ local function view(root)
       local view = api.nvim_win_call(0, vim.fn.winsaveview)
       expand(v, tool_at_cursor(v))
       vim.fn.winrestview(view)
+      update_follow(v)
+    end,
+  })
+  -- Following depends on the window the user is in.
+  api.nvim_create_autocmd({ "WinEnter", "WinLeave" }, {
+    buf = buf,
+    callback = function()
+      vim.schedule(function()
+        update_follow(v)
+      end)
+    end,
+  })
+  -- Any window: one scrolled without being entered (mouse) has no buffer-local event.
+  api.nvim_create_autocmd("WinScrolled", {
+    callback = function()
+      if not api.nvim_buf_is_valid(buf) then
+        return true
+      end
+      for id in pairs(vim.v.event) do
+        local w = tonumber(id)
+        if w and api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == buf then
+          update_follow(v)
+          break
+        end
+      end
     end,
   })
   api.nvim_create_autocmd("BufLeave", {
@@ -438,6 +467,33 @@ end
 
 function M.buf(root)
   return view(root).buf
+end
+
+--- Whether the conversation of `root` follows its end (`on`) and output landed below while it
+--- did not (`unseen`); nil while no window shows it.
+function M.follow(root)
+  local v = views[root]
+  if not v then
+    return nil
+  end
+  if v.following == nil then
+    update_follow(v)
+  end
+  return v.following, v.unseen
+end
+
+--- Looks again whether the conversation of `root` follows its end; for a window opened on it.
+function M.update_follow(root)
+  if views[root] then
+    update_follow(views[root])
+  end
+end
+
+--- The line of the prompt of turn `turn` of `root`, nil when the conversation does not hold it.
+function M.prompt_row(root, turn)
+  local v = views[root]
+  local mark = v and v.turns[turn]
+  return mark and mark_row(v, mark) + 1
 end
 
 --- Moves the cursor of the current window `count` prompts down (up when negative) and puts
@@ -591,8 +647,33 @@ local function parse_regions(v)
   end
 end
 
+--- Whether window `w` follows the end of its conversation of `last` lines: its cursor is on the
+--- last line, or the user is not in it and its last line is on screen.
+local function following(w, last, current)
+  return api.nvim_win_get_cursor(w)[1] >= last or (w ~= current and vim.fn.line("w$", w) >= last)
+end
+
+--- Updates whether the windows of `v` follow its end (`v.following`, nil without a window) and
+--- the bar when that changed; reaching the end again sees what came below.
+function update_follow(v)
+  local wins = vim.fn.win_findbuf(v.buf)
+  local on
+  if #wins > 0 then
+    local last, current = api.nvim_buf_line_count(v.buf), api.nvim_get_current_win()
+    on = vim.iter(wins):any(function(w)
+      return following(w, last, current)
+    end)
+  end
+  local unseen = v.unseen and on == false
+  if on ~= v.following or unseen ~= v.unseen then
+    v.following, v.unseen = on, unseen
+    require("dev.input").refresh()
+  end
+end
+
 --- Runs `fn` with the buffer modifiable. Windows that showed the end keep showing it: those with
 --- the cursor on the last line, and those the user is not in whose last line was on screen.
+--- When none does, notes that output landed below.
 local function edit(v, fn)
   local buf = v.buf
   local last = api.nvim_buf_line_count(buf)
@@ -600,10 +681,12 @@ local function edit(v, fn)
   local wins = vim.fn.win_findbuf(buf)
   local follow = {}
   for _, w in ipairs(wins) do
-    if api.nvim_win_get_cursor(w)[1] >= last or (w ~= current and vim.fn.line("w$", w) >= last) then
+    if following(w, last, current) then
       follow[#follow + 1] = w
     end
   end
+  local away = #wins > 0 and #follow == 0 and not v.unseen
+  local tail = away and api.nvim_buf_get_lines(buf, last - 1, last, false)[1]
   vim.bo[buf].modifiable = true
   fn()
   vim.bo[buf].modifiable = false
@@ -641,6 +724,10 @@ local function edit(v, fn)
     if v.pending_mark then
       show_end(w)
     end
+  end
+  if away and (n > last or api.nvim_buf_get_lines(buf, n - 1, n, false)[1] ~= tail) then
+    v.unseen = true
+    require("dev.input").refresh()
   end
 end
 
@@ -1000,6 +1087,10 @@ local function prompt(v, u)
   end
   local row = append(v, lines)
   v.prompts[#v.prompts + 1] = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
+  local turn = tonumber(val(u.turn))
+  if turn then
+    v.turns[turn] = v.prompts[#v.prompts]
+  end
   local start = v.regions[1] and mark_row(v, v.regions[#v.regions]) or 0
   if row - start >= REGION_LINES then
     v.regions[#v.regions + 1] = v.prompts[#v.prompts]

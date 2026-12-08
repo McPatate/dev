@@ -185,6 +185,7 @@ function M.open(root)
   -- window and pulls the cursor up into view, away from the last line it must stay on to follow
   -- the stream.
   api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
+  require("dev.activity").update_follow(root)
   local pattern = vim.tbl_map(tostring, panel_wins(p))
   local closed = api.nvim_create_autocmd("WinClosed", {
     pattern = pattern,

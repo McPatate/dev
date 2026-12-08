@@ -7,9 +7,9 @@ local M = {}
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
 --- value, options }[]`), the live subagents (`{ id, name, tools, model?, effort? }[]`), the
---- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, and requests
---- queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, queue: function[]}>
+--- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, the number of
+--- hunks waiting for review, and requests queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, queue: function[]}>
 M.states = {}
 
 --- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
@@ -29,7 +29,7 @@ M.on_roots_changed = function() end
 M.on_exit = function() end
 
 --- Every root the daemon has something going on for, as `dev/roots` reports them:
---- `{ root, agent?, state, turns, queued, model?, effort?, subagents? }[]`.
+--- `{ root, agent?, state, turns, queued, model?, effort?, subagents?, review? }[]`.
 ---@type table[]
 M.roots = {}
 
@@ -148,7 +148,7 @@ local function on_update(_, params)
       st.session.turns = (st.session.turns or 0) + 1
     end
     require("dev.permission").drop(root)
-    require("dev.tour").stale(root)
+    require("dev.review").refresh(root)
   end
   M.on_update(root, u)
   require("dev.activity").apply(root, u, true)
@@ -187,7 +187,10 @@ function M.subscribe(root)
       return
     end
     local st = M.state(root)
-    st.session = val(result.session)
+    local session = val(result.session)
+    st.review = session and tonumber(val(session.review)) or st.review
+    -- Without an agent, the session only carries the review count.
+    st.session = session and val(session.agent) and session or nil
     st.turn_started = nil
     st.usage = st.session and val(st.session.usage)
     st.config = st.session and val(st.session.config)

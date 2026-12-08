@@ -230,57 +230,103 @@ local function raw_turn(root, params, reply)
   }, reply)
 end
 
--- Change sets for the tour: an agent turn, then an edit of the user. `toured` is the number of
--- segments reviewed so far.
+-- The net diff of the review: what the user approved (`before`) against what the daemon saw last
+-- (`after`). `dev/approve` changes `before`; `test/review` starts over.
 local a0 = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
-local a1 = "l1\nTWO\nl3\nl4\nl6\nl7\nl8\nNEW\nl9\nl10\n"
-local segments = {
-  {
-    id = "s1",
-    author = "agent",
-    agent = "claude",
-    turn = 4,
-    title = "fix the flaky test",
-    time = 1700000000,
-    files = {
-      { path = "src/a.lua", status = "M" },
-      { path = "src/img.png", status = "M" },
-      { path = "src/gone.lua", status = "M" },
+local a1 = "top1\ntop2\nl1\nTWO\nl3\nl4\nl6\nl7\nl8\nNEW\nNEW2\nl9\nl10\n"
+local function review_files()
+  return {
+    {
+      path = "src/a.lua",
+      status = "M",
+      before = a0,
+      after = a1,
+      -- In the order of the lines, as the daemon lists them: not by time.
+      origins = {
+        { author = "agent", agent = "Claude Code", turn = 6, title = "fix the red line" },
+        { author = "user" },
+        { author = "agent", agent = "Claude Code", turn = 4, title = "fix the flaky test\nand more" },
+      },
+      lines = {
+        { start = 1, count = 2, origin = 1 },
+        { start = 4, count = 1, origin = 2 },
+        { start = 10, count = 1, origin = 2 },
+        { start = 11, count = 1, origin = 0 },
+      },
     },
-  },
-  {
-    id = "s2",
-    author = "user",
-    time = 1700000100,
-    files = { { path = "src/a.lua", status = "M" }, { path = "src/c.lua", status = "A" } },
-  },
-}
-local contents = {
-  ["s1 src/a.lua"] = { before = a0, after = a1 },
-  ["s1 src/img.png"] = { before = vim.NIL, after = vim.NIL, skipped = "binary" },
-  ["s1 src/gone.lua"] = { before = "x\n", after = "y\n" },
-  ["s2 src/a.lua"] = { before = a1, after = "top1\ntop2\n" .. a1 },
-  ["s2 src/c.lua"] = { before = vim.NIL, after = "c1\nc2\n" },
-}
-local toured = 0
+    { path = "src/img.png", status = "M", skipped = "binary", before = "png0", after = "png1" },
+    { path = "src/gone.lua", status = "M", before = "x\n", after = "y\n" },
+    {
+      path = "src/c.lua",
+      status = "A",
+      before = vim.NIL,
+      after = "c1\nc2\n",
+      origins = { { author = "agent", agent = "Claude Code", turn = 99, title = "add c" } },
+      lines = { { start = 1, count = 2, origin = 0 } },
+    },
+    {
+      path = "src/d.lua",
+      status = "D",
+      before = "d1\nd2\n",
+      after = vim.NIL,
+    },
+  }
+end
+local reviewed = review_files()
+
+local function hunks_left()
+  local n = 0
+  for _, f in ipairs(reviewed) do
+    if f.skipped then
+      n = n + 1
+    else
+      local before, after = f.before == vim.NIL and "" or f.before, f.after == vim.NIL and "" or f.after
+      n = n + #vim.text.diff(before, after, { result_type = "indices" })
+    end
+  end
+  return n
+end
 
 local requests = {
-  ["dev/changes"] = function()
-    return { segments = vim.list_slice(segments, toured + 1) }
-  end,
-  ["dev/changeFile"] = function(params)
-    return contents[params.id .. " " .. params.path]
-  end,
-  ["dev/toured"] = function(params)
-    for i, s in ipairs(segments) do
-      if s.id == params.id then
-        toured = i
+  ["dev/review"] = function()
+    local files = {}
+    for _, f in ipairs(reviewed) do
+      if f.skipped or f.before ~= f.after then
+        files[#files + 1] = { path = f.path, status = f.status, skipped = f.skipped }
       end
     end
-    return vim.empty_dict()
+    return { files = files, hunks = hunks_left() }
   end,
-  ["test/untour"] = function()
-    toured = 0
+  ["dev/reviewFile"] = function(params)
+    for _, f in ipairs(reviewed) do
+      if f.path == params.path then
+        return {
+          before = f.before,
+          after = f.after,
+          origins = f.origins or {},
+          lines = f.lines or {},
+          skipped = f.skipped,
+        }
+      end
+    end
+    return nil, "no such file"
+  end,
+  ["dev/approve"] = function(params)
+    for _, f in ipairs(reviewed) do
+      if params.all then
+        f.skipped = nil
+        f.before = f.after
+      end
+      for _, a in ipairs(params.files or {}) do
+        if a.path == f.path then
+          f.before = a.content
+        end
+      end
+    end
+    return { hunks = hunks_left() }
+  end,
+  ["test/review"] = function()
+    reviewed = review_files()
     return vim.empty_dict()
   end,
   ["dev/saved"] = function()
@@ -307,7 +353,9 @@ local requests = {
   end,
   ["dev/subscribe"] = function(params)
     local session = vim.NIL
-    if #retained > 0 then
+    if session_extra.only then
+      session = session_extra.only
+    elseif #retained > 0 then
       session =
         vim.tbl_extend("force", { agent = "opencode", state = busy and "working" or "idle", turns = 1 }, session_extra)
     end
