@@ -2,17 +2,18 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommandInput, ClientCapabilities, ClientSessionCapabilities,
     CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, InitializeRequest,
-    LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, ToolCallLocation, ToolCallStatus,
+    LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
+    ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -21,7 +22,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Calls};
 use crate::registry::AgentSpec;
@@ -118,14 +119,23 @@ pub struct Started {
 
 pub type Ready = oneshot::Receiver<Result<Started, String>>;
 
+/// A generation no session had yet.
+pub fn next_generation() -> u64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Spawns `spec` in its own process group with cwd = root and drives the ACP
 /// connection in the background. `Ready` resolves once the ACP session exists:
-/// `restore` continued if the agent can, else a new one.
+/// `restore` continued if the agent can, else a new one. With `side`, the
+/// session is not the root's: its updates go to `side` alone, and its
+/// permission requests are cancelled.
 pub fn spawn(
     root: &Arc<Root>,
     spec: &AgentSpec,
     generation: u64,
     restore: Option<SessionId>,
+    side: Option<mpsc::UnboundedSender<Value>>,
 ) -> Result<(Session, Ready)> {
     let mut child = Command::new(&spec.command[0])
         .args(&spec.command[1..])
@@ -170,6 +180,7 @@ pub fn spawn(
         spec.id.clone(),
         generation,
         restore,
+        side,
         transport,
         child,
         ready_tx,
@@ -216,6 +227,7 @@ async fn drive(
     agent: String,
     generation: u64,
     restore: Option<SessionId>,
+    side: Option<mpsc::UnboundedSender<Value>>,
     transport: Lines<
         impl futures::Sink<String, Error = io::Error> + Send + 'static,
         impl futures::Stream<Item = io::Result<String>> + Send + 'static,
@@ -236,9 +248,16 @@ async fn drive(
                 let root = root.clone();
                 let replaying = replaying.clone();
                 let agent = agent.clone();
+                let side = side.clone();
                 let calls = Arc::new(Mutex::new(Calls::default()));
                 async move |notification: SessionNotification, _cx| {
                     if replaying.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(side) = &side {
+                        if let Some(update) = map_update(notification.update) {
+                            let _ = side.send(update);
+                        }
                         return Ok(());
                     }
                     let background = launches_in_background(&notification.update);
@@ -268,7 +287,13 @@ async fn drive(
         .on_receive_request(
             {
                 let root = root.clone();
+                let side = side.is_some();
                 async move |request: RequestPermissionRequest, responder, _cx| {
+                    if side {
+                        return responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ));
+                    }
                     let fields = &request.tool_call.fields;
                     let title = fields
                         .title

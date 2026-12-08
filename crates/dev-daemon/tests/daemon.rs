@@ -430,10 +430,10 @@ fn daemon_end_to_end() {
     assert_eq!(
         ids,
         [
-            "claude", "opencode", "gemini", "copilot", "codex", "pi", "custom"
+            "claude", "opencode", "gemini", "copilot", "codex", "pi", "agy", "custom"
         ]
     );
-    let custom = &agents["agents"][6];
+    let custom = &agents["agents"][7];
     assert_eq!(custom["available"], true);
 
     // Turn 1: sketch mode sends the uncommitted edit.
@@ -513,7 +513,7 @@ fn daemon_end_to_end() {
     assert!(!prompt.contains("print hello"), "{prompt}");
     assert!(!prompt.contains("<note>"));
 
-    // A different agent on the same root is refused.
+    // A different agent on the same root is refused: it takes a switch.
     let id = client.send(
         "dev/send",
         json!({ "root": root, "agent": "opencode", "raw": true, "note": "x" }),
@@ -522,7 +522,7 @@ fn daemon_end_to_end() {
         client.wait(id)["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("reset")
+            .contains("dev/switch")
     );
 
     // Replay from a second connection.
@@ -555,7 +555,7 @@ fn daemon_end_to_end() {
     }
     assert_eq!(
         live[0],
-        json!({ "kind": "turn_started", "mode": "raw", "note": "just say hi", "turn": 3 })
+        json!({ "kind": "turn_started", "mode": "raw", "note": "just say hi", "agent": "custom", "turn": 3 })
     );
     assert_eq!(echoed_prompt(&live), "just say hi");
 
@@ -3336,4 +3336,341 @@ fn subagents_keep_their_names_across_a_restart() {
         })
         .collect();
     assert_eq!(logged, expected);
+}
+
+/// A fixture whose daemon also has pi installed: the fake agent again, under its
+/// command's name, both resuming their sessions.
+fn two_agents(tag: &str) -> Fixture {
+    two_agents_with(tag, "", None)
+}
+
+/// [`two_agents`], the agents also given `flags`, and with a handover budget of
+/// `budget` characters.
+fn two_agents_with(tag: &str, flags: &str, budget: Option<&str>) -> Fixture {
+    let mut fixture = Fixture::with_agent(tag, " --resume --no-steering");
+    let bin = fixture.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(fake_agent(), bin.join("pi-acp")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    fixture.env = vec![
+        ("PATH".into(), format!("{}:{path}", bin.display())),
+        (
+            "FAKE_AGENT_FLAGS".into(),
+            format!("--resume --no-steering {flags}"),
+        ),
+    ];
+    if let Some(budget) = budget {
+        fixture
+            .env
+            .push(("DEV_HANDOVER_CHARS".into(), budget.into()));
+    }
+    fixture.restart(false);
+    fixture
+}
+
+fn switch(fixture: &Fixture, agent: &str) -> Value {
+    fixture.client().call(
+        "dev/switch",
+        json!({ "root": fixture.root(), "agent": agent }),
+    )
+}
+
+/// Runs a raw turn on the fixture's root; returns its live updates.
+fn raw_turn(fixture: &Fixture, note: &str) -> Vec<Value> {
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": fixture.root(), "raw": true, "note": note }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    updates(&notifications)
+}
+
+#[test]
+fn switching_agents_goes_on_with_one_conversation() {
+    let mut fixture = two_agents("switch");
+    let first = raw_turn(&fixture, "first");
+    assert_eq!(echoed_prompt(&first), "first");
+    let custom_session = thought(&first);
+    assert!(custom_session.ends_with("(new)"), "{custom_session}");
+
+    // A dry run tells what would be handed over and switches nothing.
+    let dry = fixture.client().call(
+        "dev/switch",
+        json!({ "root": fixture.root(), "agent": "pi", "dry_run": true }),
+    );
+    assert_eq!(dry["switched"], false);
+    assert!(dry["handover"]["tokens"].as_u64().unwrap() > 0, "{dry}");
+    assert_eq!(subscribe(&fixture)["session"]["agent"], "custom");
+
+    // Switching and switching back without a prompt hands over nothing.
+    let to_pi = switch(&fixture, "pi");
+    assert_eq!(
+        (
+            &to_pi["switched"],
+            &to_pi["from"],
+            &to_pi["handover"]["cut"]
+        ),
+        (&json!(true), &json!("custom"), &json!(false))
+    );
+    let back = switch(&fixture, "custom");
+    assert_eq!(back["handover"], Value::Null, "{back}");
+    let second = raw_turn(&fixture, "second");
+    assert_eq!(echoed_prompt(&second), "second");
+    assert_eq!(
+        thought(&second),
+        custom_session.replace("(new)", "(resumed)"),
+        "the custom session goes on"
+    );
+    assert!(second.iter().all(|u| u.get("handover").is_none()));
+
+    // The first prompt to an agent new here carries the conversation, the
+    // transcript keeping the prompt as typed.
+    switch(&fixture, "pi");
+    let third = raw_turn(&fixture, "third");
+    let echoed = echoed_prompt(&third);
+    assert!(
+        echoed.starts_with("<conversation_so_far>\nBefore this prompt"),
+        "{echoed}"
+    );
+    let first_at = echoed.find("User: first").expect("first handed over");
+    assert!(echoed[first_at..].contains("User: second"), "{echoed}");
+    assert!(
+        echoed
+            .contains("Custom ($DEV_AGENT_CMD) called a tool: Write agent_output.txt (completed)")
+    );
+    assert!(!echoed.contains("thinking in"), "no thoughts: {echoed}");
+    assert!(
+        echoed.ends_with("</conversation_so_far>\n\nthird"),
+        "{echoed}"
+    );
+    assert!(thought(&third).ends_with("(new)"));
+    let note = third
+        .iter()
+        .position(|u| u.get("handover").is_some())
+        .unwrap();
+    let started = third
+        .iter()
+        .position(|u| u["kind"] == "turn_started")
+        .unwrap();
+    assert!(note < started);
+    assert_eq!(third[note]["handover"]["agent"], "pi");
+    assert_eq!(third[started]["note"], "third");
+    assert_eq!(third[started]["agent"], "pi");
+    assert_eq!(echoed_prompt(&raw_turn(&fixture, "fourth")), "fourth");
+
+    // Across a restart, a return to a known agent resumes its session and
+    // hands over only what it missed.
+    fixture.restart(false);
+    let events = subscribe(&fixture)["events"].clone();
+    let switches: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e.get("switch").is_some())
+        .collect();
+    assert_eq!(switches.len(), 3);
+    assert_eq!(
+        switches[0]["text"],
+        "switched from Custom ($DEV_AGENT_CMD) to pi"
+    );
+    assert_eq!(switch(&fixture, "custom")["switched"], true);
+    let fifth = raw_turn(&fixture, "fifth");
+    let echoed = echoed_prompt(&fifth);
+    assert!(
+        echoed.starts_with("<conversation_so_far>\nSince your last turn"),
+        "{echoed}"
+    );
+    assert!(
+        echoed.contains("User: third") && echoed.contains("pi: ECHO:"),
+        "{echoed}"
+    );
+    assert!(echoed.contains("User: fourth"), "{echoed}");
+    let body = echoed.split("\n\n").nth(1).unwrap();
+    assert!(
+        body.starts_with("(switched from Custom ($DEV_AGENT_CMD) to pi)\nUser: third\n"),
+        "only the delta: {echoed}"
+    );
+    assert_eq!(
+        thought(&fifth),
+        custom_session.replace("(new)", "(resumed)")
+    );
+
+    // Over the budget, the most recent part is kept, and the note says so.
+    fixture
+        .env
+        .push(("DEV_HANDOVER_CHARS".into(), "300".into()));
+    fixture.restart(false);
+    assert_eq!(switch(&fixture, "pi")["handover"]["how"], "cut");
+    let sixth = raw_turn(&fixture, "sixth");
+    let echoed = echoed_prompt(&sixth);
+    assert!(
+        echoed.contains("[Earlier parts of the conversation were left out.]"),
+        "{echoed}"
+    );
+    assert!(!echoed.contains("User: fifth"), "{echoed}");
+    assert!(echoed.ends_with("PERMISSION:allow\n(switched from Custom ($DEV_AGENT_CMD) to pi)\n</conversation_so_far>\n\nsixth"), "{echoed}");
+    let note = sixth.iter().find(|u| u.get("handover").is_some()).unwrap();
+    assert_eq!(note["handover"]["cut"], true);
+    assert!(
+        note["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("earlier parts were left out")
+    );
+    assert!(
+        thought(&sixth).ends_with("(resumed)"),
+        "pi's session goes on"
+    );
+}
+
+#[test]
+fn a_switch_waits_for_the_running_turn() {
+    let fixture = two_agents("switchbusy");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let running = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "one" }),
+    );
+    let permission = client.permission();
+    let queued = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "two" }),
+    );
+    client.update(|u| u["kind"] == "queued");
+
+    let refused = fixture
+        .client()
+        .call_raw("dev/switch", json!({ "root": root, "agent": "pi" }));
+    assert!(
+        error_message(&refused).starts_with("a turn is running here"),
+        "{refused}"
+    );
+
+    client.allow(&permission);
+    let next = client.permission();
+    client.allow(&next);
+    assert_eq!(
+        client.response(running)["result"]["stop_reason"],
+        "end_turn"
+    );
+    assert_eq!(client.response(queued)["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.started_notes(), [json!("one"), json!("two")]);
+    assert_eq!(switch(&fixture, "pi")["switched"], true);
+}
+
+fn handover_note(updates: &[Value]) -> Value {
+    updates
+        .iter()
+        .find(|u| u["handover"]["tokens"].is_u64())
+        .cloned()
+        .expect("no handover note")
+}
+
+#[test]
+fn over_the_budget_a_stored_compaction_summary_stands_for_the_start() {
+    let fixture = two_agents_with("switchstored", "", Some("200"));
+    raw_turn(&fixture, "first");
+    let (response, _) = fixture
+        .client()
+        .turn(json!({ "root": fixture.root(), "raw": true, "note": "/compact" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    assert_eq!(switch(&fixture, "pi")["handover"]["how"], "summary_stored");
+    let second = raw_turn(&fixture, "second");
+    let echoed = echoed_prompt(&second);
+    let body = echoed.split("\n\n").nth(1).unwrap();
+    assert!(
+        body.starts_with("Summary of the conversation before: The user said hi.\n(switched"),
+        "{echoed}"
+    );
+    assert!(!echoed.contains("User: first"), "{echoed}");
+    assert_eq!(handover_note(&second)["handover"]["how"], "summary_stored");
+}
+
+#[test]
+fn over_the_budget_the_previous_agent_summarises_with_the_next_prompt() {
+    let fixture = two_agents_with("switchcompact", "--commands", Some("150"));
+    raw_turn(&fixture, "first");
+    let to_pi = switch(&fixture, "pi");
+    assert_eq!(to_pi["handover"]["how"], "summary_by_compaction", "{to_pi}");
+    assert_eq!(to_pi["handover"]["context"], 1000);
+    let events = subscribe(&fixture)["events"].clone();
+    let note = events.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(note["switch"]["handover"]["how"], "summary_by_compaction");
+
+    let second = raw_turn(&fixture, "second");
+    let echoed = echoed_prompt(&second);
+    let body = echoed.split("\n\n").nth(1).unwrap();
+    assert_eq!(
+        body,
+        "Summary of the conversation so far, by Custom ($DEV_AGENT_CMD):\nThe user said hi.\n\
+         (switched from Custom ($DEV_AGENT_CMD) to pi)\n</conversation_so_far>"
+    );
+    assert!(echoed.ends_with("\n\nsecond"));
+    let notes: Vec<&Value> = second
+        .iter()
+        .filter(|u| u.get("handover").is_some())
+        .collect();
+    assert_eq!(notes[0]["handover"]["how"], "summary_by_compaction");
+    assert!(
+        notes[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("the prompt waits")
+    );
+    assert_eq!(notes[1]["handover"]["how"], "summary_by_compaction");
+    let started = second
+        .iter()
+        .position(|u| u["kind"] == "turn_started")
+        .unwrap();
+    assert!(second.iter().position(|u| u == notes[1]).unwrap() < started);
+    assert!(
+        second.iter().all(|u| u["kind"] != "compaction"),
+        "the previous agent's compaction stays out of the transcript"
+    );
+}
+
+#[test]
+fn a_failed_summary_falls_back_to_the_most_recent_part() {
+    let fixture = two_agents_with("switchfail", "--commands --fail-compact", Some("150"));
+    raw_turn(&fixture, "first");
+    switch(&fixture, "pi");
+    let second = raw_turn(&fixture, "second");
+    let echoed = echoed_prompt(&second);
+    assert!(
+        echoed.contains("[Earlier parts of the conversation were left out.]"),
+        "{echoed}"
+    );
+    let note = handover_note(&second);
+    assert_eq!(note["handover"]["how"], "cut");
+    let text = note["text"].as_str().unwrap();
+    assert!(
+        text.contains("could not summarise it (Conversation too long)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cancelling_while_the_previous_agent_summarises_gives_the_prompt_back() {
+    let fixture = two_agents_with("switchcancel", "--commands --slow-compact", Some("150"));
+    raw_turn(&fixture, "first");
+    switch(&fixture, "pi");
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": fixture.root(), "raw": true, "note": "second" }),
+    );
+    client.update(|u| {
+        u["text"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("the prompt waits"))
+    });
+    fixture
+        .client()
+        .call("dev/cancel", json!({ "root": fixture.root() }));
+    let response = client.response(send);
+    assert!(
+        error_message(&response).contains("removed from the queue"),
+        "{response}"
+    );
+    assert!(client.started_notes().is_empty());
 }

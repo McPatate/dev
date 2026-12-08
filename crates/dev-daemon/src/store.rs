@@ -32,6 +32,44 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub preferences: BTreeMap<String, BTreeMap<String, String>>,
+    /// The native sessions of the agents the conversation was switched away
+    /// from, by agent id; `session_id` is the current agent's.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub sessions: BTreeMap<String, Known>,
+    /// The current agent has not seen the transcript after this `seq`: what
+    /// follows is handed over with its next prompt.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub handover: Option<u64>,
+    /// The last agent switched away from that had a native session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub previous: Option<String>,
+    /// Whether each agent offers `/compact`, as it last listed its commands.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub compacts: BTreeMap<String, bool>,
+}
+
+/// The native session of an agent the conversation was switched away from.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Known {
+    pub session_id: String,
+    /// The last `seq` of the transcript it has seen.
+    pub seen: u64,
 }
 
 /// A field that does not read as a `T` reads as its default, so it cannot make

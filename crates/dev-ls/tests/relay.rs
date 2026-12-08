@@ -126,7 +126,9 @@ fn relays_to_auto_spawned_daemon() {
         .collect();
     assert_eq!(
         ids,
-        ["claude", "opencode", "gemini", "copilot", "codex", "pi"]
+        [
+            "claude", "opencode", "gemini", "copilot", "codex", "pi", "agy"
+        ]
     );
 
     write(

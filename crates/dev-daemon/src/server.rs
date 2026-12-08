@@ -170,6 +170,13 @@ struct Resolve {
 }
 
 #[derive(Deserialize)]
+struct Switch {
+    agent: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
 struct SetConfig {
     id: String,
     value: String,
@@ -282,6 +289,7 @@ async fn handle(
         "dev/cancel" => {
             let root = daemon.root(&root_path(params)?);
             root.unqueue_all();
+            root.cancel_handover.notify_waiters();
             let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
             if let Some((cx, session_id)) = conn {
                 cx.send_notification(CancelNotification::new(session_id))
@@ -293,6 +301,11 @@ async fn handle(
         "dev/reset" => {
             daemon.root(&root_path(params)?).reset();
             json!({})
+        }
+        "dev/switch" => {
+            let root = daemon.root(&root_path(params)?);
+            let Switch { agent, dry_run } = parse(params)?;
+            root.switch(&daemon.registry, &agent, dry_run)?
         }
         "dev/setConfig" => {
             let root = daemon.root(&root_path(params)?);

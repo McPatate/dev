@@ -11,6 +11,9 @@
 //! either, its thought chunk names its session and how it got it (`new`,
 //! `resumed` or `loaded`).
 //!
+//! `--fail-compact` makes its `/compact` fail, `--slow-compact` makes it take a
+//! minute first.
+//!
 //! `--draft` also writes `agent_draft.txt` before asking for permission, so the
 //! turn has edited the root while it waits.
 //!
@@ -96,6 +99,9 @@ struct State {
     sets: u32,
     /// The client takes the compaction updates.
     compaction: bool,
+    /// Its compactions fail (`--fail-compact`), or take a minute (`--slow-compact`).
+    fail_compact: bool,
+    slow_compact: bool,
 }
 
 const EFFORTS: [(&str, &str); 4] = [
@@ -426,10 +432,23 @@ async fn run_turn(
     let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
     let prompt = text(&request.prompt);
     if prompt.starts_with("/compact") {
-        let (turn, structured) = {
+        let (turn, structured, fail, slow) = {
             let mut state = state.lock().unwrap();
             state.turns += 1;
-            (state.turns, state.compaction)
+            (
+                state.turns,
+                state.compaction,
+                state.fail_compact,
+                state.slow_compact,
+            )
+        };
+        if slow {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        let prompt = if fail {
+            format!("{prompt} [fail]")
+        } else {
+            prompt
         };
         compact(
             &cx,
@@ -714,6 +733,8 @@ async fn main() {
     };
     let state = Arc::new(Mutex::new(State {
         draft: flag("--draft"),
+        fail_compact: flag("--fail-compact"),
+        slow_compact: flag("--slow-compact"),
         config: flag("--config"),
         model: "sonnet".into(),
         effort: "medium".into(),

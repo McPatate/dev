@@ -14,7 +14,8 @@ use tokio::task::AbortHandle;
 
 use crate::changes::{Review, Running};
 use crate::contexts::poll::GitHub;
-use crate::registry::Registry;
+use crate::handover::{self, Rendered};
+use crate::registry::{self, Registry};
 use crate::replay::{Kept, Log};
 use crate::session::{self, Session};
 use crate::store::{self, Saved, Store};
@@ -22,7 +23,7 @@ use crate::wire::{self, RpcError};
 
 const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not finish";
 
-const UNQUEUED: &str = "removed from the queue";
+pub const UNQUEUED: &str = "removed from the queue";
 
 /// The daemon's own session option of the agents with [`AgentSpec::approvals`]:
 /// `all` answers every permission request with allow, `ask` (the default) asks.
@@ -237,6 +238,8 @@ pub struct Root {
     /// Held by a send from its steering attempt until it has entered, so sends
     /// reach the agent in the order they arrived.
     pub gate: tokio::sync::Mutex<()>,
+    /// Woken by `dev/cancel`: a send waiting for a handover gives its prompt back.
+    pub cancel_handover: Notify,
     state: Mutex<RootState>,
     changed: Arc<Notify>,
     /// How long its agent may sit idle with nobody subscribed before it is
@@ -397,6 +400,7 @@ impl Root {
         Self {
             path,
             gate: tokio::sync::Mutex::default(),
+            cancel_handover: Notify::new(),
             state: Mutex::new(state),
             changed,
             idle_stop,
@@ -658,6 +662,64 @@ impl Root {
             "permissions": state.permissions.values().map(|p| &p.params).collect::<Vec<_>>(),
         });
         let _ = outbox.send(Outgoing::Message(wire::response(id, result)));
+    }
+
+    /// The `dev/switch` result: goes on with the conversation with `agent`
+    /// unless it is the current one already or `dry_run`, telling what that
+    /// hands over to it with the next prompt. Refused while the agent is at
+    /// work, so that no turn is cut and no waiting send is lost.
+    pub fn switch(
+        self: &Arc<Self>,
+        registry: &Registry,
+        agent: &str,
+        dry_run: bool,
+    ) -> Result<Value, RpcError> {
+        let name = |id: &str| {
+            registry
+                .get(id)
+                .map_or_else(|| id.to_owned(), |s| s.name.clone())
+        };
+        let spec = registry
+            .get(agent)
+            .ok_or_else(|| RpcError::new(format!("unknown agent {agent}")))?;
+        if !registry::is_available(&spec.command[0]) {
+            return Err(RpcError::new(format!(
+                "{} is not installed: {} is not on the daemon's PATH",
+                spec.name, spec.command[0]
+            )));
+        }
+        let session = {
+            let mut state = self.state();
+            let from = state.agent().map(str::to_owned);
+            let handover = state.handover_estimate(agent, name);
+            let mut result = json!({ "agent": agent, "from": from, "handover": handover });
+            if dry_run || from.as_deref() == Some(agent) {
+                result["switched"] = false.into();
+                return Ok(result);
+            }
+            if let Some(busy) = state.at_work() {
+                return Err(RpcError::new(format!(
+                    "{busy}: switch once it is done, or cancel it first"
+                )));
+            }
+            let text = match &from {
+                Some(from) => format!("switched from {} to {}", name(from), spec.name),
+                None => format!("switched to {}", spec.name),
+            };
+            let note = json!({
+                "kind": "note",
+                "text": text,
+                "switch": { "from": from, "to": agent, "handover": result["handover"] },
+            });
+            let session = state.switch_agent(&self.path, agent, note);
+            self.settle(&mut state);
+            result["switched"] = true.into();
+            (session, result)
+        };
+        let (session, result) = session;
+        drop(session);
+        self.changed.notify_one();
+        Ok(result)
     }
 
     /// The root's `dev/roots` entry, with its subagents' tool counts when `tools`;
@@ -989,6 +1051,107 @@ impl RootState {
         }
     }
 
+    /// What the agent is busy with, if anything: a turn, with or without sends
+    /// waiting behind it, a permission request, a compaction or subagents.
+    pub fn at_work(&self) -> Option<&'static str> {
+        if self.busy {
+            Some("a turn is running here")
+        } else if !self.permissions.is_empty() {
+            Some("the agent waits for a permission answer")
+        } else if self.compacting() {
+            Some("the agent is compacting its context")
+        } else if self.subagents.iter().any(|s| s.live) {
+            Some("subagents still run here")
+        } else {
+            None
+        }
+    }
+
+    /// The transcript an agent that saw it up to `seq` has not seen, its
+    /// agents named by `name`.
+    pub fn render(&self, seq: u64, name: impl Fn(&str) -> String) -> Option<Rendered> {
+        handover::render(self.log.iter(), seq, name)
+    }
+
+    /// The agent whose compaction would summarize the conversation for `to`,
+    /// with its native session and the `seq` it saw up to: the current agent
+    /// or else the last one switched away from, if it is not `to`, has a
+    /// native session and offers `/compact`.
+    pub fn compactor(&self, to: &str) -> Option<(String, String, u64)> {
+        let (agent, session_id, seen) = match self.agent() {
+            Some(current) if current != to => (
+                current.to_owned(),
+                self.saved.session_id.clone()?,
+                self.saved.handover.unwrap_or(self.seq),
+            ),
+            _ => {
+                let previous = self.saved.previous.as_deref().filter(|p| *p != to)?;
+                let known = self.saved.sessions.get(previous)?;
+                (previous.to_owned(), known.session_id.clone(), known.seen)
+            }
+        };
+        (self.saved.compacts.get(&agent) == Some(&true)).then_some((agent, session_id, seen))
+    }
+
+    /// What a switch to `to` would hand over with the next prompt, as the
+    /// `dev/switch` result tells it; `None` for nothing.
+    pub fn handover_estimate(&self, to: &str, name: impl Fn(&str) -> String) -> Option<Value> {
+        let rendered = self.render(self.unseen_by(to), name)?;
+        let budget = handover::budget();
+        if let Some(handover) = rendered
+            .as_is(budget)
+            .or_else(|| rendered.summary_stored(budget))
+        {
+            return Some(handover.estimate());
+        }
+        if let Some((agent, _, _)) = self.compactor(to) {
+            let context = (self.agent() == Some(agent.as_str()))
+                .then(|| self.usage.as_ref()?["used"].as_u64())
+                .flatten();
+            return Some(handover::compaction_estimate(budget, context));
+        }
+        Some(rendered.cut(budget).estimate())
+    }
+
+    /// The `seq` after which `agent` has not seen the transcript, were the
+    /// conversation switched to it now.
+    pub fn unseen_by(&self, agent: &str) -> u64 {
+        if self.agent() == Some(agent) {
+            return self.saved.handover.unwrap_or(self.seq);
+        }
+        self.saved.sessions.get(agent).map_or(0, |known| known.seen)
+    }
+
+    /// Goes on with the conversation with `to`, an agent other than the current
+    /// one, and pushes `note` saying so: the current agent's native session is
+    /// kept for a return, `to`'s comes back if it had one, and what `to` has not
+    /// seen is handed over with its next prompt. Returns the session of the
+    /// agent switched away from, to drop once the lock is released.
+    pub fn switch_agent(&mut self, root: &Path, to: &str, note: Value) -> Option<Session> {
+        let seen = self.saved.handover.unwrap_or(self.seq);
+        if let (Some(from), Some(session_id)) = (
+            self.agent().map(str::to_owned),
+            self.saved.session_id.take(),
+        ) {
+            self.saved.previous = Some(from.clone());
+            self.saved
+                .sessions
+                .insert(from, store::Known { session_id, seen });
+        }
+        let known = self.saved.sessions.remove(to);
+        self.saved.handover = Some(known.as_ref().map_or(0, |known| known.seen));
+        self.saved.session_id = known.map(|known| known.session_id);
+        self.saved.agent = Some(to.to_owned());
+        self.usage = None;
+        self.config = None;
+        self.commands = None;
+        self.open.clear();
+        let session = self.session.take();
+        self.push(root, note);
+        self.save();
+        session
+    }
+
     /// The `approvals` preference of the root's agent, if it has one.
     fn approval(&self) -> Option<&str> {
         let preferences = self.saved.preferences.get(self.agent()?)?;
@@ -1138,6 +1301,12 @@ impl RootState {
     fn commands(&mut self, root: &Path, commands: Vec<Value>) {
         if self.commands.as_ref() == Some(&commands) {
             return;
+        }
+        if let Some(agent) = self.agent().map(str::to_owned) {
+            let compacts = commands.iter().any(|command| command["name"] == "compact");
+            if self.saved.compacts.insert(agent, compacts) != Some(compacts) {
+                self.save();
+            }
         }
         self.broadcast_update(
             root,

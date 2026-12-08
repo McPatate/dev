@@ -1,18 +1,18 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, SessionId};
 use agent_client_protocol::{Agent, UntypedMessage};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Running};
+use crate::handover::{self, How};
 use crate::registry::{self, AgentSpec};
 use crate::session;
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Entry, Root, RootState, with_client_id};
+use crate::state::{Daemon, Entry, Root, RootState, UNQUEUED, with_client_id};
 use crate::wire::RpcError;
 
 const DIFF_LIMIT: usize = 200_000;
@@ -40,6 +40,8 @@ struct Prepared {
     generation: u64,
     prompt: String,
     started: Value,
+    /// The `seq` the handover ahead of the prompt starts after, and its note.
+    handover: Option<(u64, Value)>,
     /// The work tree the prompt was built from, for the change sets.
     snapshot: Option<String>,
 }
@@ -115,6 +117,7 @@ pub async fn send(
         generation,
         prompt,
         started,
+        handover,
         snapshot,
     } = prepared;
     let turn = root.state().saved.turns + 1;
@@ -124,6 +127,9 @@ pub async fn send(
     }
     let mut started = started;
     started["turn"] = turn.into();
+    if let Some((_, note)) = &handover {
+        root.push(note.clone());
+    }
     root.push(started);
     let result = cx
         .send_request(PromptRequest::new(
@@ -172,6 +178,12 @@ pub async fn send(
             state.saved.baseline = baseline;
         }
         state.saved.turns += 1;
+        if let Some((seq, _)) = handover
+            && result.is_ok()
+            && state.saved.handover == Some(seq)
+        {
+            state.saved.handover = None;
+        }
         state.save();
         if let Err(error) = &result {
             let error = json!({ "kind": "error", "message": error.message });
@@ -251,7 +263,7 @@ fn agent<'a>(
     let id = match (wanted, current) {
         (Some(wanted), Some(current)) if wanted != current => {
             return Err(RpcError::new(format!(
-                "this root has a session with {current}; reset it to switch to {wanted}"
+                "the conversation here is with {current}: switch it to {wanted} first (dev/switch)"
             )));
         }
         (Some(wanted), _) => wanted,
@@ -340,8 +352,10 @@ async fn prepare(
     if let Some(id) = queue_id {
         started["queue_id"] = id.into();
     }
+    started["agent"] = spec.id.as_str().into();
     let started = with_client_id(started, params.client_id.as_deref());
     let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
+    let (prompt, handover) = hand_over(daemon, root, spec, prompt).await?;
     Ok(Prepared {
         agent: spec.id.clone(),
         cx,
@@ -349,8 +363,165 @@ async fn prepare(
         generation,
         prompt,
         started,
+        handover,
         snapshot,
     })
+}
+
+/// The display name of agent `id`.
+fn name(daemon: &Daemon, id: &str) -> String {
+    daemon
+        .registry
+        .get(id)
+        .map_or_else(|| id.to_owned(), |spec| spec.name.clone())
+}
+
+/// `prompt` with what `spec`'s agent has not seen of the conversation ahead of
+/// it, and the `seq` that starts after with the note telling how it went. A
+/// slash command goes alone: the handover waits for the next prompt. Over the
+/// budget without a stored summary, the previous agent compacts its session
+/// first, while the prompt waits; `dev/cancel` then gives the prompt back.
+async fn hand_over(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    spec: &AgentSpec,
+    prompt: String,
+) -> Result<(String, Option<(u64, Value)>), RpcError> {
+    let budget = handover::budget();
+    let (seq, rendered, compactor) = {
+        let mut state = root.state();
+        let Some(seq) = state.saved.handover else {
+            return Ok((prompt, None));
+        };
+        if prompt.trim_start().starts_with('/') {
+            return Ok((prompt, None));
+        }
+        let Some(rendered) = state.render(seq, |id| name(daemon, id)) else {
+            state.saved.handover = None;
+            state.save();
+            return Ok((prompt, None));
+        };
+        let compactor = state.compactor(&spec.id);
+        (seq, rendered, compactor)
+    };
+    let mut failure = None;
+    let ready = rendered
+        .as_is(budget)
+        .or_else(|| rendered.summary_stored(budget));
+    let handover = match (ready, compactor) {
+        (Some(handover), _) => handover,
+        (None, None) => rendered.cut(budget),
+        (None, Some((agent, session_id, seen))) => {
+            let by = name(daemon, &agent);
+            root.push(json!({
+                "kind": "note",
+                "text": format!(
+                    "{by} summarises the conversation for {}; the prompt waits",
+                    spec.name
+                ),
+                "handover": { "agent": spec.id, "how": "summary_by_compaction", "by": agent },
+            }));
+            let cancelled = root.cancel_handover.notified();
+            tokio::select! {
+                summary = summarize(daemon, root, &agent, session_id) => match summary {
+                    Ok(summary) => rendered.with_summary(&summary, &by, seen, budget),
+                    Err(error) => {
+                        tracing::warn!(root = %root.path.display(), "{error}");
+                        failure = Some(format!("{by} could not summarise it ({error})"));
+                        rendered.cut(budget)
+                    }
+                },
+                () = cancelled => {
+                    root.push(json!({
+                        "kind": "note",
+                        "text": "the summary was cancelled: the prompt is given back",
+                    }));
+                    return Err(RpcError::new(UNQUEUED));
+                }
+            }
+        }
+    };
+    let mut text = format!(
+        "handed over ~{} tokens of the conversation to {}",
+        handover.tokens(),
+        spec.name
+    );
+    match (handover.how, &failure) {
+        (How::SummaryStored, _) => {
+            text.push_str(": a stored compaction summary stands for the earlier part");
+        }
+        (How::SummaryByCompaction, _) => {
+            text.push_str(": a summary by the previous agent stands for the earlier part");
+        }
+        (How::Cut, Some(failure)) => {
+            text.push_str(&format!(": {failure}, so earlier parts were left out"));
+        }
+        (How::Cut, None) => text.push_str(": earlier parts were left out"),
+        (How::AsIs, _) => {}
+    }
+    let mut estimate = handover.estimate();
+    estimate["agent"] = spec.id.as_str().into();
+    if let Some(failure) = failure {
+        estimate["error"] = failure.into();
+    }
+    let note = json!({ "kind": "note", "text": text, "handover": estimate });
+    Ok((handover.prefix(&prompt), Some((seq, note))))
+}
+
+/// Has `agent` compact its native session `session_id`, run apart from the
+/// root's, and returns the summary it made.
+async fn summarize(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    agent: &str,
+    session_id: String,
+) -> Result<String, String> {
+    let spec = daemon
+        .registry
+        .get(agent)
+        .filter(|spec| registry::is_available(&spec.command[0]))
+        .ok_or_else(|| format!("{agent} is not installed"))?;
+    let (side, mut updates) = mpsc::unbounded_channel();
+    let restore = Some(SessionId::new(session_id));
+    let generation = session::next_generation();
+    let (session, ready) = session::spawn(root, spec, generation, restore, Some(side))
+        .map_err(|error| format!("{error:#}"))?;
+    let started = ready
+        .await
+        .unwrap_or_else(|_| Err("agent stopped while starting".into()))?;
+    if let Some(lost) = started.lost {
+        return Err(lost);
+    }
+    let compact = PromptRequest::new(started.session_id, vec![ContentBlock::from("/compact")]);
+    let response = started.cx.send_request(compact).block_task().await;
+    let mut summary = String::new();
+    let mut error = response.err().map(|error| error.to_string());
+    // Updates sent before the response may still be on their way.
+    while let Ok(Some(update)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), updates.recv()).await
+    {
+        match update["kind"].as_str() {
+            Some("compaction_summary") => {
+                summary.push_str(update["text"].as_str().unwrap_or_default());
+            }
+            Some("compaction") => {
+                if let Some(whole) = update["summary"].as_str().filter(|s| !s.is_empty()) {
+                    whole.clone_into(&mut summary);
+                }
+                if matches!(update["status"].as_str(), Some("failed" | "cancelled")) {
+                    let reason = update["error"].as_str().unwrap_or("it failed");
+                    error.get_or_insert_with(|| reason.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(session);
+    match error {
+        Some(error) => Err(error),
+        None if summary.trim().is_empty() => Err("its compaction gave no summary".into()),
+        None => Ok(summary),
+    }
 }
 
 async fn ensure_session(
@@ -358,7 +529,6 @@ async fn ensure_session(
     spec: &AgentSpec,
     epoch: u64,
 ) -> Result<(ConnectionTo<Agent>, SessionId, u64), RpcError> {
-    static GENERATION: AtomicU64 = AtomicU64::new(0);
     let ready = {
         let mut state = root.state();
         if let Some(session) = &state.session
@@ -366,9 +536,9 @@ async fn ensure_session(
         {
             return Ok((cx.clone(), id.clone(), session.generation));
         }
-        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = session::next_generation();
         let restore = state.saved.session_id.clone().map(SessionId::new);
-        let (session, ready) = session::spawn(root, spec, generation, restore)?;
+        let (session, ready) = session::spawn(root, spec, generation, restore, None)?;
         state.session = Some(session);
         (ready, generation)
     };
@@ -392,6 +562,10 @@ async fn ensure_session(
             if let Some(reason) = started.lost {
                 tracing::warn!(root = %root.path.display(), "{reason}");
                 state.saved.baseline = None;
+                // Switched to, it gets the whole conversation instead.
+                if state.saved.handover.is_some() {
+                    state.saved.handover = Some(0);
+                }
                 state.push(
                     &root.path,
                     json!({ "kind": "error", "message": format!(

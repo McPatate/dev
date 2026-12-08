@@ -30,6 +30,8 @@ const BUILTIN: &[(&str, &str, &[&str])] = &[
     ),
     ("codex", "Codex", &["codex-acp"]),
     ("pi", "pi", &["pi-acp"]),
+    // Asks per its own modes and `permissions` settings, like Claude Code.
+    ("agy", "Antigravity", &["agy", "acp"]),
 ];
 
 /// OpenCode allows every tool by default and has no classifier: ask for all
