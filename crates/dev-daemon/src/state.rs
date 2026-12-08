@@ -15,11 +15,10 @@ use tokio::task::AbortHandle;
 use crate::changes::{Review, Running};
 use crate::contexts::poll::GitHub;
 use crate::registry::Registry;
+use crate::replay::{Kept, Log};
 use crate::session::{self, Session};
 use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
-
-const LOG_LIMIT: usize = 2000;
 
 const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not finish";
 
@@ -241,7 +240,7 @@ pub struct Root {
 #[derive(Default)]
 pub struct RootState {
     seq: u64,
-    log: VecDeque<Value>,
+    log: Log,
     subscribers: HashMap<u64, Outbox>,
     pub session: Option<Session>,
     /// Persisted with [`RootState::save`].
@@ -303,8 +302,9 @@ struct Subagent {
     /// Its call returned at once while it goes on: it ends with the turn.
     background: bool,
     live: bool,
-    /// When it started, in unix seconds.
-    since: u64,
+    /// When it started, in unix seconds; `None` for one known from the log
+    /// alone, until it is live again.
+    since: Option<u64>,
 }
 
 /// A compaction of the agent's context.
@@ -1047,21 +1047,31 @@ impl RootState {
             _ => {}
         }
         let chunk = streamed(&update);
-        let merged = self.retain(update);
+        let kept = self.log.retain(update);
         if let Some(store) = &mut self.store {
-            let last = self.log.len() - 1;
-            if self.unstored && !merged {
-                store.append(self.seq, &self.saved, &self.log[last - 1]);
+            match kept {
+                Kept::Pushed | Kept::Merged => {
+                    if self.unstored
+                        && matches!(kept, Kept::Pushed)
+                        && let Some(run) = self.log.before_last()
+                    {
+                        store.append(self.seq, &self.saved, run);
+                    }
+                    if !chunk && let Some(last) = self.log.back() {
+                        store.append(self.seq, &self.saved, last);
+                    }
+                    self.unstored = chunk;
+                }
+                // The transcript keeps it, for a restore to fold it again.
+                Kept::Folded(update) => store.append(self.seq, &self.saved, &update),
+                Kept::Repeated => {}
             }
-            if !chunk {
-                store.append(self.seq, &self.saved, &self.log[last]);
-            }
-            self.unstored = chunk;
             if store.bloated(self.log.len()) {
                 let stored = self.log.len() - usize::from(self.unstored);
                 store.rewrite(self.seq, &self.saved, self.log.iter().take(stored));
             }
         }
+        self.log.trim();
     }
 
     /// Broadcasts `update` under the next `seq`; returns the notification.
@@ -1307,7 +1317,7 @@ impl RootState {
                     tools: 0,
                     background: true,
                     live: false,
-                    since: now(),
+                    since: None,
                 });
             }
             if let Some(subagent) = self.subagents.iter_mut().find(|s| s.id == parent) {
@@ -1315,6 +1325,7 @@ impl RootState {
                 if !subagent.live {
                     subagent.live = true;
                     subagent.background = true;
+                    subagent.since.get_or_insert_with(now);
                     changed = true;
                 }
             }
@@ -1330,7 +1341,7 @@ impl RootState {
                 let subagent = &mut self.subagents[index];
                 subagent.live = true;
                 subagent.background = false;
-                subagent.since = now();
+                subagent.since = Some(now());
                 changed = true;
                 index
             }
@@ -1343,7 +1354,7 @@ impl RootState {
                     tools: 0,
                     background: false,
                     live: true,
-                    since: now(),
+                    since: Some(now()),
                 });
                 changed = true;
                 self.subagents.len() - 1
@@ -1446,43 +1457,21 @@ impl RootState {
             .map(|call| call.title.as_str())
     }
 
-    /// The live subagents, as `dev/roots` and `dev/subscribe` show them.
+    /// The live subagents, as `dev/roots` and `dev/subscribe` show them: `since`
+    /// is when each started, in unix seconds, as `dev/top` gives a turn's start.
     fn subagents(&self, tools: bool) -> Vec<Value> {
         self.subagents
             .iter()
             .filter(|s| s.live)
             .map(|s| {
-                let mut subagent = json!({ "id": s.id, "name": s.name, "task": s.task });
+                let mut subagent =
+                    json!({ "id": s.id, "name": s.name, "task": s.task, "since": s.since });
                 if tools {
                     subagent["tools"] = s.tools.into();
                 }
                 subagent
             })
             .collect()
-    }
-
-    /// Keeps `update`, which carries its `seq`, for replay; true if it was merged.
-    /// A `message`, `thought` or `compaction_summary` chunk is appended to the
-    /// last retained entry when that entry has the same kind, `parent` and `id`,
-    /// which then takes the chunk's `seq`.
-    fn retain(&mut self, update: Value) -> bool {
-        if streamed(&update)
-            && let Some(last) = self.log.back_mut()
-            && last["kind"] == update["kind"]
-            && last.get("parent") == update.get("parent")
-            && last.get("id") == update.get("id")
-            && let (Some(Value::String(retained)), Some(text)) =
-                (last.get_mut("text"), update["text"].as_str())
-        {
-            retained.push_str(text);
-            last["seq"] = update["seq"].clone();
-            return true;
-        }
-        if self.log.len() == LOG_LIMIT {
-            self.log.pop_front();
-        }
-        self.log.push_back(update);
-        false
     }
 
     /// Rebuilds the log from a stored transcript and settles what the daemon that
@@ -1509,7 +1498,8 @@ impl RootState {
                     continue;
                 }
             }
-            self.retain(update);
+            self.log.retain(update);
+            self.log.trim();
         }
         // Subagents keep their names, should the agent go on with them.
         let named: Vec<(String, String)> = self
@@ -1519,17 +1509,23 @@ impl RootState {
             .filter_map(|update| Some((update["id"].as_str()?, update["name"].as_str()?)))
             .map(|(id, name)| (id.to_owned(), name.to_owned()))
             .collect();
+        let mut calls: HashMap<String, u64> = HashMap::new();
+        for update in self.log.iter().filter(|u| u["kind"] == "tool_call") {
+            if let Some(parent) = update["parent"].as_str() {
+                *calls.entry(parent.to_owned()).or_default() += 1;
+            }
+        }
         for (id, name) in named {
             match self.subagents.iter_mut().find(|s| s.id == id) {
                 Some(subagent) => subagent.name = name,
                 None => self.subagents.push(Subagent {
                     task: self.logged_title(&id),
+                    tools: calls.get(&id).copied().unwrap_or_default(),
                     id,
                     name,
-                    tools: 0,
                     background: false,
                     live: false,
-                    since: now(),
+                    since: None,
                 }),
             }
         }

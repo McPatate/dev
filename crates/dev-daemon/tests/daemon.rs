@@ -1920,9 +1920,19 @@ fn usage_is_kept_live_but_not_logged() {
     }
 }
 
-/// The live subagents `dev/roots` lists for the fixture's root.
+/// The live subagents `dev/roots` lists for the fixture's root, without when
+/// each started.
 fn listed_subagents(client: &mut Client) -> Value {
-    client.call("dev/roots", json!({}))["roots"][0]["subagents"].clone()
+    sinceless(client.call("dev/roots", json!({}))["roots"][0]["subagents"].clone())
+}
+
+/// `subagents` without their `since`, which each must have.
+fn sinceless(mut subagents: Value) -> Value {
+    for subagent in subagents.as_array_mut().unwrap() {
+        let since = subagent.as_object_mut().unwrap().remove("since");
+        assert!(since.and_then(|s| s.as_u64()).is_some(), "{subagents:?}");
+    }
+    subagents
 }
 
 #[test]
@@ -1956,7 +1966,10 @@ fn subagents_are_tagged_and_tracked() {
     let name = subagent_name("task-1");
     let live = json!([{ "id": "task-1", "name": name, "task": "Explore the code", "tools": 1 }]);
     assert_eq!(listed_subagents(&mut fixture.client()), live);
-    assert_eq!(subscribe(&fixture)["session"]["subagents"], live);
+    assert_eq!(
+        sinceless(subscribe(&fixture)["session"]["subagents"].clone()),
+        live
+    );
     let watched = watcher.find(|m| {
         m["method"] == "dev/roots"
             && m["params"]["roots"][0]["subagents"][0]["task"] == "Explore the code"
@@ -1994,6 +2007,71 @@ fn subagents_are_tagged_and_tracked() {
             (json!("\nsubagent reported"), Value::Null),
         ]
     );
+}
+
+/// The replayed events of a subagent: `(kind, id, status)` of each.
+fn subagent_events(events: &Value) -> Vec<(String, String, String)> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e.get("parent").is_some() && e["kind"] != "message" && e["kind"] != "thought")
+        .map(|e| {
+            let text = |key: &str| e[key].as_str().unwrap_or_default().to_owned();
+            (text("kind"), text("id"), text("status"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_subagent_call_replays_as_one_tool_call_with_its_last_state() {
+    let mut fixture = Fixture::with_agent("subreplay", " --resume");
+    let root = fixture.root().to_owned();
+    fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "[subagent] go" }));
+    let events = subscribe(&fixture)["events"].clone();
+    let completed = |id: &str| {
+        (
+            "tool_call".to_owned(),
+            id.to_owned(),
+            "completed".to_owned(),
+        )
+    };
+    assert_eq!(
+        subagent_events(&events),
+        [completed("sub-1-1"), completed("sub-1-2")],
+        "{events}"
+    );
+    let replayed = events.as_array().unwrap();
+    let call = replayed.iter().find(|e| e["id"] == "sub-1-1").unwrap();
+    assert_eq!(call["tool_name"], "Read", "{call}");
+    assert_eq!(call["title"], "Read sub-1-1.rs", "{call}");
+    // The main agent's updates stay as they came.
+    let main_updates = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "tool_call_update" && e.get("parent").is_none())
+            .count()
+    };
+    assert!(main_updates(replayed) >= 2, "{events}");
+
+    // A restart rebuilds the same replay, and the transcript then keeps it alone.
+    fixture.restart(false);
+    let restored = subscribe(&fixture)["events"].clone();
+    assert_eq!(restored, events);
+    let transcript = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .map(|entry| {
+            std::fs::read_to_string(entry.unwrap().path().join("transcript.jsonl")).unwrap()
+        })
+        .collect::<String>();
+    let stored: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(stored, *replayed);
+    assert_eq!(subagent_events(&Value::from(stored)).len(), 2);
 }
 
 #[test]
@@ -2513,6 +2591,15 @@ fn top_shows_what_runs_now() {
     for since in [&top["since"], &top["subagents"][0]["since"]] {
         assert!((before..=after).contains(&since.as_u64().unwrap()), "{top}");
     }
+    // `dev/roots` and `dev/subscribe` give the subagent's start as `dev/top` does.
+    let started = &top["subagents"][0]["since"];
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(
+        &roots["roots"][0]["subagents"][0]["since"], started,
+        "{roots}"
+    );
+    let session = subscribe(&fixture)["session"].clone();
+    assert_eq!(&session["subagents"][0]["since"], started, "{session}");
     assert!(top["pid"].as_u64().is_some(), "{top}");
     assert!(top["cpu"].as_f64().is_some(), "{top}");
     assert!(top["rss"].as_u64().unwrap() > 0, "{top}");

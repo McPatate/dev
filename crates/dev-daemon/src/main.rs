@@ -1,6 +1,7 @@
 mod changes;
 mod contexts;
 mod registry;
+mod replay;
 mod server;
 mod session;
 mod snapshot;
