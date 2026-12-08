@@ -26,6 +26,8 @@ local cancelled = false
 local cancel_order = "updates"
 -- Merged into the session `dev/subscribe` returns.
 local session_extra = {}
+-- What `dev/switch` answers; set by `test/switch`.
+local switching
 -- What `dev/top` answers; set by `test/top`.
 local top = { roots = {} }
 local exit = false
@@ -523,6 +525,27 @@ local requests = {
   ["dev/reset"] = function()
     retained = {}
     return vim.empty_dict()
+  end,
+  -- Answers as `test/switch` set: `{ from, handover?, error? }`; a real switch notes it.
+  ["test/switch"] = function(params)
+    switching = params
+    return vim.empty_dict()
+  end,
+  ["dev/switch"] = function(params)
+    local s = switching or {}
+    if s.error then
+      return nil, s.error
+    end
+    local result = { agent = params.agent, from = s.from or vim.NIL, handover = s.handover or vim.NIL }
+    result.switched = not params.dry_run and s.from ~= params.agent
+    if result.switched then
+      update(params.root, {
+        kind = "note",
+        text = ("switched from %s to %s"):format(s.from, params.agent),
+        switch = { from = s.from or vim.NIL, to = params.agent, handover = result.handover },
+      })
+    end
+    return result
   end,
   ["dev/permissionReply"] = function(params)
     local k = permission_waiters[params.id]

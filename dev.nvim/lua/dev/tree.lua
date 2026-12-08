@@ -3,7 +3,8 @@ local api = vim.api
 --- A tree of the files of the walk in use (the agent's changes, or the GitHub diff), on the left
 --- of the editor windows: each file with its number in the walk and its state, the file the walk
 --- is at marked, the walk named on top. It follows the walk, and never narrows the panel, which
---- keeps the whole width under it.
+--- keeps the whole width under it. It opens by itself, without the cursor, when a walk goes
+--- to a file, unless the user closed it in this editor session.
 local M = {}
 
 M.WIDTH = 32
@@ -14,6 +15,9 @@ local ns = api.nvim_create_namespace("dev.tree")
 --- (`{ dir = path }` or `{ slot }`), `collapsed` the directories closed by the user, `n` the file
 --- the walk was at when last drawn.
 local view = { collapsed = {} }
+
+--- The user closed the tree: a walk does not open it again until a toggle does.
+local dismissed = false
 
 function M.highlights()
   local links = {
@@ -232,25 +236,33 @@ local function buffer()
   return buf
 end
 
-function M.close()
-  if view.win and api.nvim_win_is_valid(view.win) then
-    pcall(api.nvim_win_close, view.win, true)
-  end
+--- Closes the tree; `quiet` when the user did not ask for it.
+local function close(quiet)
+  local win = view.win
   view.win = nil
+  if win and api.nvim_win_is_valid(win) then
+    pcall(api.nvim_win_close, win, true)
+  end
+  if not quiet then
+    dismissed = true
+  end
 end
 
---- Opens the tree on the left of the editor windows and moves the cursor there, starting the
---- walk of the review of the current root unless one runs.
-function M.open()
-  if is_open() then
-    return api.nvim_set_current_win(view.win)
+function M.close()
+  close()
+end
+
+--- Opens the tree on the left of the editor windows; with `focus`, moves the cursor there and
+--- starts the walk of the review of the current root unless one runs.
+local function open(focus)
+  close(true)
+  if focus then
+    -- The review of the root of the current buffer, before the cursor leaves it.
+    require("dev.review").walk_start()
   end
-  M.close()
-  -- The review of the root of the current buffer, before the cursor leaves it.
-  require("dev.review").walk_start()
   local panel = require("dev.panel")
   local buf = buffer()
-  local win = api.nvim_open_win(buf, true, { split = "left", win = -1, width = M.WIDTH })
+  local win = api.nvim_open_win(buf, focus, { split = "left", win = -1, width = M.WIDTH })
   for name, value in pairs({
     winfixwidth = true,
     number = false,
@@ -272,13 +284,31 @@ function M.open()
     pattern = tostring(win),
     once = true,
     callback = function()
+      -- Closed by the user (`:q`, `<C-w>o`), not by `close`.
       if view.win == win then
         view.win = nil
+        dismissed = true
       end
     end,
   })
   panel.fit()
-  draw(true)
+  draw(focus)
+end
+
+--- Opens the tree and moves the cursor there; the walk opens it by itself again.
+function M.open()
+  dismissed = false
+  if is_open() then
+    return api.nvim_set_current_win(view.win)
+  end
+  open(true)
+end
+
+--- A walk went to a file: opens the tree, without the cursor, unless the user closed it.
+function M.walked()
+  if not (dismissed or is_open()) then
+    open(false)
+  end
 end
 
 function M.toggle()

@@ -23,6 +23,8 @@ local defaults = {
   ---@type false|{ command: string?, interval: number? }|nil status pane under the input box;
   --- nil = Claude Code's `statusLine` command when one is configured, false = none
   statusline = nil,
+  --- Show the landing page when nvim starts with no file, unless another start screen is set up.
+  landing = true,
 }
 
 M.opts = vim.deepcopy(defaults)
@@ -49,7 +51,11 @@ local function saved_agent()
   return saved or nil
 end
 
+--- The agent chosen in this editor with `:DevAgent`, over the `agent` option.
+local picked
+
 local function save_agent(id)
+  picked = id
   local path = agent_file()
   vim.fn.mkdir(vim.fs.dirname(path), "p")
   vim.fn.writefile({ id }, path)
@@ -72,23 +78,44 @@ local function available_agents(root, cb)
   end)
 end
 
-local function pick_agent(list, cb)
+local model_of
+
+--- Asks which of the agents `list` to use, marking `current` (an id) and saying each one's model
+--- where known.
+local function pick_agent(list, cb, current)
   permission.select(list, {
     prompt = "dev agent> ",
     kind = "dev.agent",
     format_item = function(a)
-      return a.name
+      local text = (current and (a.id == current and "● " or "  ") or "") .. a.name
+      local model = model_of(a)
+      return model and ("%s — %s"):format(text, model) or text
     end,
   }, function(choice)
     cb(choice and choice.id)
   end)
 end
 
+--- The agent of the conversation of `root`, if it has one.
+local function current_agent(root)
+  local st = conn.states[root]
+  if st and st.session and st.session.agent then
+    return st.session.agent
+  end
+  for _, r in ipairs(conn.roots) do
+    if r.root == root and conn.val(r.agent) then
+      return conn.val(r.agent)
+    end
+  end
+  return st and st.agent
+end
+
 --- Calls `cb(agent_id_or_nil)` with the agent to send to; asks once if nothing was chosen yet
 --- and several agents are available. Calls `dismissed()` instead if the user dismisses that
 --- question.
 local function resolve_agent(root, cb, dismissed)
-  local id = M.opts.agent or saved_agent()
+  -- The conversation goes on with its agent: the daemon refuses a send to another one.
+  local id = current_agent(root) or picked or M.opts.agent or saved_agent()
   if id then
     return cb(id)
   end
@@ -300,7 +327,7 @@ end
 --- Name of the agent the next send of `root` goes to, as far as known.
 function input.agent_name(root)
   local st = conn.states[root]
-  local id = st and (st.session and st.session.agent or st.agent) or M.opts.agent or saved_agent()
+  local id = st and (st.session and st.session.agent or st.agent) or picked or M.opts.agent or saved_agent()
   local agent = id and conn.agents[id]
   return agent and agent.name or id or "agent"
 end
@@ -364,6 +391,12 @@ local function config_option(root, id, category)
       return o
     end
   end
+  -- An agent that names the option after its category (`thought_level`) without saying it.
+  for _, o in ipairs(category and options or {}) do
+    if o.id == category then
+      return o
+    end
+  end
 end
 
 --- Name of the current choice of config option `o`.
@@ -383,6 +416,26 @@ local function model_effort(root)
   return chosen(config_option(root, "model", "model")) or conn.val(entry.model),
     chosen(config_option(root, "effort", "thought_level")) or conn.val(entry.effort),
     chosen(config_option(root, "mode", "mode")) or conn.val(entry.mode)
+end
+
+--- The model agent `a` (a `dev/agents` entry) runs, as far as this editor knows: its session's
+--- here, else the one it runs at another root, else what the daemon says of it.
+function model_of(a)
+  local root = conn.root()
+  local st = conn.states[root]
+  local here = st and (st.session and st.session.agent or st.agent)
+  if here == a.id then
+    local model = model_effort(root)
+    if model then
+      return model
+    end
+  end
+  for _, r in ipairs(conn.roots) do
+    if conn.val(r.agent) == a.id and conn.val(r.model) then
+      return conn.val(r.model)
+    end
+  end
+  return conn.val(a.model)
 end
 
 --- The settings the input of each root showed when the daemon restarted: `{ agent, text? }`.
@@ -635,21 +688,61 @@ function M.toggle()
   panel.toggle(root)
 end
 
---- The agent of the conversation of `root`, if it has one.
-local function session_agent(root)
-  local st = conn.states[root]
-  local entry = vim.iter(conn.roots):find(function(r)
-    return r.root == root
-  end)
-  return st and st.session and st.session.agent or entry and conn.val(entry.agent)
-end
+local session_agent = current_agent
 
 local function agent_label(id)
   return conn.agents[id] and conn.agents[id].name or id
 end
 
---- Asks which agent to use for later sends and remembers the choice. The conversation of the
---- current root goes on with its agent: another one starts a new conversation, once confirmed.
+--- What handing the conversation over to `to` costs, as `dev/switch` estimates it (`h`), in
+--- the words of the question asked before switching.
+local function handover_text(h, from, to)
+  local tokens = activity.compact(tonumber(conn.val(h.tokens)) or 0)
+  if h.how == "summary_by_compaction" then
+    local context = tonumber(conn.val(h.context))
+    return ("%s will first summarise its %s for %s when you send your next prompt"):format(
+      agent_label(from),
+      context and ("~%s tokens"):format(activity.compact(context)) or "conversation",
+      agent_label(to)
+    )
+  end
+  local text = ("switching hands over ~%s tokens of the conversation to %s with your next prompt"):format(
+    tokens,
+    agent_label(to)
+  )
+  if h.how == "cut" then
+    text = text .. ", earlier parts left out"
+  elseif h.how == "summary_stored" then
+    text = text .. ", from its stored summary"
+  end
+  return text
+end
+
+--- Shows that the conversation of `root` goes on with agent `to`: its options, commands and
+--- usage were the previous agent's; the new one tells its own once it runs.
+local function switched(root, to)
+  local st = conn.state(root)
+  if st.session then
+    st.session.agent = to
+  end
+  st.agent = to
+  st.config, st.commands, st.usage = nil, nil, nil
+  for _, r in ipairs(conn.roots) do
+    if r.root == root then
+      r.agent, r.model, r.effort, r.mode = to, nil, nil, nil
+    end
+  end
+  carried[root] = nil
+  input.hint(root)
+  input.refresh()
+  vim.cmd.redrawstatus()
+end
+
+conn.on_switch = switched
+
+--- Asks which agent to go on with and switches the conversation of the current root to it, once
+--- confirmed when that hands the conversation over; the choice is also the agent of the roots
+--- without one yet.
 function M.select_agent()
   local root = conn.root()
   available_agents(root, function(list)
@@ -657,26 +750,38 @@ function M.select_agent()
       conn.notify_error("no agent available")
       return
     end
+    local current = session_agent(root) or conn.states[root] and conn.states[root].agent
     pick_agent(list, function(id)
       if not id then
         return
       end
-      local current = session_agent(root)
-      if not current or current == id then
-        return save_agent(id)
+      save_agent(id)
+      if id == current then
+        return
       end
-      local question = ("dev: the conversation here is with %s; start a new conversation with %s?"):format(
-        agent_label(current),
-        agent_label(id)
-      )
-      permission.select({ "yes", "no" }, { prompt = question, kind = "dev.confirm" }, function(choice)
-        if choice == "yes" then
-          M.reset(function()
-            save_agent(id)
-          end)
+      local function switch()
+        conn.request(root, "dev/switch", { root = root, agent = id }, function(err, r)
+          if not err and r and r.switched then
+            switched(root, id)
+          end
+        end)
+      end
+      conn.request(root, "dev/switch", { root = root, agent = id, dry_run = true }, function(err, r)
+        local h = not err and r and conn.val(r.handover)
+        if err or not r then
+          return
         end
+        if not h then
+          return switch()
+        end
+        local question = ("dev: switch to %s? %s"):format(agent_label(id), handover_text(h, conn.val(r.from), id))
+        permission.select({ "yes", "no" }, { prompt = question, kind = "dev.confirm" }, function(choice)
+          if choice == "yes" then
+            switch()
+          end
+        end)
       end)
-    end)
+    end, current or picked or M.opts.agent or saved_agent())
   end)
 end
 
@@ -905,19 +1010,7 @@ local function commands()
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
-  cmd("DevAgents", function(o)
-    if o.args == "" then
-      agents.toggle()
-    else
-      agents.set(o.args)
-    end
-  end, {
-    nargs = "?",
-    complete = function()
-      return { "auto", "open", "closed" }
-    end,
-    desc = "dev: the agents strip beside the conversation: keep it open or closed, or auto",
-  })
+  cmd("DevAgents", agents.toggle, { desc = "dev: show or hide the agents strip beside the conversation" })
   cmd("DevReviewTree", function()
     require("dev.tree").toggle()
   end, { desc = "dev: toggle the tree of the files of the review" })
@@ -984,6 +1077,7 @@ local function keymaps()
   map("<leader>am", M.model, "dev: choose the model")
   map("<leader>ae", M.effort, "dev: choose the effort")
   map("<leader>aM", M.mode, "dev: choose the permission mode")
+  map("<leader>aA", M.select_agent, "dev: switch the agent (Claude Code, opencode, pi, ...)")
   map("<leader>n", function()
     review.go(1, vim.v.count)
   end, "dev: next file to review, or file number {count}")
@@ -997,7 +1091,7 @@ local function keymaps()
     review.hunk(-1)
   end, "dev: previous hunk of the file to review")
   map("<leader>at", top.toggle, "dev: what every agent is doing")
-  map("<leader>ag", agents.toggle, "dev: keep the agents strip open, or closed")
+  map("<leader>ag", agents.toggle, "dev: show or hide the agents strip")
   map("<leader>af", function()
     require("dev.tree").toggle()
   end, "dev: toggle the tree of the files of the review")
@@ -1073,11 +1167,24 @@ function M.setup(opts)
     top.highlights()
     agents.highlights()
     require("dev.tree").highlights()
+    if package.loaded["dev.landing"] then
+      require("dev.landing").highlights()
+    end
   end
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
+  -- At UIEnter, as other start screens: by then stdin is read and a session restored.
+  if M.opts.landing and vim.v.vim_did_enter == 0 and vim.fn.argc(-1) == 0 then
+    api.nvim_create_autocmd("UIEnter", {
+      group = group,
+      once = true,
+      callback = function()
+        require("dev.landing").start()
+      end,
+    })
+  end
   review.setup(group)
   panel.setup(group)
   agents.setup(group)

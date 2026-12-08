@@ -39,6 +39,9 @@ local review
 --- started in; why a root has no GitHub diff to review.
 local reviews = {}
 local chosen, no_pr = {}, {}
+--- The context entry each `no_pr` was found for: another entry (the contexts listed again, the
+--- root now a PR's) may have a diff.
+local no_pr_for = {}
 --- The files left in the PR of the roots whose PR review is not loaded: `{ files?, number?,
 --- stale?, asking? }`, asked again at the next redraw once stale.
 local pr_left = {}
@@ -90,13 +93,25 @@ local function abs(path)
   return review.root .. "/" .. path
 end
 
---- What `root` reviews: the GitHub walk once picked in a PR or branch context, else the agent's
---- changes.
+--- What `root` reviews: outside a PR or branch context the agent's changes; in one, the walk
+--- the user picked in this editor session, else the agent's changes while they hold something
+--- and the GitHub diff when they do not.
 local function source_of(root)
-  if chosen[root] == "pr" and require("dev.pr.context").github(root) then
-    return "pr"
+  local c = require("dev.pr.context").github(root)
+  if not c then
+    return "changes"
   end
-  return "changes"
+  if no_pr[root] and no_pr_for[root] ~= c then
+    no_pr[root], no_pr_for[root] = nil, nil
+  end
+  if chosen[root] then
+    return chosen[root]
+  end
+  local st = conn.states[root]
+  if no_pr[root] or st and (tonumber(st.review) or 0) > 0 then
+    return "changes"
+  end
+  return "pr"
 end
 
 local function pr_name(root)
@@ -113,8 +128,33 @@ local function place(r, n)
   return ("%s%s%d/%d"):format(name(r), r.source == "pr" and " · " or " ", n, r.walk.total)
 end
 
-local function nothing(r)
-  return r.source == "pr" and name(r) .. ": nothing to review" or "nothing to review"
+--- Says that `r` has nothing to review, and what the other walk of its context has, with the
+--- key to it: the PR's files asked first when not known.
+local function say_nothing(r)
+  local text = r.source == "pr" and name(r) .. ": nothing to review" or "nothing to review"
+  local root = r.root
+  local function say(n, where)
+    if n and n > 0 then
+      text = ("%s · %d file%s in %s (<leader>av)"):format(text, n, n == 1 and "" or "s", where)
+    end
+    notify(text)
+  end
+  if not require("dev.pr.context").github(root) then
+    return notify(text)
+  end
+  if r.source == "pr" then
+    local st = conn.states[root]
+    local c = reviews[root] and reviews[root].changes
+    local n = st and (tonumber(st.review) or 0) > 0 and (c and c.files and not c.stale and c.left or st.files)
+    return say(n, "the agent's changes")
+  end
+  local other = reviews[root] and reviews[root].pr
+  if other and other.files and not other.stale and not other.loading then
+    return say(other.left, pr_name(root))
+  end
+  conn.request(root, "dev/pr/review", { root = root }, function(err, res)
+    say(not err and res and #(conn.val(res.files) or {}) or nil, pr_name(root))
+  end, true)
 end
 
 local function all_done(r)
@@ -128,21 +168,29 @@ local function draw()
     end
   end
   drawn = {}
-  if header then
+  if header and api.nvim_buf_is_valid(header.buf) then
     api.nvim_buf_set_extmark(header.buf, ns, header.row - 1, 0, {
       virt_text = { { header.text, "DevReviewHeader" } },
       virt_text_pos = "eol",
+      strict = false,
     })
     drawn[header.buf] = true
   end
+  -- `strict = false`: a buffer can have lost lines (reloaded after an edit) since its diff was computed.
   for _, d in ipairs(diffs) do
-    if #d.lines > 0 then
-      api.nvim_buf_set_extmark(d.buf, ns, d.anchor - 1, 0, { virt_lines = d.lines, virt_lines_above = d.above })
+    if api.nvim_buf_is_valid(d.buf) then
+      if #d.lines > 0 then
+        api.nvim_buf_set_extmark(d.buf, ns, d.anchor - 1, 0, {
+          virt_lines = d.lines,
+          virt_lines_above = d.above,
+          strict = false,
+        })
+      end
+      for _, row in ipairs(d.rows) do
+        api.nvim_buf_set_extmark(d.buf, ns, row - 1, 0, { line_hl_group = "DevReviewAdd", strict = false })
+      end
+      drawn[d.buf] = true
     end
-    for _, row in ipairs(d.rows) do
-      api.nvim_buf_set_extmark(d.buf, ns, row - 1, 0, { line_hl_group = "DevReviewAdd" })
-    end
-    drawn[d.buf] = true
   end
 end
 
@@ -164,12 +212,17 @@ local function clear_header()
   draw()
 end
 
+local sync_diffs
+
 --- Hides the inline diffs, but those of the buffers that show every hunk's when `keep_every`.
+--- Those kept are computed again if their buffer changed since (a hidden buffer reloaded from
+--- disk tells no event this file hears): their rows may be past its end.
 local function clear_diff(keep_every)
-  local kept = {}
+  local kept, stale = {}, false
   for _, d in ipairs(diffs) do
     if keep_every and every[d.buf] then
       kept[#kept + 1] = d
+      stale = stale or not api.nvim_buf_is_valid(d.buf) or d.tick ~= api.nvim_buf_get_changedtick(d.buf)
     elseif api.nvim_buf_is_valid(d.buf) then
       api.nvim_buf_del_extmark(d.buf, diff_ns, d.mark)
     end
@@ -177,6 +230,9 @@ local function clear_diff(keep_every)
   diffs = kept
   if not keep_every then
     every = {}
+  end
+  if stale then
+    return sync_diffs()
   end
   draw()
 end
@@ -377,8 +433,6 @@ local function start_walk(r)
     return
   end
   entries_of(r)
-  -- The root stays on the source it walks.
-  chosen[r.root] = r.source
   r.walk = { slots = {}, by_path = {}, total = 0, unseen = 0 }
   for _, f in ipairs(changed_files(r)) do
     local slot = { n = r.walk.total + 1, path = f.path }
@@ -599,7 +653,7 @@ end
 --- Brings the inline diffs up to date with the review and the buffers as they are now: every
 --- hunk's in the buffers that show them all, else those of the hunks still where they were;
 --- the others go.
-local function sync_diffs()
+function sync_diffs()
   if #diffs == 0 and next(every) == nil then
     return
   end
@@ -843,6 +897,7 @@ end
 
 --- `arrive` once the content of file `slot` is in, unless the walk moved on meanwhile.
 local function land(slot, dir)
+  require("dev.tree").walked()
   moves = moves + 1
   local r, move = review, moves
   prefetch(slot, dir or 1, function()
@@ -887,8 +942,17 @@ function step(dir, from)
   review.n, review.wrapped = nil, true
   local left = #changed_files(review)
   if left == 0 then
+    -- A walk that approved files is done; the last of them may have gone since (a fetch that
+    -- came back meanwhile).
+    local approved_any = vim.iter(w.slots):any(function(s)
+      return s.done == "approved"
+    end)
     end_walk(review)
-    notify(nothing(review))
+    if approved_any then
+      notify(all_done(review))
+    else
+      say_nothing(review)
+    end
   else
     notify(("%s: %s of the files (%s left)"):format(name(review), dir > 0 and "end" or "start", left))
   end
@@ -959,6 +1023,7 @@ local function no_pr_here(root, why)
     notify(("no GitHub diff to walk here, back to the agent's changes (%s)"):format(why))
   end
   no_pr[root], pr_left[root] = why, nil
+  no_pr_for[root] = require("dev.pr.context").github(root)
   if chosen[root] == "pr" then
     chosen[root] = nil
   end
@@ -1090,6 +1155,10 @@ function M.refresh(root)
   for _, r in pairs(reviews[root] or {}) do
     refetch(r)
   end
+  -- The walk in use follows what the agent has, unless the user picked one.
+  if review and review.root == root and review.source ~= source_of(root) then
+    with_review(redraw_indicator, nil, root)
+  end
 end
 
 --- Goes to the next (`dir` = 1) or previous (-1) file of the review of the current root, or to
@@ -1099,7 +1168,7 @@ function M.go(dir, nth)
     entries_of(review)
     if review.total == 0 then
       end_walk(review)
-      return notify(nothing(review))
+      return say_nothing(review)
     end
     local fresh = not review.walk
     start_walk(review)
@@ -1607,7 +1676,7 @@ function M.list()
       entries_of(r)
       if r.total == 0 then
         end_walk(r)
-        return notify(nothing(r))
+        return say_nothing(r)
       end
       start_walk(r)
       local waiting = 1
@@ -1906,7 +1975,8 @@ function M.setup(group)
       end
     end,
   })
-  api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "BufEnter" }, {
+  -- A reload from disk (`:checktime`) changes a buffer without TextChanged when it is hidden.
+  api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "BufEnter", "FileChangedShellPost" }, {
     group = group,
     callback = function(ev)
       if #diffs > 0 then

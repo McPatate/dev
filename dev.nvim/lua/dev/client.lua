@@ -16,6 +16,9 @@ M.states = {}
 ---@type fun(root: string, u: table)
 M.on_update = function() end
 
+--- Called with `(root, agent)` when the conversation of `root` goes on with another agent.
+M.on_switch = function() end
+
 --- Called with each entry of a `dev/roots` notification; set by `dev`.
 ---@type fun(entry: table)
 M.on_roots = function() end
@@ -151,8 +154,11 @@ local function on_update(_, params)
     return
   elseif kind == "compaction" then
     st.compacting = u.status == "started"
+  elseif kind == "note" and val(u.switch) then
+    M.on_switch(root, val(u.switch.to))
   elseif kind == "turn_started" then
     st.session = st.session or { agent = st.agent, turns = 0 }
+    st.session.agent = val(u.agent) or st.session.agent
     st.session.state = "working"
     st.turn_started = vim.uv.now()
     st.streamed = 0

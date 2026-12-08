@@ -114,6 +114,7 @@ function M.highlights()
     DevInputPrompt = "DevPromptMark",
     DevInputReview = "DiagnosticWarn",
   }
+  require("dev.attach").highlights()
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
@@ -141,14 +142,24 @@ function M.resize(win)
   local lines = api.nvim_win_text_height(win, {}).all
   -- The API's height includes the winbar, `winheight()` does not.
   local bar = api.nvim_win_get_height(win) - vim.fn.winheight(win)
-  -- Lines freed by shrinking go to the conversation window: hand them to the editor windows.
-  local conv = require("dev.panel").conv_of(win)
-  local conv_height = conv and api.nvim_win_is_valid(conv) and api.nvim_win_get_height(conv)
   local height = bar + math.min(M.MAX_HEIGHT, math.max(M.MIN_HEIGHT, lines))
   -- Setting a height, even the same one, redraws the windows around: only on a change.
   if height ~= api.nvim_win_get_height(win) then
+    local conv = require("dev.panel").conv_of(win)
+    conv = conv and api.nvim_win_is_valid(conv) and conv
+    local conv_height = conv and api.nvim_win_get_height(conv)
     api.nvim_win_set_height(win, height)
-    if conv_height then
+    -- The lines go to or come from the conversation window: hand them to the editor window
+    -- above it, which gives them to or takes them from the window below it first.
+    local above = conv and api.nvim_win_call(conv, function()
+      return vim.fn.win_getid(vim.fn.winnr("k"))
+    end)
+    if above and above ~= conv and above ~= 0 then
+      local moved = api.nvim_win_get_height(conv) - conv_height
+      if moved ~= 0 then
+        api.nvim_win_set_height(above, math.max(1, api.nvim_win_get_height(above) + moved))
+      end
+    elseif conv then
       api.nvim_win_set_height(conv, conv_height)
     end
   end
@@ -163,6 +174,63 @@ end
 local function resize_all(buf)
   for _, w in ipairs(vim.fn.win_findbuf(buf)) do
     M.resize(w)
+  end
+end
+
+--- The folds of the attachments of each input buffer: `{ tick, key, levels, labels }`, by
+--- buffer; `key` sums up their ranges, to tell when they moved.
+---@type table<integer, table>
+local attachments = {}
+
+local function folds(buf)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local f = attachments[buf]
+  if f and f.tick == tick then
+    return f
+  end
+  f = { tick = tick, levels = {}, labels = {} }
+  local key = {}
+  for _, b in ipairs(require("dev.attach").blocks(api.nvim_buf_get_lines(buf, 0, -1, false))) do
+    f.levels[b[1]], f.labels[b[1]] = ">1", b[3]
+    for l = b[1] + 1, b[2] do
+      f.levels[l] = "1"
+    end
+    key[#key + 1] = b[1] .. "-" .. b[2]
+  end
+  f.key = table.concat(key, ",")
+  attachments[buf] = f
+  return f
+end
+
+--- 'foldexpr' of an input window: each attachment longer than a few lines is a fold.
+function M.foldexpr()
+  return folds(api.nvim_get_current_buf()).levels[vim.v.lnum] or "0"
+end
+
+--- 'foldtext' of an input window: what the attachment is, e.g. `[review.lua L12-162]`.
+function M.foldtext()
+  local label = folds(api.nvim_get_current_buf()).labels[vim.v.foldstart]
+  return label and { { label, "DevAttachment" } } or vim.fn.foldtext()
+end
+
+--- Asks 'foldexpr' about every line of `buf` again once its attachments moved: an edit has
+--- it asked about the changed lines only, and a fence typed or deleted moves a fold's start.
+local refolded = {}
+
+local function refold(buf)
+  local key = folds(buf).key
+  if refolded[buf] == key then
+    return
+  end
+  refolded[buf] = key
+  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+    if vim.wo[w].foldmethod == "expr" then
+      if vim._foldupdate then
+        vim._foldupdate(w, 0, api.nvim_buf_line_count(buf))
+      else
+        vim.wo[w].foldmethod = "expr"
+      end
+    end
   end
 end
 
@@ -219,6 +287,7 @@ local function set_text(root, lines)
   local buf = bufs[root]
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modified = false
+  refold(buf)
   resize_all(buf)
   M.hint(root)
   M.save_draft(root)
@@ -367,6 +436,7 @@ function M.buf(root)
       if ev.event == "TextChanged" then
         vim.bo[buf].modified = false
       end
+      refold(buf)
       resize_all(buf)
       M.hint(root)
       save_draft_soon(root)
@@ -382,6 +452,7 @@ function M.buf(root)
   api.nvim_create_autocmd("BufUnload", {
     buf = buf,
     callback = function()
+      attachments[buf], refolded[buf] = nil, nil
       if bufs[root] ~= buf then
         return
       end
@@ -399,6 +470,29 @@ function M.buf(root)
     buf = buf,
     callback = function()
       M.hint(root)
+    end,
+  })
+  -- Opening or closing a fold changes the height of the text, which no event tells.
+  local function fold_key(keys)
+    return function()
+      pcall(vim.cmd, "normal! " .. (vim.v.count > 0 and vim.v.count or "") .. keys)
+      resize_all(buf)
+    end
+  end
+  for _, z in ipairs({ "za", "zA", "zo", "zO", "zc", "zC", "zv", "zx", "zX", "zm", "zM", "zr", "zR", "zn", "zN", "zi" }) do
+    vim.keymap.set("n", z, fold_key(z), { buf = buf })
+  end
+  vim.keymap.set("n", "<Tab>", fold_key("za"), { buf = buf, desc = "dev: open or close the attachment" })
+  -- A move into a closed fold opens it.
+  api.nvim_create_autocmd("CursorMoved", {
+    buf = buf,
+    callback = function()
+      local w = api.nvim_get_current_win()
+      local height = api.nvim_win_text_height(w, {}).all
+      if vim.w[w].dev_text_height ~= height then
+        vim.w[w].dev_text_height = height
+        M.resize(w)
+      end
     end,
   })
   vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send" })
@@ -492,9 +586,9 @@ local function bar(root)
     add("DevInputQueue", "  ↻ restart pending")
   end
   if follow ~= nil then
-    add(follow and "DevFollowOn" or "DevFollowOff", "  •")
+    add(follow and "DevFollowOn" or "DevFollowOff", follow and "  -" or "  ↓")
     if unseen then
-      add("DevInputHint", " ↓ new output")
+      add("DevInputHint", " new output")
     end
   end
   local text = render(left)
@@ -570,6 +664,13 @@ function M.setup_win(win)
     statuscolumn = "%#DevInputPrompt#%-2.2{v:lnum == 1 && v:virtnum == 0 ? '❯ ' : '  '}",
     -- Whole lines: a line partly scrolled out shows `<<<` over its start.
     smoothscroll = false,
+    foldmethod = "expr",
+    foldexpr = "v:lua.require'dev.input'.foldexpr()",
+    foldtext = "v:lua.require'dev.input'.foldtext()",
+    foldenable = true,
+    foldlevel = 0,
+    fillchars = "fold: ",
+    winhighlight = "Folded:Normal",
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end

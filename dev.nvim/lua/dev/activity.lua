@@ -182,9 +182,12 @@ function M.highlights()
     local comment = api.nvim_get_hl(0, { name = "Comment", link = false })
     api.nvim_set_hl(0, "DevPrompt", { bg = band, default = true })
     api.nvim_set_hl(0, "DevPromptStat", { bg = band, fg = comment.fg, default = true })
+    local special = api.nvim_get_hl(0, { name = "Special", link = false })
+    api.nvim_set_hl(0, "DevPromptAttachment", { bg = band, fg = special.fg, default = true })
   else
     api.nvim_set_hl(0, "DevPrompt", { link = "CursorLine", default = true })
     api.nvim_set_hl(0, "DevPromptStat", { link = "Comment", default = true })
+    api.nvim_set_hl(0, "DevPromptAttachment", { link = "Special", default = true })
   end
   local links = {
     DevPromptMark = "Title",
@@ -242,6 +245,8 @@ local function reset(v)
   v.live = {}
   v.regions = {}
   v.compactions = {}
+  -- The attachments of the prompts that fold: `{ mark, last, label, prefix, fold?, folded? }`.
+  v.attachments = {}
 end
 
 local function done(t)
@@ -301,12 +306,40 @@ local function block_fold(v, b)
   return f
 end
 
+--- The fold of attachment `a` of a prompt, as `{ first, last, attach = a }`.
+local function attachment_fold(v, a)
+  if not a.fold then
+    a.fold = { mark_row(v, a.mark) + 1, mark_row(v, a.last) + 1, attach = a }
+  end
+  return a.fold
+end
+
 --- Recomputes the folds of the view (`v.folds`, in line order); returns the range of lines
 --- whose folding changed, as `lo, hi` (nil when none did), and the first lines of new folds.
 local function refold(v)
   local list, lo, hi, new = {}, nil, nil, {}
+  -- Attachments are never inside a work block: put in line order between them.
+  local ai, atts = 1, v.attachments
+  local function attachments_before(row)
+    while atts[ai] do
+      local f = attachment_fold(v, atts[ai])
+      if row and f[1] > row then
+        return
+      end
+      list[#list + 1] = f
+      if not atts[ai].folded then
+        atts[ai].folded = true
+        new[#new + 1] = f[1]
+        lo, hi = math.min(lo or f[1], f[1]), math.max(hi or f[2], f[2])
+      end
+      ai = ai + 1
+    end
+  end
   for _, b in ipairs(v.blocks) do
     local f = block_fold(v, b)
+    if f and atts[ai] then
+      attachments_before(f[1])
+    end
     local first, last = f and f[1] or 0, f and f[2] or -1
     local old = b.shown
     if not old or old[1] ~= first or old[2] ~= last then
@@ -325,6 +358,7 @@ local function refold(v)
       end
     end
   end
+  attachments_before(nil)
   v.folds = list
   return lo, hi, new
 end
@@ -366,6 +400,16 @@ function M.foldtext()
   if not (fold and fold[1] == vim.v.foldstart) then
     return vim.fn.foldtext()
   end
+  local a = fold.attach
+  if a then
+    -- In the band of the prompt, across the window.
+    local pad = api.nvim_win_get_width(0) - api.nvim_strwidth(a.prefix .. a.label)
+    return {
+      { a.prefix, a.prefix == "❯ " and "DevPromptMark" or "DevPrompt" },
+      { a.label, "DevPromptAttachment" },
+      { (" "):rep(math.max(0, pad)), "DevPrompt" },
+    }
+  end
   local b = fold[3]
   local order, counts, failed = {}, {}, 0
   for i = 1, fold[4] do
@@ -394,7 +438,7 @@ function M.foldtext()
   return chunks
 end
 
-local expand, update_follow
+local expand, update_follow, align
 
 --- The tool call on the cursor line of the current window, if any.
 local function tool_at_cursor(v)
@@ -531,12 +575,32 @@ local function view(root)
       if not api.nvim_buf_is_valid(buf) then
         return true
       end
-      for id in pairs(vim.v.event) do
+      local mine = {}
+      -- Without its windows when run by `:doautocmd`: all of this buffer's then.
+      local wins = next(vim.v.event) and vim.tbl_keys(vim.v.event) or vim.fn.win_findbuf(buf)
+      for _, id in ipairs(wins) do
         local w = tonumber(id)
         if w and api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == buf then
-          update_follow(v)
-          break
+          mine[#mine + 1] = w
         end
+      end
+      if #mine == 0 then
+        return
+      end
+      local function settle()
+        for _, w in ipairs(mine) do
+          if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == buf then
+            -- Scrolled or resized: not past the end; at it while the cursor is on the last line.
+            align(w, api.nvim_win_get_cursor(w)[1] == api.nvim_buf_line_count(buf))
+          end
+        end
+        update_follow(v)
+      end
+      -- Once the keys typed ahead are done: a scroll among them would undo the clamp.
+      if vim.fn.getchar(1) ~= 0 then
+        vim.schedule(settle)
+      else
+        settle()
       end
     end,
   })
@@ -655,16 +719,38 @@ local function take(v, client_id, id)
   end
 end
 
---- Scrolls window `w`, whose cursor is on the last line, to show the virtual lines under it.
-local function show_end(w)
-  local top = vim.fn.line("w0", w)
-  local over = api.nvim_win_text_height(w, { start_row = top - 1 }).all - api.nvim_win_get_height(w)
-  if over > 0 then
+-- Empty rows the view keeps under the end of the conversation, above the input.
+M.MARGIN = 2
+
+--- The top line that puts the end of the conversation of window `w` (its last line and the
+--- virtual lines under it) MARGIN rows above the bottom edge; 1 when it all fits above them.
+local function bottom_top(w)
+  local want = api.nvim_win_get_height(w) - M.MARGIN
+  local lo, hi = 1, api.nvim_buf_line_count(api.nvim_win_get_buf(w))
+  -- The first line from which the rest fits.
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    if api.nvim_win_text_height(w, { start_row = mid - 1 }).all <= want then
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  return lo
+end
+
+--- Keeps the view of window `w` from going past the end of its conversation (its last line
+--- MARGIN rows above the bottom edge); with `follow`, puts it at that end.
+function align(w, follow)
+  local top = bottom_top(w)
+  local now = vim.fn.line("w0", w)
+  if now > top or (follow and now < top) then
     api.nvim_win_call(w, function()
-      vim.cmd(("normal! %d\5"):format(over))
+      vim.fn.winrestview({ topline = top, topfill = 0 })
     end)
   end
 end
+M.align = align
 
 --- Splits the conversation into markdown trees of about REGION_LINES lines that start at a
 --- prompt (`v.regions` holds the marks of those prompts), so that a change re-parses the last
@@ -818,9 +904,7 @@ local function edit(v, fn)
   local col = #api.nvim_buf_get_lines(buf, n - 1, n, false)[1]
   for _, w in ipairs(follow) do
     api.nvim_win_set_cursor(w, { n, col })
-    if v.pending_mark then
-      show_end(w)
-    end
+    align(w, true)
   end
   if away and (n > last or api.nvim_buf_get_lines(buf, n - 1, n, false)[1] ~= tail) then
     v.unseen = true
@@ -1137,6 +1221,9 @@ local function plan(v, entries)
       for _, b in ipairs(v.blocks) do
         b.fold = nil
       end
+      for _, a in ipairs(v.attachments) do
+        a.fold = nil
+      end
     end
     v.plan.count = #lines
   elseif #lines > 0 then
@@ -1210,7 +1297,8 @@ function draw_pending(v)
 end
 
 local function prompt(v, u)
-  local lines = prompt_lines(prompt_text(val(u.note), u.mode))
+  local text = prompt_text(val(u.note), u.mode)
+  local lines = prompt_lines(text)
   close_stream(v)
   block_end(v)
   v.work_above = nil
@@ -1230,6 +1318,14 @@ local function prompt(v, u)
   end
   for r = row, row + #lines - 1 do
     line_hl(v, r, "DevPrompt")
+  end
+  for _, b in ipairs(require("dev.attach").blocks(vim.split(text, "\n", { plain = true }))) do
+    v.attachments[#v.attachments + 1] = {
+      mark = api.nvim_buf_set_extmark(v.buf, ns, row + b[1] - 1, 0, {}),
+      last = api.nvim_buf_set_extmark(v.buf, ns, row + b[2] - 1, 0, {}),
+      label = b[3],
+      prefix = b[1] == 1 and "❯ " or "  ",
+    }
   end
   api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #"❯", hl_group = "DevPromptMark" })
   local stat = val(u.diff_stat)

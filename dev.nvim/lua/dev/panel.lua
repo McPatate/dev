@@ -165,9 +165,10 @@ function M.root()
   return p and p.root
 end
 
+-- No 'winfixheight': beside the conversation it has its height anyway, and a row with every
+-- window fixed takes no lines from an input that shrinks.
 local STRIP_OPTIONS = {
   winfixwidth = true,
-  winfixheight = true,
   number = false,
   relativenumber = false,
   signcolumn = "no",
@@ -312,7 +313,8 @@ function M.open(root)
     foldlevel = 0,
     foldminlines = 1,
     foldcolumn = "0",
-    fillchars = "fold: ",
+    -- The rows under the end of the conversation are empty, not `~`.
+    fillchars = "fold: ,eob: ",
     winhighlight = "Folded:DevFold",
     -- Whole lines: a line partly scrolled out shows `<<<` over its start.
     smoothscroll = false,
@@ -339,6 +341,7 @@ function M.open(root)
   -- window and pulls the cursor up into view, away from the last line it must stay on to follow
   -- the stream.
   api.nvim_win_set_cursor(conv, { api.nvim_buf_line_count(api.nvim_win_get_buf(conv)), 0 })
+  require("dev.activity").align(conv, true)
   require("dev.activity").update_follow(root)
   local pattern = vim.tbl_map(tostring, panel_wins(p))
   local closed = api.nvim_create_autocmd("WinClosed", {

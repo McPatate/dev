@@ -1,15 +1,15 @@
 local api = vim.api
 local conn = require("dev.client")
 
---- A strip right of the conversation window listing the agents of its root at work: `main`,
---- then its live subagents, two lines each. It shows while subagents run, unless the user keeps
---- it open or closed.
+--- A strip right of the conversation window listing the agents of its root: `main` and its
+--- state, then its live subagents, two lines each. Open with the panel unless the user closed
+--- it, which holds for the editor session.
 local M = {}
 
 M.WIDTH = 24
 
---- `auto` (while subagents run), `open` or `closed`.
-M.mode = "auto"
+--- Whether the strip shows with the panel.
+M.open = true
 
 local ns = api.nvim_create_namespace("dev.agents")
 
@@ -43,8 +43,8 @@ local function buffer(root)
   vim.bo[buf].modifiable = false
   vim.b[buf].dev_panel = true
   vim.keymap.set("n", "q", function()
-    M.set("closed")
-  end, { buf = buf, desc = "dev: keep the agents strip closed" })
+    M.set(false)
+  end, { buf = buf, desc = "dev: close the agents strip" })
   vim.keymap.set("n", "<C-o>", function()
     require("dev.panel").back()
   end, { buf = buf, desc = "dev: back to the editor window" })
@@ -149,7 +149,7 @@ function M.refresh()
     end
   end
   local buf
-  if M.mode == "open" or (M.mode == "auto" and #subagents > 0) then
+  if M.open then
     buf = buffer(root)
     draw(buf, render(root, subagents))
   end
@@ -163,37 +163,19 @@ function M.refresh()
   end
 end
 
-local NOTES = {
-  auto = "shows while subagents run",
-  open = "kept open (:DevAgents auto to show it only while subagents run)",
-  closed = "kept closed (:DevAgents auto to show it while subagents run)",
-}
-
---- Sets the mode of the strip: `auto`, `open` or `closed`.
-function M.set(mode)
-  if not NOTES[mode] then
-    return vim.notify(("dev: no agents strip mode %s: auto, open or closed"):format(tostring(mode)))
-  end
-  M.mode = mode
+--- Shows the strip with the panel, or not.
+function M.set(open)
+  M.open = open
   M.refresh()
-  vim.notify("dev: the agents strip " .. NOTES[mode])
 end
 
---- Keeps the strip closed when it shows, else open.
 function M.toggle()
-  local root = require("dev.panel").root()
-  local buf = root and bufs[root]
-  local tab = api.nvim_get_current_tabpage()
-  local open = buf
-    and vim.iter(vim.fn.win_findbuf(buf)):any(function(w)
-      return api.nvim_win_get_tabpage(w) == tab
-    end)
-  M.set(open and "closed" or "open")
+  M.set(not M.open)
 end
 
 --- The user closed the strip's window: it stays closed.
 function M.closed()
-  M.set("closed")
+  M.set(false)
 end
 
 function M.setup(group)
