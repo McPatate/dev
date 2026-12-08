@@ -29,7 +29,8 @@
 //!
 //! `--config` reports session options in its session responses: a `model`
 //! (grouped choices haiku, sonnet, opus), an `effort` whose levels depend on
-//! the model (none for haiku, `max` only for opus) and a boolean `fast`. It
+//! the model (none for haiku, `max` only for opus), a `mode` (default, plan)
+//! and a boolean `fast`. It
 //! takes `session/set_config_option` for listed values and refuses others;
 //! each turn then starts with a `CONFIG:model=<m> effort=<e> sets=<n>` chunk,
 //! `n` counting the options set so far, and a prompt containing `[switch]`
@@ -46,7 +47,8 @@
 //! `--commands` sends `available_commands_update` after each session setup,
 //! and again with one more command on a prompt containing `[commands]`.
 //!
-//! It exits once its stdin closes or its parent goes away.
+//! Its flags are also read from `$FAKE_AGENT_FLAGS`, split on spaces. It exits
+//! once its stdin closes or its parent goes away.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -83,6 +85,7 @@ struct State {
     config: bool,
     model: String,
     effort: String,
+    mode: String,
     /// The `session/set_config_option` requests it took.
     sets: u32,
     /// The client takes the compaction updates.
@@ -140,6 +143,14 @@ impl State {
                     .category(SessionConfigOptionCategory::ThoughtLevel),
             );
         }
+        let modes = vec![
+            SessionConfigSelectOption::new("default", "Default"),
+            SessionConfigSelectOption::new("plan", "Plan"),
+        ];
+        options.push(
+            SessionConfigOption::select("mode", "Mode", self.mode.clone(), modes)
+                .category(SessionConfigOptionCategory::Mode),
+        );
         options.push(SessionConfigOption::boolean("fast", "Fast mode", false));
         Some(options)
     }
@@ -159,7 +170,8 @@ impl State {
                 }
             }
             "effort" if listed(efforts(&self.model)) => self.effort = value.to_owned(),
-            "model" | "effort" => {
+            "mode" if ["default", "plan"].contains(&value) => self.mode = value.to_owned(),
+            "model" | "effort" | "mode" => {
                 return Err(format!("Invalid value for config option {id}: {value}"));
             }
             _ => return Err(format!("Unknown config option: {id}")),
@@ -584,12 +596,16 @@ async fn main() {
         }
         std::process::exit(0);
     });
-    let flag = |name: &str| std::env::args().any(|arg| arg == name);
+    let flags = std::env::var("FAKE_AGENT_FLAGS").unwrap_or_default();
+    let flag = |name: &str| {
+        std::env::args().any(|arg| arg == name) || flags.split(' ').any(|arg| arg == name)
+    };
     let state = Arc::new(Mutex::new(State {
         draft: flag("--draft"),
         config: flag("--config"),
         model: "sonnet".into(),
         effort: "medium".into(),
+        mode: "default".into(),
         ..State::default()
     }));
     let steering = !flag("--no-steering");

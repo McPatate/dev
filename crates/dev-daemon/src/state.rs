@@ -24,6 +24,12 @@ const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not fi
 
 const UNQUEUED: &str = "removed from the queue";
 
+/// The daemon's own session option of the agents with [`AgentSpec::approvals`]:
+/// `all` answers every permission request with allow, `ask` (the default) asks.
+///
+/// [`AgentSpec::approvals`]: crate::registry::AgentSpec::approvals
+pub const APPROVALS: &str = "approvals";
+
 /// The tools whose calls run a subagent (Claude Code's).
 const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 
@@ -226,7 +232,10 @@ struct Waiter {
 /// A subagent call: a tool call of one of [`SUBAGENT_TOOLS`].
 struct Subagent {
     id: String,
+    /// Its short name, unique among the live ones (see [`dev_socket::unique_name`]).
     name: String,
+    /// What it was asked to do: its call's title.
+    task: String,
     /// The tool calls it made.
     tools: u64,
     /// Its call returned at once while it goes on: it ends with the turn.
@@ -404,7 +413,7 @@ impl Root {
             Some("usage") => return state.usage(&self.path, update),
             Some("config") => {
                 if let Value::Array(options) = update["options"].take()
-                    && state.config(&self.path, options)
+                    && state.agent_config(&self.path, options)
                 {
                     self.changed.notify_one();
                 }
@@ -606,8 +615,13 @@ impl Root {
             .iter()
             .filter(|s| s.live)
             .map(|s| {
-                let mut subagent =
-                    json!({ "id": s.id, "name": s.name, "tools": s.tools, "since": s.since });
+                let mut subagent = json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "task": s.task,
+                    "tools": s.tools,
+                    "since": s.since,
+                });
                 if s.background {
                     subagent["background"] = true.into();
                 }
@@ -620,18 +634,19 @@ impl Root {
         Some(top)
     }
 
-    /// Records `value` as the root's preference for option `id`, with `options`
+    /// Records `value` as `agent`'s preference for option `id`, with `options`
     /// the live session's options once it took it. Without them, the value is
     /// checked against the options last known, if any.
     pub fn prefer(
         &self,
+        agent: &str,
         id: String,
         value: String,
         options: Option<Vec<Value>>,
     ) -> Result<(), RpcError> {
         let mut state = self.state();
-        let options = match (options, &state.config) {
-            (Some(options), _) => Some(options),
+        let known = match (&options, &state.config) {
+            (Some(_), _) | (None, None) => None,
             (None, Some(known)) => {
                 let mut known = known.clone();
                 let option = known
@@ -649,12 +664,18 @@ impl Root {
                 option["value"] = value.as_str().into();
                 Some(known)
             }
-            (None, None) => None,
         };
+        state
+            .saved
+            .preferences
+            .entry(agent.to_owned())
+            .or_default()
+            .insert(id, value);
         if let Some(options) = options {
-            state.config(&self.path, options);
+            state.agent_config(&self.path, options);
+        } else if let Some(known) = known {
+            state.config(&self.path, known);
         }
-        state.saved.preferences.insert(id, value);
         state.save();
         self.changed.notify_one();
         Ok(())
@@ -679,6 +700,17 @@ impl Root {
             drop(state);
             let _ = responder.respond(RequestPermissionResponse::new(
                 RequestPermissionOutcome::Cancelled,
+            ));
+            return;
+        }
+        if state.approval() == Some("all")
+            && let Some(option) = allowing(&options)
+        {
+            drop(state);
+            tracing::info!(root = %self.path.display(), tool_call_id, "accepted: {title}");
+            let selected = SelectedPermissionOutcome::new(option);
+            let _ = responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Selected(selected),
             ));
             return;
         }
@@ -805,6 +837,43 @@ impl Root {
     }
 }
 
+/// The first allow-once option of a permission request, else its first allow.
+fn allowing(options: &[Value]) -> Option<String> {
+    let kind = |option: &&Value| option["kind"].as_str().unwrap_or_default().to_owned();
+    options
+        .iter()
+        .find(|option| kind(option) == "allow_once")
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| kind(option).starts_with("allow"))
+        })
+        .and_then(|option| option["id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The `approvals` option as the session's options list it.
+fn approvals_option(value: &str) -> Value {
+    json!({
+        "id": APPROVALS,
+        "name": "Approvals",
+        "category": APPROVALS,
+        "value": value,
+        "options": [
+            {
+                "value": "ask",
+                "name": "Ask",
+                "description": "Ask before anything that is not a read",
+            },
+            {
+                "value": "all",
+                "name": "Accept all",
+                "description": "Answer every permission request with allow",
+            },
+        ],
+    })
+}
+
 /// `update` with the `client_id` of the send it is about, when it has one.
 pub fn with_client_id(mut update: Value, client_id: Option<&str>) -> Value {
     if let Some(client_id) = client_id {
@@ -827,6 +896,21 @@ impl RootState {
             Some(session) => Some(&session.agent),
             None => self.saved.agent.as_deref(),
         }
+    }
+
+    /// The `approvals` preference of the root's agent, if it has one.
+    fn approval(&self) -> Option<&str> {
+        let preferences = self.saved.preferences.get(self.agent()?)?;
+        preferences.get(APPROVALS).map(String::as_str)
+    }
+
+    /// [`RootState::config`] with `options` as the agent lists them, to which
+    /// the `approvals` option is added for a live agent that has it.
+    pub fn agent_config(&mut self, root: &Path, mut options: Vec<Value>) -> bool {
+        if self.session.as_ref().is_some_and(|s| s.approvals) {
+            options.push(approvals_option(self.approval().unwrap_or("ask")));
+        }
+        self.config(root, options)
     }
 
     /// Whether the agent runs with no turn, waiting send, pending permission, live
@@ -1072,10 +1156,17 @@ impl RootState {
         if self.compacting() {
             summary["compacting"] = true.into();
         }
-        for (key, category) in [("model", "model"), ("effort", "thought_level")] {
+        for (key, category) in [
+            ("model", "model"),
+            ("effort", "thought_level"),
+            ("mode", "mode"),
+        ] {
             if let Some(name) = self.picked(category) {
                 summary[key] = name.into();
             }
+        }
+        if self.approval() == Some("all") {
+            summary[APPROVALS] = "all".into();
         }
         Some(summary)
     }
@@ -1113,7 +1204,7 @@ impl RootState {
     }
 
     /// Follows the subagents through an agent update; true if the live ones or
-    /// their names changed. A subagent ends when its call does, or with the turn
+    /// their tasks changed. A subagent ends when its call does, or with the turn
     /// for one in the background (the agent holds the turn until those end). A
     /// tool call made under a finished or unknown one makes it live, in the background.
     fn track(&mut self, update: &Value, background: bool) -> bool {
@@ -1125,7 +1216,8 @@ impl RootState {
             if !self.subagents.iter().any(|s| s.id == parent) {
                 self.subagents.push(Subagent {
                     id: parent.to_owned(),
-                    name: self.logged_title(parent),
+                    name: self.free_name(parent),
+                    task: self.logged_title(parent),
                     tools: 0,
                     background: true,
                     live: false,
@@ -1151,7 +1243,8 @@ impl RootState {
             {
                 self.subagents.push(Subagent {
                     id: id.to_owned(),
-                    name: String::new(),
+                    name: self.free_name(id),
+                    task: String::new(),
                     tools: 0,
                     background: false,
                     live: true,
@@ -1165,9 +1258,9 @@ impl RootState {
         let subagent = &mut self.subagents[index];
         subagent.background |= background;
         if let Some(title) = text("title")
-            && title != subagent.name
+            && title != subagent.task
         {
-            subagent.name = title.to_owned();
+            subagent.task = title.to_owned();
             changed |= subagent.live;
         }
         if matches!(text("status"), Some("completed" | "failed"))
@@ -1178,6 +1271,13 @@ impl RootState {
             changed = true;
         }
         changed
+    }
+
+    /// The short name for a new subagent of tool call `id`, which no live one has.
+    fn free_name(&self, id: &str) -> String {
+        dev_socket::unique_name(id, |name| {
+            self.subagents.iter().any(|s| s.live && s.name == name)
+        })
     }
 
     /// The last title the log has for tool call `id`, for a subagent that works on
@@ -1247,7 +1347,7 @@ impl RootState {
             .iter()
             .filter(|s| s.live)
             .map(|s| {
-                let mut subagent = json!({ "id": s.id, "name": s.name });
+                let mut subagent = json!({ "id": s.id, "name": s.name, "task": s.task });
                 if tools {
                     subagent["tools"] = s.tools.into();
                 }
@@ -1344,4 +1444,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn started(id: &str) -> Value {
+        json!({ "kind": "tool_call", "id": id, "tool_name": "Agent", "title": "Explore" })
+    }
+
+    #[test]
+    fn live_subagents_never_share_a_name() {
+        let name = dev_socket::subagent_name("a");
+        let twins: Vec<String> = (0..)
+            .map(|n| format!("b{n}"))
+            .filter(|id| dev_socket::subagent_name(id) == name)
+            .take(2)
+            .collect();
+        let mut state = RootState::default();
+        state.track(&started("a"), false);
+        state.track(&started(&twins[0]), false);
+        let names: Vec<&str> = state.subagents.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, [name.clone(), format!("{name}-2")]);
+
+        // Once the first is done, its name is free again.
+        let done = json!({ "kind": "tool_call_update", "id": "a", "status": "completed" });
+        state.track(&done, false);
+        state.track(&started(&twins[1]), false);
+        assert_eq!(state.subagents[2].name, name);
+        assert_eq!(state.subagents(false)[0]["task"], "Explore");
+    }
 }

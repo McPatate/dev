@@ -9,6 +9,9 @@ pub struct AgentSpec {
     pub command: Vec<String>,
     /// Set in the agent's environment.
     pub env: Vec<(String, String)>,
+    /// The agent has no permission mode of its own besides asking, so the
+    /// daemon offers its `approvals` option to accept every request.
+    pub approvals: bool,
 }
 
 pub struct Registry {
@@ -45,6 +48,8 @@ const OPENCODE_ASK: &str = r#"{"permissions":[
 {"action":"question","resource":"*","effect":"allow"}]}"#;
 
 impl Registry {
+    /// The built-in agents, and `custom` when `$DEV_AGENT_CMD` gives its
+    /// command; `$DEV_AGENT_APPROVALS=1` gives it the `approvals` option.
     pub fn from_env() -> Self {
         let mut agents: Vec<AgentSpec> = BUILTIN
             .iter()
@@ -53,6 +58,7 @@ impl Registry {
                 name: (*name).into(),
                 command: command.iter().map(|s| (*s).into()).collect(),
                 env: builtin_env(id),
+                approvals: *id == "opencode",
             })
             .collect();
         let custom = std::env::var("DEV_AGENT_CMD")
@@ -66,6 +72,7 @@ impl Registry {
                 name: "Custom ($DEV_AGENT_CMD)".into(),
                 command,
                 env: Vec::new(),
+                approvals: std::env::var_os("DEV_AGENT_APPROVALS").is_some_and(|v| v == "1"),
             });
         }
         Self {

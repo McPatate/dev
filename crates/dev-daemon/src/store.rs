@@ -9,7 +9,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 const META: &str = "meta.json";
@@ -24,9 +25,22 @@ pub struct Saved {
     /// The tree the next sketch is diffed against.
     pub baseline: Option<String>,
     pub turns: u64,
-    /// The values the user picked for the agent's session options, by option id.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub preferences: BTreeMap<String, String>,
+    /// The values the user picked for session options, by agent id then option id.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub preferences: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// A field that does not read as a `T` reads as its default, so it cannot make
+/// the rest of the file unreadable.
+fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -234,6 +248,17 @@ fn escape(root: &Path) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_preferences_are_none() {
+        let meta = br#"{"root":"/r","seq":3,"agent":"pi","turns":2,"preferences":{"mode":"auto"}}"#;
+        let meta: Meta = serde_json::from_slice(meta).unwrap();
+        assert_eq!(
+            (meta.saved.agent.as_deref(), meta.saved.turns),
+            (Some("pi"), 2)
+        );
+        assert!(meta.saved.preferences.is_empty());
+    }
 
     #[test]
     fn escapes_reversibly() {

@@ -24,7 +24,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::registry::AgentSpec;
-use crate::state::Root;
+use crate::state::{APPROVALS, Daemon, Root};
 use crate::wire::RpcError;
 
 const STDERR_TAIL: usize = 20;
@@ -39,6 +39,8 @@ pub struct Session {
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
     /// The agent accepts `_session/steering` into a running turn.
     pub steering: bool,
+    /// See [`AgentSpec::approvals`].
+    pub approvals: bool,
     pid: Option<u32>,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -107,9 +109,9 @@ pub struct Started {
     pub steering: bool,
     /// Why the session to restore could not be continued; this one is then new.
     pub lost: Option<String>,
-    /// The session's options as [`config`] lists them, once the root's preferences are applied.
+    /// The session's options as [`config`] lists them, once the agent's preferences are applied.
     pub config: Option<Vec<Value>>,
-    /// The root's preferences (option id, value) the agent refused.
+    /// The agent's preferences (option id, value) it refused.
     pub refused: Vec<(String, String)>,
 }
 
@@ -164,6 +166,7 @@ pub fn spawn(
     let (kill_tx, kill_rx) = oneshot::channel();
     tokio::spawn(drive(
         root.clone(),
+        spec.id.clone(),
         generation,
         restore,
         transport,
@@ -179,6 +182,7 @@ pub fn spawn(
         generation,
         conn: None,
         steering: false,
+        approvals: spec.approvals,
         pid,
         kill: Some(kill_tx),
     };
@@ -208,6 +212,7 @@ type ReadySender = oneshot::Sender<Result<Started, String>>;
 #[expect(clippy::too_many_arguments)]
 async fn drive(
     root: Arc<Root>,
+    agent: String,
     generation: u64,
     restore: Option<SessionId>,
     transport: Lines<
@@ -307,7 +312,13 @@ async fn drive(
                         (created.session_id, created.config_options)
                     }
                 };
-                let preferences = root.state().saved.preferences.clone();
+                let preferences = root
+                    .state()
+                    .saved
+                    .preferences
+                    .get(&agent)
+                    .cloned()
+                    .unwrap_or_default();
                 let (options, refused) =
                     apply_preferences(&cx, &session_id, options, preferences).await;
                 if let Some(ready) = take(&ready) {
@@ -426,7 +437,7 @@ fn find<'a>(
     options?.iter().find(|option| *option.id.0 == *id)
 }
 
-/// Sets each of the root's `preferences` the session has another value for,
+/// Sets each of the agent's `preferences` the session has another value for,
 /// the model first since it decides which efforts are valid. A preference for
 /// an option the session lacks is left alone. Returns the session's options
 /// then, and the preferences the agent refused.
@@ -465,9 +476,39 @@ async fn apply_preferences(
 }
 
 /// Sets option `id` of the root's live session to `value` and records it as the
-/// root's preference; without a live session it only records it.
-pub async fn set_config(root: &Root, id: String, value: String) -> Result<(), RpcError> {
-    let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
+/// preference of the root's agent (the live session's, else the stored one, else
+/// the default); without a live session it only records it. The daemon's own
+/// `approvals` option is never sent to the agent.
+pub async fn set_config(
+    daemon: &Daemon,
+    root: &Root,
+    id: String,
+    value: String,
+) -> Result<(), RpcError> {
+    let (agent, conn) = {
+        let state = root.state();
+        let agent = state
+            .agent()
+            .or_else(|| daemon.registry.default_id())
+            .ok_or_else(|| RpcError::new("no agent available on the daemon's PATH"))?
+            .to_owned();
+        (agent, state.session.as_ref().and_then(|s| s.conn.clone()))
+    };
+    if id == APPROVALS {
+        if !daemon
+            .registry
+            .get(&agent)
+            .is_some_and(|spec| spec.approvals)
+        {
+            return Err(RpcError::new(format!("unknown option {id}")));
+        }
+        if !matches!(value.as_str(), "ask" | "all") {
+            return Err(RpcError::new(format!(
+                "unknown value {value} for option {id}"
+            )));
+        }
+        return root.prefer(&agent, id, value, None);
+    }
     let options = match conn {
         Some((cx, session_id)) => {
             let request =
@@ -481,7 +522,7 @@ pub async fn set_config(root: &Root, id: String, value: String) -> Result<(), Rp
         }
         None => None,
     };
-    root.prefer(id, value, options)
+    root.prefer(&agent, id, value, options)
 }
 
 /// The select options of a session as `dev/update` `config` lists them, the

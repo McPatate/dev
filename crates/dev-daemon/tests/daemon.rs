@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use dev_socket::subagent_name;
 use serde_json::{Value, json};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -274,12 +275,19 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn_daemon(socket: &Path, args: &str, idle_stop: Option<&str>) -> Daemon {
+fn spawn_daemon(
+    socket: &Path,
+    args: &str,
+    idle_stop: Option<&str>,
+    env: &[(String, String)],
+) -> Daemon {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dev-daemon"));
     command
         .env("DEV_SOCKET", socket)
         .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
         .env_remove("DEV_IDLE_STOP_SECS")
+        .env_remove("DEV_AGENT_APPROVALS")
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null());
     if let Some(seconds) = idle_stop {
         command.env("DEV_IDLE_STOP_SECS", seconds);
@@ -296,6 +304,8 @@ struct Fixture {
     socket: PathBuf,
     args: String,
     idle_stop: Option<&'static str>,
+    /// Set in the daemon's environment, from the next [`Fixture::restart`] on.
+    env: Vec<(String, String)>,
     daemon: Daemon,
 }
 
@@ -351,13 +361,14 @@ impl Fixture {
         }
 
         let socket = dir.join("d.sock");
-        let daemon = spawn_daemon(&socket, args, idle_stop);
+        let daemon = spawn_daemon(&socket, args, idle_stop, &[]);
         Self {
             dir,
             repo,
             socket,
             args: args.to_owned(),
             idle_stop,
+            env: Vec::new(),
             daemon,
         }
     }
@@ -371,7 +382,7 @@ impl Fixture {
             self.client().call("dev/shutdown", json!({}));
         }
         self.daemon.0.wait().unwrap();
-        self.daemon = spawn_daemon(&self.socket, &self.args, self.idle_stop);
+        self.daemon = spawn_daemon(&self.socket, &self.args, self.idle_stop, &self.env);
     }
 
     fn root(&self) -> &str {
@@ -681,7 +692,9 @@ fn raw_sends_steer_a_running_turn() {
         json!({ "root": root, "raw": true, "note": "/usage" }),
     );
     let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "/usage");
-    client.call("dev/unqueue", json!({ "root": root, "id": queued["id"] }));
+    // Either response may come first.
+    let unqueue = client.send("dev/unqueue", json!({ "root": root, "id": queued["id"] }));
+    assert_eq!(client.response(unqueue)["result"], json!({}));
     assert!(client.response(command)["error"].is_object());
 
     // The agent says no turn runs: the prompt falls back to the queue.
@@ -1367,21 +1380,27 @@ fn review_shows_the_net_diff_with_who_made_it() {
 
     // Idle, the user's edits are recorded when reviewed; lines from before the
     // chain have no origin.
-    std::fs::write(repo.join("lib.rs"), "a\nB\nuser\nd\n").unwrap();
+    std::fs::write(repo.join("lib.rs"), "user\nB\nc\nd\n").unwrap();
     std::fs::write(
         repo.join("main.rs"),
         "fn main() {\n    hello();\n}\n// end\n",
     )
     .unwrap();
     review(&mut client, &root);
+    let lib = review_file(&mut client, &root, "lib.rs");
     assert_eq!(
-        attributed(&review_file(&mut client, &root, "lib.rs")),
+        attributed(&lib),
         [
-            (1, 1, by_agent(1, &first)),
+            (1, 1, by_user()),
             (2, 1, by_agent(2, "second")),
-            (3, 1, by_user()),
+            (3, 1, by_agent(1, &first)),
             (4, 1, by_agent(2, "second")),
         ]
+    );
+    // Oldest to newest on the chain, whatever the order of the lines.
+    assert_eq!(
+        lib["origins"],
+        json!([by_agent(1, &first), by_agent(2, "second"), by_user()])
     );
     let main = review_file(&mut client, &root, "main.rs");
     assert_eq!(attributed(&main), [(2, 1, by_user()), (4, 1, by_user())]);
@@ -1749,12 +1768,13 @@ fn subagents_are_tagged_and_tracked() {
     let main = client.update(|u| u["kind"] == "message" && u["text"] == "ECHO:[subagent] go");
     assert!(main.get("parent").is_none());
 
-    let live = json!([{ "id": "task-1", "name": "Explore the code", "tools": 1 }]);
+    let name = subagent_name("task-1");
+    let live = json!([{ "id": "task-1", "name": name, "task": "Explore the code", "tools": 1 }]);
     assert_eq!(listed_subagents(&mut fixture.client()), live);
     assert_eq!(subscribe(&fixture)["session"]["subagents"], live);
     let watched = watcher.find(|m| {
         m["method"] == "dev/roots"
-            && m["params"]["roots"][0]["subagents"][0]["name"] == "Explore the code"
+            && m["params"]["roots"][0]["subagents"][0]["task"] == "Explore the code"
     });
     assert_eq!(
         watched["params"]["roots"][0]["subagents"][0]["id"],
@@ -1808,7 +1828,12 @@ fn a_background_subagent_lives_until_its_turn_ends() {
     client.update(|u| u["kind"] == "tool_call_update" && u["id"] == "sub-1-1");
     assert_eq!(
         listed_subagents(&mut fixture.client()),
-        json!([{ "id": "task-1", "name": "Explore the code", "tools": 1 }])
+        json!([{
+            "id": "task-1",
+            "name": subagent_name("task-1"),
+            "task": "Explore the code",
+            "tools": 1,
+        }])
     );
     let top = top(&mut fixture.client());
     assert_eq!(top["subagents"][0]["background"], true, "{top}");
@@ -1829,7 +1854,12 @@ fn a_subagent_this_daemon_did_not_see_start_is_listed() {
     let permission = client.permission();
     assert_eq!(
         listed_subagents(&mut fixture.client()),
-        json!([{ "id": "ghost-1", "name": "subagent", "tools": 1 }])
+        json!([{
+            "id": "ghost-1",
+            "name": subagent_name("ghost-1"),
+            "task": "subagent",
+            "tools": 1,
+        }])
     );
     client.allow(&permission);
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
@@ -1847,13 +1877,8 @@ fn subagents_do_not_outlive_their_session() {
     );
     client.permission();
     client.update(|u| u["kind"] == "tool_call" && u["id"] == "sub-1-1");
-    assert_eq!(
-        listed_subagents(&mut fixture.client())
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let before = listed_subagents(&mut fixture.client());
+    assert_eq!(before.as_array().unwrap().len(), 1);
     fixture.restart(true);
     assert_eq!(subscribe(&fixture)["session"]["subagents"], json!([]));
     assert_eq!(listed_subagents(&mut fixture.client()), json!([]));
@@ -1865,13 +1890,11 @@ fn subagents_do_not_outlive_their_session() {
     );
     client.permission();
     client.update(|u| u["kind"] == "tool_call" && u["id"] == "sub-1-1");
-    assert_eq!(
-        listed_subagents(&mut fixture.client())
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    // The new agent process numbers its subagent call as the first did: the
+    // same id, so the same name.
+    let after = listed_subagents(&mut fixture.client());
+    assert_eq!(after[0]["id"], before[0]["id"], "{after}");
+    assert_eq!(after[0]["name"], before[0]["name"], "{after}");
     fixture.client().call("dev/reset", json!({ "root": root }));
     let mut watcher = fixture.client();
     watcher.call("dev/subscribe", json!({ "root": root }));
@@ -2065,6 +2088,13 @@ fn options(model: &str, effort: Option<&str>) -> Value {
             "options": levels,
         }));
     }
+    options.push(json!({
+        "id": "mode", "name": "Mode", "category": "mode", "value": "default",
+        "options": [
+            { "value": "default", "name": "Default" },
+            { "value": "plan", "name": "Plan" },
+        ],
+    }));
     options.into()
 }
 
@@ -2136,7 +2166,7 @@ fn config_options_are_live_and_set_from_the_editor() {
     );
     assert_eq!(
         meta(&fixture)["preferences"],
-        json!({ "model": "opus", "effort": "max" })
+        json!({ "custom": { "model": "opus", "effort": "max" } })
     );
 
     let refused = set_config(&mut client, &root, "effort", "ultra");
@@ -2148,7 +2178,7 @@ fn config_options_are_live_and_set_from_the_editor() {
     assert_eq!(error_message(&unknown), "Unknown config option: nope");
     assert_eq!(
         meta(&fixture)["preferences"],
-        json!({ "model": "opus", "effort": "max" })
+        json!({ "custom": { "model": "opus", "effort": "max" } })
     );
 
     // The agent's own change is live, but not the user's preference.
@@ -2180,7 +2210,7 @@ fn config_options_are_live_and_set_from_the_editor() {
     );
     assert_eq!(
         meta(&fixture)["preferences"],
-        json!({ "model": "sonnet", "effort": "max" })
+        json!({ "custom": { "model": "sonnet", "effort": "max" } })
     );
 
     let subscribed = subscribe(&fixture);
@@ -2207,7 +2237,7 @@ fn preferences_apply_to_new_and_resumed_sessions() {
     assert!(subscribe(&fixture)["session"].is_null());
     assert_eq!(
         meta(&fixture)["preferences"],
-        json!({ "model": "opus", "effort": "max" })
+        json!({ "custom": { "model": "opus", "effort": "max" } })
     );
 
     let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "first" }));
@@ -2229,7 +2259,7 @@ fn preferences_apply_to_new_and_resumed_sessions() {
     client.call("dev/reset", json!({ "root": root }));
     assert_eq!(
         meta(&fixture)["preferences"],
-        json!({ "model": "opus", "effort": "max" })
+        json!({ "custom": { "model": "opus", "effort": "max" } })
     );
     assert!(meta(&fixture).get("session_id").is_none_or(Value::is_null));
     let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "third" }));
@@ -2252,7 +2282,10 @@ fn a_refused_preference_is_dropped() {
     let live = updates(&notifications);
     assert_eq!(agent_config(&live), "model=opus effort=medium sets=1");
     assert!(live.iter().all(|u| u["kind"] != "error"), "{live:?}");
-    assert_eq!(meta(&fixture)["preferences"], json!({ "model": "opus" }));
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "custom": { "model": "opus" } })
+    );
 }
 
 fn unix_now() -> u64 {
@@ -2312,7 +2345,8 @@ fn top_shows_what_runs_now() {
             "permission": true,
             "tools": 3,
             "subagents": [{
-                "id": "task-1", "name": "Explore the code", "tools": 1,
+                "id": "task-1", "name": subagent_name("task-1"), "task": "Explore the code",
+                "tools": 1,
                 "activity": "Read sub-1-1.rs",
             }],
         })
@@ -2730,4 +2764,197 @@ fn commands_are_live_and_kept_until_reset() {
 
     client.call("dev/reset", json!({ "root": root }));
     assert_eq!(subscribe(&fixture)["session"], json!({ "review": 1 }));
+}
+
+#[test]
+fn preferences_are_kept_per_agent() {
+    let mut fixture = Fixture::with_agent("peragent", " --config");
+    // Claude Code is installed too: the fake agent, with its options.
+    let bin = fixture.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(fake_agent(), bin.join("claude-agent-acp")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    fixture.env = vec![
+        ("PATH".into(), format!("{}:{path}", bin.display())),
+        ("FAKE_AGENT_FLAGS".into(), "--config".into()),
+    ];
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+
+    // Before any session, a preference is the default agent's.
+    let response = set_config(&mut client, &root, "model", "opus");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "first" }));
+    assert_eq!(
+        agent_config(&updates(&notifications)),
+        "model=opus effort=medium sets=1"
+    );
+    let response = set_config(&mut client, &root, "mode", "plan");
+    assert_eq!(response["result"], json!({}), "{response}");
+    assert_eq!(listed(&mut client)["mode"], "Plan");
+    let custom = json!({ "model": "opus", "mode": "plan" });
+    assert_eq!(meta(&fixture)["preferences"], json!({ "custom": custom }));
+
+    // Another agent gets none of them, and keeps its own apart.
+    client.call("dev/reset", json!({ "root": root }));
+    let (_, notifications) =
+        client.turn(json!({ "root": root, "raw": true, "note": "second", "agent": "claude" }));
+    assert_eq!(
+        agent_config(&updates(&notifications)),
+        "model=sonnet effort=medium sets=0"
+    );
+    assert_eq!(listed(&mut client)["mode"], "Default");
+    let response = set_config(&mut client, &root, "model", "haiku");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let both = json!({ "custom": custom, "claude": { "model": "haiku" } });
+    assert_eq!(meta(&fixture)["preferences"], both);
+
+    // Back to the first agent after a reset, which keeps them all.
+    client.call("dev/reset", json!({ "root": root }));
+    assert_eq!(meta(&fixture)["preferences"], both);
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "third" }));
+    assert_eq!(
+        agent_config(&updates(&notifications)),
+        "model=opus effort=medium sets=2"
+    );
+    assert_eq!(listed(&mut client)["mode"], "Plan");
+    assert_eq!(meta(&fixture)["preferences"], both);
+}
+
+/// The daemon's `approvals` option as the session's options list it.
+fn approvals(value: &str) -> Value {
+    json!({
+        "id": "approvals", "name": "Approvals", "category": "approvals", "value": value,
+        "options": [
+            {
+                "value": "ask",
+                "name": "Ask",
+                "description": "Ask before anything that is not a read",
+            },
+            {
+                "value": "all",
+                "name": "Accept all",
+                "description": "Answer every permission request with allow",
+            },
+        ],
+    })
+}
+
+/// The fake agent's options with the daemon's `approvals` option at `value`.
+fn options_and_approvals(value: &str) -> Value {
+    let mut options = options("sonnet", Some("medium"));
+    options.as_array_mut().unwrap().push(approvals(value));
+    options
+}
+
+fn asked(notifications: &[Value]) -> bool {
+    notifications
+        .iter()
+        .any(|m| m["method"] == "dev/permission")
+}
+
+#[test]
+fn approvals_all_answers_every_permission_until_back_to_ask() {
+    let mut fixture = Fixture::with_agent("approvals", " --config");
+    fixture.env = vec![("DEV_AGENT_APPROVALS".into(), "1".into())];
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "first" }));
+    assert!(asked(&notifications));
+    assert_eq!(
+        config_updates(&notifications),
+        [options_and_approvals("ask")]
+    );
+    assert!(listed(&mut client).get("approvals").is_none());
+
+    let mut watcher = fixture.client();
+    let subscribed = watcher.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(
+        subscribed["session"]["config"],
+        options_and_approvals("ask")
+    );
+    let response = set_config(&mut client, &root, "approvals", "all");
+    assert_eq!(response["result"], json!({}), "{response}");
+    watcher.call("dev/roots", json!({}));
+    assert_eq!(
+        config_updates(&watcher.notifications),
+        [options_and_approvals("all")]
+    );
+    assert_eq!(listed(&mut client)["approvals"], "all");
+    assert_eq!(top(&mut client)["approvals"], "all");
+    assert_eq!(
+        meta(&fixture)["preferences"],
+        json!({ "custom": { "approvals": "all" } })
+    );
+
+    // Answered at once with allow, the tool call logged as usual.
+    let (response, notifications) =
+        client.turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    assert!(!asked(&notifications), "{notifications:#?}");
+    let live = updates(&notifications);
+    assert!(
+        live.iter().any(|u| u["text"] == "\nPERMISSION:allow"),
+        "{live:#?}"
+    );
+    assert!(
+        live.iter()
+            .any(|u| u["id"] == "call-1" && u["status"] == "completed"),
+        "{live:#?}"
+    );
+
+    // A request pending when it is set stays pending.
+    let response = set_config(&mut client, &root, "approvals", "ask");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "third" }),
+    );
+    let permission = client.permission();
+    let response = set_config(&mut fixture.client(), &root, "approvals", "all");
+    assert_eq!(response["result"], json!({}), "{response}");
+    let pending = subscribe(&fixture)["permissions"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+
+    // Back to ask, it asks again.
+    let response = set_config(&mut client, &root, "approvals", "ask");
+    assert_eq!(response["result"], json!({}), "{response}");
+    assert!(listed(&mut client).get("approvals").is_none());
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "fourth" }));
+    assert!(asked(&notifications));
+
+    let refused = set_config(&mut client, &root, "approvals", "maybe");
+    assert_eq!(
+        error_message(&refused),
+        "unknown value maybe for option approvals"
+    );
+}
+
+#[test]
+fn approvals_are_only_for_agents_that_need_them() {
+    let fixture = Fixture::with_agent("noapprovals", " --config");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    assert_eq!(
+        config_updates(&notifications),
+        [options("sonnet", Some("medium"))]
+    );
+    let refused = set_config(&mut client, &root, "approvals", "all");
+    assert_eq!(error_message(&refused), "unknown option approvals");
+    assert!(meta(&fixture).get("preferences").is_none());
+
+    // An agent with no options of its own still gets it.
+    let mut fixture = Fixture::new("onlyapprovals");
+    fixture.env = vec![("DEV_AGENT_APPROVALS".into(), "1".into())];
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    assert_eq!(config_updates(&notifications), [json!([approvals("ask")])]);
 }

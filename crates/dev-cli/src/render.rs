@@ -52,7 +52,10 @@ struct Tool {
 /// A subagent seen in the updates: a call of one of [`SUBAGENT_TOOLS`].
 struct Subagent {
     id: String,
+    /// Its short name, as the daemon gives it.
     name: String,
+    /// What it was asked to do: its call's title.
+    task: String,
     tools: u64,
     /// Its call returned and it went on working.
     background: bool,
@@ -80,9 +83,13 @@ impl Subagents {
             None if text("kind") == Some("tool_call")
                 && text("tool_name").is_some_and(|name| SUBAGENT_TOOLS.contains(&name)) =>
             {
+                let name = dev_socket::unique_name(id, |name| {
+                    self.0.iter().any(|s| !s.done && s.name == name)
+                });
                 self.0.push(Subagent {
                     id: id.to_owned(),
-                    name: String::new(),
+                    name,
+                    task: String::new(),
                     tools: 0,
                     background: false,
                     done: false,
@@ -92,42 +99,61 @@ impl Subagents {
             None => return,
         };
         if let Some(title) = text("title") {
-            subagent.name = flatten(title);
+            subagent.task = flatten(title);
         }
         subagent.done |= matches!(text("status"), Some("completed" | "failed"));
     }
 
-    /// The call id of the subagent called `name`, else of the latest one whose
-    /// name starts with it, case aside.
+    /// The call id of the subagent called `name`, else of the one whose name
+    /// alone starts with it, else of the latest one whose task starts with it,
+    /// case aside. Of subagents sharing a name, the latest.
     pub fn find(&self, name: &str) -> Result<String> {
         let wanted = name.to_lowercase();
-        let found = self.0.iter().rev().find(|s| s.name == name).or_else(|| {
-            self.0
-                .iter()
-                .rev()
-                .find(|s| s.name.to_lowercase().starts_with(&wanted))
-        });
-        if let Some(subagent) = found {
+        let latest = |pred: &dyn Fn(&Subagent) -> bool| self.0.iter().rev().find(|s| pred(s));
+        if let Some(subagent) = latest(&|s| s.name == wanted) {
             return Ok(subagent.id.clone());
         }
-        let mut names: Vec<&str> = Vec::new();
-        for subagent in &self.0 {
-            if !names.contains(&subagent.name.as_str()) {
-                names.push(&subagent.name);
+        let mut prefixed: Vec<&Subagent> = Vec::new();
+        for subagent in self.0.iter().rev().filter(|s| s.name.starts_with(&wanted)) {
+            if !prefixed.iter().any(|s| s.name == subagent.name) {
+                prefixed.push(subagent);
             }
         }
-        if names.is_empty() {
+        match prefixed[..] {
+            [subagent] => return Ok(subagent.id.clone()),
+            [_, _, ..] => {
+                prefixed.reverse();
+                bail!("{name} names several subagents:\n{}", pairs(&prefixed));
+            }
+            [] => {}
+        }
+        if let Some(subagent) = latest(&|s| s.task.to_lowercase().starts_with(&wanted)) {
+            return Ok(subagent.id.clone());
+        }
+        if self.0.is_empty() {
             bail!("no subagent named {name}: the log has none");
         }
-        bail!(
-            "no subagent named {name}; the log has: {}",
-            names.join(", ")
-        )
+        let all: Vec<&Subagent> = self.0.iter().collect();
+        bail!("no subagent named {name}; the log has:\n{}", pairs(&all))
     }
 
     fn get(&self, id: &str) -> Option<&Subagent> {
         self.0.iter().find(|s| s.id == id)
     }
+}
+
+/// `subagents` as `name  task` lines, the names aligned.
+fn pairs(subagents: &[&Subagent]) -> String {
+    let width = subagents.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    subagents
+        .iter()
+        .map(|s| {
+            format!("  {:width$}  {}", s.name, s.task)
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Tool {
@@ -410,9 +436,12 @@ impl<W: Write> Renderer<W> {
 
     fn tool_line(&mut self, index: usize) -> io::Result<()> {
         let tool = &self.tools[index];
-        let label = tool.label(&self.root);
+        let mut label = tool.label(&self.root);
         let (kind, detail) = match self.subagents.get(&tool.id).filter(|_| tool.subagent) {
-            Some(subagent) => ("subagent", subagent_detail(subagent)),
+            Some(subagent) => {
+                label = format!("{} · {label}", subagent.name);
+                ("subagent", subagent_detail(subagent))
+            }
             None => (tool.kind.as_str(), String::new()),
         };
         let line = match tool.status.as_str() {
@@ -533,4 +562,56 @@ fn flatten(text: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn started(id: &str, task: &str) -> Value {
+        json!({ "kind": "tool_call", "id": id, "tool_name": "Agent", "title": task })
+    }
+
+    #[test]
+    fn subagents_are_found_by_name_prefix_or_task() {
+        // Two ids whose names share their first letter but differ.
+        let ids: Vec<String> = (0..).map(|n| format!("call-{n}")).take(200).collect();
+        let (a, b) = ids
+            .iter()
+            .flat_map(|a| ids.iter().map(move |b| (a, b)))
+            .find(|(a, b)| {
+                let (x, y) = (dev_socket::subagent_name(a), dev_socket::subagent_name(b));
+                x != y && x[..1] == y[..1]
+            })
+            .unwrap();
+        let mut subagents = Subagents::default();
+        subagents.track(&started(a, "Review the daemon"));
+        subagents.track(&started(b, "Fix the tests"));
+        let name = dev_socket::subagent_name(a);
+        assert_eq!(subagents.find(&name).unwrap(), *a);
+        assert_eq!(subagents.find(&name[..name.len() - 1]).unwrap(), *a);
+        assert_eq!(subagents.find("fix").unwrap(), *b);
+        let ambiguous = subagents.find(&name[..1]).unwrap_err().to_string();
+        assert!(
+            ambiguous.starts_with(&format!("{} names several subagents:\n", &name[..1])),
+            "{ambiguous}"
+        );
+        assert!(ambiguous.contains("Review the daemon") && ambiguous.contains("Fix the tests"));
+    }
+
+    #[test]
+    fn a_name_two_running_subagents_would_share_gets_a_suffix() {
+        let name = dev_socket::subagent_name("call-0");
+        let twin = (1..)
+            .map(|n| format!("call-{n}"))
+            .find(|id| dev_socket::subagent_name(id) == name)
+            .unwrap();
+        let mut subagents = Subagents::default();
+        subagents.track(&started("call-0", "one"));
+        subagents.track(&started(&twin, "two"));
+        assert_eq!(subagents.find(&format!("{name}-2")).unwrap(), twin);
+        assert_eq!(subagents.find(&name).unwrap(), "call-0");
+    }
 }

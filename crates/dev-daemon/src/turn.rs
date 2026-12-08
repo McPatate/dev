@@ -399,13 +399,16 @@ async fn ensure_session(
                     ) }),
                 );
             }
-            for (option, value) in started.refused {
-                if state.saved.preferences.get(&option) == Some(&value) {
-                    state.saved.preferences.remove(&option);
+            if let Some(preferences) = state.saved.preferences.get_mut(&spec.id) {
+                for (option, value) in started.refused {
+                    if preferences.get(&option) == Some(&value) {
+                        preferences.remove(&option);
+                    }
                 }
             }
-            if let Some(options) = started.config
-                && state.config(&root.path, options)
+            let options = started.config.or_else(|| spec.approvals.then(Vec::new));
+            if let Some(options) = options
+                && state.agent_config(&root.path, options)
             {
                 root.changed();
             }

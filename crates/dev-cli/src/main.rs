@@ -23,7 +23,8 @@ usage: dev ps
 
 commands:
   ps      list the workspace roots dev-daemon has sessions for, with their
-          model, effort, changes waiting for review and running subagents
+          model, effort, mode, changes waiting for review and running
+          subagents (each with its name and task)
   top     show what each root's agent and its subagents are doing now: for
           how long, their tool calls, context use, cost, the agent's CPU and
           memory, the changes waiting for review and the tool call running.
@@ -31,12 +32,17 @@ commands:
           is not a terminal
   logs    print the conversation of a workspace: the main agent's (NAME
           main, the default), where each subagent is one line, or only what
-          the subagent NAME did (its name, or the start of it). The
-          workspace is the nearest ancestor holding .git of the current
-          directory, or of PATH with -p/--project. With -f, keep printing
-          updates as they arrive
+          the subagent NAME did. The workspace is the nearest ancestor
+          holding .git of the current directory, or of PATH with
+          -p/--project. With -f, keep printing updates as they arrive
   review  list the files of a workspace (as for logs) that changed since
           the changes last approved, with their status and number of hunks
+
+The main agent is named main. Each subagent gets a short name of two words
+(brave-otter) made from the id of the call that runs it, so it is the same
+in ps, top and logs and after a daemon restart; two running at once never
+share one (the second gets -2). NAME is such a name or the start of one,
+else the start of a subagent's task.
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
@@ -164,27 +170,32 @@ fn ps() -> Result<()> {
         writeln!(out, "no sessions")?;
         return Ok(());
     }
-    const COLUMNS: [&str; 8] = [
-        "root", "agent", "model", "effort", "state", "turns", "queued", "review",
+    const COLUMNS: [&str; 11] = [
+        "root", "name", "agent", "model", "effort", "mode", "state", "turns", "queued", "review",
+        "task",
     ];
     let mut rows = vec![COLUMNS.map(str::to_uppercase)];
-    rows.extend(roots.iter().map(|root| {
-        COLUMNS.map(|key| match key {
+    for root in &roots {
+        rows.push(COLUMNS.map(|key| match key {
+            "name" => "main".into(),
             "review" => waiting(&root[key]),
+            "task" => String::new(),
             _ => field(&root[key]),
-        })
-    }));
-    let subagents = [&Value::Null].into_iter().chain(&roots);
-    for (line, root) in aligned(&rows).iter().zip(subagents) {
-        writeln!(out, "{line}")?;
+        }));
         for subagent in root["subagents"].as_array().into_iter().flatten() {
-            let name = subagent["name"].as_str().unwrap_or_default();
-            let calls = match subagent["tools"].as_u64().unwrap_or_default() {
-                1 => "1 tool call".to_owned(),
-                n => format!("{n} tool calls"),
-            };
-            writeln!(out, "  {name}  ({calls})")?;
+            let mut task = cut(&subagent["task"], TASK_WIDTH);
+            match subagent["tools"].as_u64().unwrap_or_default() {
+                1 => task.push_str("  (1 tool call)"),
+                n => task.push_str(&format!("  ({n} tool calls)")),
+            }
+            let mut row: [String; 11] = Default::default();
+            row[1] = field(&subagent["name"]);
+            row[10] = task;
+            rows.push(row);
         }
+    }
+    for line in aligned(&rows) {
+        writeln!(out, "{line}")?;
     }
     out.flush()?;
     Ok(())
@@ -263,6 +274,9 @@ fn top() -> Result<()> {
 
 const DOING_WIDTH: usize = 60;
 
+/// How much of a subagent's task the tables show.
+const TASK_WIDTH: usize = 40;
+
 /// The `dev top` table of the `dev/top` `roots` at `now`, in unix seconds:
 /// each root, then its subagents indented under it.
 fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
@@ -271,8 +285,8 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let header = [
-        "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "REVIEW",
-        "DOING",
+        "ROOT", "NAME", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM",
+        "REVIEW", "DOING",
     ];
     let mut rows = vec![header.map(String::from)];
     for root in roots {
@@ -309,10 +323,11 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
         } else if root["compacting"] == true {
             "compacting…".into()
         } else {
-            doing(&root["activity"])
+            cut(&root["activity"], DOING_WIDTH)
         };
         rows.push([
             path,
+            "main".into(),
             field(&root["agent"]),
             field(&root["model"]),
             state,
@@ -326,13 +341,18 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
             activity,
         ]);
         for subagent in root["subagents"].as_array().into_iter().flatten() {
-            let mut row: [String; 12] = Default::default();
-            row[0] = format!("  {}", subagent["name"].as_str().unwrap_or_default());
-            row[4] = elapsed(&subagent["since"], now);
-            row[5] = field(&subagent["tools"]);
-            row[11] = doing(&subagent["activity"]);
+            let mut row: [String; 13] = Default::default();
+            row[1] = field(&subagent["name"]);
+            row[5] = elapsed(&subagent["since"], now);
+            row[6] = field(&subagent["tools"]);
+            let mut doing = cut(&subagent["task"], TASK_WIDTH);
+            let activity = cut(&subagent["activity"], DOING_WIDTH);
+            if !activity.is_empty() {
+                doing = format!("{doing} · {activity}");
+            }
+            row[12] = cut(&doing.into(), DOING_WIDTH);
             if subagent["background"] == true {
-                row[3] = "background".into();
+                row[4] = "background".into();
             }
             rows.push(row);
         }
@@ -354,14 +374,14 @@ fn elapsed(since: &Value, now: u64) -> String {
     }
 }
 
-/// A tool call's title on one line, cut to [`DOING_WIDTH`] characters.
-fn doing(activity: &Value) -> String {
-    let title = activity.as_str().unwrap_or_default();
-    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= DOING_WIDTH {
+/// A text on one line, cut to `width` characters.
+fn cut(text: &Value, width: usize) -> String {
+    let text = text.as_str().unwrap_or_default();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= width {
         return line;
     }
-    let mut cut: String = line.chars().take(DOING_WIDTH - 1).collect();
+    let mut cut: String = line.chars().take(width - 1).collect();
     cut.push('…');
     cut
 }

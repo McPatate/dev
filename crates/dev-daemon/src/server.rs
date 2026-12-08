@@ -232,7 +232,7 @@ async fn handle(
         "dev/setConfig" => {
             let root = daemon.root(&root_path(params)?);
             let SetConfig { id, value } = parse(params)?;
-            session::set_config(&root, id, value).await?;
+            session::set_config(daemon, &root, id, value).await?;
             json!({})
         }
         "dev/unqueue" => {

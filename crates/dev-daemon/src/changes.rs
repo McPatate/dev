@@ -720,7 +720,8 @@ async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'a str, u64>
 }
 
 /// Who last changed the lines of `after` that differ from the blob `ids[0]`:
-/// the origins and `{ start, count, origin }` ranges of `dev/reviewFile`. Lines
+/// the origins, oldest to newest on the chain, and `{ start, count, origin }`
+/// ranges of `dev/reviewFile`. Lines
 /// the chain's segments do not explain get no range, but those of the turn
 /// running, which no segment holds yet.
 async fn attribute(
@@ -753,7 +754,7 @@ async fn attribute(
     let uncommitted = running.map(|running| {
         json!({ "author": "agent", "agent": name(&running.agent), "turn": running.turn, "title": running.title })
     });
-    let mut origins: Vec<Value> = Vec::new();
+    let mut origins: Vec<(Option<&str>, Value)> = Vec::new();
     let mut indices: HashMap<Option<&str>, usize> = HashMap::new();
     let mut lines: Vec<(u64, u64, usize)> = Vec::new();
     for (start, count, commit) in &blamed.ranges {
@@ -769,7 +770,7 @@ async fn attribute(
                 continue;
             }
             let index = *indices.entry(commit.as_deref()).or_insert_with(|| {
-                origins.push(origin.clone());
+                origins.push((commit.as_deref(), origin.clone()));
                 origins.len() - 1
             });
             match lines.last_mut() {
@@ -780,9 +781,27 @@ async fn attribute(
             }
         }
     }
+    // The running turn's lines are the newest.
+    let position = |commit: Option<&str>| {
+        commit.map_or(usize::MAX, |commit| {
+            blamed.positions.get(commit).copied().unwrap_or_default()
+        })
+    };
+    let mut order: Vec<usize> = (0..origins.len()).collect();
+    order.sort_by_key(|&index| position(origins[index].0));
+    let mut moved = vec![0; order.len()];
+    for (to, &from) in order.iter().enumerate() {
+        moved[from] = to;
+    }
     let lines = lines
         .into_iter()
-        .map(|(start, count, origin)| json!({ "start": start, "count": count, "origin": origin }))
+        .map(|(start, count, origin)| {
+            json!({ "start": start, "count": count, "origin": moved[origin] })
+        })
+        .collect();
+    let origins = order
+        .into_iter()
+        .map(|index| std::mem::take(&mut origins[index].1))
         .collect();
     Ok((origins, lines))
 }
@@ -840,6 +859,8 @@ struct Blamed {
     /// The origins of `dev/reviewFile` of the segments by commit, with the
     /// agent's id where its name goes.
     origins: HashMap<String, Value>,
+    /// The position on the chain of each commit of `ranges`, from its start.
+    positions: HashMap<String, usize>,
 }
 
 /// How many [`Blamed`] are kept.
@@ -871,13 +892,17 @@ async fn blamed(
     if let Some(blamed) = kept {
         return Ok(blamed);
     }
-    let ranges = blame(repo, &key[0], path, after).await?;
+    let (ranges, positions) = blame(repo, &key[0], path, after).await?;
     let commits: HashSet<&str> = ranges
         .iter()
         .filter_map(|(_, _, commit)| commit.as_deref())
         .collect();
     let origins = segments(repo, &commits).await?;
-    let blamed = Arc::new(Blamed { ranges, origins });
+    let blamed = Arc::new(Blamed {
+        ranges,
+        origins,
+        positions,
+    });
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.len() >= BLAMES {
         kept.clear();
@@ -886,20 +911,28 @@ async fn blamed(
     Ok(blamed)
 }
 
+type Ranges = Vec<(u64, u64, Option<String>)>;
+
 /// `git blame` of `after` as `path`'s content over the chain's segments up to
-/// `tip`: the [`Blamed`] ranges.
+/// `tip`: the [`Blamed`] ranges and positions.
 async fn blame(
     repo: &Repo,
     tip: &str,
     path: &str,
     after: &str,
-) -> Result<Vec<(u64, u64, Option<String>)>> {
-    let all = || vec![(1, after.lines().count() as u64, None)];
+) -> Result<(Ranges, HashMap<String, usize>)> {
+    let all = || {
+        (
+            vec![(1, after.lines().count() as u64, None)],
+            HashMap::new(),
+        )
+    };
     if tip.is_empty() {
         return Ok(all());
     }
-    let start = repo.git(&["rev-list", "--max-parents=0", tip], &[]).await?;
-    let Some(start) = start.split_whitespace().next() else {
+    let chain = repo.git(&["rev-list", tip], &[]).await?;
+    let chain: Vec<&str> = chain.split_whitespace().rev().collect();
+    let Some(start) = chain.first() else {
         return Ok(all());
     };
     let range = format!("{start}..{tip}");
@@ -940,13 +973,21 @@ async fn blame(
     }
     ranges.retain(|(_, _, id)| !boundaries.contains(id));
     ranges.sort_unstable();
-    Ok(ranges
+    let ranges: Ranges = ranges
         .into_iter()
         .map(|(start, count, id)| {
             let committed = !id.bytes().all(|b| b == b'0');
             (start, count, committed.then(|| id.to_owned()))
         })
-        .collect())
+        .collect();
+    let blamed: HashSet<&str> = ranges.iter().filter_map(|r| r.2.as_deref()).collect();
+    let positions = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| blamed.contains(*id))
+        .map(|(position, id)| ((*id).to_owned(), position))
+        .collect();
+    Ok((ranges, positions))
 }
 
 /// The [`Blamed`] origins of the chain's segments `commits`.

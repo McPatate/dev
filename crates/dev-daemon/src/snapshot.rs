@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -205,13 +206,32 @@ impl Repo {
     }
 }
 
+/// The git to run: on macOS `/usr/bin/git` is a shim that looks up the
+/// developer tools on each run, doubling the cost of a spawn, so the binary it
+/// runs is found once from `git --exec-path`. Elsewhere, or failing that, `git`.
+fn program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let real = std::process::Command::new("git")
+            .arg("--exec-path")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| cfg!(target_os = "macos") && output.status.success())
+            .map(|output| Path::new(String::from_utf8_lossy(&output.stdout).trim()).join("git"))
+            .filter(|git| git.is_file());
+        real.unwrap_or_else(|| "git".into())
+    })
+}
+
 async fn git(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<String> {
     let out = output(cwd, args, env).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 async fn output(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(program());
     command
         .current_dir(cwd)
         .args(NO_HOOKS)
@@ -229,7 +249,7 @@ async fn git_stdin(
     input: &[u8],
     env: &[(&str, &OsStr)],
 ) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(program());
     command
         .current_dir(cwd)
         .args(NO_HOOKS)

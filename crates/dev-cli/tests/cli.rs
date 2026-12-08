@@ -5,6 +5,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
+use dev_socket::subagent_name;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -307,9 +308,10 @@ fn ps_and_logs() {
         lines,
         [
             vec![
-                "ROOT", "AGENT", "MODEL", "EFFORT", "STATE", "TURNS", "QUEUED", "REVIEW"
+                "ROOT", "NAME", "AGENT", "MODEL", "EFFORT", "MODE", "STATE", "TURNS", "QUEUED",
+                "REVIEW", "TASK"
             ],
-            vec![root, "custom", "-", "-", "idle", "1", "0", "1"],
+            vec![root, "main", "custom", "-", "-", "-", "idle", "1", "0", "1"],
         ],
         "{stdout}"
     );
@@ -343,34 +345,47 @@ fn logs_of_subagents() {
     client.turn(root, "[subagent] go");
     client.turn(root, "[subagent] again");
 
+    let (first, second) = (subagent_name("task-1"), subagent_name("task-2"));
     let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
     assert!(output.status.success(), "{stderr}");
-    let second = stdout.split("\n\n❯ ").nth(1).unwrap();
+    let again = stdout.split("\n\n❯ ").nth(1).unwrap();
     assert_eq!(
-        second,
-        "[subagent] again\n┊ thinking\nECHO:[subagent] again\nworking on it\nPERMISSION:allow\n\n\
-         ✓ subagent  Explore the code  (2 tool calls)\n\nsubagent reported\n\n\
-         ✓ edit  agent_output.txt:1\n"
+        again,
+        format!(
+            "[subagent] again\n┊ thinking\nECHO:[subagent] again\nworking on it\n\
+             PERMISSION:allow\n\n✓ subagent  {second} · Explore the code  (2 tool calls)\n\n\
+             subagent reported\n\n✓ edit  agent_output.txt:1\n"
+        )
     );
     assert!(!stdout.contains("SUB:"), "{stdout}");
 
-    // The most recent subagent whose name starts with this, case aside.
-    let (output, stdout, stderr) = run(fixture.dev(&["logs", "explore", "-p", root]));
+    // By its name, the start of it, or else the start of its task, case aside.
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", &second, "-p", root]));
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
         stdout,
         "┊ sub thinking\nSUB:looking\n\n✓ read  Read sub-2-1.rs\n✓ read  Read sub-2-2.rs\n\n\
          SUB:done\n"
     );
-    let (_, exact, _) = run(fixture.dev(&["logs", "Explore the code", "-p", root]));
-    assert_eq!(exact, stdout);
+    let (_, prefix, _) = run(fixture.dev(&["logs", &second[..second.len() - 1], "-p", root]));
+    assert_eq!(prefix, stdout);
+    let (_, upper, _) = run(fixture.dev(&["logs", &second.to_uppercase(), "-p", root]));
+    assert_eq!(upper, stdout);
+    let (_, task, _) = run(fixture.dev(&["logs", "explore", "-p", root]));
+    assert_eq!(task, stdout, "the latest subagent of that task");
+    let (_, earlier, _) = run(fixture.dev(&["logs", &first, "-p", root]));
+    assert!(earlier.contains("Read sub-1-2.rs"), "{earlier}");
 
     let (output, stdout, stderr) = run(fixture.dev(&["logs", "nope", "-p", root]));
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stdout, "");
+    let width = first.len().max(second.len());
     assert_eq!(
         stderr,
-        "dev: no subagent named nope; the log has: Explore the code\n"
+        format!(
+            "dev: no subagent named nope; the log has:\n  {first:width$}  Explore the code\n  \
+             {second:width$}  Explore the code\n"
+        )
     );
 }
 
@@ -394,7 +409,15 @@ fn ps_lists_running_subagents() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{stdout}");
     assert!(lines[1].starts_with(root), "{stdout}");
-    assert_eq!(lines[2], "  Explore the code  (1 tool call)");
+    let name = subagent_name("task-1");
+    let row: Vec<&str> = lines[2].split_whitespace().collect();
+    assert_eq!(
+        row,
+        [&name, "Explore", "the", "code", "(1", "tool", "call)"],
+        "{stdout}"
+    );
+    assert_eq!(lines[0].find("NAME"), lines[2].find(&name), "{stdout}");
+    assert_eq!(lines[0].find("TASK"), lines[2].find("Explore"), "{stdout}");
 
     client.send(
         "dev/permissionReply",
@@ -425,7 +448,9 @@ fn logs_show_a_running_subagent() {
             break message["params"].clone();
         }
     };
-    let running = "▸ subagent  Explore the code";
+    let name = subagent_name("task-1");
+    let running = format!("▸ subagent  {name} · Explore the code");
+    let running = running.as_str();
     let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
     assert!(output.status.success(), "{stderr}");
     assert!(stdout.lines().any(|line| line == running), "{stdout}");
@@ -454,7 +479,9 @@ fn logs_show_a_running_subagent() {
         1,
         "printed once as it runs: {seen:#?}"
     );
-    let done = at("✓ subagent  Explore the code  (2 tool calls)");
+    let done = at(&format!(
+        "✓ subagent  {name} · Explore the code  (2 tool calls)"
+    ));
     assert!(at(running) < done && done.is_some(), "{seen:#?}");
     assert!(child.wait().unwrap().success());
 }
@@ -478,13 +505,22 @@ fn ps_shows_the_model_and_effort() {
     };
     assert_eq!(
         ps(),
-        [root, "custom", "Sonnet", "Medium", "idle", "1", "0", "1"]
+        [
+            root, "main", "custom", "Sonnet", "Medium", "Default", "idle", "1", "0", "1"
+        ]
     );
-    client.call(
-        "dev/setConfig",
-        json!({ "root": root, "id": "model", "value": "haiku" }),
+    for (id, value) in [("model", "haiku"), ("mode", "plan")] {
+        client.call(
+            "dev/setConfig",
+            json!({ "root": root, "id": id, "value": value }),
+        );
+    }
+    assert_eq!(
+        ps(),
+        [
+            root, "main", "custom", "Haiku", "-", "Plan", "idle", "1", "0", "1"
+        ]
     );
-    assert_eq!(ps(), [root, "custom", "Haiku", "-", "idle", "1", "0", "1"]);
 }
 
 /// Collects a child's stdout lines on a thread, so a test can wait for one with a timeout.
@@ -603,17 +639,17 @@ fn top_prints_once_when_not_a_terminal() {
     assert_eq!(
         lines[0],
         [
-            "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM",
-            "REVIEW", "DOING"
+            "ROOT", "NAME", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU",
+            "MEM", "REVIEW", "DOING"
         ]
     );
     assert_eq!(
-        lines[1][..8],
-        [root, "custom", "-", "idle", "-", "1", "0%", "$0.25"],
+        lines[1][..9],
+        [root, "main", "custom", "-", "idle", "-", "1", "0%", "$0.25"],
         "{stdout}"
     );
-    assert!(lines[1][8].ends_with('%'), "{stdout}");
-    assert_eq!(lines[1][10], "1", "{stdout}");
+    assert!(lines[1][9].ends_with('%'), "{stdout}");
+    assert_eq!(lines[1][11], "1", "{stdout}");
 
     let send = client.send(
         "dev/send",
@@ -632,10 +668,12 @@ fn top_prints_once_when_not_a_terminal() {
     assert!(lines[1].contains(" working "), "{stdout}");
     assert!(lines[1].ends_with("waiting for permission"), "{stdout}");
     let subagent: Vec<&str> = lines[2].split_whitespace().collect();
-    assert!(lines[2].starts_with("  Explore the code "), "{stdout}");
-    assert_eq!(subagent.len(), 5, "{stdout}");
-    assert!(subagent[3].ends_with('s'), "{stdout}");
-    assert_eq!(subagent[4], "1", "{stdout}");
+    assert_eq!(subagent.len(), 6, "{stdout}");
+    assert_eq!(subagent[0], subagent_name("task-2"), "{stdout}");
+    assert!(subagent[1].ends_with('s'), "{stdout}");
+    assert_eq!(subagent[2], "1", "{stdout}");
+    assert_eq!(lines[0].find("DOING"), lines[2].find("Explore"), "{stdout}");
+    assert!(lines[2].ends_with(" Explore the code"), "{stdout}");
 
     client.send(
         "dev/permissionReply",
