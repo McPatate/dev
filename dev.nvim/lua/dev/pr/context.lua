@@ -133,6 +133,8 @@ function M.switch(target, from)
       pcall(api.nvim_win_close, w, false)
     end
   end
+  -- Sessions keep the argument list, whose files would come back in every context.
+  vim.cmd("silent! %argdelete")
   -- A context removed under the editor has nothing left to come back to.
   local ok, err = true, nil
   if vim.uv.fs_stat(from) then

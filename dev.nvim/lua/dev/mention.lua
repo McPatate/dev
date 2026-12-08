@@ -182,7 +182,7 @@ end
 --- and on a `/` that starts the prompt.
 local function server(root)
   return function()
-    local closing = false
+    local closing, last_id = false, 0
     return {
       request = function(method, params, callback)
         if method == "initialize" then
@@ -200,7 +200,9 @@ local function server(root)
         else
           callback(nil, nil)
         end
-        return true, 1
+        -- The client tracks requests by id: one already in use is dropped.
+        last_id = last_id + 1
+        return true, last_id
       end,
       notify = function(method)
         if method == "exit" then

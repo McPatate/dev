@@ -283,7 +283,8 @@ local function hunks_of(f)
 end
 
 -- Both review sources serve `files` the same way: the list (taking the snapshot the file
--- request reads), a file, and the approval of contents or of everything.
+-- request reads), a file (taking one first when `fresh`), and the approval of contents or of
+-- everything.
 local function hunks_left(files)
   local n = 0
   for _, f in ipairs(files) do
@@ -304,6 +305,9 @@ local function list(files)
 end
 
 local function file(files, params)
+  if params.fresh then
+    list(files)
+  end
   for _, f in ipairs(files) do
     if f.path == params.path then
       local snapshot = f.snapshot or f
@@ -331,7 +335,7 @@ local function approve(files, params)
       end
     end
   end
-  return { hunks = hunks_left(files) }
+  return { hunks = hunks_left(files), files = #list(files).files }
 end
 
 -- The PR of the root: its files against what was marked viewed (`before`), the commits as

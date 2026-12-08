@@ -7,9 +7,9 @@ local M = {}
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
 --- value, options }[]`), the live subagents (`{ id, name, task?, tools, model?, effort? }[]`), the
---- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, the number of
---- hunks waiting for review, and requests queued until the client is initialized.
----@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, queue: function[]}>
+--- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, the numbers of
+--- hunks and of files waiting for review, and requests queued until the client is initialized.
+---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, files?: integer, queue: function[]}>
 M.states = {}
 
 --- Called with `(root, update)` for each live update, before it is rendered; set by `dev`.
@@ -29,7 +29,7 @@ M.on_roots_changed = function() end
 M.on_exit = function() end
 
 --- Every root the daemon has something going on for, as `dev/roots` reports them:
---- `{ root, agent?, state, turns, queued, model?, effort?, subagents?, review? }[]`.
+--- `{ root, agent?, state, turns, queued, model?, effort?, subagents?, review?, review_files? }[]`.
 ---@type table[]
 M.roots = {}
 
@@ -189,6 +189,7 @@ function M.subscribe(root)
     local st = M.state(root)
     local session = val(result.session)
     st.review = session and tonumber(val(session.review)) or st.review
+    st.files = session and tonumber(val(session.review_files)) or st.files
     -- Without an agent, the session only carries the review count.
     st.session = session and val(session.agent) and session or nil
     st.turn_started = nil

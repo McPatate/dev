@@ -183,9 +183,12 @@ function M.push(p)
   end
 end
 
---- Drops the requests of `root` not being asked (its turn is over).
+--- Drops the requests of `root` not being asked (its turn is over); their lines say so.
 function M.drop(root)
   queue = vim.tbl_filter(function(p)
+    if p.root == root then
+      require("dev.activity").permission_done(root, p.id, { name = "not answered", kind = "reject" })
+    end
     return p.root ~= root
   end, queue)
 end

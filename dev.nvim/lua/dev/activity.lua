@@ -869,6 +869,8 @@ local function tool_text(root, t, full)
   local loc = t.locations and t.locations[1]
   if t.label then
     what = t.label
+  elseif t.name then
+    what = t.title and t.title ~= "" and ("%s · %s"):format(t.name, t.title) or t.name
   elseif loc then
     what = rel(root, loc.path)
     if val(loc.line) then
@@ -947,7 +949,7 @@ local function tool_call(v, u)
     t = { id = u.id }
     v.tools[u.id] = t
   end
-  for _, k in ipairs({ "title", "tool_kind", "status", "locations", "tool_name" }) do
+  for _, k in ipairs({ "title", "tool_kind", "status", "locations", "tool_name", "name" }) do
     if val(u[k]) ~= nil then
       t[k] = u[k]
     end

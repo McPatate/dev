@@ -419,9 +419,9 @@ input.follow = activity.follow
 conn.on_roots = function(entry)
   input.hint(entry.root)
   local st = conn.state(entry.root)
-  local count = tonumber(conn.val(entry.review))
-  if count ~= st.review then
-    st.review = count
+  local count, files = tonumber(conn.val(entry.review)), tonumber(conn.val(entry.review_files))
+  if count ~= st.review or files ~= st.files then
+    st.review, st.files = count, files
     review.refresh(entry.root)
     vim.cmd.redrawstatus()
   end
@@ -578,7 +578,9 @@ function M.reset()
   local root = conn.root()
   conn.request(root, "dev/reset", { root = root }, function(err)
     if not err then
-      conn.state(root).session = nil
+      -- The options, usage and commands were the dropped session's.
+      local st = conn.state(root)
+      st.session, st.config, st.usage, st.commands = nil, nil, nil, nil
       activity.clear_queue(root)
       input.refresh()
       vim.cmd.redrawstatus()
@@ -703,7 +705,7 @@ conn.on_roots_changed = function(roots)
   end
   for root, st in pairs(conn.states) do
     if st.review and not listed[root] then
-      st.review = nil
+      st.review, st.files = nil, nil
       review.refresh(root)
       vim.cmd.redrawstatus()
     end

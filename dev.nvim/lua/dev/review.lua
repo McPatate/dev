@@ -451,21 +451,15 @@ local function reattribute(r, f, cb)
       c()
     end
   end
-  -- The file request reads the snapshot of the last list request.
-  local src = SOURCES[r.source]
-  conn.request(r.root, src.list, { root = r.root }, function(err)
-    if err or r.gone then
-      return done()
+  local params = { root = r.root, path = f.path, fresh = true }
+  conn.request(r.root, SOURCES[r.source].file, params, function(err, res)
+    if not err and res and not conn.val(res.skipped) and not r.gone then
+      f.after = conn.val(res.after) and lines_of(res.after) or nil
+      f.origins = conn.val(res.origins) or {}
+      f.ranges = conn.val(res.lines) or {}
+      f.moves = nil
     end
-    conn.request(r.root, src.file, { root = r.root, path = f.path }, function(ferr, fres)
-      if not ferr and fres and not conn.val(fres.skipped) and not r.gone then
-        f.after = conn.val(fres.after) and lines_of(fres.after) or nil
-        f.origins = conn.val(fres.origins) or {}
-        f.ranges = conn.val(fres.lines) or {}
-        f.moves = nil
-      end
-      done()
-    end)
+    done()
   end)
 end
 
@@ -1276,8 +1270,8 @@ local function count_text(n)
 end
 
 --- Number of files to review in `root` from its source, nil while unknown: from the review when
---- it is loaded, else from a list request: for the changes once per count of hunks the daemon
---- gives, for a PR once stale (on entering the root, after an approval, a save, a turn).
+--- it is loaded, else for the changes the daemon's count, for a PR from a list request once
+--- stale (on entering the root, after an approval, a save, a turn).
 local function files_left(root)
   local st = conn.states[root]
   local source = source_of(root)
@@ -1309,15 +1303,6 @@ local function files_left(root)
   if r and r.files then
     return r.left
   end
-  if st.files_for ~= st.review then
-    st.files_for = st.review
-    conn.request(root, "dev/review", { root = root }, function(err, res)
-      if not err and res then
-        st.files = #(conn.val(res.files) or {})
-        redraw_indicator()
-      end
-    end)
-  end
   return st.files
 end
 
@@ -1330,7 +1315,8 @@ local function send_approval(r, params)
     local left = not err and res and tonumber(conn.val(res.hunks))
     -- Answers may come in another order than the approvals: the count is the last one's.
     if r.source == "changes" and left and gen == r.gen then
-      conn.state(r.root).review = left
+      local st = conn.state(r.root)
+      st.review, st.files = left, tonumber(conn.val(res.files))
       redraw_indicator()
     end
     if r.source == "pr" and pr_left[r.root] then

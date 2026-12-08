@@ -1240,7 +1240,7 @@ test("the bar counts the tokens the agent streams and shows how full its context
   end, "bar gone")
 end)
 
-test("subagents: their work is a count on their tool call line, their tasks are in the bar", function()
+test("subagents: their work is a count on their tool call line, named, their tasks are in the bar", function()
   local r = base .. "/subagents"
   local function apply(u)
     activity.apply(r, u, false)
@@ -1287,6 +1287,10 @@ test("subagents: their work is a count on their tool call line, their tasks are 
     vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1],
     "updated in place"
   )
+  -- The daemon names a subagent on the update that starts its call, which replays keep.
+  apply({ kind = "tool_call", id = "ag2", tool_name = "Agent", title = "Map it", name = "brave-otter" })
+  apply({ kind = "tool_call_update", id = "ag2", status = "completed" })
+  eq("✓ agent  brave-otter · Map it", vim.api.nvim_buf_get_lines(buf, 3, 4, false)[1], "its name")
 
   local subagents = {
     { id = "a1", name = "Daemon change sets for the tour of everything since the last review", tools = 3 },
@@ -1684,6 +1688,11 @@ test("@ in the input completes files, then symbols from the language servers", f
   ok(provider ~= nil, "mention provider attached to the input")
   local triggers = provider.server_capabilities.completionProvider.triggerCharacters
   eq({ "@", "/", ".", "-", ":" }, triggers, "triggered by @, / and the punctuation of paths and command names")
+  -- Requests in flight together are told apart.
+  local position = { textDocument = { uri = vim.uri_from_bufnr(buf) }, position = { line = 0, character = 0 } }
+  local _, first = provider:request("textDocument/completion", position, function() end, buf)
+  local _, second = provider:request("textDocument/completion", position, function() end, buf)
+  ok(first ~= second, "one id per request")
   --- The completion items for the cursor at the end of `text`, followed by `after`, as
   --- `{ label, inserted line }`.
   local function complete(text, after)
@@ -2136,11 +2145,15 @@ test("request errors are notified", function()
   eq({ msg = "dev: nothing to send", level = vim.log.levels.ERROR }, notifications[1], "notification")
 end)
 
-test("reset drops the session", function()
+test("reset drops the session, and its options with it", function()
+  local st = dev_client.states[root]
+  st.config = { { id = "mode", name = "Mode", value = "plan", options = { { value = "plan", name = "Plan" } } } }
+  st.usage = { used = 1, size = 4 }
   vim.cmd("DevReset")
   wait(function()
     return dev.status() == ""
   end, "status cleared")
+  eq({}, { st.config, st.usage, st.commands }, "nothing of the old session to pick from")
 end)
 
 test("toggle closes and reopens the panel", function()
@@ -2563,8 +2576,9 @@ local function review_step(cmd, expected)
 end
 
 --- Tells the editor that `n` hunks wait for review, as the daemon does in `dev/roots`.
-local function set_review(n)
-  local entry = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0, review = n }
+local function set_review(n, files)
+  local entry =
+    { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0, review = n, review_files = files }
   assert(client():request_sync("test/roots", { roots = { entry } }, 2000))
   wait(function()
     return dev_client.states[root].review == n
@@ -2837,7 +2851,7 @@ end)
 test("the bar and the statusline say how many files wait, and where the walk is", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(main)
-  set_review(16)
+  set_review(16, 5)
   wait(function()
     return input_bar():find("5 files to review", 1, true) ~= nil
   end, "files in the bar, not the daemon's hunks")
@@ -2847,7 +2861,7 @@ test("the bar and the statusline say how many files wait, and where the walk is"
   eq("DevInputReview", group, "highlight")
   local one = { path = "src/c.lua", status = "A", before = vim.NIL, after = "c1\nc2\n" }
   assert(client():request_sync("test/review", { files = { one } }, 2000))
-  set_review(1)
+  set_review(1, 1)
   wait(function()
     return dev.status() == "OpenCode idle · 1 file to review"
   end, "singular")
@@ -2949,7 +2963,7 @@ end)
 
 test(":DevReviewApproveAll approves everything once confirmed", function()
   assert(client():request_sync("test/review", {}, 2000))
-  set_review(7)
+  set_review(7, 5)
   wait(function()
     return dev.status() == "OpenCode idle · 5 files to review"
   end, "the files")
@@ -3135,10 +3149,11 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
   local asked = requests("src/e.lua")
   local by_bison = "review 1/1 · hunk 2/2 · lucky-bison · map the review code"
   eq(5, review_step("DevReviewHunk", by_bison), "the new hunk: the latest origin, a subagent")
-  eq({ asked[1] + 1, asked[2] + 1 }, requests("src/e.lua"), "a snapshot, then that file")
+  eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "that file, in a fresh snapshot")
+  eq(true, received("dev/reviewFile")[#received("dev/reviewFile")].params.fresh, "fresh")
   review_step("DevReviewHunk!", "review 1/1 · hunk 1/2 · Claude Code")
   review_step("DevReviewHunk", by_bison)
-  eq({ asked[1] + 1, asked[2] + 1 }, requests("src/e.lua"), "once for this text")
+  eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "once for this text")
   local agent_call = { kind = "tool_call", id = "task-1", tool_name = "Agent", title = "map the review code" }
   activity.apply(root, vim.tbl_extend("force", agent_call, { status = "completed" }), false)
   vim.api.nvim_feedkeys(vim.keycode("\\aj"), "x", false)
@@ -3153,7 +3168,7 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
   vim.api.nvim_buf_set_lines(buf, 3, 3, false, { "mine" })
   review_step("1DevReviewNext", "review 1/1 · hunk 1/3 · Claude Code")
   review_step("DevReviewHunk", "review 1/1 · hunk 2/3")
-  eq({ asked[1] + 1, asked[2] + 1 }, requests("src/e.lua"), "not for a modified buffer")
+  eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "not for a modified buffer")
   vim.cmd("silent edit!")
 
   -- The list waits for the origins of what changed.
@@ -3170,7 +3185,7 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
     return review_header() == "review 1/1 · hunk 1/3 · lucky-bison · map the review code"
   end, "picked")
   eq({ "  1  src/e.lua  +4 -2  3 hunks  lucky-bison, Claude Code" }, selects.review_shown, "items")
-  eq({ asked[1] + 2, asked[2] + 2 }, requests("src/e.lua"), "asked once more")
+  eq({ asked[1], asked[2] + 2 }, requests("src/e.lua"), "asked once more")
 end)
 
 test("files keep their numbers while walking: approved, reverted and new ones", function()
@@ -3488,7 +3503,7 @@ test("a jump fetches the file it goes to and the few after it, not every file fi
   end
   assert(client():request_sync("test/review", { files = files }, 2000))
   vim.cmd.edit(main)
-  set_review(4)
+  set_review(4, 4)
   wait(function()
     return dev.status() == "OpenCode idle · 4 files to review"
   end, "counted from the list alone")
@@ -3689,15 +3704,19 @@ test("a PR context reviews its PR unless changes wait, and says how many files a
   wait(function()
     return dev.status() == "PR #7: 1 file to review"
   end, "the PR's count")
-  local function waiting(n)
-    local entry = { root = ctx, state = "idle", turns = 0, queued = 0, review = n }
+  local function waiting(hunks, files)
+    local entry = { root = ctx, state = "idle", turns = 0, queued = 0, review = hunks, review_files = files }
     assert(c:request_sync("test/roots", { roots = { entry } }, 2000))
   end
-  waiting(3)
+  waiting(3, 2)
   wait(function()
-    return dev.status() == "5 files to review"
+    return dev.status() == "2 files to review"
   end, "changes wait: the changes")
-  waiting(0)
+  local lists = vim.tbl_filter(function(m)
+    return m.method == "dev/review"
+  end, c:request_sync("test/received", {}, 2000).result)
+  eq({}, lists, "the daemon's count, no list asked")
+  waiting(0, 0)
   wait(function()
     return dev.status() == "PR #7: 1 file to review"
   end, "none: the PR again")
@@ -3805,7 +3824,7 @@ test("a permission prompt another picker replaced is asked again", function()
   vim.ui.select = real
 end)
 
-test("a dismissed permission prompt waits until :DevPermission asks it again", function()
+test("a dismissed permission prompt waits until :DevPermission asks it again, or the turn ends", function()
   local permission = require("dev.permission")
   local real, asked = vim.ui.select, {}
   vim.ui.select = function(items, opts, cb)
@@ -3885,6 +3904,7 @@ test("a dismissed permission prompt waits until :DevPermission asks it again", f
   asked[6].cb(nil)
   permission.drop(root)
   eq(0, permission.pending(root), "the end of the turn drops a dismissed request")
+  ok(has_line("✗ permission: not answered")() and not has_line("? permission: Third")(), "its line says so")
   st.session.state, st.streamed = "idle", streamed
   vim.ui.select = real
 end)

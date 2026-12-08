@@ -104,6 +104,8 @@ vim.fn.mkdir(root .. "/src", "p")
 git(root, "init", "-q", "-b", "main")
 git(root, "config", "user.email", "t@example.com")
 git(root, "config", "user.name", "t")
+-- The user's own signing setup has no place in a test, nor its prompts.
+git(root, "config", "commit.gpgsign", "false")
 local a = {}
 for i = 1, 20 do
   a[i] = "a" .. i
@@ -320,6 +322,8 @@ test("the picker lists the main clone, the contexts, then the PRs without one", 
 end)
 
 test("choosing a PR opens its context and switches to it, the panel with it", function()
+  -- As if the editor was started on that file.
+  vim.cmd.argadd(vim.fn.fnameescape(root .. "/src/a.lua"))
   local buf = edit(root .. "/src/a.lua")
   api.nvim_win_set_cursor(0, { 3, 0 })
   dev.toggle()
@@ -362,6 +366,10 @@ test("switching back restores each session where it was left", function()
   end, "the switch back to PR #12")
   eq(ctx12 .. "/src/a.lua", api.nvim_buf_get_name(0))
   eq(7, api.nvim_win_get_cursor(0)[1])
+  local listed = vim.tbl_filter(function(b)
+    return vim.bo[b].buflisted and api.nvim_buf_get_name(b) ~= ""
+  end, api.nvim_list_bufs())
+  eq({ ctx12 .. "/src/a.lua" }, vim.tbl_map(api.nvim_buf_get_name, listed), "no file of main came along")
   -- The panel is not part of any session.
   local f = assert(io.open(context.session_file(root)))
   local session = f:read("*a")
