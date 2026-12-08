@@ -96,12 +96,16 @@ end
 
 local pad_ns = api.nvim_create_namespace("dev.input.pad")
 
---- Keeps an empty line above the first line of input buffer `buf`, under the bar. It is never
---- removed: a window still scrolled onto a virtual line that is gone draws diff filler there.
+--- Keeps an empty line above the first line of input buffer `buf`, under the bar. The mark stays
+--- at the very start whatever is typed or replaced: one that follows the text ends up under a
+--- later line, and the window scrolled onto the line that left draws diff filler there.
 local function pad(buf)
-  if #api.nvim_buf_get_extmarks(buf, pad_ns, 0, -1, { limit = 1 }) == 0 then
-    api.nvim_buf_set_extmark(buf, pad_ns, 0, 0, { virt_lines = { { { "", "" } } }, virt_lines_above = true })
-  end
+  api.nvim_buf_set_extmark(buf, pad_ns, 0, 0, {
+    id = 1,
+    virt_lines = { { { "", "" } } },
+    virt_lines_above = true,
+    right_gravity = false,
+  })
 end
 
 --- Sets the text height of input window `win` to its content, within MIN_HEIGHT..MAX_HEIGHT.

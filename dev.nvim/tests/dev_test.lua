@@ -1748,6 +1748,16 @@ test("the input grows and shrinks with its content", function()
   eq(3, set(1), "shrinks back")
   eq(3, set(0), "minimum")
   eq(conv_height, vim.api.nvim_win_get_height(conv_win()), "conversation height kept")
+  local function pad_row()
+    local ns = vim.api.nvim_get_namespaces()["dev.input.pad"]
+    return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})[1][2]
+  end
+  set(3)
+  eq(0, pad_row(), "the empty line stays above the first line when the text is replaced")
+  vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "typed", "" })
+  eq(0, pad_row(), "and when a line is typed at the start")
+  eq(1, vim.api.nvim_win_call(win, vim.fn.winsaveview).topfill, "and it is shown")
+  set(0)
 end)
 
 test("closing any panel window closes the others", function()
