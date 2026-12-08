@@ -423,6 +423,10 @@ async fn handle(
             let Approve { files, all } = parse(params)?;
             changes::approve(&tree, &repo, files, all).await?
         }
+        "dev/unapprove" => {
+            let (tree, repo) = tree(daemon, params).await?;
+            changes::unapprove(&tree, &repo, parse(params)?).await?
+        }
         "dev/saved" => {
             let (tree, repo) = tree(daemon, params).await?;
             let Saved { path, before } = parse(params)?;
@@ -477,6 +481,10 @@ async fn handle(
             let root = pr_path(daemon, params)?;
             let PrApprove { files, all } = parse(params)?;
             pr::approve(&pr_repo(&root).await?, files, all).await?
+        }
+        "dev/pr/unapprove" => {
+            let root = pr_path(daemon, params)?;
+            pr::unapprove(&pr_repo(&root).await?, parse(params)?).await?
         }
         "dev/pr/threads" => {
             let Threads { refresh } = parse(params)?;

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use super::{Context, base_remote, of, stored};
-use crate::changes::{self, Approved, Edit};
+use crate::changes::{self, Approved, Edit, Unapprove};
 use crate::snapshot::Repo;
 use crate::wire::RpcError;
 
@@ -459,4 +459,48 @@ pub async fn approve(
     }
     let left = changes::Review::of(&changes::net(repo, &approved, &snapshot).await?);
     Ok(json!({ "hunks": left.hunks, "files": left.files }))
+}
+
+/// `dev/pr/unapprove`: marks `files` not viewed again: each gets back, in the
+/// viewed state, its content at the merge base; one that has it already is left
+/// as it is. Returns the hunks and files left to review, the files marked not
+/// viewed, and those left with why.
+pub async fn unapprove(repo: &Repo, unapprove: Unapprove) -> Result<Value, RpcError> {
+    let files = unapprove.files()?;
+    let base = merge_base(repo).await?;
+    let _lock = lock(repo).await;
+    let (commit, tree) = viewed(repo, &base).await?;
+    let mut edits = Vec::new();
+    let mut unapproved = Vec::new();
+    let mut unchanged = Vec::new();
+    for path in files {
+        let at_base = changes::file_at(repo, &base, path).await?;
+        if at_base == changes::file_at(repo, &tree, path).await? {
+            unchanged.push(json!({ "path": path, "why": "not_viewed" }));
+            continue;
+        }
+        edits.push(Edit {
+            path: format!("{}{path}", repo.prefix()),
+            blob: at_base,
+        });
+        unapproved.push(path);
+    }
+    let viewed = if edits.is_empty() {
+        tree
+    } else {
+        let viewed = changes::edit_tree(repo, &tree, &edits).await?;
+        let unviewed = self::commit(repo, &viewed, &base).await?;
+        let name = repo.dev_ref(VIEWED);
+        repo.git(&["update-ref", &name, &unviewed, &commit], &[])
+            .await?;
+        viewed
+    };
+    let snapshot = repo.snapshot().await?;
+    let left = changes::Review::of(&changes::net(repo, &viewed, &snapshot).await?);
+    Ok(json!({
+        "hunks": left.hunks,
+        "files": left.files,
+        "unapproved": unapproved,
+        "unchanged": unchanged,
+    }))
 }

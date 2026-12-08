@@ -72,6 +72,14 @@ async fn open_trees(layout: &Layout) -> (Vec<(PathBuf, Repo)>, Option<anyhow::Er
 /// returns `{stop_reason}` once the agent's turn ends. While another turn runs
 /// in the session, the send waits in its queue first, unless it is a raw prompt
 /// the agent steers into that turn: it then returns `{steered: true}` at once.
+///
+/// The connection that sends is subscribed to the session, without a replay,
+/// for as long as it stays open: an editor sends from any buffer without
+/// having subscribed, and needs the send's `queued` update (its id, to
+/// unqueue it), the turn's updates and its permission requests, which go to
+/// subscribers alone. A client sending to a session it does not show gets
+/// that session's `dev/update`s and `dev/permission`s from then on (each
+/// names its `session`), and keeps its agent from being stopped while idle.
 pub async fn send(
     daemon: &Daemon,
     context: &Arc<Root>,
@@ -154,12 +162,13 @@ pub async fn send(
         (state.saved.turns + 1, (!main).then(|| state.name.clone()))
     };
     if !repos.is_empty() {
+        let others = context.running();
         for (tree, repo) in &repos {
             let snapshot = snapshots
                 .iter()
                 .find(|(path, _)| path == tree)
                 .map(|(_, snapshot)| snapshot.clone());
-            changes::turn_started(tree, repo, snapshot).await;
+            changes::turn_started(tree, repo, snapshot, &others).await;
         }
         root.state().running = Some(Running {
             agent,
@@ -192,9 +201,13 @@ pub async fn send(
     let mut baselines = Vec::new();
     // A root forgotten meanwhile has nothing left to record in.
     if !repos.is_empty() && daemon.holds(context) {
-        let running = root.state().running.take();
+        let ending = root.state().running.take();
+        let running: Vec<Running> = match ending {
+            Some(ending) => std::iter::once(ending).chain(context.running()).collect(),
+            None => Vec::new(),
+        };
         for (tree, repo) in &repos {
-            let ended = changes::turn_ended(&daemon.tree(tree), repo, running.as_ref()).await;
+            let ended = changes::turn_ended(&daemon.tree(tree), repo, &running).await;
             if let Some(snapshot) = ended
                 && alive
             {

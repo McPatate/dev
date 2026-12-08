@@ -31,7 +31,7 @@ enum Mode {
 pub struct Create {
     #[serde(default)]
     mode: Mode,
-    /// The session forked from: `main` when absent.
+    /// The session forked from, by its name or id: `main` when absent.
     source: Option<String>,
     agent: Option<String>,
     name: Option<String>,
@@ -101,7 +101,8 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
         }
         Mode::Fork => fork(daemon, root, create).await?,
     };
-    let event = json!({ "kind": "created", "session": conversation.name() });
+    let event =
+        json!({ "kind": "created", "session": conversation.name(), "id": conversation.id() });
     root.tell_sessions(Some(event));
     poll::contexts_changed(daemon);
     Ok(conversation.entry(false))
@@ -112,8 +113,8 @@ async fn fork(
     root: &Arc<Root>,
     create: Create,
 ) -> Result<Arc<Conversation>, RpcError> {
-    let from = create.source.as_deref().unwrap_or(MAIN_SESSION).to_owned();
-    let source = root.session(Some(&from))?;
+    let source = root.session(create.source.as_deref())?;
+    let from = source.name();
     let (agent, native, preferences) = {
         let state = source.state();
         let current = state.agent().map(str::to_owned);
@@ -199,8 +200,13 @@ fn seed(conversation: &Conversation, origin: Value, text: String, seed: Option<S
 
 /// `dev/session/rename`.
 pub fn rename(root: &Root, rename: Rename) -> Result<Value, RpcError> {
-    root.rename(&rename.session, &rename.name)?;
-    let event = json!({ "kind": "renamed", "session": rename.name, "from": rename.session });
+    let (conversation, from) = root.rename(&rename.session, &rename.name)?;
+    let event = json!({
+        "kind": "renamed",
+        "session": rename.name,
+        "id": conversation.id(),
+        "from": from,
+    });
     root.tell_sessions(Some(event));
     Ok(json!({}))
 }
@@ -210,9 +216,10 @@ pub fn close(root: &Root, close: Close) -> Result<Value, RpcError> {
     if close.session == MAIN_SESSION {
         return Err(RpcError::new("the main session cannot be closed"));
     }
-    root.session(Some(&close.session))?
-        .stop(false, close.force)?;
-    let event = json!({ "kind": "closed", "session": close.session });
+    let conversation = root.session(Some(&close.session))?;
+    conversation.stop(false, close.force)?;
+    let event =
+        json!({ "kind": "closed", "session": conversation.name(), "id": conversation.id() });
     root.tell_sessions(Some(event));
     Ok(json!({}))
 }
@@ -228,7 +235,8 @@ pub fn open(root: &Root, named: Named) -> Result<Value, RpcError> {
 /// Opens `conversation` again if it is closed, telling so.
 pub fn reopen(root: &Root, conversation: &Conversation) {
     if conversation.reopen() {
-        let event = json!({ "kind": "opened", "session": conversation.name() });
+        let event =
+            json!({ "kind": "opened", "session": conversation.name(), "id": conversation.id() });
         root.tell_sessions(Some(event));
     }
 }

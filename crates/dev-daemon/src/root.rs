@@ -120,6 +120,16 @@ impl Slot {
     }
 }
 
+/// The slot of the session `session` names, by its id or else by its name: a
+/// name the user gives is never all digits, so it never reads as another
+/// session's id.
+fn position(others: &[Slot], session: &str) -> Option<usize> {
+    let by_id = others
+        .iter()
+        .position(|slot| slot.id().to_string() == session);
+    by_id.or_else(|| others.iter().position(|slot| slot.name() == session))
+}
+
 /// A session's list entry, or the conversation to ask for it.
 enum Listed {
     Entry(Value),
@@ -140,6 +150,7 @@ impl Root {
         let main = Conversation::load(
             path.clone(),
             layout.clone(),
+            MAIN_SESSION.to_owned(),
             MAIN_SESSION.to_owned(),
             Store::at(stored.clone(), &spelling),
             changed.clone(),
@@ -174,24 +185,23 @@ impl Root {
         &self.main
     }
 
-    /// The session `name`, `main` when `None`, loaded if need be.
-    pub fn session(&self, name: Option<&str>) -> Result<Arc<Conversation>, RpcError> {
-        let name = name.unwrap_or(MAIN_SESSION);
-        if name == MAIN_SESSION {
+    /// The session `session` names by its id or its name, `main` when `None`,
+    /// loaded if need be.
+    pub fn session(&self, session: Option<&str>) -> Result<Arc<Conversation>, RpcError> {
+        let session = session.unwrap_or(MAIN_SESSION);
+        if session == MAIN_SESSION {
             return Ok(self.main.clone());
         }
         let mut state = self.state();
-        let slot = state
-            .others
-            .iter_mut()
-            .find(|slot| slot.name() == name)
-            .ok_or_else(|| {
-                RpcError::new(format!(
-                    "there is no session {name} in {}",
-                    self.path.display()
-                ))
-            })?;
-        Ok(self.loaded(slot))
+        let at = position(&state.others, session).ok_or_else(|| self.no_session(session))?;
+        Ok(self.loaded(&mut state.others[at]))
+    }
+
+    fn no_session(&self, session: &str) -> RpcError {
+        RpcError::new(format!(
+            "there is no session {session} in {}",
+            self.path.display()
+        ))
     }
 
     fn loaded(&self, slot: &mut Slot) -> Arc<Conversation> {
@@ -200,6 +210,7 @@ impl Root {
                 self.path.clone(),
                 self.layout.clone(),
                 saved.name.clone().unwrap_or_default(),
+                id.to_string(),
                 Store::at(dir.clone(), &self.spelling),
                 self.changed.clone(),
                 self.idle_stop,
@@ -325,7 +336,7 @@ impl Root {
         let listed: Vec<Listed> = {
             let state = self.state();
             let others = state.others.iter().map(|slot| match slot {
-                Slot::Stored { saved, .. } => Listed::Entry(stored_entry(saved)),
+                Slot::Stored { id, saved, .. } => Listed::Entry(stored_entry(*id, saved)),
                 Slot::Loaded { conversation, .. } => Listed::Live(conversation.clone()),
             });
             std::iter::once(Listed::Live(self.main.clone()))
@@ -438,7 +449,8 @@ impl Root {
             }
             None => session_name(|name| !free(name)),
         };
-        let id = state.others.iter().map(Slot::id).max().unwrap_or(0) + 1;
+        let held = state.others.iter().map(Slot::id).max().unwrap_or(0);
+        let id = store::next_session_id(&self.stored, held);
         saved.name = Some(name.clone());
         saved.created = Some(now());
         let mut store = Store::at(store::session_dir(&self.stored, id), &self.spelling);
@@ -449,6 +461,7 @@ impl Root {
             self.path.clone(),
             self.layout.clone(),
             name,
+            id.to_string(),
             store,
             self.changed.clone(),
             self.idle_stop,
@@ -461,34 +474,33 @@ impl Root {
         Ok(conversation)
     }
 
-    /// Renames the session `from` to `to`.
-    pub fn rename(&self, from: &str, to: &str) -> Result<(), RpcError> {
-        if from == MAIN_SESSION {
+    /// Renames the session `session` names to `to`; answers it and its name before.
+    pub fn rename(&self, session: &str, to: &str) -> Result<(Arc<Conversation>, String), RpcError> {
+        if session == MAIN_SESSION {
             return Err(RpcError::new("the main session cannot be renamed"));
         }
         checked(to)?;
         let mut state = self.state();
-        if from != to && state.others.iter().any(|slot| slot.name() == to) {
+        let at = position(&state.others, session).ok_or_else(|| self.no_session(session))?;
+        let from = state.others[at].name();
+        let taken = |(i, slot): (usize, &Slot)| i != at && slot.name() == to;
+        if state.others.iter().enumerate().any(taken) {
             return Err(taken_name(to));
         }
-        let slot = state
-            .others
-            .iter_mut()
-            .find(|slot| slot.name() == from)
-            .ok_or_else(|| RpcError::new(format!("there is no session {from}")))?;
-        self.loaded(slot).rename(to);
-        Ok(())
+        let conversation = self.loaded(&mut state.others[at]);
+        conversation.rename(to);
+        Ok((conversation, from))
     }
 
-    /// Deletes the session `name` and what it stored; refused while it is at
-    /// work, unless `force`.
-    pub fn delete(&self, name: &str, force: bool) -> Result<(), RpcError> {
-        if name == MAIN_SESSION {
+    /// Deletes the session `session` names and what it stored; refused while
+    /// it is at work, unless `force`.
+    pub fn delete(&self, session: &str, force: bool) -> Result<(), RpcError> {
+        if session == MAIN_SESSION {
             return Err(RpcError::new(
                 "the main session cannot be deleted: reset it instead",
             ));
         }
-        let conversation = self.session(Some(name))?;
+        let conversation = self.session(Some(session))?;
         let subscribers: HashMap<u64, Outbox> = conversation.subscribers().into_iter().collect();
         conversation.stop(true, force)?;
         self.state().others.retain(|slot| match slot {
@@ -498,16 +510,18 @@ impl Root {
             Slot::Stored { .. } => true,
         });
         self.changed.notify_one();
-        let event = json!({ "kind": "deleted", "session": name });
+        let event =
+            json!({ "kind": "deleted", "session": conversation.name(), "id": conversation.id() });
         self.tell_sessions_also(Some(event), subscribers);
         Ok(())
     }
 }
 
-/// The list entry of a session not used since the daemon started.
-fn stored_entry(saved: &Saved) -> Value {
+/// The list entry of the session `id` not used since the daemon started.
+fn stored_entry(id: u64, saved: &Saved) -> Value {
     let mut entry = json!({
         "name": saved.name,
+        "id": id.to_string(),
         "agent": saved.agent,
         "state": if saved.closed { "closed" } else { "idle" },
         "turns": saved.turns,

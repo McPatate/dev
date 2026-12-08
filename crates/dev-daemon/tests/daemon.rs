@@ -1130,6 +1130,77 @@ fn approvals_leave_what_was_not_approved() {
 }
 
 #[test]
+fn an_approval_is_taken_back_file_by_file_across_a_restart() {
+    let mut fixture = Fixture::new("unapprove");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    std::fs::write(repo.join("a.txt"), "a1\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+    std::fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+    let mut client = fixture.client();
+    let unapprove = |client: &mut Client, files: Value| {
+        client.call("dev/unapprove", json!({ "root": root, "files": files }))
+    };
+    // No chain yet: nothing was approved.
+    assert_eq!(
+        unapprove(&mut client, json!(["a.txt"])),
+        json!({
+            "hunks": 0, "files": 0, "unapproved": [],
+            "unchanged": [{ "path": "a.txt", "why": "not_approved" }],
+        })
+    );
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+
+    std::fs::write(repo.join("a.txt"), "a2\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b2\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+    assert_eq!(review(&mut client, &root).1, 4);
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
+    std::fs::write(repo.join("a.txt"), "a3\n").unwrap();
+    let files = json!([{ "path": "a.txt", "content": "a3\n" }]);
+    assert_eq!(approve(&mut client, &root, json!({ "files": files })), 0);
+
+    fixture.restart(false);
+    let mut client = fixture.client();
+    let files = json!(["a.txt", "new.txt", "gone.txt", "never.txt", "a.txt"]);
+    assert_eq!(
+        unapprove(&mut client, files),
+        json!({
+            "hunks": 3, "files": 3, "unapproved": ["a.txt", "new.txt", "gone.txt"],
+            "unchanged": [{ "path": "never.txt", "why": "not_approved" }],
+        })
+    );
+    // a.txt goes back to before its last approval only.
+    assert_eq!(
+        review(&mut client, &root),
+        (to_strings(&["M a.txt 1", "D gone.txt 1", "A new.txt 1"]), 3)
+    );
+    assert_eq!(review_file(&mut client, &root, "a.txt")["before"], "a2\n");
+    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 3);
+    let again = unapprove(&mut client, json!(["a.txt", "b.txt"]));
+    assert_eq!(
+        again,
+        json!({
+            "hunks": 4, "files": 4, "unapproved": ["b.txt"],
+            "unchanged": [{ "path": "a.txt", "why": "already_back" }],
+        })
+    );
+    assert_eq!(review_file(&mut client, &root, "b.txt")["before"], "b1\n");
+    // Approving again works on from there.
+    assert_eq!(approve(&mut client, &root, json!({ "all": true })), 0);
+    for (files, why) in [(json!(["../x"]), "relative"), (json!([]), "")] {
+        let id = client.send("dev/unapprove", json!({ "root": root, "files": files }));
+        let answer = client.wait(id);
+        if why.is_empty() {
+            assert_eq!(answer["result"]["unapproved"], json!([]), "{answer}");
+        } else {
+            assert!(error_message(&answer).contains(why), "{answer}");
+        }
+    }
+}
+
+#[test]
 fn a_subdirectory_root_reviews_its_own_files() {
     let fixture = Fixture::new("subroot");
     let repo = fixture.repo.clone();

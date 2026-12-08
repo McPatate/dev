@@ -60,7 +60,8 @@ pub fn session_name(taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// Why `name` cannot name a session the user creates or renames, if it cannot:
-/// it is a directory-safe single word, never `main`.
+/// it is a directory-safe single word, never `main`, and not all digits, which
+/// is how a session's id reads.
 pub fn invalid_session_name(name: &str) -> Option<&'static str> {
     if name.is_empty() || name.chars().count() > 32 {
         Some("a session name has 1 to 32 characters")
@@ -68,6 +69,8 @@ pub fn invalid_session_name(name: &str) -> Option<&'static str> {
         Some("main is the name of the context's main session")
     } else if name == "." || name == ".." {
         Some("a session name cannot be . or ..")
+    } else if name.bytes().all(|b| b.is_ascii_digit()) {
+        Some("a session name is not all digits, as session ids are")
     } else if name
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '/')
@@ -128,7 +131,7 @@ mod tests {
         assert_eq!(session_name(|name| TREES.contains(&name)), "oak2");
         assert!(TREES.iter().all(|tree| !tree.contains('-')));
         assert!(invalid_session_name("oak").is_none());
-        for bad in ["", "main", "a b", "a/b", "..", &"x".repeat(33)] {
+        for bad in ["", "main", "a b", "a/b", "..", "12", &"x".repeat(33)] {
             assert!(invalid_session_name(bad).is_some(), "{bad:?}");
         }
     }

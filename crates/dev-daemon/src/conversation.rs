@@ -72,6 +72,9 @@ pub struct Conversation {
 pub struct ConversationState {
     /// The session's name in its context; see [`dev_socket::MAIN_SESSION`].
     pub name: String,
+    /// What names it to clients across renames and restarts: `main`, or the
+    /// number of the directory it is stored in.
+    pub id: String,
     seq: u64,
     log: Log,
     subscribers: HashMap<u64, Outbox>,
@@ -199,11 +202,13 @@ struct Pending {
 }
 
 impl Conversation {
-    /// The conversation `store` holds, of the context at `path`, named `name`.
+    /// The conversation `store` holds, of the context at `path`, named `name`
+    /// with the id `id`.
     pub fn load(
         path: PathBuf,
         layout: Arc<Mutex<Layout>>,
         name: String,
+        id: String,
         mut store: Store,
         changed: Arc<Notify>,
         idle_stop: Option<Duration>,
@@ -211,6 +216,7 @@ impl Conversation {
         let loaded = store.load();
         let mut state = ConversationState {
             name,
+            id,
             seq: loaded.seq,
             saved: loaded.saved,
             ..ConversationState::default()
@@ -297,6 +303,10 @@ impl Conversation {
 
     pub fn layout(&self) -> Layout {
         lock(&self.layout).clone()
+    }
+
+    pub fn id(&self) -> String {
+        self.state().id.clone()
     }
 
     pub fn name(&self) -> String {
@@ -479,6 +489,9 @@ impl Conversation {
             }
             if state.compacting() {
                 session["compacting"] = true.into();
+            }
+            if let Some(since) = state.since {
+                session["since"] = since.into();
             }
             session
         });
@@ -699,6 +712,7 @@ impl Conversation {
         self.reset();
     }
 
+    /// Subscribes `conn` without a replay: see [`crate::turn::send`].
     pub fn subscribe_quietly(self: &Arc<Self>, conn: u64, outbox: &Outbox) {
         let mut state = self.state();
         state.subscribers.insert(conn, outbox.clone());
@@ -1418,10 +1432,11 @@ impl ConversationState {
     }
 
     /// Adds to `entry` what a list of the context's sessions tells of it besides
-    /// its summary: its name, a state that also says `waiting` for a permission
-    /// request and `closed`, when its turn started, and how it was made.
+    /// its summary: its name and id, a state that also says `waiting` for a
+    /// permission request and `closed`, when its turn started, and how it was made.
     fn describe(&self, entry: &mut Value) {
         entry["name"] = self.name.as_str().into();
+        entry["id"] = self.id.as_str().into();
         entry["state"] = if self.saved.closed {
             "closed"
         } else if !self.permissions.is_empty() {

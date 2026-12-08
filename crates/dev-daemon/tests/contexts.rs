@@ -1391,6 +1391,51 @@ fn pr_threads_are_fetched_whole_once() {
 }
 
 #[test]
+fn files_viewed_in_the_pr_review_are_taken_back_across_a_restart() {
+    let mut hub = Hub::new("ctx-unview");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let all = client.call("dev/pr/review", json!({ "root": root }));
+    let listed = files(&all);
+    assert_eq!(listed, ["A feature.txt 1", "M lib.txt 1"]);
+    let left = client.call("dev/pr/approve", json!({ "root": root, "all": true }));
+    assert_eq!(left, json!({ "hunks": 0, "files": 0 }));
+
+    let path = hub.gh_path();
+    hub.restart(&path);
+    let mut client = hub.client();
+    let paths = json!(["feature.txt", "nope.txt", "feature.txt"]);
+    let left = client.call("dev/pr/unapprove", json!({ "root": root, "files": paths }));
+    assert_eq!(
+        left,
+        json!({
+            "hunks": 1, "files": 1, "unapproved": ["feature.txt"],
+            "unchanged": [{ "path": "nope.txt", "why": "not_viewed" }],
+        })
+    );
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert_eq!(files(&review), ["A feature.txt 1"]);
+    let both = json!(["feature.txt", "lib.txt"]);
+    let left = client.call("dev/pr/unapprove", json!({ "root": root, "files": both }));
+    assert_eq!(
+        (&left["unapproved"], &left["unchanged"], &left["files"]),
+        (
+            &json!(["lib.txt"]),
+            &json!([{ "path": "feature.txt", "why": "not_viewed" }]),
+            &json!(2)
+        )
+    );
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert_eq!(files(&review), listed);
+    let error = client.error(
+        "dev/pr/unapprove",
+        json!({ "root": root, "files": ["../x"] }),
+    );
+    assert!(error.contains("relative"), "{error}");
+}
+
+#[test]
 fn a_pending_review_is_kept_until_submitted() {
     let mut hub = Hub::new("pr-pending");
     let mut client = hub.client();

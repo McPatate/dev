@@ -95,8 +95,8 @@ fn main_is_as_it_was_for_a_client_that_names_no_session() {
     assert_eq!(
         subscribed["sessions"],
         json!([{
-            "name": "main", "agent": "custom", "state": "idle", "turns": 1, "queued": 0,
-            "subagents": [],
+            "name": "main", "id": "main", "agent": "custom", "state": "idle", "turns": 1,
+            "queued": 0, "subagents": [],
         }])
     );
     let roots = client.call("dev/roots", json!({}));
@@ -116,8 +116,9 @@ fn sessions_run_at_once_with_their_own_queues_permissions_and_cancels() {
     assert_eq!(
         oak,
         json!({
-            "name": "oak", "agent": null, "state": "idle", "turns": 0, "queued": 0,
-            "subagents": [], "created": oak["created"], "origin": { "how": "blank" },
+            "name": "oak", "id": "1", "agent": null, "state": "idle", "turns": 0,
+            "queued": 0, "subagents": [], "created": oak["created"],
+            "origin": { "how": "blank" },
         })
     );
     let replay = setup.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
@@ -389,6 +390,7 @@ fn sessions_are_renamed_closed_opened_and_deleted_by_the_rules() {
         .flat_map(|root| std::fs::read_dir(root.path().join("sessions")).unwrap())
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect();
     assert_eq!(stored.len(), 1, "only scratch is left: {stored:?}");
     assert_eq!(local(&mut client)["sessions"], 2);
@@ -445,7 +447,7 @@ fn editors_hear_when_the_sessions_change() {
     let created = changed(&mut watcher, &|p| p["event"]["kind"] == "created");
     assert_eq!(
         created["event"],
-        json!({ "kind": "created", "session": "oak" })
+        json!({ "kind": "created", "session": "oak", "id": "1" })
     );
     assert_eq!(created["root"], root);
     assert_eq!(
@@ -470,7 +472,7 @@ fn editors_hear_when_the_sessions_change() {
     let event = changed(&mut watcher, &|p| p["event"]["kind"] == "renamed")["event"].clone();
     assert_eq!(
         event,
-        json!({ "kind": "renamed", "session": "fir", "from": "oak" })
+        json!({ "kind": "renamed", "session": "fir", "id": "1", "from": "oak" })
     );
     other.call(
         "dev/session/close",
@@ -602,4 +604,202 @@ fn a_session_switches_its_agent_on_its_own() {
     assert_eq!(session(&listed, "main")["agent"], "custom");
     let main = turn(&fixture, "main", "still main");
     assert_eq!(echoed_prompt(&main), "still main");
+}
+
+#[test]
+fn a_session_keeps_its_id_across_renames_deletions_and_restarts() {
+    let mut fixture = Fixture::without_steering("s-ids");
+    let root = fixture.root().to_owned();
+    let mut watcher = fixture.client();
+    watcher.call("dev/subscribe", json!({ "root": root }));
+    let mut client = fixture.client();
+    assert_eq!(
+        create(&mut client, &root, json!({ "mode": "blank" }))["id"],
+        "1"
+    );
+    let refused = client.call_raw(
+        "dev/session/create",
+        json!({ "root": root, "mode": "blank", "name": "2" }),
+    );
+    assert!(error(&refused).contains("not all digits"), "{refused}");
+    let cedar = create(&mut client, &root, json!({ "mode": "blank" }));
+    assert_eq!(
+        (&cedar["name"], &cedar["id"]),
+        (&json!("cedar"), &json!("2"))
+    );
+
+    // Any `session` param takes the id as well as the name.
+    let renamed = json!({ "root": root, "session": "1", "name": "fir" });
+    assert_eq!(client.call("dev/session/rename", renamed), json!({}));
+    let event =
+        watcher.find(|m| m["params"]["event"]["kind"] == "renamed")["params"]["event"].clone();
+    assert_eq!(
+        event,
+        json!({ "kind": "renamed", "session": "fir", "id": "1", "from": "oak" })
+    );
+    let forked = create(&mut client, &root, json!({ "source": "1", "name": "pine" }));
+    assert_eq!(forked["origin"]["from"], "fir");
+    let replay = client.call("dev/subscribe", json!({ "root": root, "session": "1" }));
+    let ids: Vec<(&Value, &Value)> = replay["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (&s["name"], &s["id"]))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            (&json!("main"), &json!("main")),
+            (&json!("fir"), &json!("1")),
+            (&json!("cedar"), &json!("2")),
+            (&json!("pine"), &json!("3")),
+        ]
+    );
+    let delete = json!({ "root": root, "session": "2", "confirm": true });
+    assert_eq!(client.call("dev/session/delete", delete), json!({}));
+    let deleted = watcher.find(|m| m["params"]["event"]["kind"] == "deleted")["params"].clone();
+    assert_eq!(
+        deleted["event"],
+        json!({ "kind": "deleted", "session": "cedar", "id": "2" })
+    );
+    // A deleted session's id is never given again, restart or not.
+    drop((client, watcher));
+    fixture.restart(false);
+    let mut client = fixture.client();
+    let oak = create(&mut client, &root, json!({ "mode": "blank" }));
+    assert_eq!((&oak["name"], &oak["id"]), (&json!("oak"), &json!("4")));
+
+    let listed = sessions(&mut client, &root);
+    let ids: Vec<&Value> = listed.iter().map(|s| &s["id"]).collect();
+    assert_eq!(ids, [&json!("main"), &json!("1"), &json!("3"), &json!("4")]);
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(roots["roots"][0]["sessions"][1]["id"], "1", "{roots}");
+    assert_eq!(top_root(&mut client)["sessions"][1]["id"], "1");
+    let opened = client.call("dev/session/open", json!({ "root": root, "session": "1" }));
+    assert_eq!(
+        (&opened["name"], &opened["id"]),
+        (&json!("fir"), &json!("1"))
+    );
+    let closed = json!({ "root": root, "session": "3" });
+    assert_eq!(client.call("dev/session/close", closed), json!({}));
+    assert_eq!(
+        session(&sessions(&mut client, &root), "pine")["state"],
+        "closed"
+    );
+}
+
+#[test]
+fn every_method_says_the_same_of_an_unknown_session() {
+    let fixture = Fixture::new("s-unknown");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let expected = format!("there is no session nope in {root}");
+    for (method, extra) in [
+        ("dev/session/rename", json!({ "name": "fir" })),
+        ("dev/session/close", json!({})),
+        ("dev/session/open", json!({})),
+        ("dev/session/delete", json!({ "confirm": true })),
+        ("dev/session/create", json!({ "source": "nope" })),
+        ("dev/subscribe", json!({})),
+        ("dev/send", json!({ "raw": true, "note": "x" })),
+    ] {
+        let mut params = extra;
+        params["root"] = root.into();
+        if method != "dev/session/create" {
+            params["session"] = "nope".into();
+        }
+        assert_eq!(
+            error(&client.call_raw(method, params)),
+            expected,
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn the_subscribe_result_says_since_when_the_turn_runs() {
+    let fixture = Fixture::without_steering("s-since");
+    let root = fixture.root();
+    let mut busy = fixture.client();
+    let send = busy.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "x" }),
+    );
+    let permission = busy.permission();
+    let mut client = fixture.client();
+    let replay = client.call("dev/subscribe", json!({ "root": root }));
+    let since = &replay["session"]["since"];
+    assert!(since.is_u64(), "{replay}");
+    assert_eq!(&replay["sessions"][0]["since"], since);
+    busy.allow(&permission);
+    busy.response(send);
+    let replay = client.call("dev/subscribe", json!({ "root": root }));
+    assert!(replay["session"].get("since").is_none(), "{replay}");
+}
+
+#[test]
+fn edits_no_tool_call_accounts_for_name_every_turn_that_may_have_made_them() {
+    let fixture = Fixture::without_steering("s-oneof");
+    let root = fixture.root();
+    let dir = std::path::Path::new(root);
+    let mut setup = fixture.client();
+    create(&mut setup, root, json!({ "mode": "blank" }));
+    let mut oak = fixture.client();
+    let oak_send = oak.send("dev/send", raw(root, "oak", "x"));
+    let oak_permission = oak.permission();
+    // Shell edits, as far as the daemon can tell: no tool call names them.
+    std::fs::write(dir.join("alone.rs"), "while oak ran alone\n").unwrap();
+    let mut main = fixture.client();
+    let main_send = main.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "y" }),
+    );
+    let main_permission = main.permission();
+    std::fs::write(dir.join("both.rs"), "while both ran\n").unwrap();
+
+    let file = |client: &mut Client, path: &str, fresh: bool| {
+        let params = json!({ "root": root, "path": path, "fresh": fresh });
+        let file = client.call("dev/reviewFile", params);
+        assert_eq!(file["origins"].as_array().unwrap().len(), 1, "{file}");
+        file["origins"][0].clone()
+    };
+    let mut reader = fixture.client();
+    let pending = file(&mut reader, "both.rs", true);
+    let one_of = pending["one_of"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{pending}"));
+    let sessions: Vec<Option<&str>> = one_of.iter().map(|o| o["session"].as_str()).collect();
+    assert_eq!(sessions, [None, Some("oak")]);
+    assert!(pending.get("session").is_none(), "main first: {pending}");
+
+    main.allow(&main_permission);
+    main.response(main_send);
+    oak.allow(&oak_permission);
+    oak.response(oak_send);
+    reader.call("dev/review", json!({ "root": root }));
+    // What changed before main's turn started is oak's alone: main was not running.
+    let alone = file(&mut reader, "alone.rs", false);
+    assert_eq!(
+        (&alone["author"], &alone["session"], &alone["turn"]),
+        (&json!("agent"), &json!("oak"), &json!(1))
+    );
+    assert!(alone.get("one_of").is_none(), "{alone}");
+    let both = file(&mut reader, "both.rs", false);
+    assert!(
+        both.get("session").is_none(),
+        "main's turn ended first: {both}"
+    );
+    let one_of: Vec<(Option<&str>, &Value, &Value)> = both["one_of"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{both}"))
+        .iter()
+        .map(|o| (o["session"].as_str(), &o["turn"], &o["agent"]))
+        .collect();
+    assert_eq!(
+        one_of,
+        [
+            (None, &json!(1), &both["agent"]),
+            (Some("oak"), &json!(1), &both["agent"])
+        ]
+    );
 }

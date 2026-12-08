@@ -1,7 +1,8 @@
 //! A root's conversations on disk, so a new daemon can show them and continue
 //! them: `<state dir>/sessions/<escaped root>/` holds the `meta.json` and
 //! `transcript.jsonl` of its main session, and `sessions/<id>/` beneath it
-//! those of each other session, `<id>` a number that a rename leaves alone.
+//! those of each other session, `<id>` a number that a rename leaves alone and
+//! no later session takes again.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -18,6 +19,8 @@ use serde_json::Value;
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
 const SESSIONS: &str = "sessions";
+/// In `sessions/`: the id last given to a session.
+const LAST: &str = "last";
 
 /// What a root keeps besides its transcript to continue the conversation.
 #[derive(Default, Serialize, Deserialize)]
@@ -202,6 +205,23 @@ pub fn sessions(main: &Path, root: &Path) -> Vec<(u64, PathBuf, Saved)> {
 /// Where the session `id` of the root whose main session is stored in `main` is stored.
 pub fn session_dir(main: &Path, id: u64) -> PathBuf {
     main.join(SESSIONS).join(id.to_string())
+}
+
+/// The id of a new session of the root whose main session is stored in
+/// `main`, `held` being the highest id of its sessions: never one a deleted
+/// session had, so that a client that holds an id never takes another
+/// session for it.
+pub fn next_session_id(main: &Path, held: u64) -> u64 {
+    let last = main.join(SESSIONS).join(LAST);
+    let given = fs::read_to_string(&last)
+        .ok()
+        .and_then(|last| last.trim().parse().ok())
+        .unwrap_or(0);
+    let id = held.max(given) + 1;
+    if let Err(error) = write_private(&last, id.to_string().as_bytes()) {
+        tracing::warn!(file = %last.display(), "cannot store the last session id: {error}");
+    }
+    id
 }
 
 /// How many sessions are stored for the root whose main session would be

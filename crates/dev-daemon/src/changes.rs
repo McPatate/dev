@@ -19,7 +19,11 @@
 //! Each git tree of a workspace has its own chain and review. The sessions of
 //! a workspace share its trees: a tool call's edit is known to be its
 //! session's, and goes to the chain of the tree the file is in; what no tool
-//! call accounts for goes to the turn that ends next, whichever session's.
+//! call accounts for is recorded when a turn starts or ends, or the user saves,
+//! and goes to the turns running since the last record: the ending one, or the
+//! first, is named, and with several each is also told by a `Dev-One-Of:
+//! <session> <turn> <agent>` trailer (`main` for the main session), as no
+//! file watch tells which of them made it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -79,15 +83,6 @@ pub struct Running {
 }
 
 impl Running {
-    fn trailers(&self) -> String {
-        let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(&self.agent));
-        if let Some(session) = &self.session {
-            trailers.push_str(&format!("\nDev-Session: {}", line(session)));
-        }
-        trailers.push_str(&format!("\nDev-Turn: {}", self.turn));
-        trailers
-    }
-
     /// How `dev/reviewFile` tells it as the origin of lines, with the agent's
     /// name given by `name`.
     fn origin(&self, name: impl Fn(&str) -> String) -> Value {
@@ -98,6 +93,40 @@ impl Running {
         }
         origin
     }
+}
+
+/// The trailers of a segment by the turns `running`, which are not empty:
+/// see the module's doc.
+fn trailers(running: &[Running]) -> String {
+    let named = &running[0];
+    let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(&named.agent));
+    if let Some(session) = &named.session {
+        trailers.push_str(&format!("\nDev-Session: {}", line(session)));
+    }
+    trailers.push_str(&format!("\nDev-Turn: {}", named.turn));
+    if running.len() > 1 {
+        for one in running {
+            let session = one.session.as_deref().unwrap_or(dev_socket::MAIN_SESSION);
+            trailers.push_str(&format!(
+                "\nDev-One-Of: {} {} {}",
+                line(session),
+                one.turn,
+                line(&one.agent)
+            ));
+        }
+    }
+    trailers
+}
+
+/// How `dev/reviewFile` tells the turns `running` as the origin of lines not
+/// recorded yet, `one_of` listing each when there are several.
+fn origin(running: &[Running], name: impl Fn(&str) -> String) -> Option<Value> {
+    let mut origin = running.first()?.origin(&name);
+    if running.len() > 1 {
+        let each: Vec<Value> = running.iter().map(|one| one.origin(&name)).collect();
+        origin["one_of"] = each.into();
+    }
+    Some(origin)
 }
 
 /// `value` on one line, as a trailer's value.
@@ -437,10 +466,11 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-/// Records the user's edits to the tree at `tree` since the chain's tip, up to
-/// `snapshot` when the turn already took one: a turn starts, which its
-/// changes are attributed to from then on, until [`turn_ended`].
-pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>) {
+/// Records the edits to the tree at `tree` since the chain's tip, up to
+/// `snapshot` when the turn already took one, as the user's, or as those of
+/// the turns `running` in other sessions: a turn starts, which its changes are
+/// attributed to from then on, until [`turn_ended`].
+pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>, running: &[Running]) {
     let _lock = lock(repo).await;
     flush(tree, repo).await;
     let recorded = async {
@@ -448,18 +478,19 @@ pub async fn turn_started(tree: &Path, repo: &Repo, snapshot: Option<String>) {
             Some(tree) => tree,
             None => repo.snapshot().await?,
         };
-        record(repo, &tree, None).await
+        record(repo, &tree, running).await
     }
     .await;
     if let Err(error) = recorded {
-        tracing::warn!("cannot record the user's changes: {error:#}");
+        tracing::warn!("cannot record the changes before a turn: {error:#}");
     }
 }
 
-/// Records the changes to `tree` of the turn `running` that its tool calls'
-/// segments do not hold, counts what waits for review there and returns the
+/// Records the changes to `tree` of the turn ending, `running[0]`, that its
+/// tool calls' segments do not hold, as one of the turns `running` when other
+/// sessions' run too; counts what waits for review there and returns the
 /// snapshot it took.
-pub async fn turn_ended(tree: &Tree, repo: &Repo, running: Option<&Running>) -> Option<String> {
+pub async fn turn_ended(tree: &Tree, repo: &Repo, running: &[Running]) -> Option<String> {
     let _lock = lock(repo).await;
     flush(&tree.path, repo).await;
     let snapshot = match repo.snapshot().await {
@@ -494,13 +525,11 @@ pub async fn saved(
         .ok_or_else(|| RpcError::invalid_params("path must be a file under the root"))?;
     let _lock = lock(repo).await;
     flush(&tree.path, repo).await;
-    // With turns running in several sessions, the agents' work goes to the first's.
-    let running = running.into_iter().next();
     let current = repo.snapshot().await?;
-    if let Some(running) = running {
+    if !running.is_empty() {
         let agent = with_content(repo, &current, relative, before).await?;
-        record(repo, &agent, Some(&running)).await?;
-        record(repo, &current, None).await?;
+        record(repo, &agent, &running).await?;
+        record(repo, &current, &[]).await?;
     }
     recount(tree, repo, &current).await;
     Ok(())
@@ -623,9 +652,7 @@ pub async fn review_file(
     let ids = blobs.map(|blob| blob.map(|(id, _)| id));
     let [before, after] = contents;
     let (origins, lines) = match &after {
-        Some(after) => {
-            attribute(daemon, running.into_iter().next(), repo, path, &ids, after).await?
-        }
+        Some(after) => attribute(daemon, &running, repo, path, &ids, after).await?,
         None => (Vec::new(), Vec::new()),
     };
     Ok(json!({ "before": before, "after": after, "origins": origins, "lines": lines }))
@@ -708,6 +735,134 @@ pub async fn approve(
     Ok(json!({ "hunks": review.hunks, "files": review.files }))
 }
 
+/// The files of `dev/unapprove` and `dev/pr/unapprove`, relative to the root.
+#[derive(Deserialize)]
+pub struct Unapprove {
+    files: Vec<String>,
+}
+
+impl Unapprove {
+    /// Its files, each once, checked.
+    pub(crate) fn files(&self) -> Result<Vec<&str>, RpcError> {
+        let mut files: Vec<&str> = Vec::new();
+        for file in &self.files {
+            let file = relative(file)?;
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// The mode and blob of the file at `path` (relative to the root) in
+/// `treeish`; `None` when it has none there.
+pub(crate) async fn file_at(
+    repo: &Repo,
+    treeish: &str,
+    path: &str,
+) -> Result<Option<(String, String)>, RpcError> {
+    let listed = repo
+        .git(&["ls-tree", "-z", "--full-name", treeish, "--", path], &[])
+        .await?;
+    let full = format!("{}{path}", repo.prefix());
+    for entry in listed.split_terminator('\0') {
+        let Some((meta, at)) = entry.split_once('\t') else {
+            continue;
+        };
+        if at != full {
+            continue;
+        }
+        return match meta.split(' ').collect::<Vec<_>>()[..] {
+            [mode, "blob", id] => Ok(Some((mode.to_owned(), id.to_owned()))),
+            _ => Err(RpcError::invalid_params(format!("{path} is not a file"))),
+        };
+    }
+    Ok(None)
+}
+
+/// `dev/unapprove`: gives each of `files` back, in the reviewed tree, what it
+/// held before the last approval that changed it, so that its changes wait
+/// for review again. A file no approval changed, or that holds that already,
+/// is left as it is. Returns the hunks and files left to review, the files
+/// given back, and those left with why.
+///
+/// `refs/dev/reviewed` moves by commits of the approved trees, each the parent
+/// of the next, from a commit of the chain: the history searched, in the
+/// repository, so it survives a restart.
+pub async fn unapprove(at: &Tree, repo: &Repo, unapprove: Unapprove) -> Result<Value, RpcError> {
+    let files = unapprove.files()?;
+    let _lock = lock(repo).await;
+    let mut unapproved = Vec::new();
+    let mut unchanged = Vec::new();
+    let Some((commit, tree)) = reviewed(repo).await? else {
+        for path in files {
+            unchanged.push(json!({ "path": path, "why": "not_approved" }));
+        }
+        let result = json!({ "hunks": 0, "files": 0, "unapproved": [], "unchanged": unchanged });
+        return Ok(result);
+    };
+    let name = repo.dev_ref(REVIEWED);
+    let mut edits = Vec::new();
+    for path in files {
+        let args = [
+            "--literal-pathspecs",
+            "log",
+            "--first-parent",
+            "-n1",
+            "--format=%H",
+            "--grep=^approved$",
+            &name,
+            "--",
+            path,
+        ];
+        let last = repo.git(&args, &[]).await?;
+        let last = last.trim();
+        if last.is_empty() {
+            unchanged.push(json!({ "path": path, "why": "not_approved" }));
+            continue;
+        }
+        let before = file_at(repo, &format!("{last}^"), path).await?;
+        if before == file_at(repo, &tree, path).await? {
+            unchanged.push(json!({ "path": path, "why": "already_back" }));
+            continue;
+        }
+        edits.push(Edit {
+            path: format!("{}{path}", repo.prefix()),
+            blob: before,
+        });
+        unapproved.push(path);
+    }
+    let reviewed = if edits.is_empty() {
+        tree
+    } else {
+        let reviewed = edit_tree(repo, &tree, &edits).await?;
+        let env = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &reviewed,
+            "-p",
+            &commit,
+            "-m",
+            "unapproved",
+        ];
+        let unapproval = repo.git(&args, &env).await?;
+        repo.git(&["update-ref", &name, unapproval.trim(), &commit], &[])
+            .await?;
+        reviewed
+    };
+    let snapshot = repo.snapshot().await?;
+    let review = Review::of(&net(repo, &reviewed, &snapshot).await?);
+    at.set_review(Some(review));
+    Ok(json!({
+        "hunks": review.hunks,
+        "files": review.files,
+        "unapproved": unapproved,
+        "unchanged": unchanged,
+    }))
+}
+
 /// `tree` with `files` set to their content, hashed as the work tree's files at
 /// their path are. A file keeps its mode in the work tree, else in `tree`.
 pub(crate) async fn approve_files(
@@ -766,7 +921,7 @@ async fn review_snapshot(tree: &Tree, repo: &Repo, idle: bool) -> Result<(String
     let before = reviewed(repo).await?;
     let snapshot = repo.snapshot().await?;
     if idle {
-        record(repo, &snapshot, None).await?;
+        record(repo, &snapshot, &[]).await?;
     }
     let reviewed = match before {
         Some((_, tree)) => Some(tree),
@@ -841,10 +996,10 @@ async fn reviewed(repo: &Repo) -> Result<Option<(String, String)>> {
     Ok(tip)
 }
 
-/// Commits `tree` onto the chain as a segment by `agent`, or by the user when `None`,
-/// unless it is the tip's tree. Without a chain, `tree` becomes its starting point
-/// and the reviewed state.
-async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> {
+/// Commits `tree` onto the chain as a segment by one of the turns `agent`, or
+/// by the user when there is none, unless it is the tip's tree. Without a
+/// chain, `tree` becomes its starting point and the reviewed state.
+async fn record(repo: &Repo, tree: &str, agent: &[Running]) -> Result<()> {
     let chain = repo.dev_ref(CHAIN);
     let tip = repo
         .git(
@@ -856,8 +1011,8 @@ async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> 
     let (parent, subject, trailers) = match (tip.as_slice(), agent) {
         ([], _) => (None, "starting point".to_owned(), String::new()),
         ([_, tip_tree], _) if tip_tree == &tree => return Ok(()),
-        ([tip, _], Some(agent)) => (Some(*tip), "agent edits".to_owned(), agent.trailers()),
-        ([tip, _], None) => (
+        ([tip, _], [_, ..]) => (Some(*tip), "agent edits".to_owned(), trailers(agent)),
+        ([tip, _], []) => (
             Some(*tip),
             "user edits".to_owned(),
             "Dev-Author: user".to_owned(),
@@ -1061,11 +1216,11 @@ pub(crate) async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'
 /// Who last changed the lines of `after` that differ from the blob `ids[0]`:
 /// the origins, oldest to newest on the chain, and `{ start, count, origin }`
 /// ranges of `dev/reviewFile`. Lines
-/// the chain's segments do not explain get no range, but those of the turn
-/// running (the first session's, if several run), which no segment holds yet.
+/// the chain's segments do not explain get no range, but those of the turns
+/// `running`, which no segment holds yet.
 async fn attribute(
     daemon: &Daemon,
-    running: Option<Running>,
+    running: &[Running],
     repo: &Repo,
     path: &str,
     ids: &[Option<String>; 2],
@@ -1085,11 +1240,17 @@ async fn attribute(
             .to_owned()
     };
     for origin in known.values_mut() {
+        let each = origin.get_mut("one_of").and_then(Value::as_array_mut);
+        for one in each.into_iter().flatten() {
+            if let Some(agent) = one["agent"].as_str() {
+                one["agent"] = name(agent).into();
+            }
+        }
         if let Some(agent) = origin["agent"].as_str() {
             origin["agent"] = name(agent).into();
         }
     }
-    let uncommitted = running.map(|running| running.origin(name));
+    let uncommitted = origin(running, name);
     let mut origins: Vec<(Option<&str>, Value)> = Vec::new();
     let mut indices: HashMap<Option<&str>, usize> = HashMap::new();
     let mut lines: Vec<(u64, u64, usize)> = Vec::new();
@@ -1326,6 +1487,18 @@ async fn blame(
     Ok((ranges, positions))
 }
 
+/// The origin a `Dev-One-Of` trailer's value tells.
+fn one_of(value: &str) -> Option<Value> {
+    let mut parts = value.splitn(3, ' ');
+    let (session, turn, agent) = (parts.next()?, parts.next()?, parts.next()?);
+    let turn: u64 = turn.parse().ok()?;
+    let mut origin = json!({ "author": "agent", "agent": agent, "turn": turn });
+    if session != dev_socket::MAIN_SESSION {
+        origin["session"] = session.into();
+    }
+    Some(origin)
+}
+
 /// The [`Blamed`] origins of the chain's segments `commits`.
 async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String, Value>> {
     if commits.is_empty() {
@@ -1380,6 +1553,14 @@ async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String
                 }
                 if let Some(turn) = trailer("Dev-Turn").and_then(|t| t.parse::<u64>().ok()) {
                     origin["turn"] = turn.into();
+                }
+                let one_of: Vec<Value> = message
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| one_of(line.strip_prefix("Dev-One-Of: ")?))
+                    .collect();
+                if !one_of.is_empty() {
+                    origin["one_of"] = one_of.into();
                 }
                 origin
             }
