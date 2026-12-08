@@ -1345,6 +1345,42 @@ local function prompt_text(note, mode)
   return note == "" and "sketch" or "sketch " .. note
 end
 
+--- `line` cut into rows of at most `width` columns, at spaces where it has some; the rows after
+--- the first are indented like the text of a prompt. Virtual lines are not wrapped by the window.
+local function wrapped(line, width)
+  if not width or vim.fn.strdisplaywidth(line) <= width then
+    return { line }
+  end
+  local rows, row, used = {}, {}, 0
+  local function flush()
+    rows[#rows + 1] = table.concat(row)
+    row, used = { "  " }, 2
+  end
+  for word, space in line:gmatch("(%S*)(%s*)") do
+    local w = vim.fn.strdisplaywidth(word)
+    if used + w > width and used > 2 then
+      flush()
+    end
+    while used + w > width do
+      local n = vim.fn.strcharlen(word)
+      local take = n
+      while take > 1 and used + vim.fn.strdisplaywidth(vim.fn.strcharpart(word, 0, take)) > width do
+        take = take - 1
+      end
+      row[#row + 1] = vim.fn.strcharpart(word, 0, take)
+      word = vim.fn.strcharpart(word, take)
+      w = vim.fn.strdisplaywidth(word)
+      flush()
+    end
+    row[#row + 1] = word .. space
+    used = used + w + vim.fn.strdisplaywidth(space)
+  end
+  if used > 2 or #rows == 0 then
+    rows[#rows + 1] = table.concat(row)
+  end
+  return rows
+end
+
 --- Shows the pending prompts as virtual lines under the last line, in send order.
 function draw_pending(v)
   if #v.pending == 0 then
@@ -1357,8 +1393,15 @@ function draw_pending(v)
     for _, p in ipairs(v.pending) do
       virt[#virt + 1] = { { "", "DevPendingPrompt" } }
       local from = p.from
-      local lines = from and prompt_lines("message from " .. from .. "\n" .. prompt_text(p.note, p.mode), "◆ ")
-        or prompt_lines(prompt_text(p.note, p.mode))
+      local lines, width = {}, text_width(v)
+      for _, l in
+        ipairs(
+          from and prompt_lines("message from " .. from .. "\n" .. prompt_text(p.note, p.mode), "◆ ")
+            or prompt_lines(prompt_text(p.note, p.mode))
+        )
+      do
+        vim.list_extend(lines, wrapped(l, width))
+      end
       for i = 1, math.min(#lines, PENDING_LINES) do
         virt[#virt + 1] = { { lines[i], "DevPendingPrompt" } }
       end
@@ -1375,6 +1418,18 @@ function draw_pending(v)
     require("dev.input").set_queue(v.key, queued)
   end
 end
+
+-- The pending prompts are wrapped by hand: again when a window changes width.
+api.nvim_create_autocmd("WinResized", {
+  group = api.nvim_create_augroup("dev.activity.pending", {}),
+  callback = function()
+    for _, v in pairs(views) do
+      if #v.pending > 0 and api.nvim_buf_is_valid(v.buf) then
+        draw_pending(v)
+      end
+    end
+  end,
+})
 
 local function prompt(v, u)
   local text = prompt_text(val(u.note), u.mode)
