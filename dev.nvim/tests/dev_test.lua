@@ -6371,6 +6371,410 @@ test("permission prompt in fzf-lua: sized to its text, a long command wrapped, a
   package.loaded["fzf-lua"] = nil
 end)
 
+local plugins = require("dev.plugins")
+
+--- A `dev/plugins` answer: `hippo` connected to claude, not to opencode, unsupported by gone,
+--- unknown to pi; `other` unsupported by claude, unknown elsewhere.
+local function plugin_snapshot(opts)
+  opts = opts or {}
+  local function h(harness, state, extra)
+    return vim.tbl_extend("force", {
+      harness = harness,
+      plugin_harness = harness,
+      state = state,
+      declined = false,
+      offer = state == "not_connected",
+      unsupported_shown = false,
+    }, extra or {})
+  end
+  local function plugin(name, statusline, harnesses)
+    return {
+      name = name,
+      list = { name, "list" },
+      connect = { name, "connect", "{harness}" },
+      connect_args = vim.empty_dict(),
+      harness_names = vim.empty_dict(),
+      statusline = statusline or vim.NIL,
+      error = vim.NIL,
+      harnesses = harnesses,
+    }
+  end
+  return {
+    config = base .. "/config.toml",
+    error = opts.error or vim.NIL,
+    plugins = opts.none and {} or {
+      plugin("hippo", opts.statusline, {
+        h("claude", "connected"),
+        h("opencode", opts.opencode or "not_connected", opts.opencode_extra),
+        h("gone", "unsupported"),
+        h("pi", "unknown"),
+      }),
+      plugin("other", opts.other_statusline, {
+        h("claude", "unsupported"),
+        h("opencode", "unknown"),
+        h("gone", "unknown"),
+        h("pi", "unknown"),
+      }),
+    },
+  }
+end
+
+local function set_plugins(snapshot)
+  assert(client():request_sync("test/plugins", { snapshot = snapshot, changed = true }, 2000))
+  wait(function()
+    return plugins.snapshot
+      and vim.deep_equal(plugins.snapshot.plugins, snapshot.plugins)
+      and plugins.snapshot.error == snapshot.error
+  end, "the plugins")
+end
+
+local function offer(plugin, harness)
+  assert(
+    client():request_sync("test/offer", { root = root, session = "main", plugin = plugin, harness = harness }, 2000)
+  )
+end
+
+--- Records `vim.ui.select` calls instead of answering them; `done()` puts the stub back.
+local function recording()
+  local real, asked = vim.ui.select, {}
+  vim.ui.select = function(items, opts, cb)
+    asked[#asked + 1] = { items = items, opts = opts, cb = cb }
+  end
+  return asked, function()
+    vim.ui.select = real
+  end
+end
+
+local function said(msg)
+  return function()
+    return vim.iter(notifications):any(function(n)
+      return n.msg == msg
+    end)
+  end
+end
+
+test("plugins: an older daemon knows none: :DevPlugins says one line, no marks, Claude Code's status line", function()
+  vim.api.nvim_set_current_win(editor_win())
+  vim.cmd.edit(main)
+  eq(false, plugins.supported, "dev/plugins refused")
+  local before = #notifications
+  vim.cmd("DevPlugins")
+  eq(before + 1, #notifications, "one line")
+  eq("dev: this daemon has no plugins: update it and :DevRestart", notifications[#notifications].msg, "said")
+  eq(nil, plugins.marks("claude"), "no marks")
+  eq({}, plugins.statuslines(), "no plugin status line: Claude Code's is used")
+end)
+
+test("plugins: the agent picker marks the plugins connected to each harness, missing or unsupported", function()
+  set_plugins(plugin_snapshot())
+  eq(true, plugins.supported, "known")
+  selects.agent_shown = nil
+  dev.pick_agent_for(root, function() end)
+  wait(function()
+    return selects.agent_shown ~= nil
+  end, "the picker")
+  local shown = selects.agent_shown
+  ok(shown[1]:find("Claude Code.*  hippo ✓  other ✗ unsupported$"), shown[1])
+  ok(shown[2]:find("OpenCode.*  hippo ·not connected$"), "nothing for unknown: " .. shown[2])
+  selects.agent_shown = nil
+end)
+
+test("plugins: an offer is asked once the user paused, once; yes connects and says the restart", function()
+  local permission = require("dev.permission")
+  local asked, done = recording()
+  set_plugins(plugin_snapshot())
+  local connects = #received("dev/plugin/connect")
+  offer("hippo", "opencode")
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 1
+  end, "the offer")
+  vim.wait(permission.PAUSE + 100)
+  eq(1, #asked, "asked once")
+  eq("dev.plugin", asked[1].opts.kind, "kind")
+  eq("dev: connect hippo to OpenCode? it edits OpenCode's own config (y/n)", asked[1].opts.prompt, "question")
+  eq({ "yes", "no" }, asked[1].items, "answers")
+  asked[1].cb("yes")
+  wait(function()
+    return #received("dev/plugin/connect") == connects + 1
+  end, "connect")
+  eq(
+    { plugin = "hippo", harness = "opencode", confirm = true },
+    received("dev/plugin/connect")[connects + 1].params,
+    "confirmed"
+  )
+  wait(said("dev: hippo connected to OpenCode; its agents restart with your next prompt"), "the result")
+  wait(function()
+    return plugins.marks("opencode") == "hippo ✓"
+  end, "the state follows")
+  done()
+end)
+
+test("plugins: no declines and says how to ask again; a failed connect says the plugin's error and hint", function()
+  local asked, done = recording()
+  set_plugins(plugin_snapshot())
+  local declines, connects = #received("dev/plugin/decline"), #received("dev/plugin/connect")
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 1
+  end, "the offer")
+  asked[1].cb("no")
+  wait(function()
+    return #received("dev/plugin/decline") == declines + 1
+  end, "decline")
+  eq({ plugin = "hippo", harness = "opencode" }, received("dev/plugin/decline")[declines + 1].params, "declined")
+  wait(said("dev: hippo stays off OpenCode; :DevPlugins connects it, or asks again when its agents start"), "line")
+  eq(connects, #received("dev/plugin/connect"), "nothing connected")
+
+  set_plugins(plugin_snapshot({ opencode_extra = { fails = { "no such harness", "try fake" } } }))
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 2
+  end, "asked again")
+  asked[2].cb("yes")
+  wait(function()
+    return vim.iter(notifications):any(function(n)
+      return n.msg == "dev: hippo not connected to OpenCode: no such harness · try fake"
+        and n.level == vim.log.levels.ERROR
+    end)
+  end, "error and hint")
+  -- Dismissed: neither yes nor no, nothing told.
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 3
+  end, "asked")
+  asked[3].cb(nil)
+  vim.wait(100)
+  eq(declines + 1, #received("dev/plugin/decline"), "a dismiss declines nothing")
+  done()
+end)
+
+test("plugins: an offer waits while the user types and while a permission prompt is open", function()
+  local permission = require("dev.permission")
+  local asked, done = recording()
+  set_plugins(plugin_snapshot())
+  local get_mode = vim.api.nvim_get_mode
+  vim.api.nvim_get_mode = function()
+    return { mode = "i", blocking = false }
+  end
+  offer("hippo", "opencode")
+  vim.wait(permission.PAUSE + 150)
+  eq(0, #asked, "not while typing")
+  vim.api.nvim_get_mode = get_mode
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "x", false)
+  wait(function()
+    return #asked == 1
+  end, "asked once back in normal mode")
+  asked[1].cb(nil)
+
+  local options = { { id = "allow", name = "Allow once", kind = "allow_once" } }
+  permission.push({ root = root, id = "plug-perm", title = "Edit", options = options })
+  wait(function()
+    return #asked == 2
+  end, "the permission prompt")
+  eq("dev.permission", asked[2].opts.kind, "a permission first")
+  offer("hippo", "opencode")
+  vim.wait(permission.PAUSE + 150)
+  eq(2, #asked, "not over a permission prompt")
+  asked[2].cb(options[1])
+  wait(function()
+    return #asked == 3
+  end, "asked once the permission is answered")
+  eq("dev.plugin", asked[3].opts.kind, "the offer")
+  asked[3].cb(nil)
+  done()
+end)
+
+test("plugins: another editor answered meanwhile: an offer put off is dropped, a yes connects nothing", function()
+  local permission = require("dev.permission")
+  local asked, done = recording()
+  set_plugins(plugin_snapshot())
+  local connects = #received("dev/plugin/connect")
+  local get_mode = vim.api.nvim_get_mode
+  vim.api.nvim_get_mode = function()
+    return { mode = "i", blocking = false }
+  end
+  offer("hippo", "opencode")
+  vim.wait(50)
+  set_plugins(plugin_snapshot({ opencode = "connected" }))
+  vim.api.nvim_get_mode = get_mode
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "x", false)
+  vim.wait(permission.PAUSE + 150)
+  eq(0, #asked, "connected by another editor: not asked")
+
+  set_plugins(plugin_snapshot())
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 1
+  end, "asked")
+  set_plugins(plugin_snapshot({ opencode = "connected" }))
+  asked[1].cb("yes")
+  wait(said("dev: hippo already connected to OpenCode"), "already")
+  eq(connects, #received("dev/plugin/connect"), "nothing run again")
+
+  set_plugins(plugin_snapshot())
+  offer("hippo", "opencode")
+  wait(function()
+    return #asked == 2
+  end, "asked again")
+  set_plugins(plugin_snapshot({ opencode_extra = { declined = true, offer = false } }))
+  local declines = #received("dev/plugin/decline")
+  asked[2].cb("no")
+  vim.wait(100)
+  eq(declines, #received("dev/plugin/decline"), "declined by another editor: not again")
+  done()
+end)
+
+test("plugins: the status pane runs the plugins' status lines without a shell, once, over Claude Code's", function()
+  local sl = require("dev.statusline")
+  local script, runs = base .. "/plugin-status", base .. "/plugin-status-runs"
+  vim.fn.writefile({
+    "#!/bin/sh",
+    "cat > /dev/null",
+    ('echo "$1" >> %s'):format(runs),
+    'echo "$1 ${FAKE_PIXEL:-none}"',
+  }, script)
+  vim.fn.setfperm(script, "rwxr-xr-x")
+  local dir = base .. "/claude-dup"
+  vim.fn.mkdir(dir, "p")
+  -- The same command as the hippo plugin's.
+  vim.fn.writefile(
+    { vim.json.encode({ statusLine = { type = "command", command = ("FAKE_PIXEL=1 %s a"):format(script) } }) },
+    dir .. "/settings.json"
+  )
+  local env = vim.env.CLAUDE_CONFIG_DIR
+  vim.env.CLAUDE_CONFIG_DIR = dir
+  set_plugins(plugin_snapshot({
+    statusline = { command = { script, "a" }, env = { FAKE_PIXEL = "1" } },
+    other_statusline = { command = { script, "b" }, env = vim.empty_dict() },
+  }))
+  local hippo_line = { cmd = { script, "a" }, env = { FAKE_PIXEL = "1" } }
+  local other_line = { cmd = { script, "b" } }
+  eq({ { hippo_line, other_line }, 1 }, { dev.status_resolver(nil)(root) }, "the plugins', in their order")
+  eq({ "mine", 1 }, { dev.status_resolver({ command = "mine" })(root) }, "an explicit command first")
+  eq({}, { dev.status_resolver({ opencode = false })(root) }, "none for this harness")
+  eq({ { hippo_line, other_line }, 5 }, { dev.status_resolver({ interval = 5 })(root) }, "its interval")
+  eq({ { hippo_line, other_line }, 1 }, { dev.status_resolver({ claude = { command = "x" } })(root) }, "another's set")
+
+  local resolve = dev.status_resolver(nil)
+  sl.opts = {
+    interval = 1,
+    resolve = resolve,
+    context = dev.status_context,
+    working = function()
+      return false
+    end,
+  }
+  panel.close()
+  panel.open(root)
+  local function pane_lines()
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local l = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false)
+      if l[1] and l[1]:match("^a ") then
+        return l
+      end
+    end
+  end
+  wait(function()
+    return vim.deep_equal({ "a 1", "b none" }, pane_lines())
+  end, "one line per plugin, its env, no shell")
+  eq({ "a", "b" }, vim.fn.sort(vim.fn.readfile(runs)), "each run once, side by side")
+
+  -- No plugin status line: Claude Code's, the same command, run once.
+  set_plugins(plugin_snapshot())
+  wait(function()
+    return vim.deep_equal({ "a 1" }, pane_lines())
+  end, "Claude Code's")
+  vim.wait(200)
+  eq({ "a", "a", "b" }, vim.fn.sort(vim.fn.readfile(runs)), "run once more")
+  set_plugins(plugin_snapshot({ statusline = { command = { script, "a" }, env = { FAKE_PIXEL = "1" } } }))
+  vim.wait(300)
+  eq({ "a", "a", "a", "b" }, vim.fn.sort(vim.fn.readfile(runs)), "the plugin's again: one run, not one each")
+  ok(vim.deep_equal({ "a 1" }, pane_lines()), "once in the pane")
+
+  vim.env.CLAUDE_CONFIG_DIR = env
+  sl.opts = { interval = 1, context = sl.opts.context }
+  input.refresh()
+  panel.close()
+end)
+
+test(":DevPlugins lists plugins by harness and acts per line: connect once confirmed, ask again, refresh", function()
+  vim.api.nvim_set_current_win(editor_win())
+  vim.cmd.edit(main)
+  set_plugins(plugin_snapshot({ opencode_extra = { declined = true, offer = false } }))
+  vim.cmd("DevPlugins")
+  local buf = vim.api.nvim_get_current_buf()
+  local function view()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  wait(function()
+    return vim.tbl_contains(view(), "↻ refresh")
+  end, "the view")
+  eq({
+    "config  " .. vim.fn.fnamemodify(base .. "/config.toml", ":~"),
+    "",
+    "hippo  Claude Code  ✓ connected",
+    "hippo  OpenCode     · not connected, declined   <CR> connect · a ask again later",
+    "hippo  Gone         ✗ unsupported",
+    "hippo  pi           ? unknown",
+    "other  Claude Code  ✗ unsupported",
+    "other  OpenCode     ? unknown",
+    "other  Gone         ? unknown",
+    "other  pi           ? unknown",
+    "",
+    "↻ refresh",
+  }, view(), "plugins by harness")
+  local forgets, connects, lists =
+    #received("dev/plugin/forget"), #received("dev/plugin/connect"), #received("dev/plugins")
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.api.nvim_feedkeys("a", "x", false)
+  vim.wait(100)
+  eq(connects, #received("dev/plugin/connect"), "nothing to do for a connected one")
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+  vim.api.nvim_feedkeys("a", "x", false)
+  wait(function()
+    return #received("dev/plugin/forget") == forgets + 1
+  end, "forget")
+  eq({ plugin = "hippo", harness = "opencode" }, received("dev/plugin/forget")[forgets + 1].params, "asked again later")
+  wait(function()
+    return view()[4] == "hippo  OpenCode     · not connected   <CR> connect"
+  end, "live")
+  selects.confirm, selects.confirm_shown = "no", nil
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  eq("dev: connect hippo to OpenCode? it edits OpenCode's own config", selects.confirm_shown[1], "confirmation")
+  vim.wait(100)
+  eq(connects, #received("dev/plugin/connect"), "not without a yes")
+  selects.confirm = "yes"
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return view()[4] == "hippo  OpenCode     ✓ connected"
+  end, "connected, live")
+  eq(connects + 1, #received("dev/plugin/connect"), "connected once")
+  vim.api.nvim_win_set_cursor(0, { 5, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.wait(100)
+  eq(connects + 1, #received("dev/plugin/connect"), "nothing for unsupported")
+  vim.api.nvim_feedkeys("r", "x", false)
+  wait(function()
+    return #received("dev/plugins") > lists
+  end, "refresh")
+  eq({ refresh = true }, received("dev/plugins")[#received("dev/plugins")].params, "read again")
+  vim.api.nvim_win_set_cursor(0, { #view(), 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return #received("dev/plugins") > lists + 1
+  end, "the refresh line")
+
+  set_plugins({ config = base .. "/config.toml", error = base .. "/config.toml: bad toml", plugins = {} })
+  wait(function()
+    return view()[1] == "config  " .. base .. "/config.toml: bad toml"
+  end, "the config's error")
+  vim.api.nvim_feedkeys("q", "x", false)
+  ok(not vim.api.nvim_buf_is_valid(buf), "closed")
+  selects.confirm = nil
+end)
+
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
   c:stop(true)
 end

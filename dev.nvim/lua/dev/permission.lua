@@ -10,6 +10,11 @@ local queue = {}
 local active
 -- Whether the prompt of `active` is open: it waits for the user to pause otherwise.
 local shown = false
+-- dev's own questions put off until no request waits to be asked, none of dev's questions is
+-- open and the user paused (see `M.later`), in the order they came.
+local later = {}
+-- How many of dev's own questions (`M.select`) are open.
+local asking = 0
 
 local function same(a, b)
   return a and a.key == b.key and a.id == b.id
@@ -356,20 +361,33 @@ local function normal()
 end
 
 --- Prompts for the active request once the user paused in normal mode; one the editor found
---- waiting when it subscribed also waits for the panel of its root.
+--- waiting when it subscribed also waits for the panel of its root. With no request to ask,
+--- asks the questions put off by `M.later` the same way.
 local function paused()
-  if not active or shown then
-    return unwatch()
-  end
-  if not current(active) then
+  if active and not shown and not current(active) then
     table.insert(queue, 1, active)
     active = nil
+  end
+  if active then
+    if shown then
+      return unwatch()
+    end
+    if normal() and (not active.replayed or require("dev.panel").is_open(active.root)) then
+      unwatch()
+      prompt(active)
+      sync()
+    end
+    return
+  end
+  if #later == 0 then
     return unwatch()
   end
-  if normal() and (not active.replayed or require("dev.panel").is_open(active.root)) then
+  if asking == 0 and normal() then
     unwatch()
-    prompt(active)
-    sync()
+    -- One that finds nothing left to ask gives way to the next.
+    while #later > 0 and asking == 0 and not active do
+      table.remove(later, 1)()
+    end
   end
 end
 
@@ -401,7 +419,7 @@ function ask(explicit)
   if active and explicit and normal() then
     unwatch()
     prompt(active)
-  elseif active and not shown then
+  elseif active and not shown or not active and #later > 0 and asking == 0 then
     watch()
   else
     unwatch()
@@ -482,10 +500,29 @@ end
 --- it is answered.
 function M.select(items, opts, on_choice)
   local closed = M.displace()
+  asking = asking + 1
+  local done = false
   vim.ui.select(items, opts, function(...)
+    if not done then
+      done = true
+      asking = asking - 1
+    end
     on_choice(...)
     closed()
+    if #later > 0 and asking == 0 and not active then
+      watch()
+    end
   end)
+end
+
+--- Asks a question of dev's own with `ask()` once no permission request waits to be asked, none
+--- of dev's questions is open and the user paused in normal mode: a picker opening while the
+--- user types would take the keys. `ask` may find nothing left to ask.
+function M.later(ask_fn)
+  later[#later + 1] = ask_fn
+  if not active and asking == 0 then
+    watch()
+  end
 end
 
 --- Queues a `dev/permission` request; one already waiting is ignored (resubscribe replays them).

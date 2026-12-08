@@ -345,6 +345,7 @@ local function on_init(client)
   -- For the labels: which roots are contexts; and the PR list subscription, if its connection went.
   require("dev.pr.context").client_ready(client)
   require("dev.workspace").ensure_loaded()
+  require("dev.plugins").client_ready(client)
 end
 
 local warned = false
@@ -394,6 +395,12 @@ function M.config()
       end,
       ["dev/clone/progress"] = function(_, params)
         require("dev.pr.context").clone_progress(params)
+      end,
+      ["dev/plugins/changed"] = function(_, params)
+        require("dev.plugins").changed(params)
+      end,
+      ["dev/plugin/offer"] = function(_, params)
+        require("dev.plugins").offer(params)
       end,
     },
     on_init = on_init,

@@ -34,6 +34,21 @@ local exit = false
 -- The answers to the methods `test/hold` names wait for `test/flush`, which sends them last first.
 local holding, held = {}, {}
 
+-- The `dev/plugins` answer; nil for an older daemon, which knows no plugins.
+local plugins
+
+local function plugin_row(plugin, harness)
+  for _, p in ipairs(plugins and plugins.plugins or {}) do
+    if p.name == plugin then
+      for _, h in ipairs(p.harnesses) do
+        if h.harness == harness then
+          return h
+        end
+      end
+    end
+  end
+end
+
 local function write(msg)
   local body = vim.json.encode(msg)
   stdout:write(("Content-Length: %d\r\n\r\n%s"):format(#body, body))
@@ -684,6 +699,60 @@ local requests = {
     if k then
       vim.schedule(k)
     end
+    return vim.empty_dict()
+  end,
+  -- Plugins: none until `test/plugins` gives the `dev/plugins` answer, an older daemon until then.
+  ["test/plugins"] = function(params)
+    plugins = params.snapshot
+    if params.changed then
+      notify("dev/plugins/changed", plugins)
+    end
+    return vim.empty_dict()
+  end,
+  ["test/offer"] = function(params)
+    notify("dev/plugin/offer", params)
+    return vim.empty_dict()
+  end,
+  ["dev/plugins"] = function()
+    if not plugins then
+      return nil, "unknown method dev/plugins"
+    end
+    return plugins
+  end,
+  -- Connects unless the harness's row has `fails = { error, hint }`.
+  ["dev/plugin/connect"] = function(params)
+    if not params.confirm then
+      return nil, "ask the user, then send confirm: true"
+    end
+    local h = plugin_row(params.plugin, params.harness)
+    if not h then
+      return nil, "no such plugin or harness"
+    end
+    if h.fails then
+      local outcome = { ok = false, error = h.fails[1], hint = h.fails[2] }
+      return { plugin = params.plugin, harness = params.harness, ok = false, outcome = outcome, state = h.state }
+    end
+    h.state, h.declined, h.offer = "connected", false, false
+    notify("dev/plugins/changed", plugins)
+    return {
+      plugin = params.plugin,
+      harness = params.harness,
+      ok = true,
+      outcome = { ok = true },
+      state = "connected",
+      restart = true,
+    }
+  end,
+  ["dev/plugin/decline"] = function(params)
+    local h = plugin_row(params.plugin, params.harness)
+    h.declined, h.offer = true, false
+    notify("dev/plugins/changed", plugins)
+    return vim.empty_dict()
+  end,
+  ["dev/plugin/forget"] = function(params)
+    local h = plugin_row(params.plugin, params.harness)
+    h.declined, h.offer = false, h.state == "not_connected"
+    notify("dev/plugins/changed", plugins)
     return vim.empty_dict()
   end,
   ["dev/shutdown"] = function()

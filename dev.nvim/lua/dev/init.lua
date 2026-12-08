@@ -24,9 +24,10 @@ local defaults = {
   ---@type false|{ command: string?, interval: number? }|table<string, false|{ command: string?, interval: number? }>|nil
   --- status pane under the input box: one `{ command, interval }` for every harness, or one per
   --- harness by agent id (`{ claude = {...}, opencode = false, default = {...} }`, false hiding
-  --- the pane for it); nil = Claude Code's `statusLine` command when one is configured, for
-  --- every harness; false = none. The command gets a JSON object on stdin shaped like the one
-  --- Claude Code gives its `statusLine` command, with dev's own fields under `dev`.
+  --- the pane for it); nil = the `statusline` commands of dev's plugins, else Claude Code's
+  --- `statusLine` command when one is configured, for every harness; false = none. The command
+  --- gets a JSON object on stdin shaped like the one Claude Code gives its `statusLine` command,
+  --- with dev's own fields under `dev`.
   statusline = nil,
   --- Show the landing page when nvim starts with no file, unless another start screen is set up.
   landing = true,
@@ -89,7 +90,7 @@ end
 local model_of
 
 --- Asks which of the agents `list` to use, marking `current` (an id) and saying each one's model
---- where known.
+--- where known, and the plugins connected to it or not.
 local function pick_agent(list, cb, current)
   permission.select(list, {
     prompt = "dev agent> ",
@@ -97,7 +98,9 @@ local function pick_agent(list, cb, current)
     format_item = function(a)
       local text = (current and (a.id == current and "● " or "  ") or "") .. a.name
       local model = model_of(a)
-      return model and ("%s — %s"):format(text, model) or text
+      text = model and ("%s — %s"):format(text, model) or text
+      local marks = require("dev.plugins").marks(a.id)
+      return marks and ("%s  %s"):format(text, marks) or text
     end,
   }, function(choice)
     cb(choice and choice.id)
@@ -1223,6 +1226,9 @@ local function commands()
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
+  cmd("DevPlugins", function()
+    require("dev.plugins").open()
+  end, { desc = "dev: dev's plugins by harness: connect one, ask again later, read the config again" })
   cmd("DevAgents", agents.toggle, { desc = "dev: show or hide the sessions strip beside the conversation" })
   cmd("DevSession", function(o)
     local root = conn.root()
@@ -1487,38 +1493,51 @@ M.status_context = status_context
 local STATUS_KEYS = { command = true, interval = true }
 
 --- The status pane setting `opt` (see `defaults.statusline`) as a function of the session's
---- harness: its command and interval, nil for no pane.
+--- harness: its command and interval, nil for no pane. A harness given no command of its own
+--- gets the `statusline` commands of the daemon's plugins, else, when none declares one,
+--- Claude Code's `statusLine`; none while the daemon's answer is awaited.
 local function status_resolver(opt)
   local claude, claude_interval = claude_statusline()
+  local function fallback()
+    local lines = require("dev.plugins").statuslines()
+    if lines == nil then
+      return nil
+    elseif #lines > 0 then
+      return lines
+    end
+    return claude, claude_interval
+  end
   local function entry(e)
     if e == false then
       return nil
     end
     e = e or {}
-    local command = e.command or claude
-    return command and { command = command, interval = e.interval or claude_interval or 1 }
+    if e.command then
+      return e.command, e.interval or claude_interval or 1
+    end
+    local command, interval = fallback()
+    if command then
+      return command, e.interval or interval or 1
+    end
   end
   local per = {}
   local default
   if opt == nil or vim.iter(opt):all(function(k)
     return STATUS_KEYS[k]
   end) then
-    default = entry(opt)
+    default = opt
   else
     for k, v in pairs(opt) do
       per[k] = v
     end
-    default = entry(per.default)
+    default = per.default
   end
   return function(root)
     local id = harness(sessions.current(root))
-    local e = default
     if id and per[id] ~= nil then
-      e = entry(per[id])
+      return entry(per[id])
     end
-    if e then
-      return e.command, e.interval
-    end
+    return entry(default)
   end
 end
 M.status_resolver = status_resolver
@@ -1542,6 +1561,7 @@ function M.setup(opts)
     review.highlights()
     top.highlights()
     agents.highlights()
+    require("dev.plugins").highlights()
     require("dev.tree").highlights()
     if package.loaded["dev.landing"] then
       require("dev.landing").highlights()

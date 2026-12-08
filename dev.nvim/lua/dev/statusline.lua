@@ -3,8 +3,11 @@ local api = vim.api
 local M = {}
 
 --- `resolve(root)` gives the command and interval for the session `root` shows (its harness's),
---- nil for no pane; without it, `command` and `interval` hold for every session.
----@type { command: string?, interval: number, resolve: (fun(root: string): string?, number?)?, context: fun(root: string): table, working: (fun(root: string): boolean)? }
+--- nil for no pane; without it, `command` and `interval` hold for every session. A command is a
+--- shell line, or commands run without a shell, `{ cmd: string[], env: table? }[]`, whose
+--- outputs show one under the other.
+---@alias dev.StatusCommand string|{ cmd: string[], env: table<string, string>? }[]
+---@type { command: dev.StatusCommand?, interval: number, resolve: (fun(root: string): dev.StatusCommand?, number?)?, context: fun(root: string): table, working: (fun(root: string): boolean)? }
 M.opts = { interval = 1 }
 
 local function command_of(root)
@@ -134,34 +137,57 @@ local function render(pane, out)
   end
 end
 
+--- The runs of `command`: a shell line, else `{ cmd, env? }[]` run without a shell.
+local function runs_of(command)
+  return type(command) == "string" and { { cmd = { "sh", "-c", command } } } or command
+end
+
 local function refresh(pane)
   local command = command_of(pane.root)
   -- One run at a time: a slow command is not started again until it is done (or timed out).
   if pane.running or not command then
     return
   end
+  local runs = runs_of(command)
   pane.running = true
   local input = vim.json.encode(M.opts.context(pane.root))
-  local started = pcall(
-    vim.system,
-    { "sh", "-c", command },
-    { stdin = input, text = true, timeout = 5000 },
-    function(res)
-      pane.running = false
-      if res.code == 0 then
-        vim.schedule(function()
-          render(pane, res.stdout or "")
-        end)
-      end
+  local outs, left = {}, #runs
+  local function done()
+    left = left - 1
+    if left > 0 then
+      return
     end
-  )
-  if not started then
     pane.running = false
+    local parts = {}
+    for i = 1, #runs do
+      parts[#parts + 1] = outs[i]
+    end
+    if #parts > 0 then
+      vim.schedule(function()
+        render(pane, table.concat(parts, "\n"))
+      end)
+    end
+  end
+  for i, run in ipairs(runs) do
+    local started = pcall(
+      vim.system,
+      run.cmd,
+      { stdin = input, text = true, timeout = 5000, env = run.env },
+      function(res)
+        if res.code == 0 then
+          outs[i] = (res.stdout or ""):gsub("%s+$", "")
+        end
+        done()
+      end
+    )
+    if not started then
+      done()
+    end
   end
 end
 
 --- What the command of the panes of `root` was last told, but the usage, which changes with
---- every turn and is told at the next run anyway.
+--- every turn and is told at the next run anyway; with the command, run again once it changes.
 local told = {}
 
 local function told_key(root)
@@ -169,7 +195,7 @@ local function told_key(root)
   if context.dev then
     context.dev.usage = nil
   end
-  return vim.json.encode(context)
+  return vim.json.encode({ context, (command_of(root)) })
 end
 
 --- Runs the command of the panes of `root` now, then every `opts.interval` seconds while
