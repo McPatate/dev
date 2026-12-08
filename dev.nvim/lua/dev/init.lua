@@ -337,7 +337,7 @@ function input.idle(root)
   local session = conn.states[root] and conn.states[root].session
   local turns = session and session.agent and session.turns or 0
   local text = turns == 0 and ("welcome · %s starts with your first prompt"):format(name)
-    or ("%s is idle · %d turn%s"):format(name, turns, turns == 1 and "" or "s")
+    or ("%s is idle"):format(name)
   local where = require("dev.pr").label(root)
   return where and ("%s · %s"):format(where, text) or text
 end

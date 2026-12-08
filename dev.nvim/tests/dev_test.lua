@@ -1296,7 +1296,7 @@ test("the bar counts the tokens the agent streams and shows how full its context
   local busy = { root = "/w/other", agent = "claude", state = "working", turns = 1, queued = 0 }
   assert(client():request_sync("test/roots", { roots = { here, busy } }, 2000))
   wait(function()
-    return input_bar():match("^ ○ OpenCode is idle · %d+ turns · ctx 41%%.*other $")
+    return input_bar():match("^ ○ OpenCode is idle · ctx 41%%.*other $")
   end, "context while idle, when the bar shows")
   assert(client():request_sync("test/roots", { roots = { here } }, 2000))
   wait(function()
@@ -1366,7 +1366,7 @@ test("subagents: their work is a count on their tool call line, named, their tas
     return input_bar():find("2 agents", 1, true)
   end, "agents in the bar")
   local bar = input_bar()
-  ok(bar:match("^ ○ OpenCode is idle · %d+ turns · ctx 41%%  2 agents running$"), "a count, no names: " .. bar)
+  ok(bar:match("^ ○ OpenCode is idle · ctx 41%%  2 agents running$"), "a count, no names: " .. bar)
   ok(vim.api.nvim_strwidth(bar) <= vim.api.nvim_win_get_width(panel.input_win()), "one line: " .. bar)
   assert(
     client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 3, queued = 0 } } }, 2000)
