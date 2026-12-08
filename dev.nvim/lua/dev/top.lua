@@ -7,9 +7,10 @@ local M = {}
 M.INTERVAL = 1000
 
 local DOING_WIDTH = 60
+local NAME_WIDTH = 30
 
-local HEADER = { "ROOT", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "DOING" }
-local STATE, DOING = 4, 11
+local HEADER = { "ROOT", "NAME", "AGENT", "MODEL", "STATE", "TIME", "TOOLS", "CTX", "COST", "CPU", "MEM", "DOING" }
+local STATE, DOING = 5, 12
 
 local ns = api.nvim_create_namespace("dev.top")
 
@@ -65,16 +66,18 @@ local function bytes(n)
   return (n < 10 and unit ~= "B") and ("%.1f%s"):format(n, unit) or ("%.0f%s"):format(n, unit)
 end
 
-local function doing(text)
+--- `text` on one line, cut to `width` (DOING_WIDTH) characters.
+local function doing(text, width)
+  width = width or DOING_WIDTH
   local line = vim.trim((tostring(conn.val(text) or "")):gsub("%s+", " "))
-  if vim.fn.strchars(line) > DOING_WIDTH then
-    line = vim.fn.strcharpart(line, 0, DOING_WIDTH - 1) .. "…"
+  if vim.fn.strchars(line) > width then
+    line = vim.fn.strcharpart(line, 0, width - 1) .. "…"
   end
   return line
 end
 
 --- The table rows of the `dev/top` `roots`: `{ cells, root?, current?, group? }[]`, a root's
---- subagents under it.
+--- subagents under it. A subagent's task shows while it does nothing else.
 local function rows(roots, current)
   local now = os.time()
   local out = { { cells = HEADER, header = true } }
@@ -95,6 +98,7 @@ local function rows(roots, current)
     out[#out + 1] = {
       cells = {
         vim.fn.fnamemodify(r.root, ":~"),
+        "main",
         agent or "-",
         field(r.model),
         state,
@@ -113,8 +117,20 @@ local function rows(roots, current)
       permission = permission,
     }
     for _, a in ipairs(conn.val(r.subagents) or {}) do
-      local cells =
-        { "  " .. doing(a.name), "", "", "", elapsed(a.since, now), field(a.tools), "", "", "", "", doing(a.activity) }
+      local cells = {
+        "",
+        doing(a.name, NAME_WIDTH),
+        "",
+        "",
+        "",
+        elapsed(a.since, now),
+        field(a.tools),
+        "",
+        "",
+        "",
+        "",
+        doing(conn.val(a.activity) or a.task),
+      }
       if conn.val(a.background) == true then
         cells[STATE] = "background"
       end
@@ -292,6 +308,7 @@ function M.open()
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].modifiable = false
+  vim.b[buf].dev_panel = true
   api.nvim_buf_set_name(buf, "dev://top")
   local width = math.min(100, vim.o.columns - 4)
   local win = api.nvim_open_win(buf, true, {
@@ -317,6 +334,7 @@ function M.open()
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
+  require("dev.panel").own(win)
   local v = { buf = buf, win = win, root = root, timer = assert(vim.uv.new_timer()) }
   v.group = api.nvim_create_augroup("dev.top", { clear = true })
   view = v

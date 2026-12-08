@@ -230,8 +230,9 @@ local function raw_turn(root, params, reply)
   }, reply)
 end
 
--- The net diff of the review: what the user approved (`before`) against what the daemon saw last
--- (`after`). `dev/approve` changes `before`; `test/review` starts over.
+-- The net diff of the review: what the user approved (`before`) against the work tree (`after`),
+-- whose snapshot `dev/review` takes for `dev/reviewFile`. `dev/approve` changes `before`;
+-- `test/review` starts over, with the given files if any; `test/reviewEdit` changes the work tree.
 local a0 = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
 local a1 = "top1\ntop2\nl1\nTWO\nl3\nl4\nl6\nl7\nl8\nNEW\nNEW2\nl9\nl10\n"
 local function review_files()
@@ -241,17 +242,17 @@ local function review_files()
       status = "M",
       before = a0,
       after = a1,
-      -- In the order of the lines, as the daemon lists them: not by time.
+      -- Oldest to newest, as the daemon lists them.
       origins = {
-        { author = "agent", agent = "Claude Code", turn = 6, title = "fix the red line" },
+        { author = "agent", agent = "Claude Code", turn = 4, tool = "t4" },
+        { author = "agent", agent = "Claude Code", turn = 6, tool = "t6" },
         { author = "user" },
-        { author = "agent", agent = "Claude Code", turn = 4, title = "fix the flaky test\nand more" },
       },
       lines = {
-        { start = 1, count = 2, origin = 1 },
-        { start = 4, count = 1, origin = 2 },
-        { start = 10, count = 1, origin = 2 },
-        { start = 11, count = 1, origin = 0 },
+        { start = 1, count = 2, origin = 2 },
+        { start = 4, count = 1, origin = 0 },
+        { start = 10, count = 1, origin = 0 },
+        { start = 11, count = 1, origin = 1 },
       },
     },
     { path = "src/img.png", status = "M", skipped = "binary", before = "png0", after = "png1" },
@@ -261,7 +262,7 @@ local function review_files()
       status = "A",
       before = vim.NIL,
       after = "c1\nc2\n",
-      origins = { { author = "agent", agent = "Claude Code", turn = 99, title = "add c" } },
+      origins = { { author = "agent", agent = "OpenCode", turn = 99 } },
       lines = { { start = 1, count = 2, origin = 0 } },
     },
     {
@@ -291,6 +292,7 @@ local requests = {
   ["dev/review"] = function()
     local files = {}
     for _, f in ipairs(reviewed) do
+      f.snapshot = { after = f.after, origins = f.origins, lines = f.lines }
       if f.skipped or f.before ~= f.after then
         files[#files + 1] = { path = f.path, status = f.status, skipped = f.skipped }
       end
@@ -300,11 +302,12 @@ local requests = {
   ["dev/reviewFile"] = function(params)
     for _, f in ipairs(reviewed) do
       if f.path == params.path then
+        local snapshot = f.snapshot or f
         return {
           before = f.before,
-          after = f.after,
-          origins = f.origins or {},
-          lines = f.lines or {},
+          after = snapshot.after,
+          origins = snapshot.origins or {},
+          lines = snapshot.lines or {},
           skipped = f.skipped,
         }
       end
@@ -325,8 +328,19 @@ local requests = {
     end
     return { hunks = hunks_left() }
   end,
-  ["test/review"] = function()
-    reviewed = review_files()
+  ["test/review"] = function(params)
+    reviewed = params.files or review_files()
+    return vim.empty_dict()
+  end,
+  ["test/reviewEdit"] = function(params)
+    local f = vim.iter(reviewed):find(function(x)
+      return x.path == params.path
+    end)
+    if not f then
+      f = { path = params.path, status = "M", before = params.before }
+      reviewed[#reviewed + 1] = f
+    end
+    f.after, f.origins, f.lines = params.after, params.origins, params.lines
     return vim.empty_dict()
   end,
   ["dev/saved"] = function()

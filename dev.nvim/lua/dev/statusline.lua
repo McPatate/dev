@@ -178,6 +178,7 @@ function M.open(win, root)
   end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
+  vim.b[buf].dev_panel = true
   local pane_win = api.nvim_open_win(buf, false, { split = "below", win = win, height = 1 })
   for name, value in pairs({
     winfixheight = true,

@@ -131,19 +131,34 @@ function M.ask()
   return ask(true)
 end
 
---- `vim.ui.select` for dev's own questions: a permission prompt it replaced comes back once
---- it is answered.
-function M.select(items, opts, on_choice)
+--- For a picker of dev's own about to open over the permission prompt, if one is open: returns
+--- the function to call once that picker is done, which asks the permission again (once); with
+--- `idle`, once the cursor rests: a picker opening while another one settles may not show.
+function M.displace()
   local replaced = active
   if replaced then
     -- The replaced picker may answer nil when closed: that is not the user dismissing it.
     replaced.asked = (replaced.asked or 0) + 1
   end
+  return function(idle)
+    if replaced and active == replaced then
+      if idle then
+        vim.api.nvim_create_autocmd("CursorHold", { once = true, callback = M.ask })
+      else
+        vim.schedule(M.ask)
+      end
+    end
+    replaced = nil
+  end
+end
+
+--- `vim.ui.select` for dev's own questions: a permission prompt it replaced comes back once
+--- it is answered.
+function M.select(items, opts, on_choice)
+  local closed = M.displace()
   vim.ui.select(items, opts, function(...)
     on_choice(...)
-    if replaced and active == replaced then
-      vim.schedule(M.ask)
-    end
+    closed()
   end)
 end
 

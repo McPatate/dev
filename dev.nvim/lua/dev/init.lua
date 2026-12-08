@@ -352,7 +352,7 @@ function input.usage(root)
   return ("ctx %d%%"):format(math.floor(used / size * 100 + 0.5))
 end
 
---- The config option `id` of the session of `root`, else its first option of `category`.
+--- The config option `id` of the session of `root`, else its first option of `category`, if given.
 local function config_option(root, id, category)
   local options = conn.states[root] and conn.states[root].config or {}
   for _, o in ipairs(options) do
@@ -360,7 +360,7 @@ local function config_option(root, id, category)
       return o
     end
   end
-  for _, o in ipairs(options) do
+  for _, o in ipairs(category and options or {}) do
     if conn.val(o.category) == category then
       return o
     end
@@ -376,20 +376,22 @@ local function chosen(o)
   end
 end
 
---- The model and effort of the session of `root`, by display name.
+--- The model, effort and permission mode of the session of `root`, by display name.
 local function model_effort(root)
   local entry = vim.iter(conn.roots):find(function(r)
     return r.root == root
   end) or {}
   return chosen(config_option(root, "model", "model")) or conn.val(entry.model),
-    chosen(config_option(root, "effort", "thought_level")) or conn.val(entry.effort)
+    chosen(config_option(root, "effort", "thought_level")) or conn.val(entry.effort),
+    chosen(config_option(root, "mode", "mode")) or conn.val(entry.mode)
 end
 
 function input.settings(root)
-  local model, effort = model_effort(root)
-  local parts = vim.tbl_filter(function(p)
-    return p ~= nil
-  end, { model, effort })
+  local model, effort, mode = model_effort(root)
+  local all, parts = { model, effort, mode }, {}
+  for i = 1, 3 do
+    parts[#parts + 1] = all[i]
+  end
   return #parts > 0 and table.concat(parts, " · ") or nil
 end
 
@@ -424,17 +426,22 @@ conn.on_roots = function(entry)
     vim.cmd.redrawstatus()
   end
   for _, a in ipairs(conn.val(entry.subagents) or {}) do
-    activity.subagent_settings(entry.root, a.id, subagent_settings(entry.root, a))
+    -- Without a task, the name is the task, as the tool call's title says.
+    local label = conn.val(a.task) and ("%s · %s"):format(a.name, a.task)
+    activity.subagent(entry.root, a.id, label, subagent_settings(entry.root, a))
   end
 end
 
 --- Asks for the choice of config option `id` (else the first of `category`) of the session of
---- the current root, and sets it; `label` names it for the user.
-local function pick_config(id, category, label)
+--- the current root, and sets it; `label` names it for the user, `missing` says why there is
+--- no such option.
+local function pick_config(id, category, label, missing)
   local root = conn.root()
   local option = config_option(root, id, category)
   if not option then
-    vim.notify(("dev: no %s to choose from yet: the agent tells them once a session runs"):format(label))
+    vim.notify(
+      "dev: " .. (missing or ("no %s to choose from yet: the agent tells them once a session runs"):format(label))
+    )
     return
   end
   permission.select(option.options, {
@@ -466,6 +473,22 @@ end
 --- Asks for the effort of the agent of the current root.
 function M.effort()
   pick_config("effort", "thought_level", "effort")
+end
+
+--- Asks for the permission mode of the agent of the current root.
+function M.mode()
+  pick_config("mode", "mode", "mode")
+end
+
+--- Asks whether the daemon asks before the agent's edits and commands or accepts them all, for
+--- an agent without a permission mode of its own.
+function M.approvals()
+  pick_config(
+    "approvals",
+    "approvals",
+    "approvals",
+    "no approvals switch here: the daemon has one only for agents without a permission mode of their own (:DevMode)"
+  )
 end
 
 --- The other roots the daemon has agents on.
@@ -706,7 +729,7 @@ local function describe(roots)
     end
     lines[#lines + 1] = line
     for _, a in ipairs(conn.val(r.subagents) or {}) do
-      local what = conn.val(a.activity)
+      local what = conn.val(a.activity) or conn.val(a.task)
       lines[#lines + 1] = ("  ↳ %s%s"):format(a.name, what and " · " .. what:gsub("%s+", " ") or "")
     end
   end
@@ -809,33 +832,41 @@ local function commands()
   cmd("DevAgent", M.select_agent, { desc = "dev: choose the agent" })
   cmd("DevModel", M.model, { desc = "dev: choose the agent's model" })
   cmd("DevEffort", M.effort, { desc = "dev: choose the agent's effort" })
+  cmd("DevMode", M.mode, { desc = "dev: choose the agent's permission mode" })
+  cmd("DevApprovals", M.approvals, { desc = "dev: ask before the agent's actions, or accept them all" })
   cmd("DevRestart", function(o)
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
   cmd("DevReviewNext", function(o)
     review.go(1, o.count)
-  end, { count = 0, desc = "dev: next hunk to review, or hunk number {count}" })
+  end, { count = 0, desc = "dev: next file to review, or file number {count}" })
   cmd("DevReviewPrev", function()
     review.go(-1)
-  end, { desc = "dev: previous hunk to review" })
-  cmd("DevReviewDiff", review.toggle_diff, { desc = "dev: toggle the inline diff of the review hunk" })
+  end, { desc = "dev: previous file to review" })
+  cmd("DevReviewHunk", function(o)
+    review.hunk(o.bang and -1 or 1)
+  end, { bang = true, desc = "dev: next hunk of the file to review, with ! the previous one" })
+  cmd("DevReviewDiff", function(o)
+    review.toggle_diff(o.bang)
+  end, { bang = true, desc = "dev: toggle the inline diff of the review hunk, or with ! of every hunk of the file" })
   cmd("DevReviewApprove", function(o)
-    if o.bang then
-      review.approve_file()
-    elseif o.range > 0 then
+    if o.range > 0 then
       review.approve(o.line1, o.line2)
-    else
+    elseif o.bang then
       review.approve()
+    else
+      review.approve_file()
     end
   end, {
     bang = true,
     range = true,
-    desc = "dev: approve the review hunk under the cursor, those of the range, or with ! the whole file",
+    desc = "dev: approve the file, or with ! the review hunk under the cursor, or those of the range",
   })
   cmd("DevReviewApproveAll", review.approve_all, { desc = "dev: approve every change, once confirmed" })
-  cmd("DevReviewList", review.list, { desc = "dev: pick a hunk to review" })
-  cmd("DevReviewOrigin", review.origin, { desc = "dev: the prompt that made the review hunk, in the transcript" })
+  cmd("DevReviewList", review.list, { desc = "dev: pick a file to review" })
+  cmd("DevReviewRestart", review.restart, { desc = "dev: number the files of the review again" })
+  cmd("DevReviewOrigin", review.origin, { desc = "dev: the edit that made the review hunk, in the transcript" })
 end
 
 local function keymaps()
@@ -860,25 +891,37 @@ local function keymaps()
   map("<leader>ap", "<Cmd>DevPermission<CR>", "dev: answer the waiting permission")
   map("<leader>am", M.model, "dev: choose the model")
   map("<leader>ae", M.effort, "dev: choose the effort")
+  map("<leader>aM", M.mode, "dev: choose the permission mode")
   map("<leader>n", function()
     review.go(1, vim.v.count)
-  end, "dev: next hunk to review, or hunk number {count}")
+  end, "dev: next file to review, or file number {count}")
   map("<leader>N", function()
     review.go(-1)
-  end, "dev: previous hunk to review")
+  end, "dev: previous file to review")
+  map("<leader>ah", function()
+    review.hunk(1)
+  end, "dev: next hunk of the file to review")
+  map("<leader>aH", function()
+    review.hunk(-1)
+  end, "dev: previous hunk of the file to review")
   map("<leader>at", top.toggle, "dev: what every agent is doing")
-  map("<leader>ad", review.toggle_diff, "dev: toggle the inline diff of the review hunk")
-  map("<leader>ay", function()
+  map("<leader>ad", function()
+    review.toggle_diff()
+  end, "dev: toggle the inline diff of the review hunk")
+  map("<leader>aD", function()
+    review.toggle_diff(true)
+  end, "dev: toggle the inline diffs of every review hunk of the file")
+  map("<leader>ay", review.approve_file, "dev: approve the file, then on to the next one")
+  map("<leader>aY", function()
     review.approve()
   end, "dev: approve the review hunk under the cursor")
-  vim.keymap.set("x", "<leader>ay", function()
+  vim.keymap.set("x", "<leader>aY", function()
     local first, last = vim.fn.line("v"), vim.fn.line(".")
     vim.cmd("normal! \27")
     review.approve(math.min(first, last), math.max(first, last))
   end, { desc = "dev: approve the review hunks of the selection" })
-  map("<leader>aY", review.approve_file, "dev: approve every change of the file")
-  map("<leader>al", review.list, "dev: pick a hunk to review")
-  map("<leader>aj", review.origin, "dev: the prompt that made the review hunk, in the transcript")
+  map("<leader>al", review.list, "dev: pick a file to review")
+  map("<leader>aj", review.origin, "dev: the edit that made the review hunk, in the transcript")
 end
 
 --- The `statusLine` command and refresh interval from Claude Code's user settings, if any.
@@ -935,6 +978,7 @@ function M.setup(opts)
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   review.setup(group)
+  panel.setup(group)
   conn.setup(M.opts.cmd)
   commands()
   if M.opts.keys then

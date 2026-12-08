@@ -22,8 +22,8 @@ M.agent_name = function()
   return "agent"
 end
 
---- The model and effort of the agent of `root`, e.g. `opus 5.5 · medium`, nil when unknown;
---- set by `dev`.
+--- The model, effort and permission mode of the agent of `root`, e.g. `opus 5.5 · medium ·
+--- plan`, nil when unknown; set by `dev`.
 ---@type fun(root: string): string?
 M.settings = function()
   return nil
@@ -326,9 +326,12 @@ function M.buf(root)
   if buf and api.nvim_buf_is_valid(buf) then
     return buf
   end
+  -- Gone with `:bdelete` or `:bwipeout`: back from the draft saved as it went.
   buf = api.nvim_create_buf(false, true)
   bufs[root] = buf
+  require("dev.activity").free_name("dev://input" .. root, buf)
   api.nvim_buf_set_name(buf, "dev://input" .. root)
+  vim.b[buf].dev_panel = true
   vim.bo[buf].buftype = "acwrite"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
@@ -363,6 +366,21 @@ function M.buf(root)
       M.save_draft(root)
     end,
   })
+  api.nvim_create_autocmd("BufUnload", {
+    buf = buf,
+    callback = function()
+      if bufs[root] ~= buf then
+        return
+      end
+      M.save_draft(root)
+      bufs[root] = nil
+      vim.schedule(function()
+        if api.nvim_buf_is_valid(buf) and vim.v.exiting == vim.NIL then
+          pcall(api.nvim_buf_delete, buf, { force = true })
+        end
+      end)
+    end,
+  })
   -- The agent can change while the input is empty.
   api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
     buf = buf,
@@ -379,6 +397,10 @@ function M.buf(root)
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel, keeping the draft" })
+  -- Its window has a jump list of its own, that leads nowhere else.
+  vim.keymap.set("n", "<C-o>", function()
+    require("dev.panel").back()
+  end, { buf = buf, desc = "dev: back to the editor window" })
   return buf
 end
 

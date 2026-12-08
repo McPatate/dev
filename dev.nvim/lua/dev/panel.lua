@@ -39,7 +39,7 @@ local function teardown(tab)
       return api.nvim_win_get_config(w).relative == "" and not vim.tbl_contains(panel_wins(p), w)
     end, api.nvim_tabpage_list_wins(tab))
     if #others == 0 then
-      api.nvim_open_win(api.nvim_create_buf(true, false), true, { split = "above", win = -1 })
+      M.new_editor_win(api.nvim_create_buf(true, false))
     end
   end
   for _, w in ipairs(panel_wins(p)) do
@@ -47,6 +47,16 @@ local function teardown(tab)
       pcall(api.nvim_win_close, w, false)
     end
   end
+end
+
+--- Makes `win` a window of dev's own: it keeps its buffer, and a jump list of its own, empty
+--- (a new window copies that of the window it is split from).
+function M.own(win)
+  vim.w[win].dev_panel, vim.w[win].dev_split = true, nil
+  api.nvim_set_option_value("winfixbuf", true, { scope = "local", win = win })
+  api.nvim_win_call(win, function()
+    vim.cmd("clearjumps")
+  end)
 end
 
 local function current()
@@ -97,16 +107,29 @@ function M.editor_win(prefer)
   end
 end
 
+--- Opens an editor window above everything with `buf` (else an empty buffer that goes once
+--- another takes its place) and moves the cursor there. Its jump list starts empty: a split
+--- copies that of the window it is made from, which may be a panel window.
+function M.new_editor_win(buf)
+  if not buf then
+    buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+  end
+  local win = api.nvim_open_win(buf, true, { split = "above", win = -1 })
+  vim.cmd("clearjumps")
+  return win
+end
+
 --- Shows `buf` in an editor window of the current tabpage (a new one above the panel when
 --- there is none) and moves the cursor there.
 function M.show_in_editor(buf)
   local target = M.editor_win(vim.fn.win_getid(vim.fn.winnr("#")))
   if target then
     api.nvim_set_current_win(target)
+    api.nvim_win_set_buf(0, buf)
   else
-    vim.cmd("topleft split")
+    M.new_editor_win(buf)
   end
-  api.nvim_win_set_buf(0, buf)
 end
 
 --- The conversation window of the panel whose input window is `win`, if any.
@@ -174,6 +197,9 @@ function M.open(root)
   input.setup_win(input_win)
   local status = require("dev.statusline").open(input_win, root)
   p = { root = root, conv = conv, input = input_win, status = status }
+  for _, w in ipairs(panel_wins(p)) do
+    M.own(w)
+  end
   panels[tab] = p
   input.resize(input_win)
   if status then
@@ -223,6 +249,79 @@ function M.open(root)
     end,
   })
   p.autocmds = { closed, entered }
+end
+
+--- The editor window the cursor was last in, by tabpage.
+local came_from = {}
+
+--- Goes back to the editor window the cursor came from to a panel window.
+function M.back()
+  local win = M.editor_win(came_from[api.nvim_get_current_tabpage()]) or M.new_editor_win()
+  api.nvim_set_current_win(win)
+end
+
+--- Puts back a window that is not the panel's but shows one of its buffers (the jump list of
+--- a window split from a panel window, `:buffer`, a buffer line): closes it if it was split
+--- off a panel window, else puts it on the buffer it showed before; then goes to the panel's
+--- own window for that buffer.
+local function guard()
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  if not vim.b[buf].dev_panel or vim.w[win].dev_panel or api.nvim_win_get_config(win).relative ~= "" then
+    return
+  end
+  vim.bo[buf].buflisted = false
+  vim.cmd("clearjumps")
+  local alt = vim.fn.bufnr("#")
+  local editors = vim.tbl_filter(function(w)
+    return api.nvim_win_get_config(w).relative == "" and not vim.w[w].dev_panel
+  end, api.nvim_tabpage_list_wins(0))
+  if vim.w[win].dev_split and #editors > 1 then
+    api.nvim_win_close(win, true)
+  elseif alt > 0 and alt ~= buf and api.nvim_buf_is_loaded(alt) and not vim.b[alt].dev_panel then
+    api.nvim_win_set_buf(win, alt)
+  elseif #editors > 1 then
+    api.nvim_win_close(win, true)
+  else
+    api.nvim_win_set_buf(win, api.nvim_create_buf(true, false))
+  end
+  local root = vim.b[buf].dev_root
+  if root and api.nvim_buf_is_valid(buf) then
+    M.open(root)
+    for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+      if vim.w[w].dev_panel then
+        return api.nvim_set_current_win(w)
+      end
+    end
+  end
+end
+
+function M.setup(group)
+  api.nvim_create_autocmd("WinLeave", {
+    group = group,
+    callback = function()
+      local win = api.nvim_get_current_win()
+      if not vim.w[win].dev_panel and api.nvim_win_get_config(win).relative == "" then
+        came_from[api.nvim_get_current_tabpage()] = win
+      end
+    end,
+  })
+  api.nvim_create_autocmd("WinNew", {
+    group = group,
+    callback = function()
+      if vim.b.dev_panel then
+        vim.w.dev_split = true
+      end
+    end,
+  })
+  api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
+    group = group,
+    callback = function(ev)
+      if vim.b[ev.buf].dev_panel or vim.b.dev_panel then
+        -- Not while the buffer is being switched.
+        vim.schedule(guard)
+      end
+    end,
+  })
 end
 
 --- Closes the panel of the current tabpage if it shows `root`, else opens it for `root`.

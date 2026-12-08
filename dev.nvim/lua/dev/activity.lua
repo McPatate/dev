@@ -18,6 +18,19 @@ end
 ---@type table<string, table>
 local views = {}
 
+--- The roots whose view went with its buffer.
+local gone = {}
+
+--- Wipes the buffer named `name` but `keep`, if any: one unloaded by `:bdelete` keeps its name.
+local function free_name(name, keep)
+  for _, b in ipairs(api.nvim_list_bufs()) do
+    if b ~= keep and api.nvim_buf_get_name(b) == name then
+      pcall(api.nvim_buf_delete, b, { force = true })
+    end
+  end
+end
+M.free_name = free_name
+
 -- Display cells of a tool call's description shown while the cursor is not on its line.
 local TOOL_WIDTH = 60
 
@@ -182,6 +195,8 @@ end
 
 local function reset(v)
   v.tools, v.marks, v.perms = {}, {}, {}
+  -- The marks of the tool call lines of every turn by id; `v.tools` holds the running turn's.
+  v.tool_marks = {}
   v.plan, v.stream, v.empty, v.work_above = nil, nil, true, nil
   v.blocks, v.block, v.folds = {}, nil, nil
   v.prompts, v.pending, v.expanded = {}, {}, nil
@@ -372,11 +387,12 @@ local function open_location(root)
   if path:sub(1, 1) ~= "/" then
     path = root .. "/" .. path
   end
-  local target = require("dev.panel").editor_win(vim.fn.win_getid(vim.fn.winnr("#")))
+  local panel = require("dev.panel")
+  local target = panel.editor_win(vim.fn.win_getid(vim.fn.winnr("#")))
   if target then
     api.nvim_set_current_win(target)
   else
-    vim.cmd("topleft split")
+    panel.new_editor_win()
   end
   vim.cmd.edit(vim.fn.fnameescape(path))
   local line = val(loc.line)
@@ -385,17 +401,53 @@ local function open_location(root)
   end
 end
 
+--- The view of `root` is gone with its buffer: the next one is rebuilt from the daemon's replay.
+local function lost(v)
+  if views[v.root] ~= v then
+    return
+  end
+  views[v.root], gone[v.root] = nil, true
+  v.chunks = nil
+  if v.timer and not v.timer:is_closing() then
+    v.timer:close()
+  end
+end
+
 local function view(root)
   local v = views[root]
-  if v and api.nvim_buf_is_valid(v.buf) then
+  if v and api.nvim_buf_is_loaded(v.buf) then
     return v
   end
+  if v then
+    lost(v)
+  end
+  local replay = v ~= nil or gone[root]
+  gone[root] = nil
   v = { root = root, buf = api.nvim_create_buf(false, true) }
   reset(v)
   views[root] = v
   local buf = v.buf
+  free_name("dev://activity" .. root, buf)
   api.nvim_buf_set_name(buf, "dev://activity" .. root)
   vim.bo[buf].bufhidden = "hide"
+  vim.b[buf].dev_panel = true
+  api.nvim_create_autocmd("BufUnload", {
+    buf = buf,
+    callback = function()
+      lost(v)
+      -- `:bdelete` leaves it unloaded: wipe it, after the windows it was in have closed.
+      vim.schedule(function()
+        if api.nvim_buf_is_valid(buf) and vim.v.exiting == vim.NIL then
+          pcall(api.nvim_buf_delete, buf, { force = true })
+        end
+      end)
+    end,
+  })
+  if replay then
+    vim.schedule(function()
+      require("dev.client").subscribe(root)
+    end)
+  end
   -- Before the filetype: a `vim.treesitter.start` of the user's on FileType then keeps these.
   local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown", { injections = { markdown = INJECTIONS } })
   if ok and parser then
@@ -417,6 +469,10 @@ local function view(root)
   vim.keymap.set("n", "q", function()
     require("dev.panel").close()
   end, { buf = buf, desc = "dev: close the panel" })
+  -- Its window has a jump list of its own, that leads nowhere else.
+  vim.keymap.set("n", "<C-o>", function()
+    require("dev.panel").back()
+  end, { buf = buf, desc = "dev: back to the editor window" })
   api.nvim_create_autocmd("CursorMoved", {
     buf = buf,
     callback = function()
@@ -493,6 +549,13 @@ end
 function M.prompt_row(root, turn)
   local v = views[root]
   local mark = v and v.turns[turn]
+  return mark and mark_row(v, mark) + 1
+end
+
+--- The line of tool call `id` of `root`, nil when the conversation does not show it.
+function M.tool_row(root, id)
+  local v = views[root]
+  local mark = v and v.tool_marks[id]
   return mark and mark_row(v, mark) + 1
 end
 
@@ -804,7 +867,9 @@ local function tool_text(root, t, full)
   local icon = tool_icons[t.status] or "●"
   local what
   local loc = t.locations and t.locations[1]
-  if loc then
+  if t.label then
+    what = t.label
+  elseif loc then
     what = rel(root, loc.path)
     if val(loc.line) then
       what = what .. ":" .. loc.line
@@ -849,6 +914,7 @@ local function put_tool(v, t)
     row = append(v, { line })
     t.mark = api.nvim_buf_set_extmark(v.buf, ns, row, 0, {})
     v.marks[t.mark] = t
+    v.tool_marks[t.id] = t.mark
     block_add(v, row, t)
   end
   range_hl(v, row, icon_len, group)
@@ -1183,7 +1249,7 @@ end
 --- Writes the streamed text waiting for its frame.
 local function flush(v)
   local chunks = v.chunks
-  if not chunks then
+  if not chunks or not api.nvim_buf_is_loaded(v.buf) then
     return
   end
   v.chunks = nil
@@ -1291,19 +1357,20 @@ function M.clear_queue(root)
   draw_pending(v)
 end
 
---- Shows `settings` (its model and effort where they differ from its session's, or nil) on the
---- line of the tool call `id` that runs a subagent of `root`.
-function M.subagent_settings(root, id, settings)
+--- Shows `label` (`brave-otter · its task`, or nil for the tool call's title) and `settings`
+--- (its model and effort where they differ from its session's, or nil) on the line of the tool
+--- call `id` that runs a subagent of `root`.
+function M.subagent(root, id, label, settings)
   local v = view(root)
   local t = v.tools[id]
   if not t then
     t = { id = id, agent = true }
     v.tools[id] = t
   end
-  if t.settings == settings then
+  if t.settings == settings and t.label == label then
     return
   end
-  t.settings = settings
+  t.settings, t.label = settings, label
   if t.mark then
     flush(v)
     edit(v, function()

@@ -6,7 +6,7 @@ local M = {}
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
---- value, options }[]`), the live subagents (`{ id, name, tools, model?, effort? }[]`), the
+--- value, options }[]`), the live subagents (`{ id, name, task?, tools, model?, effort? }[]`), the
 --- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, the number of
 --- hunks waiting for review, and requests queued until the client is initialized.
 ---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, queue: function[]}>
