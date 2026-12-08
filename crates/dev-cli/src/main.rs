@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 use crate::render::{Renderer, Subagents, View};
 
+const MAIN: &str = dev_socket::MAIN_SESSION;
+
 const USAGE: &str = "\
 usage: dev ps
        dev top
@@ -24,25 +26,31 @@ usage: dev ps
 commands:
   ps      list the workspace roots dev-daemon has sessions for, with their
           model, effort, mode, files waiting for review and running
-          subagents (each with its name and task)
-  top     show what each root's agent and its subagents are doing now: for
-          how long, their tool calls, context use, cost, the agent's CPU and
-          memory, the files waiting for review and the tool call running.
+          subagents (each with its name and task); a root's sessions other
+          than main follow it, each with its agent and state
+  top     show what each session's agent and its subagents are doing now:
+          for how long, their tool calls, context use, cost, the agent's CPU
+          and memory, the files waiting for review and the tool call running.
           Refreshed every second until interrupted; printed once when stdout
           is not a terminal
-  logs    print the conversation of a workspace: the main agent's (NAME
-          main, the default), where each subagent is one line, or only what
-          the subagent NAME did. The workspace is the nearest ancestor
-          holding .git of the current directory, or of PATH with
-          -p/--project. With -f, keep printing updates as they arrive
+  logs    print a conversation of a workspace: its main session's (NAME
+          main, the default), where each subagent is one line, another
+          session's (NAME its name), or only what a subagent did (NAME the
+          subagent's, of main, or SESSION/SUBAGENT). The workspace is the
+          nearest ancestor holding .git of the current directory, or of PATH
+          with -p/--project. With -f, keep printing updates as they arrive
   review  list the files of a workspace (as for logs) that changed since
           the changes last approved, with their status and number of hunks
 
-The main agent is named main. Each subagent gets a short name of two words
-(brave-otter) made from the id of the call that runs it, so it is the same
-in ps, top and logs and after a daemon restart; two running at once never
-share one (the second gets -2). NAME is such a name or the start of one,
-else the start of a subagent's task.
+A workspace has a main session, named main, and may have others, each named
+with one word (oak, cedar) or as the user renamed it. Each subagent gets a
+short name of two words (brave-otter) made from the id of the call that
+runs it, so it is the same in ps, top and logs and after a daemon restart;
+two running at once in a session never share one (the second gets -2). ps
+and top show a subagent of a session other than main as oak/brave-otter. As
+NAME, a session's name wins over a subagent's of main, which main/NAME
+always names; a subagent is also found by the start of its name, else of
+its task.
 
 dev never starts the daemon. It talks to the one on $DEV_SOCKET, else on
 $XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
@@ -177,21 +185,33 @@ fn ps() -> Result<()> {
     let mut rows = vec![COLUMNS.map(str::to_uppercase)];
     for root in &roots {
         rows.push(COLUMNS.map(|key| match key {
-            "name" => "main".into(),
+            "name" => MAIN.into(),
             "review" => waiting(&root["review_files"]),
             "task" => String::new(),
             _ => field(&root[key]),
         }));
-        for subagent in root["subagents"].as_array().into_iter().flatten() {
-            let mut task = cut(&subagent["task"], TASK_WIDTH);
-            match subagent["tools"].as_u64().unwrap_or_default() {
-                1 => task.push_str("  (1 tool call)"),
-                n => task.push_str(&format!("  ({n} tool calls)")),
+        let subagent_rows = |rows: &mut Vec<[String; 11]>, session: &Value, prefix: &str| {
+            for subagent in session["subagents"].as_array().into_iter().flatten() {
+                let mut task = cut(&subagent["task"], TASK_WIDTH);
+                match subagent["tools"].as_u64().unwrap_or_default() {
+                    1 => task.push_str("  (1 tool call)"),
+                    n => task.push_str(&format!("  ({n} tool calls)")),
+                }
+                let mut row: [String; 11] = Default::default();
+                row[1] = format!("{prefix}{}", field(&subagent["name"]));
+                row[10] = task;
+                rows.push(row);
             }
-            let mut row: [String; 11] = Default::default();
-            row[1] = field(&subagent["name"]);
-            row[10] = task;
-            rows.push(row);
+        };
+        subagent_rows(&mut rows, root, "");
+        for session in others(root) {
+            let name = field(&session["name"]);
+            rows.push(COLUMNS.map(|key| match key {
+                "root" | "review" => String::new(),
+                "task" => origin(session),
+                _ => field(&session[key]),
+            }));
+            subagent_rows(&mut rows, session, &format!("{name}/"));
         }
     }
     for line in aligned(&rows) {
@@ -199,6 +219,23 @@ fn ps() -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// The sessions of a `dev/roots` or `dev/top` root entry other than main,
+/// which the entry itself describes.
+fn others(root: &Value) -> impl Iterator<Item = &Value> {
+    let sessions = root["sessions"].as_array().into_iter().flatten();
+    sessions.filter(|session| session["name"] != MAIN)
+}
+
+/// What the TASK cell of a session tells: that it is one, and what it was made from.
+fn origin(session: &Value) -> String {
+    let origin = &session["origin"];
+    match (origin["how"].as_str(), origin["from"].as_str()) {
+        (Some("blank"), _) => "session, blank".into(),
+        (_, Some(from)) => format!("session, forked from {from}"),
+        _ => "session".into(),
+    }
 }
 
 /// `value` as a table cell: a string as it is, nothing as `-`.
@@ -297,67 +334,82 @@ fn top_lines(roots: &[Value], now: u64) -> Vec<String> {
             }
             _ => path.to_owned(),
         };
-        let mut state = field(&root["state"]);
-        if let Some(queued) = root["queued"].as_u64().filter(|&n| n > 0) {
-            state.push_str(&format!(" +{queued}"));
-        }
-        let usage = &root["usage"];
-        let context = match (usage["used"].as_u64(), usage["size"].as_u64()) {
-            (Some(used), Some(size)) if size > 0 => format!("{}%", used * 100 / size),
-            _ => "-".into(),
-        };
-        let cost = match (
-            root["cost"]["amount"].as_f64(),
-            root["cost"]["currency"].as_str(),
-        ) {
-            (Some(amount), Some("USD")) => format!("${amount:.2}"),
-            (Some(amount), Some(currency)) => format!("{amount:.2} {currency}"),
-            _ => "-".into(),
-        };
-        let cpu = root["cpu"]
-            .as_f64()
-            .map_or_else(|| "-".into(), |cpu| format!("{cpu:.1}%"));
-        let memory = root["rss"].as_u64().map_or_else(|| "-".into(), bytes);
-        let activity = if root["permission"] == true {
-            "waiting for permission".into()
-        } else if root["compacting"] == true {
-            "compacting…".into()
-        } else {
-            cut(&root["activity"], DOING_WIDTH)
-        };
-        rows.push([
-            path,
-            "main".into(),
-            field(&root["agent"]),
-            field(&root["model"]),
-            state,
-            elapsed(&root["since"], now),
-            field(&root["tools"]),
-            context,
-            cost,
-            cpu,
-            memory,
-            waiting(&root["review_files"]),
-            activity,
-        ]);
-        for subagent in root["subagents"].as_array().into_iter().flatten() {
-            let mut row: [String; 13] = Default::default();
-            row[1] = field(&subagent["name"]);
-            row[5] = elapsed(&subagent["since"], now);
-            row[6] = field(&subagent["tools"]);
-            let mut doing = cut(&subagent["task"], TASK_WIDTH);
-            let activity = cut(&subagent["activity"], DOING_WIDTH);
-            if !activity.is_empty() {
-                doing = format!("{doing} · {activity}");
-            }
-            row[12] = cut(&doing.into(), DOING_WIDTH);
-            if subagent["background"] == true {
-                row[4] = "background".into();
-            }
-            rows.push(row);
+        top_rows(&mut rows, root, path, MAIN, now);
+        for session in others(root) {
+            let name = field(&session["name"]);
+            top_rows(&mut rows, session, String::new(), &name, now);
         }
     }
     aligned(&rows)
+}
+
+/// The `dev top` rows of `session`, the entry of a root (`main`) or of one of
+/// its other sessions, then its subagents'.
+fn top_rows(rows: &mut Vec<[String; 13]>, root: &Value, path: String, name: &str, now: u64) {
+    let mut state = field(&root["state"]);
+    if let Some(queued) = root["queued"].as_u64().filter(|&n| n > 0) {
+        state.push_str(&format!(" +{queued}"));
+    }
+    let usage = &root["usage"];
+    let context = match (usage["used"].as_u64(), usage["size"].as_u64()) {
+        (Some(used), Some(size)) if size > 0 => format!("{}%", used * 100 / size),
+        _ => "-".into(),
+    };
+    let cost = match (
+        root["cost"]["amount"].as_f64(),
+        root["cost"]["currency"].as_str(),
+    ) {
+        (Some(amount), Some("USD")) => format!("${amount:.2}"),
+        (Some(amount), Some(currency)) => format!("{amount:.2} {currency}"),
+        _ => "-".into(),
+    };
+    let cpu = root["cpu"]
+        .as_f64()
+        .map_or_else(|| "-".into(), |cpu| format!("{cpu:.1}%"));
+    let memory = root["rss"].as_u64().map_or_else(|| "-".into(), bytes);
+    let activity = if root["permission"] == true {
+        "waiting for permission".into()
+    } else if root["compacting"] == true {
+        "compacting…".into()
+    } else {
+        cut(&root["activity"], DOING_WIDTH)
+    };
+    rows.push([
+        path,
+        name.to_owned(),
+        field(&root["agent"]),
+        field(&root["model"]),
+        state,
+        elapsed(&root["since"], now),
+        field(&root["tools"]),
+        context,
+        cost,
+        cpu,
+        memory,
+        waiting(&root["review_files"]),
+        activity,
+    ]);
+    let prefix = if name == MAIN {
+        String::new()
+    } else {
+        format!("{name}/")
+    };
+    for subagent in root["subagents"].as_array().into_iter().flatten() {
+        let mut row: [String; 13] = Default::default();
+        row[1] = format!("{prefix}{}", field(&subagent["name"]));
+        row[5] = elapsed(&subagent["since"], now);
+        row[6] = field(&subagent["tools"]);
+        let mut doing = cut(&subagent["task"], TASK_WIDTH);
+        let activity = cut(&subagent["activity"], DOING_WIDTH);
+        if !activity.is_empty() {
+            doing = format!("{doing} · {activity}");
+        }
+        row[12] = cut(&doing.into(), DOING_WIDTH);
+        if subagent["background"] == true {
+            row[4] = "background".into();
+        }
+        rows.push(row);
+    }
 }
 
 /// The time since `since`, in unix seconds, as `42s`, `3m12s` or `1h05m30s`.
@@ -449,7 +501,16 @@ fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<
         bail!("{} is not valid UTF-8", root.display());
     };
     let mut daemon = Daemon::connect()?;
-    let replay = daemon.request("dev/subscribe", json!({ "root": root_str }))?;
+    let listed = daemon.request("dev/session/list", json!({ "root": root_str }))?;
+    let sessions: Vec<&str> = listed["sessions"]
+        .as_array()
+        .map(|sessions| sessions.iter().filter_map(|s| s["name"].as_str()).collect())
+        .unwrap_or_default();
+    let (session, subagent) = address(name.as_deref(), &sessions)?;
+    let replay = daemon.request(
+        "dev/subscribe",
+        json!({ "root": root_str, "session": session }),
+    )?;
 
     let events = replay["events"].as_array().map_or(&[][..], Vec::as_slice);
     let permissions = replay["permissions"]
@@ -459,9 +520,18 @@ fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<
     for event in events {
         subagents.track(event);
     }
-    let view = match name.as_deref() {
-        None | Some("main") => View::Main,
-        Some(name) => View::Subagent(subagents.find(name)?),
+    let view = match subagent {
+        None => View::Main,
+        Some(name) => match subagents.find(name) {
+            Ok(id) => View::Subagent(id),
+            Err(error) if session == MAIN && sessions.len() > 1 => {
+                bail!(
+                    "{error}\nnor a session named {name}; the sessions are: {}",
+                    sessions.join(", ")
+                )
+            }
+            Err(error) => return Err(error),
+        },
     };
     let main = matches!(view, View::Main);
 
@@ -501,6 +571,27 @@ fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<
         }
         out.flush()?;
     }
+}
+
+/// The session and the subagent `dev logs NAME` is about, `sessions` being
+/// those of the workspace: `main` or another session by its name, `SESSION/NAME`
+/// a subagent of that session, any other NAME one of main.
+fn address<'a>(name: Option<&'a str>, sessions: &[&str]) -> Result<(&'a str, Option<&'a str>)> {
+    let Some(name) = name else {
+        return Ok((MAIN, None));
+    };
+    let (session, subagent) = match name.split_once('/') {
+        Some((session, subagent)) => (session, Some(subagent)),
+        None if name == MAIN || sessions.contains(&name) => (name, None),
+        None => (MAIN, Some(name)),
+    };
+    if !sessions.contains(&session) && session != MAIN {
+        bail!(
+            "no session named {session}; the sessions are: {}",
+            sessions.join(", ")
+        );
+    }
+    Ok((session, subagent.filter(|subagent| !subagent.is_empty())))
 }
 
 /// The root the editor plugin would pick in `dir`: its nearest ancestor holding

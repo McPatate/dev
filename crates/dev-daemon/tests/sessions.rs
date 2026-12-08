@@ -1,0 +1,605 @@
+//! Several sessions per context: `dev/session/*`, the `session` param of the
+//! per-conversation methods, and what the sessions share.
+
+use serde_json::{Value, json};
+
+mod common;
+
+use common::*;
+
+fn create(client: &mut Client, root: &str, mut params: Value) -> Value {
+    params["root"] = root.into();
+    client.call("dev/session/create", params)
+}
+
+fn sessions(client: &mut Client, root: &str) -> Vec<Value> {
+    let listed = client.call("dev/session/list", json!({ "root": root }));
+    listed["sessions"].as_array().unwrap().clone()
+}
+
+fn names(sessions: &[Value]) -> Vec<&str> {
+    sessions
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect()
+}
+
+fn session<'a>(sessions: &'a [Value], name: &str) -> &'a Value {
+    sessions
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no session {name} in {sessions:?}"))
+}
+
+fn raw(root: &str, session: &str, note: &str) -> Value {
+    json!({ "root": root, "session": session, "raw": true, "note": note })
+}
+
+/// Runs a raw turn in `session`, allowing its permission; returns its updates.
+fn turn(fixture: &Fixture, session: &str, note: &str) -> Vec<Value> {
+    let (response, notifications) = fixture.client().turn(raw(fixture.root(), session, note));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    for notification in &notifications {
+        if matches!(
+            notification["method"].as_str(),
+            Some("dev/update" | "dev/permission")
+        ) {
+            assert_eq!(notification["params"]["session"], session, "{notification}");
+        }
+    }
+    updates(&notifications)
+}
+
+/// The fake agent's thought: the session it runs in and how it got it.
+fn thought(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .find(|u| u["kind"] == "thought")
+        .and_then(|u| u["text"].as_str())
+        .expect("no thought")
+        .to_owned()
+}
+
+fn error(response: &Value) -> String {
+    response["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an error: {response}"))
+        .to_owned()
+}
+
+fn top_root(client: &mut Client) -> Value {
+    client.call("dev/top", json!({}))["roots"][0].clone()
+}
+
+#[test]
+fn main_is_as_it_was_for_a_client_that_names_no_session() {
+    let fixture = Fixture::new("s-main");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let (response, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    let told: Vec<&Value> = notifications
+        .iter()
+        .filter(|n| matches!(n["method"].as_str(), Some("dev/update" | "dev/permission")))
+        .collect();
+    assert!(told.iter().any(|n| n["method"] == "dev/permission"));
+    assert!(told.iter().all(|n| n["params"]["session"] == "main"));
+    // A context with no session but main tells no list of sessions.
+    assert!(
+        notifications
+            .iter()
+            .all(|n| n["method"] != "dev/sessions/changed")
+    );
+
+    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(
+        subscribed["sessions"],
+        json!([{
+            "name": "main", "agent": "custom", "state": "idle", "turns": 1, "queued": 0,
+            "subagents": [],
+        }])
+    );
+    let roots = client.call("dev/roots", json!({}));
+    assert!(roots["roots"][0].get("sessions").is_none(), "{roots}");
+    assert_eq!(names(&sessions(&mut client, root)), ["main"]);
+
+    let refused = client.call_raw("dev/send", raw(root, "oak", "x"));
+    assert!(error(&refused).contains("no session oak"), "{refused}");
+}
+
+#[test]
+fn sessions_run_at_once_with_their_own_queues_permissions_and_cancels() {
+    let fixture = Fixture::without_steering("s-concur");
+    let root = fixture.root();
+    let mut setup = fixture.client();
+    let oak = create(&mut setup, root, json!({ "mode": "blank" }));
+    assert_eq!(
+        oak,
+        json!({
+            "name": "oak", "agent": null, "state": "idle", "turns": 0, "queued": 0,
+            "subagents": [], "created": oak["created"], "origin": { "how": "blank" },
+        })
+    );
+    let replay = setup.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
+    assert_eq!(replay["events"], json!([]), "a blank session starts empty");
+
+    let (mut main, mut side) = (fixture.client(), fixture.client());
+    let first = main.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let main_permission = main.permission();
+    let second = side.send("dev/send", raw(root, "oak", "second"));
+    let oak_permission = side.permission();
+    assert_eq!(main_permission["session"], "main");
+    assert_eq!(oak_permission["session"], "oak");
+    // Each session counts its own permissions.
+    assert_eq!(main_permission["id"], oak_permission["id"]);
+
+    let third = side.send("dev/send", raw(root, "oak", "third"));
+    let queued = side.find(|m| m["params"]["update"]["kind"] == "queued")["params"].clone();
+    assert_eq!(queued["session"], "oak");
+    let listed = sessions(&mut setup, root);
+    let states: Vec<(&Value, &Value)> =
+        listed.iter().map(|s| (&s["state"], &s["queued"])).collect();
+    assert_eq!(
+        states,
+        [
+            (&json!("waiting"), &json!(0)),
+            (&json!("waiting"), &json!(1))
+        ]
+    );
+
+    // Cancelling main cancels its permission only.
+    let cancel = main.send("dev/cancel", json!({ "root": root }));
+    main.response(cancel);
+    assert_eq!(main.response(first)["result"]["stop_reason"], "end_turn");
+    main.update(|u| u["text"] == "\nPERMISSION:cancelled");
+    let listed = sessions(&mut setup, root);
+    assert_eq!(session(&listed, "main")["state"], "idle");
+    assert_eq!(session(&listed, "oak")["state"], "waiting");
+
+    side.allow(&oak_permission);
+    assert_eq!(side.response(second)["result"]["stop_reason"], "end_turn");
+    let permission = side.permission();
+    assert_eq!(permission["session"], "oak");
+    side.allow(&permission);
+    assert_eq!(side.response(third)["result"]["stop_reason"], "end_turn");
+    let oak_events = setup.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
+    let notes: Vec<&Value> = oak_events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "turn_started")
+        .map(|e| &e["note"])
+        .collect();
+    assert_eq!(notes, [&json!("second"), &json!("third")]);
+    let listed = sessions(&mut setup, root);
+    assert_eq!(session(&listed, "oak")["agent"], "custom");
+    assert_eq!(session(&listed, "oak")["turns"], 2);
+    assert_eq!(session(&listed, "main")["turns"], 1);
+}
+
+#[test]
+fn a_fork_is_native_when_the_agent_forks() {
+    let fixture = Fixture::with_agent("s-native", " --fork --resume");
+    let root = fixture.root();
+    let first = turn(&fixture, "main", "first");
+    let source = thought(&first);
+    let source = source
+        .strip_prefix("thinking in ")
+        .and_then(|rest| rest.strip_suffix(" (new)"))
+        .unwrap_or_else(|| panic!("{source}"));
+
+    let mut client = fixture.client();
+    let oak = create(&mut client, root, json!({}));
+    assert_eq!(oak["origin"], json!({ "from": "main", "how": "native" }));
+    assert_eq!(oak["agent"], "custom");
+    let replay = client.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
+    let events = replay["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{replay}");
+    assert_eq!(events[0]["kind"], "note");
+    assert_eq!(
+        events[0]["fork"],
+        json!({ "from": "main", "how": "native" })
+    );
+
+    let side = turn(&fixture, "oak", "side question");
+    assert_eq!(echoed_prompt(&side), "side question", "no handover");
+    let forked = thought(&side);
+    assert!(forked.starts_with("thinking in fake-fork-"), "{forked}");
+    assert!(
+        forked.ends_with(&format!("(forked from {source})")),
+        "{forked}"
+    );
+
+    let main = client.call("dev/subscribe", json!({ "root": root }));
+    let kinds: Vec<&str> = main["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(!kinds.contains(&"note"), "{kinds:?}");
+}
+
+#[test]
+fn a_fork_mid_turn_renders_the_source_and_leaves_it_be() {
+    let fixture = Fixture::with_agent("s-mid", " --fork --no-steering");
+    let root = fixture.root();
+    let mut main = fixture.client();
+    let first = main.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "look at the parser" }),
+    );
+    let permission = main.permission();
+    let mut other = fixture.client();
+    let pid = top_root(&mut other)["pid"].clone();
+    assert!(pid.is_u64(), "{pid}");
+    let before = other.call("dev/subscribe", json!({ "root": root }))["events"].clone();
+
+    let oak = create(&mut other, root, json!({ "source": "main" }));
+    assert_eq!(oak["agent"], "custom", "the source's agent");
+    assert_eq!(oak["origin"]["from"], "main");
+    assert_eq!(oak["origin"]["how"], "as_is");
+    assert!(oak["origin"]["tokens"].as_u64().unwrap() > 0, "{oak}");
+    let note =
+        other.call("dev/subscribe", json!({ "root": root, "session": "oak" }))["events"][0].clone();
+    assert_eq!(note["fork"], oak["origin"]);
+
+    // The source goes on as it was: same agent, same permission, nothing logged.
+    let source = other.call("dev/subscribe", json!({ "root": root }));
+    assert_eq!(source["session"]["state"], "working");
+    assert_eq!(source["permissions"].as_array().unwrap().len(), 1);
+    assert_eq!(source["events"], before);
+    assert_eq!(top_root(&mut other)["pid"], pid);
+
+    let side = turn(&fixture, "oak", "a side question");
+    let prompt = echoed_prompt(&side);
+    assert!(
+        prompt.starts_with(
+            "<conversation_so_far>\nThis conversation was forked from the session \"main\""
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("User: look at the parser"), "{prompt}");
+    assert!(
+        prompt.ends_with("</conversation_so_far>\n\na side question"),
+        "{prompt}"
+    );
+    assert_eq!(echoed_prompt(&turn(&fixture, "oak", "again")), "again");
+
+    main.allow(&permission);
+    assert_eq!(main.response(first)["result"]["stop_reason"], "end_turn");
+    assert_eq!(top_root(&mut other)["pid"], pid);
+    let compacted = main
+        .seen
+        .iter()
+        .any(|m| m["params"]["update"]["kind"] == "compaction");
+    assert!(!compacted);
+}
+
+#[test]
+fn sessions_are_renamed_closed_opened_and_deleted_by_the_rules() {
+    let fixture = Fixture::without_steering("s-rules");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let scratch = create(
+        &mut client,
+        root,
+        json!({ "mode": "blank", "name": "scratch" }),
+    );
+    assert_eq!(scratch["name"], "scratch");
+    assert_eq!(
+        create(&mut client, root, json!({ "mode": "blank" }))["name"],
+        "oak"
+    );
+    for (name, why) in [
+        ("oak", "named oak already"),
+        ("main", "main is the name"),
+        ("a b", "no whitespace"),
+        ("a/b", "no whitespace nor /"),
+    ] {
+        let params = json!({ "root": root, "mode": "blank", "name": name });
+        let refused = client.call_raw("dev/session/create", params);
+        assert!(error(&refused).contains(why), "{name}: {refused}");
+    }
+    let rename = |client: &mut Client, from: &str, to: &str| {
+        client.call_raw(
+            "dev/session/rename",
+            json!({ "root": root, "session": from, "name": to }),
+        )
+    };
+    assert!(error(&rename(&mut client, "main", "x")).contains("cannot be renamed"));
+    assert!(error(&rename(&mut client, "oak", "scratch")).contains("already"));
+    assert!(error(&rename(&mut client, "oak", "main")).contains("main is the name"));
+    assert_eq!(rename(&mut client, "oak", "fir")["result"], json!({}));
+    assert_eq!(
+        names(&sessions(&mut client, root)),
+        ["main", "scratch", "fir"]
+    );
+    let local = |client: &mut Client| {
+        let contexts = client.call("dev/contexts", json!({}))["contexts"].clone();
+        let local = contexts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == root);
+        local.cloned().unwrap_or_else(|| panic!("{contexts}"))
+    };
+    assert_eq!(local(&mut client)["sessions"], 3);
+
+    turn(&fixture, "fir", "hi");
+    let running = |client: &mut Client| {
+        let top = top_root(client);
+        let fir = session(top["sessions"].as_array().unwrap(), "fir").clone();
+        fir["pid"].is_u64()
+    };
+    assert!(running(&mut client));
+    let close = |client: &mut Client, session: &str, force: bool| {
+        client.call_raw(
+            "dev/session/close",
+            json!({ "root": root, "session": session, "force": force }),
+        )
+    };
+    assert!(error(&close(&mut client, "main", false)).contains("cannot be closed"));
+
+    // A session at work is closed or deleted only by force.
+    let mut busy = fixture.client();
+    let send = busy.send("dev/send", raw(root, "fir", "busy"));
+    busy.permission();
+    assert!(error(&close(&mut client, "fir", false)).contains("turn is running"));
+    let delete = json!({ "root": root, "session": "fir", "confirm": true });
+    let refused = client.call_raw("dev/session/delete", delete.clone());
+    assert!(error(&refused).contains("turn is running"), "{refused}");
+    assert_eq!(close(&mut client, "fir", true)["result"], json!({}));
+    busy.response(send);
+    assert_eq!(
+        session(&sessions(&mut client, root), "fir")["state"],
+        "closed"
+    );
+    assert!(!running(&mut client));
+
+    // Reading it does not open it; opening it or sending to it does.
+    client.call("dev/subscribe", json!({ "root": root, "session": "fir" }));
+    assert_eq!(
+        session(&sessions(&mut client, root), "fir")["state"],
+        "closed"
+    );
+    let opened = client.call(
+        "dev/session/open",
+        json!({ "root": root, "session": "fir" }),
+    );
+    assert_eq!(opened["state"], "idle");
+    assert_eq!(close(&mut client, "fir", false)["result"], json!({}));
+    turn(&fixture, "fir", "back");
+    let fir = session(&sessions(&mut client, root), "fir").clone();
+    assert_eq!((&fir["state"], &fir["turns"]), (&json!("idle"), &json!(2)));
+
+    let unconfirmed = json!({ "root": root, "session": "fir" });
+    let refused = client.call_raw("dev/session/delete", unconfirmed);
+    assert!(error(&refused).contains("confirm: true"), "{refused}");
+    let main = json!({ "root": root, "session": "main", "confirm": true });
+    assert!(error(&client.call_raw("dev/session/delete", main)).contains("cannot be deleted"));
+    assert_eq!(client.call("dev/session/delete", delete), json!({}));
+    assert_eq!(names(&sessions(&mut client, root)), ["main", "scratch"]);
+    let stored: Vec<std::path::PathBuf> = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .flatten()
+        .flat_map(|root| std::fs::read_dir(root.path().join("sessions")).unwrap())
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(stored.len(), 1, "only scratch is left: {stored:?}");
+    assert_eq!(local(&mut client)["sessions"], 2);
+    let refused = client.call_raw("dev/send", raw(root, "fir", "x"));
+    assert!(error(&refused).contains("no session fir"));
+}
+
+#[test]
+fn edits_say_which_session_made_them() {
+    let fixture = Fixture::new("s-attrib");
+    let root = fixture.root();
+    turn(&fixture, "main", "[edit a.rs] from main");
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    turn(
+        &fixture,
+        "oak",
+        "[edit b.rs] from oak\n[write c.rs] by a shell",
+    );
+    client.call("dev/review", json!({ "root": root }));
+    let origin = |client: &mut Client, path: &str| {
+        let file = client.call("dev/reviewFile", json!({ "root": root, "path": path }));
+        assert_eq!(file["origins"].as_array().unwrap().len(), 1, "{file}");
+        file["origins"][0].clone()
+    };
+    let main = origin(&mut client, "a.rs");
+    assert_eq!(main["tool"], "edit-1-1");
+    assert!(main.get("session").is_none(), "{main}");
+    let oak = origin(&mut client, "b.rs");
+    assert_eq!(
+        (&oak["session"], &oak["tool"]),
+        (&json!("oak"), &json!("edit-1-1"))
+    );
+    let shell = origin(&mut client, "c.rs");
+    assert_eq!(
+        (&shell["session"], &shell["turn"]),
+        (&json!("oak"), &json!(1))
+    );
+    assert!(shell.get("tool").is_none(), "{shell}");
+}
+
+#[test]
+fn editors_hear_when_the_sessions_change() {
+    let fixture = Fixture::without_steering("s-change");
+    let root = fixture.root();
+    let mut watcher = fixture.client();
+    watcher.call("dev/subscribe", json!({ "root": root }));
+    let mut other = fixture.client();
+    create(&mut other, root, json!({ "mode": "blank" }));
+    let changed = |watcher: &mut Client, pred: &dyn Fn(&Value) -> bool| {
+        watcher.find(|m| m["method"] == "dev/sessions/changed" && pred(&m["params"]))["params"]
+            .clone()
+    };
+    let created = changed(&mut watcher, &|p| p["event"]["kind"] == "created");
+    assert_eq!(
+        created["event"],
+        json!({ "kind": "created", "session": "oak" })
+    );
+    assert_eq!(created["root"], root);
+    assert_eq!(
+        names(created["sessions"].as_array().unwrap()),
+        ["main", "oak"]
+    );
+
+    let send = other.send("dev/send", raw(root, "oak", "x"));
+    let permission = other.permission();
+    changed(&mut watcher, &|p| p["sessions"][1]["state"] == "waiting");
+    other.allow(&permission);
+    other.response(send);
+    let idle = changed(&mut watcher, &|p| {
+        p["sessions"][1]["state"] == "idle" && p["sessions"][1]["turns"] == 1
+    });
+    assert!(idle.get("event").is_none(), "{idle}");
+    // The watcher is subscribed to main, and hears none of oak's updates.
+    assert!(watcher.seen.iter().all(|m| m["method"] != "dev/update"));
+
+    let renamed = json!({ "root": root, "session": "oak", "name": "fir" });
+    other.call("dev/session/rename", renamed);
+    let event = changed(&mut watcher, &|p| p["event"]["kind"] == "renamed")["event"].clone();
+    assert_eq!(
+        event,
+        json!({ "kind": "renamed", "session": "fir", "from": "oak" })
+    );
+    other.call(
+        "dev/session/close",
+        json!({ "root": root, "session": "fir" }),
+    );
+    let closed = changed(&mut watcher, &|p| p["event"]["kind"] == "closed");
+    assert_eq!(closed["sessions"][1]["state"], "closed");
+    let delete = json!({ "root": root, "session": "fir", "confirm": true });
+    other.call("dev/session/delete", delete);
+    let deleted = changed(&mut watcher, &|p| p["event"]["kind"] == "deleted");
+    assert_eq!(names(deleted["sessions"].as_array().unwrap()), ["main"]);
+}
+
+#[test]
+fn a_restart_restores_every_session_without_starting_one() {
+    let mut fixture = Fixture::with_agent("s-restar", " --resume");
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    turn(&fixture, "main", "main's");
+    create(&mut client, &root, json!({ "mode": "blank" }));
+    assert!(thought(&turn(&fixture, "oak", "remember me")).ends_with("(new)"));
+    create(&mut client, &root, json!({ "mode": "blank" }));
+    client.call(
+        "dev/session/close",
+        json!({ "root": root, "session": "cedar" }),
+    );
+    drop(client);
+    fixture.restart(false);
+
+    let mut client = fixture.client();
+    let listed = sessions(&mut client, &root);
+    let states: Vec<(&str, &str, u64)> = listed
+        .iter()
+        .map(|s| {
+            let state = s["state"].as_str().unwrap();
+            (
+                s["name"].as_str().unwrap(),
+                state,
+                s["turns"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("main", "idle", 1),
+            ("oak", "idle", 1),
+            ("cedar", "closed", 0)
+        ]
+    );
+    let top = top_root(&mut client);
+    assert!(top.get("pid").is_none(), "{top}");
+    assert!(
+        top["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("pid").is_none())
+    );
+
+    // The main session is stored where it always was, as it always was.
+    let stored = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(stored.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["turns"], 1);
+    assert!(
+        meta.get("name").is_none() && meta.get("closed").is_none(),
+        "{meta}"
+    );
+    assert!(stored.join("transcript.jsonl").exists());
+    assert!(stored.join("sessions/1/meta.json").exists());
+
+    let replay = client.call("dev/subscribe", json!({ "root": root, "session": "oak" }));
+    let started = replay["events"][0].clone();
+    assert_eq!(started["note"], "remember me", "{replay}");
+    assert!(thought(&turn(&fixture, "oak", "again")).ends_with("(resumed)"));
+    assert_eq!(
+        session(&sessions(&mut client, &root), "cedar")["state"],
+        "closed"
+    );
+}
+
+#[test]
+fn a_session_switches_its_agent_on_its_own() {
+    let mut fixture = Fixture::with_agent("s-switch", " --resume --no-steering");
+    let bin = fixture.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(fake_agent(), bin.join("pi-acp")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    fixture.env = vec![
+        ("PATH".into(), format!("{}:{path}", bin.display())),
+        ("FAKE_AGENT_FLAGS".into(), "--resume --no-steering".into()),
+    ];
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    turn(&fixture, "main", "main's");
+    create(&mut client, &root, json!({ "mode": "blank" }));
+    turn(&fixture, "oak", "first");
+
+    let switched = client.call(
+        "dev/switch",
+        json!({ "root": root, "session": "oak", "agent": "pi" }),
+    );
+    assert_eq!(
+        (&switched["switched"], &switched["from"]),
+        (&json!(true), &json!("custom"))
+    );
+    let second = turn(&fixture, "oak", "second");
+    let note = second
+        .iter()
+        .find(|u| u["handover"]["tokens"].is_u64())
+        .expect("no handover note");
+    assert_eq!(note["handover"]["agent"], "pi");
+    let prompt = echoed_prompt(&second);
+    assert!(
+        prompt.contains("User: first") && !prompt.contains("main's"),
+        "{prompt}"
+    );
+    assert!(prompt.ends_with("second"), "{prompt}");
+
+    let listed = sessions(&mut client, &root);
+    assert_eq!(session(&listed, "oak")["agent"], "pi");
+    assert_eq!(session(&listed, "main")["agent"], "custom");
+    let main = turn(&fixture, "main", "still main");
+    assert_eq!(echoed_prompt(&main), "still main");
+}

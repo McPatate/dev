@@ -1,0 +1,482 @@
+//! A context as the daemon holds it: a root (a PR or branch worktree, or a
+//! local folder), its sessions, and what they share: the work tree, its change
+//! sets and what waits for review. The `main` session always exists; the
+//! others are made, renamed, closed and deleted by the user. A session the
+//! daemon has not used since it started is only listed, from what it saved:
+//! its transcript is read, and its agent started, once it is used.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use dev_socket::{MAIN_SESSION, invalid_session_name, session_name};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::changes::{Review, Running};
+use crate::conversation::{Conversation, describe_saved};
+use crate::state::{Outbox, Outgoing, lock, now};
+use crate::store::{self, Saved, Store};
+use crate::wire::{self, RpcError};
+
+pub struct Root {
+    pub path: PathBuf,
+    /// The root as its conversations are stored for; see [`store::spelling`].
+    spelling: PathBuf,
+    /// Where its main session is stored, and the others beneath.
+    stored: PathBuf,
+    changed: Arc<Notify>,
+    idle_stop: Option<Duration>,
+    main: Arc<Conversation>,
+    state: Mutex<RootState>,
+    /// The sessions as `dev/sessions/changed` last told them; `None` while
+    /// nobody is subscribed. Locked while telling, so lists go out in order.
+    told: Mutex<Option<Value>>,
+}
+
+struct RootState {
+    /// The other sessions, in the order they were made.
+    others: Vec<Slot>,
+    /// What waits for review; `None` until counted, and without change sets.
+    review: Option<Review>,
+    /// The snapshot of the work tree the last `dev/review` (or fresh `dev/reviewFile`) took.
+    reviewing: Option<String>,
+}
+
+enum Slot {
+    /// Not used since the daemon started: what it saved is all that is read.
+    Stored {
+        id: u64,
+        dir: PathBuf,
+        saved: Box<Saved>,
+    },
+    Loaded {
+        id: u64,
+        conversation: Arc<Conversation>,
+    },
+}
+
+impl Slot {
+    fn id(&self) -> u64 {
+        match self {
+            Slot::Stored { id, .. } | Slot::Loaded { id, .. } => *id,
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Slot::Stored { saved, .. } => saved.name.clone().unwrap_or_default(),
+            Slot::Loaded { conversation, .. } => conversation.name(),
+        }
+    }
+}
+
+/// A session's list entry, or the conversation to ask for it.
+enum Listed {
+    Entry(Value),
+    Live(Arc<Conversation>),
+}
+
+impl Root {
+    pub fn load(
+        path: PathBuf,
+        changed: Arc<Notify>,
+        sessions: &Path,
+        idle_stop: Option<Duration>,
+    ) -> Self {
+        let spelling = store::spelling(sessions, &path);
+        let stored = store::dir(sessions, &spelling);
+        let main = Conversation::load(
+            path.clone(),
+            MAIN_SESSION.to_owned(),
+            Store::at(stored.clone(), &spelling),
+            changed.clone(),
+            idle_stop,
+        );
+        let others = store::sessions(&stored, &spelling)
+            .into_iter()
+            .map(|(id, dir, saved)| Slot::Stored {
+                id,
+                dir,
+                saved: Box::new(saved),
+            })
+            .collect();
+        Self {
+            path,
+            spelling,
+            stored,
+            changed,
+            idle_stop,
+            main: Arc::new(main),
+            state: Mutex::new(RootState {
+                others,
+                review: None,
+                reviewing: None,
+            }),
+            told: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, RootState> {
+        lock(&self.state)
+    }
+
+    pub fn main(&self) -> &Arc<Conversation> {
+        &self.main
+    }
+
+    /// The session `name`, `main` when `None`, loaded if need be.
+    pub fn session(&self, name: Option<&str>) -> Result<Arc<Conversation>, RpcError> {
+        let name = name.unwrap_or(MAIN_SESSION);
+        if name == MAIN_SESSION {
+            return Ok(self.main.clone());
+        }
+        let mut state = self.state();
+        let slot = state
+            .others
+            .iter_mut()
+            .find(|slot| slot.name() == name)
+            .ok_or_else(|| {
+                RpcError::new(format!(
+                    "there is no session {name} in {}",
+                    self.path.display()
+                ))
+            })?;
+        Ok(self.loaded(slot))
+    }
+
+    fn loaded(&self, slot: &mut Slot) -> Arc<Conversation> {
+        if let Slot::Stored { id, dir, saved } = slot {
+            let conversation = Arc::new(Conversation::load(
+                self.path.clone(),
+                saved.name.clone().unwrap_or_default(),
+                Store::at(dir.clone(), &self.spelling),
+                self.changed.clone(),
+                self.idle_stop,
+            ));
+            *slot = Slot::Loaded {
+                id: *id,
+                conversation,
+            };
+        }
+        match slot {
+            Slot::Loaded { conversation, .. } => conversation.clone(),
+            Slot::Stored { .. } => unreachable!("loaded above"),
+        }
+    }
+
+    /// The sessions loaded, `main` first.
+    pub fn conversations(&self) -> Vec<Arc<Conversation>> {
+        let state = self.state();
+        let mut conversations = vec![self.main.clone()];
+        for slot in &state.others {
+            if let Slot::Loaded { conversation, .. } = slot {
+                conversations.push(conversation.clone());
+            }
+        }
+        conversations
+    }
+
+    pub fn review(&self) -> Option<Review> {
+        self.state().review
+    }
+
+    pub fn set_review(&self, review: Option<Review>) {
+        let mut state = self.state();
+        if state.review != review {
+            state.review = review;
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn reviewing(&self) -> Option<String> {
+        self.state().reviewing.clone()
+    }
+
+    pub fn set_reviewing(&self, snapshot: String) {
+        self.state().reviewing = Some(snapshot);
+    }
+
+    /// The agent turns running in its sessions, in the order of the sessions.
+    pub fn running(&self) -> Vec<Running> {
+        let conversations = self.conversations();
+        conversations
+            .iter()
+            .filter_map(|conversation| conversation.state().running.clone())
+            .collect()
+    }
+
+    /// Whether a turn runs in one of its sessions.
+    pub fn busy(&self) -> bool {
+        let conversations = self.conversations();
+        conversations.iter().any(|c| c.state().busy())
+    }
+
+    /// The connections subscribed to one of its sessions, each once.
+    fn subscribers(&self) -> HashMap<u64, Outbox> {
+        let conversations = self.conversations();
+        conversations
+            .iter()
+            .flat_map(|conversation| conversation.subscribers())
+            .collect()
+    }
+
+    /// Whether an editor is subscribed to one of its sessions.
+    pub fn watched(&self) -> bool {
+        let conversations = self.conversations();
+        conversations.iter().any(|c| c.watched())
+    }
+
+    /// Sends `message` to the connections subscribed to one of its sessions.
+    pub fn notify(&self, message: &Value) {
+        let frame = wire::frame(message);
+        for outbox in self.subscribers().values() {
+            let _ = outbox.send(Outgoing::Frame(frame.clone()));
+        }
+    }
+
+    /// Answers `id` with the replay of `conversation`, one of its sessions, and
+    /// subscribes `conn` to it.
+    pub fn subscribe(
+        &self,
+        conversation: &Arc<Conversation>,
+        conn: u64,
+        outbox: &Outbox,
+        id: &Value,
+    ) {
+        let sessions = Value::Array(self.sessions(false));
+        conversation.subscribe(conn, outbox, id, self.review(), sessions);
+    }
+
+    pub fn disconnect(&self, conn: u64) {
+        for conversation in self.conversations() {
+            conversation.disconnect(conn);
+        }
+    }
+
+    /// Ends its sessions, for a root that is gone: what they stored is gone already.
+    pub fn forget(&self) {
+        for conversation in self.conversations() {
+            conversation.forget();
+        }
+    }
+
+    /// See [`Conversation::shutdown`].
+    pub fn shutdown(&self) {
+        for conversation in self.conversations() {
+            conversation.shutdown();
+        }
+    }
+
+    /// The list entries of its sessions, `main` first, the subagents with their
+    /// tool counts when `tools`: what `dev/session/list` answers.
+    pub fn sessions(&self, tools: bool) -> Vec<Value> {
+        self.listed(|conversation| conversation.entry(tools))
+    }
+
+    fn listed(&self, live: impl Fn(&Conversation) -> Value) -> Vec<Value> {
+        let listed: Vec<Listed> = {
+            let state = self.state();
+            let others = state.others.iter().map(|slot| match slot {
+                Slot::Stored { saved, .. } => Listed::Entry(stored_entry(saved)),
+                Slot::Loaded { conversation, .. } => Listed::Live(conversation.clone()),
+            });
+            std::iter::once(Listed::Live(self.main.clone()))
+                .chain(others)
+                .collect()
+        };
+        listed
+            .into_iter()
+            .map(|listed| match listed {
+                Listed::Entry(entry) => entry,
+                Listed::Live(conversation) => live(&conversation),
+            })
+            .collect()
+    }
+
+    fn has_others(&self) -> bool {
+        !self.state().others.is_empty()
+    }
+
+    /// Its `dev/roots` entry: its main session's summary, what waits for review
+    /// and, once it has other sessions, the list of all; `None` while none of
+    /// that tells anything.
+    pub fn summary(&self, tools: bool) -> Option<Value> {
+        let main = self.main();
+        let review = self.review().unwrap_or_default();
+        let others = self.has_others();
+        if !main.state().active() && review.hunks == 0 && !others {
+            return None;
+        }
+        let mut summary = main.summary(tools);
+        self.complete(&mut summary, review);
+        if others {
+            summary["sessions"] = self.sessions(tools).into();
+        }
+        Some(summary)
+    }
+
+    /// Its `dev/top` entry, but for its agents' CPU and memory: as its
+    /// [`Root::summary`], with what each of its sessions does now.
+    pub fn top(&self) -> Option<Value> {
+        let main = self.main();
+        let review = self.review().unwrap_or_default();
+        let others = self.has_others();
+        if !main.state().active() && review.hunks == 0 && !others {
+            return None;
+        }
+        let mut top = main.top();
+        self.complete(&mut top, review);
+        if others {
+            top["sessions"] = self.listed(Conversation::top_entry).into();
+        }
+        Some(top)
+    }
+
+    fn complete(&self, entry: &mut Value, review: Review) {
+        entry["root"] = json!(self.path);
+        entry["review"] = review.hunks.into();
+        entry["review_files"] = review.files.into();
+    }
+
+    /// Sends its sessions to the connections subscribed to one of them with
+    /// `dev/sessions/changed`, and to `also`, unless they are as last told and
+    /// no `event` is to be told. A context with no session but `main` tells
+    /// events alone: its editors follow `main` through its updates.
+    pub fn tell_sessions(&self, event: Option<Value>) {
+        self.tell_sessions_also(event, HashMap::new());
+    }
+
+    fn tell_sessions_also(&self, event: Option<Value>, also: HashMap<u64, Outbox>) {
+        let mut told = lock(&self.told);
+        let mut subscribers = self.subscribers();
+        subscribers.extend(also);
+        if subscribers.is_empty() || (event.is_none() && !self.has_others()) {
+            *told = None;
+            return;
+        }
+        let sessions = Value::Array(self.sessions(false));
+        if event.is_none() && told.as_ref() == Some(&sessions) {
+            return;
+        }
+        let mut params = json!({ "root": self.path, "sessions": sessions });
+        if let Some(event) = event {
+            params["event"] = event;
+        }
+        let frame = wire::frame(&wire::notification("dev/sessions/changed", params));
+        for outbox in subscribers.values() {
+            let _ = outbox.send(Outgoing::Frame(frame.clone()));
+        }
+        *told = Some(sessions);
+    }
+
+    /// Makes a session named `name`, else the first tree name free, which
+    /// starts with `saved`; stored at once, so a restart lists it.
+    pub fn create(
+        &self,
+        name: Option<&str>,
+        mut saved: Saved,
+    ) -> Result<Arc<Conversation>, RpcError> {
+        let mut state = self.state();
+        let taken: Vec<String> = state.others.iter().map(Slot::name).collect();
+        let free = |name: &str| name != MAIN_SESSION && !taken.iter().any(|t| t == name);
+        let name = match name {
+            Some(name) => {
+                checked(name)?;
+                if !free(name) {
+                    return Err(taken_name(name));
+                }
+                name.to_owned()
+            }
+            None => session_name(|name| !free(name)),
+        };
+        let id = state.others.iter().map(Slot::id).max().unwrap_or(0) + 1;
+        saved.name = Some(name.clone());
+        saved.created = Some(now());
+        let mut store = Store::at(store::session_dir(&self.stored, id), &self.spelling);
+        store.save(0, &saved);
+        // So that the root is listed as one with a stored conversation.
+        self.main.state().save();
+        let conversation = Arc::new(Conversation::load(
+            self.path.clone(),
+            name,
+            store,
+            self.changed.clone(),
+            self.idle_stop,
+        ));
+        state.others.push(Slot::Loaded {
+            id,
+            conversation: conversation.clone(),
+        });
+        self.changed.notify_one();
+        Ok(conversation)
+    }
+
+    /// Renames the session `from` to `to`.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), RpcError> {
+        if from == MAIN_SESSION {
+            return Err(RpcError::new("the main session cannot be renamed"));
+        }
+        checked(to)?;
+        let mut state = self.state();
+        if from != to && state.others.iter().any(|slot| slot.name() == to) {
+            return Err(taken_name(to));
+        }
+        let slot = state
+            .others
+            .iter_mut()
+            .find(|slot| slot.name() == from)
+            .ok_or_else(|| RpcError::new(format!("there is no session {from}")))?;
+        self.loaded(slot).rename(to);
+        Ok(())
+    }
+
+    /// Deletes the session `name` and what it stored; refused while it is at
+    /// work, unless `force`.
+    pub fn delete(&self, name: &str, force: bool) -> Result<(), RpcError> {
+        if name == MAIN_SESSION {
+            return Err(RpcError::new(
+                "the main session cannot be deleted: reset it instead",
+            ));
+        }
+        let conversation = self.session(Some(name))?;
+        let subscribers: HashMap<u64, Outbox> = conversation.subscribers().into_iter().collect();
+        conversation.stop(true, force)?;
+        self.state().others.retain(|slot| match slot {
+            Slot::Loaded {
+                conversation: held, ..
+            } => !Arc::ptr_eq(held, &conversation),
+            Slot::Stored { .. } => true,
+        });
+        self.changed.notify_one();
+        let event = json!({ "kind": "deleted", "session": name });
+        self.tell_sessions_also(Some(event), subscribers);
+        Ok(())
+    }
+}
+
+/// The list entry of a session not used since the daemon started.
+fn stored_entry(saved: &Saved) -> Value {
+    let mut entry = json!({
+        "name": saved.name,
+        "agent": saved.agent,
+        "state": if saved.closed { "closed" } else { "idle" },
+        "turns": saved.turns,
+        "queued": 0,
+        "subagents": [],
+    });
+    describe_saved(saved, &mut entry);
+    entry
+}
+
+fn checked(name: &str) -> Result<(), RpcError> {
+    match invalid_session_name(name) {
+        Some(why) => Err(RpcError::invalid_params(format!("{name:?}: {why}"))),
+        None => Ok(()),
+    }
+}
+
+fn taken_name(name: &str) -> RpcError {
+    RpcError::new(format!("a session of this context is named {name} already"))
+}

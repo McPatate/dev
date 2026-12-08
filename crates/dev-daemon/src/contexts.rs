@@ -1050,7 +1050,7 @@ pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
         .iter()
         .zip(statuses)
         .map(|(context, status)| {
-            let mut entry = context.entry();
+            let mut entry = counted(daemon, context);
             match status {
                 Ok(status) => {
                     entry["dirty"] = status.dirty.into();
@@ -1069,9 +1069,23 @@ pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
 /// [`contexts`] without the state of the work trees, which takes a git run each:
 /// what `dev/contexts/changed` tells. No git run.
 pub fn listed(daemon: &Daemon) -> Value {
-    let mut entries: Vec<Value> = scan(&daemon.data).iter().map(Context::entry).collect();
+    let contexts = scan(&daemon.data);
+    let mut entries: Vec<Value> = contexts.iter().map(|c| counted(daemon, c)).collect();
     entries.extend(locals(daemon));
     json!({ "contexts": entries })
+}
+
+/// The entry of `context`, with its number of sessions once it has more than `main`.
+fn counted(daemon: &Daemon, context: &Context) -> Value {
+    let mut entry = context.entry();
+    sessions(&mut entry, daemon.session_count(&context.path));
+    entry
+}
+
+fn sessions(entry: &mut Value, count: usize) {
+    if count > 1 {
+        entry["sessions"] = count.into();
+    }
 }
 
 fn locals(daemon: &Daemon) -> Vec<Value> {
@@ -1085,6 +1099,7 @@ fn locals(daemon: &Daemon) -> Vec<Value> {
         if let Some(agent) = stored.agent {
             entry["agent"] = agent.into();
         }
+        sessions(&mut entry, stored.sessions);
         if !stored.root.is_dir() {
             entry["missing"] = true.into();
         }

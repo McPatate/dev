@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommandInput, ClientCapabilities, ClientSessionCapabilities,
-    CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, InitializeRequest,
-    LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionOutcome,
+    CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, ForkSessionRequest,
+    InitializeRequest, LoadSessionRequest, Meta, NewSessionRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
@@ -25,13 +25,14 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Calls};
+use crate::conversation::{APPROVALS, Conversation};
 use crate::registry::AgentSpec;
-use crate::state::{APPROVALS, Daemon, Root};
+use crate::state::Daemon;
 use crate::wire::RpcError;
 
 const STDERR_TAIL: usize = 20;
 
-/// A live agent process for one root. Dropping it kills the agent's process group.
+/// A live agent process for one session. Dropping it kills the agent's process group.
 pub struct Session {
     pub agent: String,
     /// The agent's display name, as the registry has it.
@@ -109,7 +110,7 @@ pub struct Started {
     pub cx: ConnectionTo<Agent>,
     pub session_id: SessionId,
     pub steering: bool,
-    /// Why the session to restore could not be continued; this one is then new.
+    /// Why the session to restore or fork could not be; this one is then new.
     pub lost: Option<String>,
     /// The session's options as [`config`] lists them, once the agent's preferences are applied.
     pub config: Option<Vec<Value>>,
@@ -119,6 +120,15 @@ pub struct Started {
 
 pub type Ready = oneshot::Receiver<Result<Started, String>>;
 
+/// The ACP session an agent starts with.
+pub enum Setup {
+    New,
+    /// Continues this session, if the agent can.
+    Restore(SessionId),
+    /// A fork of this session (`session/fork`), if the agent can.
+    Fork(SessionId),
+}
+
 /// A generation no session had yet.
 pub fn next_generation() -> u64 {
     static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -126,15 +136,15 @@ pub fn next_generation() -> u64 {
 }
 
 /// Spawns `spec` in its own process group with cwd = root and drives the ACP
-/// connection in the background. `Ready` resolves once the ACP session exists:
-/// `restore` continued if the agent can, else a new one. With `side`, the
-/// session is not the root's: its updates go to `side` alone, and its
+/// connection in the background. `Ready` resolves once the ACP session exists,
+/// as `setup` asks if the agent can, else a new one. With `side`, the session
+/// is not the conversation's: its updates go to `side` alone, and its
 /// permission requests are cancelled.
 pub fn spawn(
-    root: &Arc<Root>,
+    root: &Arc<Conversation>,
     spec: &AgentSpec,
     generation: u64,
-    restore: Option<SessionId>,
+    setup: Setup,
     side: Option<mpsc::UnboundedSender<Value>>,
 ) -> Result<(Session, Ready)> {
     let mut child = Command::new(&spec.command[0])
@@ -179,7 +189,7 @@ pub fn spawn(
         root.clone(),
         spec.id.clone(),
         generation,
-        restore,
+        setup,
         side,
         transport,
         child,
@@ -223,10 +233,10 @@ type ReadySender = oneshot::Sender<Result<Started, String>>;
 
 #[expect(clippy::too_many_arguments)]
 async fn drive(
-    root: Arc<Root>,
+    root: Arc<Conversation>,
     agent: String,
     generation: u64,
-    restore: Option<SessionId>,
+    setup: Setup,
     side: Option<mpsc::UnboundedSender<Value>>,
     transport: Lines<
         impl futures::Sink<String, Error = io::Error> + Send + 'static,
@@ -333,8 +343,8 @@ async fn drive(
                     .and_then(|meta| meta.get("steering")?.get("supported"))
                     == Some(&Value::Bool(true));
                 let capabilities = &initialized.agent_capabilities;
-                let (restored, lost) = match restore {
-                    Some(id) => {
+                let (restored, lost) = match setup {
+                    Setup::Restore(id) => {
                         match continue_session(&cx, capabilities, &id, &cwd, &replaying).await {
                             Ok((method, options)) => {
                                 tracing::info!(root = %cwd.display(), session = %id, "{method} succeeded");
@@ -343,7 +353,14 @@ async fn drive(
                             Err(error) => (None, Some(error)),
                         }
                     }
-                    None => (None, None),
+                    Setup::Fork(id) => match fork(&cx, capabilities, &id, &cwd).await {
+                        Ok((forked, options)) => {
+                            tracing::info!(root = %cwd.display(), session = %id, "session/fork made {forked}");
+                            (Some((forked, options)), None)
+                        }
+                        Err(error) => (None, Some(error)),
+                    },
+                    Setup::New => (None, None),
                 };
                 let (session_id, options) = match restored {
                     Some(restored) => restored,
@@ -473,6 +490,24 @@ async fn continue_session(
         .map_err(|error| format!("session/load failed: {}", readable(&error)))
 }
 
+/// Forks session `id` into a new one, if the agent can; returns the new
+/// session and its options.
+async fn fork(
+    cx: &ConnectionTo<Agent>,
+    capabilities: &AgentCapabilities,
+    id: &SessionId,
+    cwd: &Path,
+) -> Result<(SessionId, Options), String> {
+    if capabilities.session_capabilities.fork.is_none() {
+        return Err("the agent cannot fork sessions".into());
+    }
+    cx.send_request(ForkSessionRequest::new(id.clone(), cwd))
+        .block_task()
+        .await
+        .map(|forked| (forked.session_id, forked.config_options))
+        .map_err(|error| format!("session/fork failed: {}", readable(&error)))
+}
+
 fn find<'a>(
     options: Option<&'a [SessionConfigOption]>,
     id: &str,
@@ -518,13 +553,13 @@ async fn apply_preferences(
     (options, refused)
 }
 
-/// Sets option `id` of the root's live session to `value` and records it as the
-/// preference of the root's agent (the live session's, else the stored one, else
+/// Sets option `id` of the conversation's live session to `value` and records it
+/// as the preference of its agent (the live session's, else the stored one, else
 /// the default); without a live session it only records it. The daemon's own
 /// `approvals` option is never sent to the agent.
 pub async fn set_config(
     daemon: &Daemon,
-    root: &Root,
+    root: &Conversation,
     id: String,
     value: String,
 ) -> Result<(), RpcError> {

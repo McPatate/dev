@@ -10,9 +10,15 @@
 //! (shell commands, tools that name no file).
 //!
 //! A segment's message is a subject followed by the trailers `Dev-Author:
-//! agent|user` and, for the agent's, `Dev-Agent: <id>`, `Dev-Turn: <n>` when it
-//! is known, and for a tool call's `Dev-Tool: <call id>`, with `Dev-Subagent: <call
-//! id>`, `Dev-Subagent-Name: <name>` and `Dev-Task: <task>` when a subagent made it.
+//! agent|user` and, for the agent's, `Dev-Agent: <id>`, `Dev-Session: <name>`
+//! unless the context's main session made it, `Dev-Turn: <n>` (the session's
+//! turn) when it is known, and for a tool call's `Dev-Tool: <call id>`, with
+//! `Dev-Subagent: <call id>`, `Dev-Subagent-Name: <name>` and `Dev-Task: <task>`
+//! when a subagent made it.
+//!
+//! The sessions of a context share its work tree. A tool call's edit is known
+//! to be its session's; what no tool call accounts for goes to the turn that
+//! ends next, whichever session's.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -25,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::conversation::Conversation;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Root};
 use crate::wire::RpcError;
@@ -59,11 +66,43 @@ impl Review {
     }
 }
 
-/// The agent turn running on a root, which the work tree's changes are attributed to.
+/// The agent turn running in a session, which the work tree's changes are attributed to.
 #[derive(Clone)]
 pub struct Running {
     pub agent: String,
     pub turn: u64,
+    /// The session's name; `None` for the main session.
+    pub session: Option<String>,
+}
+
+impl Running {
+    fn trailers(&self) -> String {
+        let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(&self.agent));
+        if let Some(session) = &self.session {
+            trailers.push_str(&format!("\nDev-Session: {}", line(session)));
+        }
+        trailers.push_str(&format!("\nDev-Turn: {}", self.turn));
+        trailers
+    }
+
+    /// How `dev/reviewFile` tells it as the origin of lines, with the agent's
+    /// name given by `name`.
+    fn origin(&self, name: impl Fn(&str) -> String) -> Value {
+        let mut origin =
+            json!({ "author": "agent", "agent": name(&self.agent), "turn": self.turn });
+        if let Some(session) = &self.session {
+            origin["session"] = session.as_str().into();
+        }
+        origin
+    }
+}
+
+/// `value` on one line, as a trailer's value.
+fn line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// The tool calls of a session that name files, followed until they complete to
@@ -220,19 +259,16 @@ struct Edited {
 }
 
 /// Records in the background the files `completed` changed as a segment of its
-/// own, by `agent` in the running turn and by the subagent the call belongs to.
-/// Segments follow the order their calls completed in; the calls that complete
-/// while a batch is recorded make the next one.
-pub fn edited(root: &Root, agent: &str, completed: Completed) {
-    let line = |value: &str| -> String {
-        value
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
-    };
+/// own, by `agent` of `conversation` in its running turn and by the subagent the
+/// call belongs to. Segments follow the order their calls completed in; the
+/// calls that complete while a batch is recorded make the next one.
+pub fn edited(conversation: &Conversation, agent: &str, completed: Completed) {
     let mut trailers = format!("Dev-Author: agent\nDev-Agent: {}", line(agent));
     {
-        let state = root.state();
+        let state = conversation.state();
+        if state.name != dev_socket::MAIN_SESSION {
+            trailers.push_str(&format!("\nDev-Session: {}", line(&state.name)));
+        }
         if let Some(running) = &state.running {
             trailers.push_str(&format!("\nDev-Turn: {}", running.turn));
         }
@@ -254,11 +290,11 @@ pub fn edited(root: &Root, agent: &str, completed: Completed) {
         trailers,
     };
     let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
-    let queue = queues.entry(root.path.clone()).or_default();
+    let queue = queues.entry(conversation.path.clone()).or_default();
     queue.edits.push(edit);
     if !queue.recording {
         queue.recording = true;
-        tokio::spawn(record_queued(root.path.clone()));
+        tokio::spawn(record_queued(conversation.path.clone()));
     }
 }
 
@@ -293,15 +329,15 @@ async fn record_queued(root: PathBuf) {
 }
 
 /// Records the edits queued for `root` now; the caller holds the lock.
-async fn flush(root: &Root, repo: &Repo) {
+async fn flush(root: &Path, repo: &Repo) {
     let edits = QUEUES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&root.path)
+        .get_mut(root)
         .map(|queue| std::mem::take(&mut queue.edits))
         .unwrap_or_default();
     if !edits.is_empty() {
-        record_edits(repo, &root.path, edits).await;
+        record_edits(repo, root, edits).await;
     }
 }
 
@@ -404,11 +440,16 @@ async fn lock(repo: &Repo) -> OwnedMutexGuard<()> {
 }
 
 /// Records the user's edits since the chain's tip, up to `snapshot` when the turn
-/// already took one, then attributes the work tree's changes to `running` until
-/// [`turn_ended`].
-pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: Option<String>) {
+/// already took one, then attributes the work tree's changes to `running`, the
+/// turn of `conversation`, until [`turn_ended`].
+pub async fn turn_started(
+    conversation: &Conversation,
+    repo: &Repo,
+    running: Running,
+    snapshot: Option<String>,
+) {
     let _lock = lock(repo).await;
-    flush(root, repo).await;
+    flush(&conversation.path, repo).await;
     let recorded = async {
         let tree = match snapshot {
             Some(tree) => tree,
@@ -420,15 +461,16 @@ pub async fn turn_started(root: &Root, repo: &Repo, running: Running, snapshot: 
     if let Err(error) = recorded {
         tracing::warn!("cannot record the user's changes: {error:#}");
     }
-    root.state().running = Some(running);
+    conversation.state().running = Some(running);
 }
 
-/// Records the turn's changes that its tool calls' segments do not hold, counts
-/// what waits for review and returns the snapshot it took.
-pub async fn turn_ended(root: &Root, repo: &Repo) -> Option<String> {
+/// Records the changes of the turn of `conversation`, a session of `root`, that
+/// its tool calls' segments do not hold, counts what waits for review and
+/// returns the snapshot it took.
+pub async fn turn_ended(root: &Root, conversation: &Conversation, repo: &Repo) -> Option<String> {
     let _lock = lock(repo).await;
-    flush(root, repo).await;
-    let running = root.state().running.take();
+    flush(&root.path, repo).await;
+    let running = conversation.state().running.take();
     let tree = match repo.snapshot().await {
         Ok(tree) => tree,
         Err(error) => {
@@ -459,8 +501,9 @@ pub async fn saved(
         .filter(|relative| !relative.is_empty())
         .ok_or_else(|| RpcError::invalid_params("path must be a file under the root"))?;
     let _lock = lock(repo).await;
-    flush(root, repo).await;
-    let running = root.state().running.clone();
+    flush(&root.path, repo).await;
+    // With turns running in several sessions, the agents' work goes to the first's.
+    let running = root.running().into_iter().next();
     let current = repo.snapshot().await?;
     if let Some(running) = running {
         let agent = with_content(repo, &current, relative, before).await?;
@@ -473,7 +516,7 @@ pub async fn saved(
 
 /// Counts what waits for review on a root not counted yet, if it has a chain.
 pub async fn count(root: &Root) {
-    if root.state().review.is_some() {
+    if root.review().is_some() {
         return;
     }
     let Ok(repo) = Repo::open(&root.path).await else {
@@ -540,7 +583,7 @@ pub async fn review_file(
     let path = relative(path)?;
     let (snapshot, reviewed) = {
         let _lock = lock(repo).await;
-        let snapshot = root.state().reviewing.clone().filter(|_| !fresh);
+        let snapshot = root.reviewing().filter(|_| !fresh);
         match snapshot {
             Some(snapshot) => (snapshot, reviewed(repo).await?.map(|(_, tree)| tree)),
             None => review_snapshot(root, repo).await?,
@@ -724,17 +767,17 @@ pub(crate) async fn approve_files(
 /// user's edits up to it while no turn runs; returns it with the reviewed tree,
 /// `None` without a chain.
 async fn review_snapshot(root: &Root, repo: &Repo) -> Result<(String, Option<String>)> {
-    flush(root, repo).await;
+    flush(&root.path, repo).await;
     let before = reviewed(repo).await?;
     let snapshot = repo.snapshot().await?;
-    if root.state().running.is_none() {
+    if root.running().is_empty() {
         record(repo, &snapshot, None).await?;
     }
     let reviewed = match before {
         Some((_, tree)) => Some(tree),
         None => reviewed(repo).await?.map(|(_, tree)| tree),
     };
-    root.state().reviewing = Some(snapshot.clone());
+    root.set_reviewing(snapshot.clone());
     Ok((snapshot, reviewed))
 }
 
@@ -818,14 +861,7 @@ async fn record(repo: &Repo, tree: &str, agent: Option<&Running>) -> Result<()> 
     let (parent, subject, trailers) = match (tip.as_slice(), agent) {
         ([], _) => (None, "starting point".to_owned(), String::new()),
         ([_, tip_tree], _) if tip_tree == &tree => return Ok(()),
-        ([tip, _], Some(agent)) => (
-            Some(*tip),
-            "agent edits".to_owned(),
-            format!(
-                "Dev-Author: agent\nDev-Agent: {}\nDev-Turn: {}",
-                agent.agent, agent.turn
-            ),
-        ),
+        ([tip, _], Some(agent)) => (Some(*tip), "agent edits".to_owned(), agent.trailers()),
         ([tip, _], None) => (
             Some(*tip),
             "user edits".to_owned(),
@@ -1031,7 +1067,7 @@ pub(crate) async fn sizes<'a>(repo: &Repo, ids: &[&'a str]) -> Result<HashMap<&'
 /// the origins, oldest to newest on the chain, and `{ start, count, origin }`
 /// ranges of `dev/reviewFile`. Lines
 /// the chain's segments do not explain get no range, but those of the turn
-/// running, which no segment holds yet.
+/// running (the first session's, if several run), which no segment holds yet.
 async fn attribute(
     daemon: &Daemon,
     root: &Root,
@@ -1046,7 +1082,7 @@ async fn attribute(
     }
     let blamed = blamed(repo, path, ids, after).await?;
     let mut known = blamed.origins.clone();
-    let running = root.state().running.clone();
+    let running = root.running().into_iter().next();
     let name = |id: &str| {
         daemon
             .registry
@@ -1059,9 +1095,7 @@ async fn attribute(
             origin["agent"] = name(agent).into();
         }
     }
-    let uncommitted = running.map(
-        |running| json!({ "author": "agent", "agent": name(&running.agent), "turn": running.turn }),
-    );
+    let uncommitted = running.map(|running| running.origin(name));
     let mut origins: Vec<(Option<&str>, Value)> = Vec::new();
     let mut indices: HashMap<Option<&str>, usize> = HashMap::new();
     let mut lines: Vec<(u64, u64, usize)> = Vec::new();
@@ -1337,6 +1371,9 @@ async fn segments(repo: &Repo, commits: &HashSet<&str>) -> Result<HashMap<String
                     continue;
                 };
                 let mut origin = json!({ "author": "agent", "agent": agent });
+                if let Some(session) = trailer("Dev-Session") {
+                    origin["session"] = session.into();
+                }
                 if let Some(id) = trailer("Dev-Subagent") {
                     origin["subagent"] = json!({
                         "id": id,

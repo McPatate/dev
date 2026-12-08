@@ -6,6 +6,10 @@
 //! compaction summary is taken as it is when nothing happened since. Without
 //! that summary, the rendering goes within the budget, else the latest stored
 //! compaction summary and what follows it, else its most recent part.
+//!
+//! A session forked from another one without the agent's own fork gets that
+//! session's transcript the same way, never by a compaction: the source goes
+//! on undisturbed.
 
 use std::collections::HashMap;
 
@@ -119,6 +123,8 @@ pub struct Rendered {
     lines: Vec<Line>,
     /// The handover is to an agent that saw the transcript up to some point.
     delta: bool,
+    /// The handover is to a session forked from this one.
+    fork: Option<String>,
 }
 
 /// Renders the main agent's `log` entries after `seq`, for an agent that saw
@@ -222,6 +228,7 @@ pub fn render<'a>(
     substance.then_some(Rendered {
         lines,
         delta: seq > 0,
+        fork: None,
     })
 }
 
@@ -230,6 +237,12 @@ fn size(lines: &[Line]) -> usize {
 }
 
 impl Rendered {
+    /// It goes to a new session forked from the session `from`.
+    pub fn forked(mut self, from: &str) -> Self {
+        self.fork = Some(from.to_owned());
+        self
+    }
+
     /// Its size in characters.
     pub fn size(&self) -> usize {
         size(&self.lines)
@@ -301,7 +314,17 @@ impl Rendered {
     }
 
     fn compose(&self, body: Option<String>, lines: &[Line], how: How) -> Handover {
-        let intro = if self.delta {
+        let forked;
+        let intro = if let Some(from) = &self.fork {
+            forked = format!(
+                "This conversation was forked from the session \"{from}\" of this workspace, \
+                 which goes on separately. Here is that conversation up to the fork, for \
+                 context: the user's prompts, the agents' replies and their tool calls, one line \
+                 each and without their output. It is not a request by itself: the user's \
+                 prompt follows it."
+            );
+            forked.as_str()
+        } else if self.delta {
             "Since your last turn here, the user went on in this workspace with another coding \
              agent. Here is what happened meanwhile, for context: the user's prompts, the agents' \
              replies and their tool calls, one line each and without their output. It is not a \

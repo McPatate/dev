@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Running};
+use crate::conversation::{Conversation, ConversationState, Entry, Plan, UNQUEUED, with_client_id};
 use crate::handover::{self, How};
 use crate::registry::{self, AgentSpec};
-use crate::session;
+use crate::session::{self, Setup};
 use crate::snapshot::Repo;
-use crate::state::{Daemon, Entry, Plan, Root, RootState, UNQUEUED, with_client_id};
+use crate::state::{Daemon, Root};
 use crate::wire::RpcError;
 
 const DIFF_LIMIT: usize = 200_000;
@@ -42,17 +43,20 @@ struct Prepared {
     started: Value,
     /// The `seq` the handover ahead of the prompt starts after, and its note.
     handover: Option<(u64, Value)>,
+    /// The conversation of the session it was forked from goes ahead of the prompt.
+    seeded: bool,
     /// The work tree the prompt was built from, for the change sets.
     snapshot: Option<String>,
 }
 
-/// Runs one `dev/send` turn and returns `{stop_reason}` once the agent's turn ends.
-/// While another turn runs on the root, the send waits in the root's queue first,
-/// unless it is a raw prompt the agent steers into that turn: it then returns
-/// `{steered: true}` at once.
+/// Runs one `dev/send` turn in `conversation`, a session of `context`, and
+/// returns `{stop_reason}` once the agent's turn ends. While another turn runs
+/// in the session, the send waits in its queue first, unless it is a raw prompt
+/// the agent steers into that turn: it then returns `{steered: true}` at once.
 pub async fn send(
     daemon: &Daemon,
-    root: &Arc<Root>,
+    context: &Arc<Root>,
+    root: &Arc<Conversation>,
     params: SendParams,
 ) -> Result<Value, RpcError> {
     let note = params.note.clone().filter(|note| !note.trim().is_empty());
@@ -118,11 +122,20 @@ pub async fn send(
         prompt,
         started,
         handover,
+        seeded,
         snapshot,
     } = prepared;
-    let turn = root.state().saved.turns + 1;
+    let (turn, session) = {
+        let state = root.state();
+        let main = state.name == dev_socket::MAIN_SESSION;
+        (state.saved.turns + 1, (!main).then(|| state.name.clone()))
+    };
     if let Ok(repo) = &repo {
-        let running = Running { agent, turn };
+        let running = Running {
+            agent,
+            turn,
+            session,
+        };
         changes::turn_started(root, repo, running, snapshot).await;
     }
     let mut started = started;
@@ -150,8 +163,8 @@ pub async fn send(
     let mut baseline = None;
     // A root forgotten meanwhile has nothing left to record in.
     if let Ok(repo) = &repo
-        && daemon.holds(root)
-        && let Some(tree) = changes::turn_ended(root, repo).await
+        && daemon.holds(context)
+        && let Some(tree) = changes::turn_ended(context, root, repo).await
         && alive
     {
         if let Err(error) = repo.keep(&tree).await {
@@ -184,6 +197,9 @@ pub async fn send(
         {
             state.saved.handover = None;
         }
+        if seeded && result.is_ok() {
+            state.saved.seed = None;
+        }
         state.save();
         if let Err(error) = &result {
             let error = json!({ "kind": "error", "message": error.message });
@@ -197,7 +213,7 @@ pub async fn send(
 /// Asks the agent to take `note` into its running turn; true if it did, in which
 /// case the `steered` update is pushed before any output the note causes.
 async fn steer(
-    root: &Arc<Root>,
+    root: &Arc<Conversation>,
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
     note: &str,
@@ -238,7 +254,7 @@ async fn steer(
 
 /// The agent of the stored conversation of `state` when it cannot go on: none
 /// runs and the agent is no longer known or installed.
-fn unavailable(daemon: &Daemon, state: &RootState) -> Option<String> {
+fn unavailable(daemon: &Daemon, state: &ConversationState) -> Option<String> {
     if state.session.is_some() {
         return None;
     }
@@ -254,7 +270,7 @@ fn unavailable(daemon: &Daemon, state: &RootState) -> Option<String> {
 /// as none, and so does asking for that agent.
 fn agent<'a>(
     daemon: &'a Daemon,
-    state: &RootState,
+    state: &ConversationState,
     wanted: Option<&str>,
 ) -> Result<&'a AgentSpec, RpcError> {
     let gone = unavailable(daemon, state);
@@ -280,10 +296,10 @@ fn agent<'a>(
 }
 
 /// Builds the prompt against the working tree as it is now and makes sure a
-/// session is up; fails if the root was reset since `epoch`.
+/// session is up; fails if the conversation was reset since `epoch`.
 async fn prepare(
     daemon: &Daemon,
-    root: &Arc<Root>,
+    root: &Arc<Conversation>,
     params: SendParams,
     note: Option<String>,
     repo: &anyhow::Result<Repo>,
@@ -305,7 +321,7 @@ async fn prepare(
                 "{name} is no longer available: a new conversation starts with {}",
                 spec.name
             );
-            tracing::warn!(root = %root.path.display(), "{text}");
+            tracing::warn!(root = %root.path.display(), session = state.name, "{text}");
             // Its session id means nothing to another agent.
             state.saved.agent = None;
             state.saved.session_id = None;
@@ -354,22 +370,36 @@ async fn prepare(
     }
     started["agent"] = spec.id.as_str().into();
     let started = with_client_id(started, params.client_id.as_deref());
-    let (cx, session_id, generation) = ensure_session(root, spec, epoch).await?;
+    let live = start(root, spec, epoch, None).await?;
     let (prompt, handover) = hand_over(daemon, root, spec, prompt).await?;
+    let (prompt, seeded) = seed(root, prompt);
     Ok(Prepared {
         agent: spec.id.clone(),
-        cx,
-        session_id,
-        generation,
+        cx: live.cx,
+        session_id: live.session_id,
+        generation: live.generation,
         prompt,
         started,
         handover,
+        seeded,
         snapshot,
     })
 }
 
+/// `prompt` with the conversation of the session it was forked from ahead of
+/// it, if it is the first and not a slash command; and whether it has it.
+fn seed(conversation: &Conversation, prompt: String) -> (String, bool) {
+    if prompt.trim_start().starts_with('/') {
+        return (prompt, false);
+    }
+    match &conversation.state().saved.seed {
+        Some(seed) => (format!("{seed}\n\n{prompt}"), true),
+        None => (prompt, false),
+    }
+}
+
 /// The display name of agent `id`.
-fn name(daemon: &Daemon, id: &str) -> String {
+pub fn name(daemon: &Daemon, id: &str) -> String {
     daemon
         .registry
         .get(id)
@@ -383,7 +413,7 @@ fn name(daemon: &Daemon, id: &str) -> String {
 /// first, while the prompt waits; `dev/cancel` then gives the prompt back.
 async fn hand_over(
     daemon: &Daemon,
-    root: &Arc<Root>,
+    root: &Arc<Conversation>,
     spec: &AgentSpec,
     prompt: String,
 ) -> Result<(String, Option<(u64, Value)>), RpcError> {
@@ -475,10 +505,10 @@ async fn hand_over(
 }
 
 /// Has `agent` compact its native session `session_id`, run apart from the
-/// root's, and returns the summary it made.
+/// conversation's, and returns the summary it made.
 async fn summarize(
     daemon: &Daemon,
-    root: &Arc<Root>,
+    root: &Arc<Conversation>,
     agent: &str,
     session_id: String,
 ) -> Result<String, String> {
@@ -488,7 +518,7 @@ async fn summarize(
         .filter(|spec| registry::is_available(&spec.command[0]))
         .ok_or_else(|| format!("{agent} is not installed"))?;
     let (side, mut updates) = mpsc::unbounded_channel();
-    let restore = Some(SessionId::new(session_id));
+    let restore = Setup::Restore(SessionId::new(session_id));
     let generation = session::next_generation();
     let (session, ready) = session::spawn(root, spec, generation, restore, Some(side))
         .map_err(|error| format!("{error:#}"))?;
@@ -530,21 +560,46 @@ async fn summarize(
     }
 }
 
-async fn ensure_session(
-    root: &Arc<Root>,
+/// The agent session of a conversation, up.
+pub struct Live {
+    pub cx: ConnectionTo<Agent>,
+    pub session_id: SessionId,
+    pub generation: u64,
+    /// It was forked from the session asked for.
+    pub forked: bool,
+}
+
+/// Starts `spec`'s agent for `root` unless one runs: as a fork of `fork`, a
+/// native session of that agent, if given and the agent can, else continuing
+/// the stored session; fails if the conversation was reset since `epoch`.
+pub async fn start(
+    root: &Arc<Conversation>,
     spec: &AgentSpec,
     epoch: u64,
-) -> Result<(ConnectionTo<Agent>, SessionId, u64), RpcError> {
+    fork: Option<SessionId>,
+) -> Result<Live, RpcError> {
+    let forking = fork.is_some();
     let ready = {
         let mut state = root.state();
         if let Some(session) = &state.session
             && let Some((cx, id)) = &session.conn
         {
-            return Ok((cx.clone(), id.clone(), session.generation));
+            return Ok(Live {
+                cx: cx.clone(),
+                session_id: id.clone(),
+                generation: session.generation,
+                forked: false,
+            });
         }
         let generation = session::next_generation();
-        let restore = state.saved.session_id.clone().map(SessionId::new);
-        let (session, ready) = session::spawn(root, spec, generation, restore, None)?;
+        let setup = match fork {
+            Some(id) => Setup::Fork(id),
+            None => match state.saved.session_id.clone() {
+                Some(id) => Setup::Restore(SessionId::new(id)),
+                None => Setup::New,
+            },
+        };
+        let (session, ready) = session::spawn(root, spec, generation, setup, None)?;
         state.session = Some(session);
         (ready, generation)
     };
@@ -565,8 +620,11 @@ async fn ensure_session(
                 session.conn = Some((cx.clone(), id.clone()));
                 session.steering = started.steering;
             }
-            if let Some(reason) = started.lost {
-                tracing::warn!(root = %root.path.display(), "{reason}");
+            let forked = forking && started.lost.is_none();
+            if forking && let Some(reason) = &started.lost {
+                tracing::info!(root = %root.path.display(), session = state.name, "not forked: {reason}");
+            } else if let Some(reason) = started.lost {
+                tracing::warn!(root = %root.path.display(), session = state.name, "{reason}");
                 state.saved.baseline = None;
                 // Switched to, it gets the whole conversation instead.
                 if state.saved.handover.is_some() {
@@ -596,7 +654,13 @@ async fn ensure_session(
             state.saved.agent = Some(spec.id.clone());
             state.saved.session_id = Some(id.0.to_string());
             state.save();
-            Ok((cx, id, generation))
+            root.settle(&mut state);
+            Ok(Live {
+                cx,
+                session_id: id,
+                generation,
+                forked,
+            })
         }
         Ok(_) => Err(RpcError::new(
             "the session was reset while the agent was starting",

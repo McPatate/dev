@@ -1,5 +1,5 @@
 //! What the daemon and its clients share: where dev-daemon listens, and the
-//! short names of subagents.
+//! short names of sessions and subagents.
 
 use std::io;
 use std::path::PathBuf;
@@ -33,6 +33,50 @@ const ANIMALS: [&str; 32] = [
     "panda", "puffin", "quokka", "raven", "seal", "sparrow", "tapir", "toucan", "walrus", "wombat",
     "yak",
 ];
+
+/// The names given to new sessions, in the order they are given: one word,
+/// unlike a subagent's two.
+const TREES: [&str; 32] = [
+    "oak", "cedar", "birch", "maple", "pine", "elm", "ash", "willow", "alder", "aspen", "beech",
+    "cypress", "fir", "hazel", "juniper", "larch", "linden", "poplar", "rowan", "spruce", "yew",
+    "holly", "hemlock", "sequoia", "redwood", "acacia", "baobab", "olive", "palm", "magnolia",
+    "sumac", "tamarack",
+];
+
+/// The name of the main session of a context, which every context has.
+pub const MAIN_SESSION: &str = "main";
+
+/// The first tree name `taken` does not say is taken, then `oak2`, `cedar2`, …
+pub fn session_name(taken: impl Fn(&str) -> bool) -> String {
+    (1..)
+        .flat_map(|round: u32| {
+            TREES.iter().map(move |tree| match round {
+                1 => (*tree).to_owned(),
+                n => format!("{tree}{n}"),
+            })
+        })
+        .find(|name| !taken(name))
+        .expect("some name is free")
+}
+
+/// Why `name` cannot name a session the user creates or renames, if it cannot:
+/// it is a directory-safe single word, never `main`.
+pub fn invalid_session_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name.chars().count() > 32 {
+        Some("a session name has 1 to 32 characters")
+    } else if name == MAIN_SESSION {
+        Some("main is the name of the context's main session")
+    } else if name == "." || name == ".." {
+        Some("a session name cannot be . or ..")
+    } else if name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+    {
+        Some("a session name has no whitespace nor /")
+    } else {
+        None
+    }
+}
 
 /// The short name of the subagent run by tool call `id`, as `brave-otter`:
 /// the same for the same id everywhere, but not unique (see [`unique_name`]).
@@ -75,5 +119,17 @@ mod tests {
             unique_name("toolu_01", |n| taken.iter().any(|t| t == n)),
             format!("{name}-3")
         );
+    }
+
+    #[test]
+    fn session_names_are_trees_and_never_a_subagents() {
+        assert_eq!(session_name(|_| false), "oak");
+        assert_eq!(session_name(|name| name == "oak"), "cedar");
+        assert_eq!(session_name(|name| TREES.contains(&name)), "oak2");
+        assert!(TREES.iter().all(|tree| !tree.contains('-')));
+        assert!(invalid_session_name("oak").is_none());
+        for bad in ["", "main", "a b", "a/b", "..", &"x".repeat(33)] {
+            assert!(invalid_session_name(bad).is_some(), "{bad:?}");
+        }
     }
 }

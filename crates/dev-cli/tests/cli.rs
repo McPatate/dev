@@ -138,9 +138,14 @@ impl Client {
 
     /// Runs a raw turn, allowing the permission the fake agent asks for.
     fn turn(&mut self, root: &str, note: &str) {
+        self.turn_in(root, "main", note);
+    }
+
+    /// [`Client::turn`] in the session `session`.
+    fn turn_in(&mut self, root: &str, session: &str, note: &str) {
         let send = self.send(
             "dev/send",
-            json!({ "root": root, "raw": true, "note": note }),
+            json!({ "root": root, "session": session, "raw": true, "note": note }),
         );
         loop {
             let message = self.read();
@@ -152,7 +157,10 @@ impl Client {
                 let permission = &message["params"];
                 self.send(
                     "dev/permissionReply",
-                    json!({ "root": root, "id": permission["id"], "option_id": "allow" }),
+                    json!({
+                        "root": root, "session": session,
+                        "id": permission["id"], "option_id": "allow",
+                    }),
                 );
             }
         }
@@ -784,4 +792,107 @@ fn review_lists_the_files_waiting() {
         Some("2"),
         "{ps}"
     );
+}
+
+#[test]
+fn sessions_in_ps_top_and_logs() {
+    let fixture = Fixture::new("sessions");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    client.turn(root, "main says hi");
+    let created = client.call(
+        "dev/session/create",
+        json!({ "root": root, "mode": "blank" }),
+    );
+    assert_eq!(created["result"]["name"], "oak", "{created}");
+    client.turn_in(root, "oak", "oak says hi");
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "session": "oak", "raw": true, "note": "[subagent] go" }),
+    );
+    let permission = loop {
+        let message = client.read();
+        if message["method"] == "dev/permission" {
+            break message["params"].clone();
+        }
+    };
+    let sub = format!("oak/{}", subagent_name("task-2"));
+    let (output, stdout, stderr) = run(fixture.dev(&["ps"]));
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        lines[1..],
+        [
+            vec![root, "main", "custom", "-", "-", "-", "idle", "1", "0", "1"],
+            vec![
+                "oak", "custom", "-", "-", "-", "waiting", "1", "0", "session,", "blank"
+            ],
+            vec![&sub, "Explore", "the", "code", "(1", "tool", "call)"],
+        ],
+        "{stdout}"
+    );
+    let rows: Vec<&str> = stdout.lines().collect();
+    assert_eq!(rows[0].find("NAME"), rows[2].find("oak"), "{stdout}");
+    assert_eq!(rows[0].find("NAME"), rows[3].find(&sub), "{stdout}");
+
+    let (output, stdout, stderr) = run(fixture.dev(&["top"]));
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert!(lines[1].starts_with(root), "{stdout}");
+    let oak: Vec<&str> = lines[2].split_whitespace().collect();
+    assert_eq!(oak[..3], ["oak", "custom", "-"], "{stdout}");
+    assert_eq!(oak[3], "waiting", "{stdout}");
+    assert!(lines[2].ends_with("waiting for permission"), "{stdout}");
+    assert_eq!(
+        lines[3].split_whitespace().next(),
+        Some(sub.as_str()),
+        "{stdout}"
+    );
+
+    client.send(
+        "dev/permissionReply",
+        json!({ "root": root, "session": "oak", "id": permission["id"], "option_id": "allow" }),
+    );
+    loop {
+        let message = client.read();
+        if message["id"] == send && message.get("method").is_none() {
+            break;
+        }
+    }
+
+    let logs = |name: &str| {
+        let (output, stdout, stderr) = run(fixture.dev(&["logs", name, "-p", root]));
+        assert!(output.status.success(), "{name}: {stderr}");
+        stdout
+    };
+    let (_, main, _) = run(fixture.dev(&["logs", "-p", root]));
+    assert!(main.starts_with("❯ main says hi\n"), "{main}");
+    assert!(!main.contains("oak says hi"), "{main}");
+    assert_eq!(logs("main"), main);
+    let oak = logs("oak");
+    assert!(oak.starts_with("❯ oak says hi\n"), "{oak}");
+    assert!(
+        oak.contains("❯ [subagent] go\n") && !oak.contains("main says hi"),
+        "{oak}"
+    );
+    assert_eq!(
+        logs(&sub),
+        "┊ sub thinking\nSUB:looking\n\n✓ read  Read sub-2-1.rs\n✓ read  Read sub-2-2.rs\n\n\
+         SUB:done\n"
+    );
+
+    let (output, _, stderr) = run(fixture.dev(&["logs", "fir", "-p", root]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("nor a session named fir; the sessions are: main, oak"),
+        "{stderr}"
+    );
+    let (output, _, stderr) = run(fixture.dev(&["logs", "fir/x", "-p", root]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("no session named fir"), "{stderr}");
 }

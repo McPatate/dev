@@ -1,5 +1,7 @@
-//! A root's conversation on disk, so a new daemon can show it and continue it:
-//! `<state dir>/sessions/<escaped root>/` holds `meta.json` and `transcript.jsonl`.
+//! A root's conversations on disk, so a new daemon can show them and continue
+//! them: `<state dir>/sessions/<escaped root>/` holds the `meta.json` and
+//! `transcript.jsonl` of its main session, and `sessions/<id>/` beneath it
+//! those of each other session, `<id>` a number that a rename leaves alone.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -15,6 +17,7 @@ use serde_json::Value;
 
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
+const SESSIONS: &str = "sessions";
 
 /// What a root keeps besides its transcript to continue the conversation.
 #[derive(Default, Serialize, Deserialize)]
@@ -62,6 +65,46 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub compacts: BTreeMap<String, bool>,
+    /// The session's name; the main session has none: it is `main`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub name: Option<String>,
+    /// Closed by the user: its agent is not run until it is opened again.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "or_default"
+    )]
+    pub closed: bool,
+    /// When the session was created, in unix seconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub created: Option<u64>,
+    /// What the session was created from, as `dev/session/list` tells it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub origin: Option<Value>,
+    /// The conversation of the session it was forked from, which goes ahead
+    /// of its first prompt.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub seed: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// The native session of an agent the conversation was switched away from.
@@ -112,6 +155,42 @@ pub struct Loaded {
 /// Where the conversation of `root` is stored.
 pub fn dir(sessions: &Path, root: &Path) -> PathBuf {
     sessions.join(escape(root))
+}
+
+/// The sessions other than the main one stored in `main`, the directory of a
+/// root's main session, by id: `(id, directory, what it saved)`.
+pub fn sessions(main: &Path, root: &Path) -> Vec<(u64, PathBuf, Saved)> {
+    let Ok(entries) = fs::read_dir(main.join(SESSIONS)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, PathBuf, Saved)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str()?.parse().ok()?;
+            let meta = fs::read(entry.path().join(META)).ok()?;
+            let meta: Meta = serde_json::from_slice(&meta).ok()?;
+            (meta.root == root && meta.saved.name.is_some()).then(|| (id, entry.path(), meta.saved))
+        })
+        .collect();
+    found.sort_by_key(|(id, _, _)| *id);
+    found
+}
+
+/// Where the session `id` of the root whose main session is stored in `main` is stored.
+pub fn session_dir(main: &Path, id: u64) -> PathBuf {
+    main.join(SESSIONS).join(id.to_string())
+}
+
+/// How many sessions are stored for the root whose main session would be
+/// stored in `main`, the main one counted: one at least. No file is read.
+pub fn session_count(main: &Path) -> usize {
+    let others = fs::read_dir(main.join(SESSIONS)).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().join(META).exists())
+            .count()
+    });
+    1 + others
 }
 
 /// `root` with its symbolic links resolved, as the daemon keys roots; as given
@@ -181,6 +260,8 @@ pub struct StoredRoot {
     pub root: PathBuf,
     pub agent: Option<String>,
     pub turns: u64,
+    /// See [`session_count`].
+    pub sessions: usize,
 }
 
 /// The roots with a stored conversation, resolved, by path: for a root stored
@@ -194,6 +275,7 @@ pub fn roots(sessions: &Path) -> Vec<StoredRoot> {
             roots.insert(
                 root.clone(),
                 StoredRoot {
+                    sessions: session_count(&dir(sessions, &meta.root)),
                     root,
                     agent: meta.saved.agent,
                     turns: meta.saved.turns,
@@ -228,13 +310,23 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
-    pub fn new(sessions: &Path, root: &Path) -> Self {
+    /// The store of the conversation in `dir` of the root stored as `root`.
+    pub fn at(dir: PathBuf, root: &Path) -> Self {
         Self {
-            dir: dir(sessions, root),
+            dir,
             root: root.to_path_buf(),
             transcript: None,
             lines: 0,
             warned: false,
+        }
+    }
+
+    /// Deletes what it stored, for a session that is deleted.
+    pub fn remove(self) {
+        if let Err(error) = fs::remove_dir_all(&self.dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %self.dir.display(), "cannot delete the stored session: {error}");
         }
     }
 

@@ -9,7 +9,8 @@
 //! `--resume` advertises `session/resume`, `--load` advertises `session/load`
 //! (which replays a `REPLAYED:` chunk), and `--fail-restore` refuses both. With
 //! either, its thought chunk names its session and how it got it (`new`,
-//! `resumed` or `loaded`).
+//! `resumed` or `loaded`). `--fork` advertises `session/fork`, which makes a
+//! session `fake-fork-<pid>` whose thought chunk says `forked from <source>`.
 //!
 //! `--fail-compact` makes its `/compact` fail, `--slow-compact` makes it take a
 //! minute first.
@@ -66,13 +67,14 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
     CancelNotification, CompactionStatus, CompactionSummaryChunk, CompactionUpdate,
-    ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse,
-    PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectGroup, SessionConfigSelectOption, SessionId,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, ForkSessionRequest, ForkSessionResponse,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
+    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SessionForkCapabilities, SessionId, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, UsageUpdate,
 };
@@ -85,8 +87,8 @@ use serde_json::json;
 #[derive(Default)]
 struct State {
     cwd: Option<PathBuf>,
-    /// The session and how it was set up, when it can be restored.
-    session: Option<(SessionId, &'static str)>,
+    /// The session and how it was set up, when it can be restored or was forked.
+    session: Option<(SessionId, String)>,
     turns: u32,
     prompting: u32,
     draft: bool,
@@ -743,6 +745,7 @@ async fn main() {
     }));
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
+    let fork = flag("--fork");
     let (legacy_compaction, with_commands) = (flag("--legacy-compaction"), flag("--commands"));
     let fail_start = flag("--fail-start");
     let session_set_up = move |cx: &ConnectionTo<Client>, id: SessionId| {
@@ -764,6 +767,9 @@ async fn main() {
                     let mut sessions = SessionCapabilities::new();
                     if resume {
                         sessions = sessions.resume(SessionResumeCapabilities::new());
+                    }
+                    if fork {
+                        sessions = sessions.fork(SessionForkCapabilities::new());
                     }
                     let capabilities = AgentCapabilities::new()
                         .load_session(load)
@@ -800,7 +806,7 @@ async fn main() {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
                         if resume || load {
-                            state.session = Some((id.clone(), "new"));
+                            state.session = Some((id.clone(), "new".into()));
                         }
                         state.options()
                     };
@@ -822,10 +828,29 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
-                        state.session = Some((id.clone(), "resumed"));
+                        state.session = Some((id.clone(), "resumed".into()));
                         state.options()
                     };
                     responder.respond(ResumeSessionResponse::new().config_options(options))?;
+                    session_set_up(&cx, id)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: ForkSessionRequest, responder, cx: ConnectionTo<Client>| {
+                    let id = SessionId::new(format!("fake-fork-{}", std::process::id()));
+                    let options = {
+                        let mut state = state.lock().unwrap();
+                        state.cwd = Some(request.cwd);
+                        let how = format!("forked from {}", request.session_id);
+                        state.session = Some((id.clone(), how));
+                        state.options()
+                    };
+                    responder
+                        .respond(ForkSessionResponse::new(id.clone()).config_options(options))?;
                     session_set_up(&cx, id)
                 }
             },
@@ -846,7 +871,7 @@ async fn main() {
                     let options = {
                         let mut state = state.lock().unwrap();
                         state.cwd = Some(request.cwd);
-                        state.session = Some((id.clone(), "loaded"));
+                        state.session = Some((id.clone(), "loaded".into()));
                         state.options()
                     };
                     responder.respond(LoadSessionResponse::new().config_options(options))?;

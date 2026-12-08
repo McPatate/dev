@@ -1,10 +1,13 @@
 mod changes;
 mod contexts;
+mod conversation;
 mod handover;
 mod registry;
 mod replay;
+mod root;
 mod server;
 mod session;
+mod sessions;
 mod snapshot;
 mod state;
 mod store;

@@ -12,7 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::changes;
 use crate::contexts::{self, comments, poll, review as pr};
+use crate::conversation::Conversation;
 use crate::session;
+use crate::sessions;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::store;
@@ -90,6 +92,12 @@ async fn connection(daemon: Arc<Daemon>, stream: UnixStream, conn: u64) {
 #[derive(Deserialize)]
 struct RootParams {
     root: String,
+}
+
+#[derive(Deserialize)]
+struct SessionParams {
+    /// The session of the root's context: `main` when absent.
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -216,6 +224,17 @@ fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
     Ok(store::resolve(&path.components().collect::<PathBuf>()))
 }
 
+/// The root of the params and the session they name, `main` by default.
+fn conversation(
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<(Arc<Root>, Arc<Conversation>), RpcError> {
+    let root = daemon.root(&root_path(params)?);
+    let SessionParams { session } = parse(params)?;
+    let conversation = root.session(session.as_deref())?;
+    Ok((root, conversation))
+}
+
 /// The root's git work tree, for the change sets and their review which need one.
 async fn repo(root: &Root) -> Result<Repo, RpcError> {
     Repo::open(&root.path)
@@ -274,20 +293,21 @@ async fn handle(
             return Ok(None);
         }
         "dev/subscribe" => {
-            let root = daemon.root(&root_path(params)?);
+            let (root, conversation) = conversation(daemon, params)?;
             changes::count(&root).await;
-            root.subscribe(conn, outbox, id);
+            root.subscribe(&conversation, conn, outbox, id);
             daemon.github.subscribed();
             return Ok(None);
         }
         "dev/send" => {
-            let root = daemon.root(&root_path(params)?);
+            let (root, conversation) = conversation(daemon, params)?;
             let send = parse(params)?;
-            root.subscribe_quietly(conn, outbox);
-            turn::send(daemon, &root, send).await?
+            sessions::reopen(&root, &conversation);
+            conversation.subscribe_quietly(conn, outbox);
+            turn::send(daemon, &root, &conversation, send).await?
         }
         "dev/cancel" => {
-            let root = daemon.root(&root_path(params)?);
+            let (_, root) = conversation(daemon, params)?;
             root.unqueue_all();
             root.cancel_handover.notify_waiters();
             let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
@@ -299,22 +319,22 @@ async fn handle(
             json!({})
         }
         "dev/reset" => {
-            daemon.root(&root_path(params)?).reset();
+            conversation(daemon, params)?.1.reset();
             json!({})
         }
         "dev/switch" => {
-            let root = daemon.root(&root_path(params)?);
+            let (_, root) = conversation(daemon, params)?;
             let Switch { agent, dry_run } = parse(params)?;
             root.switch(&daemon.registry, &agent, dry_run)?
         }
         "dev/setConfig" => {
-            let root = daemon.root(&root_path(params)?);
+            let (_, root) = conversation(daemon, params)?;
             let SetConfig { id, value } = parse(params)?;
             session::set_config(daemon, &root, id, value).await?;
             json!({})
         }
         "dev/unqueue" => {
-            let root = daemon.root(&root_path(params)?);
+            let (_, root) = conversation(daemon, params)?;
             let Unqueue { id } = parse(params)?;
             let id = numeric_id(&id)
                 .ok_or_else(|| RpcError::invalid_params("id must be a queued send id"))?;
@@ -324,7 +344,7 @@ async fn handle(
             json!({})
         }
         "dev/permissionReply" => {
-            let root = daemon.root(&root_path(params)?);
+            let (_, root) = conversation(daemon, params)?;
             let reply: PermissionReply = parse(params)?;
             let permission = numeric_id(&reply.id)
                 .ok_or_else(|| RpcError::invalid_params("id must be a permission id"))?;
@@ -332,6 +352,20 @@ async fn handle(
                 return Err(RpcError::new("no such pending permission"));
             }
             json!({})
+        }
+        "dev/session/list" => sessions::list(&daemon.root(&root_path(params)?)),
+        "dev/session/create" => {
+            let root = daemon.root(&root_path(params)?);
+            sessions::create(daemon, &root, parse(params)?).await?
+        }
+        "dev/session/rename" => {
+            sessions::rename(&daemon.root(&root_path(params)?), parse(params)?)?
+        }
+        "dev/session/close" => sessions::close(&daemon.root(&root_path(params)?), parse(params)?)?,
+        "dev/session/open" => sessions::open(&daemon.root(&root_path(params)?), parse(params)?)?,
+        "dev/session/delete" => {
+            let root = daemon.root(&root_path(params)?);
+            sessions::delete(daemon, &root, parse(params)?)?
         }
         "dev/review" => {
             let root = daemon.root(&root_path(params)?);
