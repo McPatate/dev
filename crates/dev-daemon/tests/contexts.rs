@@ -1383,7 +1383,10 @@ fn pr_threads_are_fetched_whole_once() {
     client.call("dev/pr/threads", json!({ "root": root, "refresh": true }));
     assert_eq!(hub.asked().len(), before + 6);
 
-    // The main clone's PR is its branch's, which gh looks up.
+    // The main clone's PR is its branch's, which gh looks up: a clone of
+    // GitHub's, as its remote says.
+    let github = "https://github.com/acme/widget.git";
+    hub.git(&hub.clone, &["remote", "set-url", "origin", github]);
     hub.answer("current", &json!({ "number": 1 }));
     let main = client.call("dev/pr/threads", json!({ "root": hub.root() }));
     assert_eq!(main["threads"], threads["threads"]);

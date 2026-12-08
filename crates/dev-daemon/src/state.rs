@@ -160,6 +160,24 @@ impl Daemon {
         workspaces::review(self, layout)
     }
 
+    /// What waits for review in each tree of `layout` that has change sets,
+    /// as `[{path, review, review_files}]`; `None` for a workspace that is its
+    /// home's one tree, whose own counts say it.
+    pub fn tree_reviews(&self, layout: &Layout) -> Option<Value> {
+        if layout.trees.len() == 1 && layout.trees[0] == layout.home {
+            return None;
+        }
+        let trees: Vec<Value> = layout
+            .trees
+            .iter()
+            .filter_map(|path| {
+                let review = self.tree(path).review()?;
+                Some(json!({ "path": path, "review": review.hunks, "review_files": review.files }))
+            })
+            .collect();
+        Some(trees.into())
+    }
+
     /// Where the conversations are stored.
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions
@@ -266,7 +284,10 @@ impl Daemon {
         roots.sort_by(|a, b| a.path.cmp(&b.path));
         let roots: Vec<Value> = roots
             .iter()
-            .filter_map(|root| root.summary(tools, self.review_of(&root.layout())))
+            .filter_map(|root| {
+                let layout = root.layout();
+                root.summary(tools, self.review_of(&layout), self.tree_reviews(&layout))
+            })
             .collect();
         json!({ "roots": roots })
     }

@@ -12,18 +12,41 @@ use serde_json::{Value, json};
 /// A repository with one commit on `main` and `origin` pointing at
 /// `https://github.com/acme/<name>.git`, at `dir/name`, as an agent would clone it.
 fn clone_at(dir: &Path, name: &str) -> PathBuf {
+    let url = format!("https://github.com/acme/{name}.git");
+    repo_at(dir, name, Some(&url))
+}
+
+/// A repository with one commit on `main` at `dir/name`, its `origin` at
+/// `remote` if any.
+fn repo_at(dir: &Path, name: &str, remote: Option<&str>) -> PathBuf {
     let repo = dir.join(name);
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.email", "test@example.com"]);
     git(&repo, &["config", "user.name", "test"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
-    let url = format!("https://github.com/acme/{name}.git");
-    git(&repo, &["remote", "add", "origin", &url]);
+    if let Some(url) = remote {
+        git(&repo, &["remote", "add", "origin", url]);
+    }
     std::fs::write(repo.join("README"), format!("{name}\n")).unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
     repo.canonicalize().unwrap()
+}
+
+fn tree<'a>(workspace: &'a Value, path: &Path) -> &'a Value {
+    workspace["trees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["path"] == json!(path))
+        .unwrap_or_else(|| panic!("no tree {} in {workspace}", path.display()))
+}
+
+fn commit(repo: &Path, file: &str) {
+    std::fs::write(repo.join(file), format!("{file}\n")).unwrap();
+    git(repo, &["add", file]);
+    git(repo, &["commit", "-q", "-m", file]);
 }
 
 fn listed(client: &mut Client, home: &Path) -> Value {
@@ -116,7 +139,8 @@ fn a_session_edits_two_trees_of_two_repositories_in_one_turn() {
     assert_eq!(first["auto"], true);
     assert_eq!(first["kind"], "clone");
     assert!(first["repo"] == "acme/alpha" || first["repo"] == "acme/beta");
-    assert_eq!(first["stack"][0]["branch"], "main");
+    // The default branch is no work: no link of the stack.
+    assert_eq!(first["stack"], json!([]));
     assert_eq!(first["branch"], "main");
     assert_eq!(first["dirty"], false);
 
@@ -221,7 +245,8 @@ fn a_tree_added_later_moves_no_running_agent_and_new_branches_join_stacks() {
     );
     assert!(alpha.join("agent_output.txt").exists());
 
-    // A branch made on the stack joins it; one that does not build on it does not.
+    // A branch made on the default branch joins the stack once it has a
+    // commit; one that does not build on it does not.
     git(&alpha, &["checkout", "-q", "-b", "feat"]);
     std::fs::write(alpha.join("f.txt"), "f\n").unwrap();
     git(&alpha, &["add", "f.txt"]);
@@ -241,13 +266,7 @@ fn a_tree_added_later_moves_no_running_agent_and_new_branches_join_stacks() {
         .iter()
         .map(|l| (l["branch"].clone(), l["base"].clone(), l["auto"].clone()))
         .collect();
-    assert_eq!(
-        stack,
-        [
-            (json!("main"), Value::Null, json!(true)),
-            (json!("feat"), json!("main"), json!(true)),
-        ]
-    );
+    assert_eq!(stack, [(json!("feat"), json!("main"), json!(true))]);
     assert_eq!(workspace["trees"][0]["branch"], "feat");
 
     // A second repository: the agent that runs is given it with its next turn.
@@ -397,4 +416,334 @@ fn an_adopted_folder_keeps_its_conversation_and_the_old_wire() {
     .unwrap();
     assert!(meta.get("cwd").is_none(), "{meta}");
     assert!(git_out(&repo, &["status", "--porcelain"]).contains("agent_output.txt"));
+}
+
+#[test]
+fn trees_carry_a_github_repo_only_when_their_remote_is_on_github() {
+    let mut fixture = Fixture::new("ws-remotes");
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let elsewhere = fixture.dir.join("remotes/beta");
+    let beta = repo_at(&home, "beta", Some(elsewhere.to_str().unwrap()));
+    let gamma = repo_at(
+        &home,
+        "gamma",
+        Some("https://me:glpat-secret@gitlab.example.com/team/gamma.git"),
+    );
+    let delta = repo_at(&home, "delta", None);
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+
+    let workspace = listed(&mut client, &home);
+    let alpha_tree = tree(&workspace, &alpha);
+    assert_eq!(alpha_tree["repo"], "acme/alpha");
+    assert_eq!(alpha_tree["remote"], "https://github.com/acme/alpha.git");
+    let beta_tree = tree(&workspace, &beta);
+    assert_eq!(beta_tree.get("repo"), None, "{beta_tree}");
+    assert_eq!(beta_tree["remote"], elsewhere.to_str().unwrap());
+    let gamma_tree = tree(&workspace, &gamma);
+    assert_eq!(gamma_tree.get("repo"), None);
+    assert_eq!(
+        gamma_tree["remote"],
+        "https://gitlab.example.com/team/gamma.git"
+    );
+    let delta_tree = tree(&workspace, &delta);
+    assert_eq!(
+        (delta_tree.get("repo"), delta_tree.get("remote")),
+        (None, None)
+    );
+    // Each sits on its default branch: no stack.
+    for path in [&alpha, &beta, &gamma, &delta] {
+        assert_eq!(tree(&workspace, path)["stack"], json!([]));
+    }
+    // What the watchers are told has each tree's branch, with no git run.
+    let told = watcher.find(|m| {
+        m["method"] == "dev/workspaces/changed"
+            && m["params"]["workspaces"][0]["trees"]
+                .as_array()
+                .is_some_and(|trees| trees.len() == 4)
+    });
+    let told = &told["params"]["workspaces"][0];
+    assert_eq!(tree(told, &delta)["branch"], "main");
+    assert_eq!(tree(told, &alpha)["repo"], "acme/alpha");
+
+    // No GitHub side: refused before any gh run.
+    for method in ["dev/pr/threads", "dev/pr/submit", "dev/pr/resolve"] {
+        let refused = client.call_raw(
+            method,
+            json!({ "root": beta, "event": "COMMENT", "thread": "T1", "resolved": true }),
+        );
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("has no GitHub side: its remote") && message.contains("remotes/beta"),
+            "{method}: {message}"
+        );
+    }
+    let refused = client.call_raw("dev/pr/threads", json!({ "root": delta }));
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("it has no remote"), "{message}");
+
+    // A branch with no commit of its own joins once it has one.
+    git(&delta, &["checkout", "-q", "-b", "topic"]);
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    assert_eq!(
+        tree(&listed(&mut client, &home), &delta)["stack"],
+        json!([])
+    );
+    commit(&delta, "t.txt");
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    assert_eq!(
+        tree(&listed(&mut client, &home), &delta)["stack"],
+        json!([{ "branch": "topic", "base": "main", "auto": true }])
+    );
+
+    // What an older daemon kept is set right: a repository guessed from a
+    // path, the default branch in a stack.
+    drop(client);
+    drop(watcher);
+    fixture.restart(false);
+    let state = fixture.dir.join("workspaces.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    for held in kept["workspaces"][0]["trees"].as_array_mut().unwrap() {
+        if held["path"] == json!(beta) {
+            held["repo"] = "remotes/beta".into();
+            held["stack"] = json!([{ "branch": "main", "auto": true }]);
+        }
+    }
+    fixture.client().call("dev/shutdown", json!({}));
+    fixture.daemon.0.wait().unwrap();
+    std::fs::write(&state, serde_json::to_vec(&kept).unwrap()).unwrap();
+    fixture.daemon = common::spawn_daemon(&fixture.socket, &fixture.args, None, &[]);
+    let mut client = fixture.client();
+    assert_eq!(
+        tree(&listed(&mut client, &home), &beta)["repo"],
+        "remotes/beta"
+    );
+    let refreshed = client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    let beta_tree = tree(&refreshed, &beta);
+    assert_eq!(beta_tree.get("repo"), None, "{beta_tree}");
+    assert_eq!(beta_tree["stack"], json!([]));
+}
+
+#[test]
+fn local_clones_are_linked_where_they_are_and_only_unlinked() {
+    let fixture = Fixture::new("ws-link");
+    let repo = fixture.repo.canonicalize().unwrap();
+    let mut client = fixture.client();
+    client.call("dev/workspace/create", json!({ "name": "w" }));
+    client.call("dev/workspace/create", json!({ "name": "v" }));
+    let home = PathBuf::from(listed_named(&mut client, "w")["home"].as_str().unwrap());
+
+    // A conversation of a folder inside it, which unlinking must not touch.
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    client.turn(json!({ "root": sub, "raw": true, "note": "inside" }));
+
+    let added = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "w", "path": repo }),
+    );
+    assert_eq!(added["attached"], false);
+    assert_eq!(added["tree"], json!(repo));
+    let again = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "w", "path": repo }),
+    );
+    assert_eq!(again["attached"], true);
+    let workspace = listed(&mut client, &home);
+    let linked = tree(&workspace, &repo);
+    assert_eq!(linked["linked"], true);
+    assert_eq!(linked["kind"], "clone");
+    assert_eq!(linked.get("repo"), None);
+    assert_eq!(tree_paths(&workspace), [repo.to_str().unwrap()]);
+
+    let error = |client: &mut Client, workspace: &str, path: &Path| {
+        let refused = client.call_raw(
+            "dev/workspace/addTree",
+            json!({ "workspace": workspace, "path": path }),
+        );
+        refused["error"]["message"].as_str().unwrap().to_owned()
+    };
+    assert!(error(&mut client, "v", &repo).contains("belongs to the workspace w"));
+    let plain = fixture.dir.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    assert!(error(&mut client, "v", &plain).contains("is not a git working tree"));
+    assert!(error(&mut client, "v", &sub).contains("is inside the git working tree"));
+    let nested = repo_at(&repo, "vendored", None);
+    assert!(error(&mut client, "v", &nested).contains("is inside the tree"));
+    let refused = client.call_raw(
+        "dev/workspace/addTree",
+        json!({ "workspace": "v", "path": "relative/path" }),
+    );
+    assert_eq!(refused["error"]["code"], -32602);
+    let talked = repo_at(&fixture.dir, "talked", None);
+    client.turn(json!({ "root": talked, "raw": true, "note": "mine" }));
+    assert!(error(&mut client, "v", &talked).contains("a conversation of its own"));
+
+    // Removing it unlinks it, its uncommitted work and the conversation
+    // inside it left alone, no force needed.
+    std::fs::write(repo.join("wip.txt"), "wip\n").unwrap();
+    client.call("dev/workspace/removeTree", json!({ "path": repo }));
+    assert!(repo.join("wip.txt").exists() && repo.join(".git").exists());
+    assert_eq!(
+        tree_paths(&listed(&mut client, &home)),
+        Vec::<String>::new()
+    );
+    let folder = listed(&mut client, &sub);
+    assert_eq!(folder["kind"], "folder");
+    assert_eq!(folder["sessions"]["stored"], true);
+
+    // Linked again, deleting the workspace leaves it too.
+    client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "w", "path": repo }),
+    );
+    client.call(
+        "dev/workspace/delete",
+        json!({ "workspace": "w", "confirm": true }),
+    );
+    assert!(repo.join("wip.txt").exists() && repo.join("main.rs").exists());
+}
+
+#[test]
+fn a_folder_of_clones_is_adopted_with_its_children() {
+    let fixture = Fixture::new("ws-children");
+    let mut client = fixture.client();
+    let folder = fixture.dir.join("clones");
+    let a = clone_at(&folder, "a");
+    let b = repo_at(&folder, "b", None);
+    std::fs::create_dir_all(folder.join("notes")).unwrap();
+    let c = repo_at(&folder, "c", None);
+    client.call("dev/workspace/create", json!({ "name": "other" }));
+    client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "other", "path": c }),
+    );
+    let folder = folder.canonicalize().unwrap();
+
+    let refused = client.call_raw(
+        "dev/workspace/create",
+        json!({ "name": "x", "adopt_children": true }),
+    );
+    assert_eq!(refused["error"]["code"], -32602);
+    let refused = client.call_raw(
+        "dev/workspace/create",
+        json!({ "name": "x", "adopt": a, "adopt_children": true }),
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is in a git repository")
+    );
+
+    let adopted = client.call(
+        "dev/workspace/create",
+        json!({ "name": "clones", "adopt": folder, "adopt_children": true }),
+    );
+    assert_eq!(adopted["kind"], "adopted");
+    assert_eq!(adopted["home"], json!(folder));
+    assert_eq!(adopted["cwd"], json!(folder));
+    assert_eq!(
+        tree_paths(&adopted),
+        [a.to_str().unwrap(), b.to_str().unwrap()]
+    );
+    assert_eq!(adopted["skipped"][0]["path"], json!(c));
+    assert_eq!(tree(&adopted, &a)["repo"], "acme/a");
+
+    // A clone that appears later joins it.
+    let d = repo_at(&folder, "d", None);
+    let refreshed = client.call("dev/workspace/refresh", json!({ "workspace": "clones" }));
+    assert_eq!(tree(&refreshed, &d)["auto"], true);
+
+    // Removing one only unlinks it; so does deleting the workspace.
+    std::fs::write(a.join("wip.txt"), "wip\n").unwrap();
+    client.call("dev/workspace/removeTree", json!({ "path": a }));
+    assert!(a.join("wip.txt").exists());
+    client.call(
+        "dev/workspace/delete",
+        json!({ "workspace": "clones", "confirm": true }),
+    );
+    for kept in [&a, &b, &d] {
+        assert!(kept.join("README").exists(), "{}", kept.display());
+    }
+}
+
+#[test]
+fn review_counts_per_tree_reach_the_watchers_of_roots() {
+    let fixture = Fixture::with_agent("ws-counts", " --dirs --resume");
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let beta = clone_at(&home, "beta");
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    let note = format!(
+        "[edit {}] from alpha\n[edit {}] from beta",
+        alpha.join("a.txt").display(),
+        beta.join("b.txt").display()
+    );
+    let root = home.to_str().unwrap();
+    client.turn(json!({ "root": root, "raw": true, "note": note }));
+
+    let counts = |message: &Value| -> Option<Vec<(String, u64, u64)>> {
+        if message["method"] != "dev/roots" {
+            return None;
+        }
+        let entry = &message["params"]["roots"][0];
+        let mut trees: Vec<(String, u64, u64)> = entry["trees"]
+            .as_array()?
+            .iter()
+            .map(|t| {
+                (
+                    t["path"].as_str().unwrap().to_owned(),
+                    t["review"].as_u64().unwrap(),
+                    t["review_files"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        trees.sort();
+        Some(trees)
+    };
+    let (a, b) = (
+        alpha.to_str().unwrap().to_owned(),
+        beta.to_str().unwrap().to_owned(),
+    );
+    let expect = |alpha: u64, beta: u64| vec![(a.clone(), alpha, alpha), (b.clone(), beta, beta)];
+    // The turn's edits: a.txt and the agent's own output in alpha, its cwd.
+    let both = expect(2, 1);
+    watcher.find(|m| counts(m).as_ref() == Some(&both));
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(
+        counts(&json!({ "method": "dev/roots", "params": roots })),
+        Some(both)
+    );
+
+    client.call("dev/approve", json!({ "root": alpha, "all": true }));
+    let approved = expect(0, 1);
+    watcher.find(|m| counts(m).as_ref() == Some(&approved));
+    let seen = watcher.position(|m| counts(m).as_ref() == Some(&approved));
+    client.call(
+        "dev/unapprove",
+        json!({ "root": alpha, "files": ["a.txt"] }),
+    );
+    let back = expect(1, 1);
+    watcher.find(|m| counts(m).as_ref() == Some(&back));
+    assert!(watcher.position(|m| counts(m).as_ref() == Some(&back)) > seen);
+}
+
+fn listed_named(client: &mut Client, name: &str) -> Value {
+    let all = client.call("dev/workspaces", json!({}));
+    all["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .cloned()
+        .unwrap()
 }

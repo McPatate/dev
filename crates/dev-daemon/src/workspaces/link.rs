@@ -1,8 +1,11 @@
 //! What joins a workspace without the user adding it, looked for when a turn
 //! of its agents ends and on `dev/workspace/refresh`, never by watching: a git
-//! repository that appears in a home of dev's own becomes a tree, a branch
-//! made in a tree that builds on its stack (or is checked out there) joins
-//! it, and a stack's branch whose PR the PR list knows gets that PR.
+//! repository that appears in a home of dev's own (or in a folder of clones
+//! adopted with its children) becomes a tree, a branch made in a tree that
+//! builds on its stack or on the default branch (or is checked out there)
+//! joins it once it has a commit of its own, and a stack's branch whose PR the
+//! PR list knows gets that PR. A stack holds work only: never the default
+//! branch, never a branch with no commit beyond its base.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -41,16 +44,149 @@ pub fn overlay(stack: &mut Vec<Link>, context: &Context) {
     }
 }
 
-/// `owner/name` as the URL of a repository ends with it.
-pub fn origin_repo(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let mut parts = trimmed.rsplit(['/', ':']);
-    let name = parts.next()?;
-    let owner = parts.next()?;
+/// The hosts besides github.com that `gh` is logged in to, as its
+/// `hosts.yml` lists them, and `GH_HOST`: read from disk, no `gh` run.
+fn gh_hosts() -> Vec<String> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let dir = match (var("GH_CONFIG_DIR"), var("XDG_CONFIG_HOME"), var("HOME")) {
+        (Some(dir), _, _) => PathBuf::from(dir),
+        (None, Some(config), _) => PathBuf::from(config).join("gh"),
+        (None, None, Some(home)) => PathBuf::from(home).join(".config/gh"),
+        (None, None, None) => return Vec::new(),
+    };
+    let listed = std::fs::read_to_string(dir.join("hosts.yml")).unwrap_or_default();
+    let mut hosts = hosts_of(&listed);
+    if let Some(host) = var("GH_HOST") {
+        hosts.push(host.to_string_lossy().into_owned());
+    }
+    hosts
+}
+
+/// The top-level keys of a `hosts.yml`: the hosts.
+fn hosts_of(yaml: &str) -> Vec<String> {
+    yaml.lines()
+        .filter(|line| !line.starts_with([' ', '\t', '#', '-']))
+        .filter_map(|line| line.trim_end().strip_suffix(':'))
+        .map(|host| host.trim_matches(['"', '\'']).to_owned())
+        .filter(|host| !host.is_empty())
+        .collect()
+}
+
+/// The host and path of a git remote URL: `scheme://[user@]host[:port]/path`
+/// or scp-like `[user@]host:path`; `None` for a local path or `file://`.
+fn host_and_path(url: &str) -> Option<(&str, &str)> {
+    let url = url.trim();
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(
+            scheme,
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
+        ) {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        return Some((host, path));
+    }
+    let (before, path) = url.split_once(':')?;
+    if before.contains('/') {
+        return None;
+    }
+    Some((
+        before.rsplit_once('@').map_or(before, |(_, host)| host),
+        path,
+    ))
+}
+
+/// `owner/name` of `url` when it is a repository on GitHub: github.com, or
+/// one of `hosts`, the GitHub Enterprise hosts `gh` is configured for.
+pub fn github_repo(url: &str, hosts: &[String]) -> Option<String> {
+    let (host, path) = host_and_path(url)?;
+    let host = host.to_ascii_lowercase();
+    let github = matches!(
+        host.as_str(),
+        "github.com" | "www.github.com" | "ssh.github.com"
+    ) || hosts.iter().any(|known| known.eq_ignore_ascii_case(&host));
+    if !github {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
     let repo = format!("{owner}/{name}");
     contexts::repo_name(&repo).ok()?;
     Some(repo)
+}
+
+/// `url` without the credentials it may hold: the user and password of an
+/// `http(s)` URL (a token is often given as its user), the password of any.
+pub fn without_credentials(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((user, host)) if user.contains(':') || matches!(scheme, "http" | "https") => {
+            format!("{scheme}://{host}{path}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// The remote a tree is of: `origin`, else the first; with its URL as kept
+/// (credentials stripped) and its GitHub repository if it is one.
+#[derive(Default)]
+pub struct Remote {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub repo: Option<String>,
+}
+
+/// The remote of the repository at `path`. No network, no `gh` run.
+pub async fn remote(path: &Path) -> Remote {
+    let listed = git(path, &["config", "--get-regexp", r"^remote\..*\.url$"])
+        .await
+        .unwrap_or_default();
+    let remotes: Vec<(&str, &str)> = listed
+        .lines()
+        .filter_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name, url))
+        })
+        .collect();
+    let Some(&(name, url)) = remotes
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .or(remotes.first())
+    else {
+        return Remote::default();
+    };
+    Remote {
+        name: Some(name.to_owned()),
+        url: Some(without_credentials(url)),
+        repo: github_repo(url, &gh_hosts()),
+    }
+}
+
+/// The GitHub repository the tree at `path` is of, for a request that needs
+/// GitHub: its context's, else its remote's; a clear error when it has none.
+pub async fn github_side(path: &Path) -> Result<String, crate::wire::RpcError> {
+    if let Some(context) = contexts::of(path) {
+        return Ok(context.repo);
+    }
+    let found = remote(path).await;
+    found.repo.ok_or_else(|| {
+        let why = match &found.url {
+            Some(url) => format!("its remote {url} is not on GitHub"),
+            None => "it has no remote".to_owned(),
+        };
+        crate::wire::RpcError::new(format!("{} has no GitHub side: {why}", path.display()))
+    })
 }
 
 async fn git(path: &Path, args: &[&str]) -> Option<String> {
@@ -111,31 +247,160 @@ async fn below(path: &Path, stack: &[Link], branch: &str) -> Option<String> {
     None
 }
 
-/// What a tree at `path` is as found there: its repository (its context's, else
-/// as `origin` names it), its branch as its stack, its branches known.
+async fn exists(path: &Path, reference: &str) -> bool {
+    git(path, &["rev-parse", "--verify", "-q", reference])
+        .await
+        .is_some()
+}
+
+/// The default branch of the repository at `path`, whose remote is named
+/// `remote`, without the network: what `<remote>/HEAD` points to (set by a
+/// clone), else the first of `init.defaultBranch`, `main` and `master` that
+/// exists locally or on that remote; `None` if none does.
+pub async fn default_branch(path: &Path, remote: Option<&str>) -> Option<String> {
+    if let Some(remote) = remote {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        if let Some(target) = git(path, &["symbolic-ref", "-q", "--short", &head]).await {
+            let target = target.trim();
+            let prefix = format!("{remote}/");
+            return Some(target.strip_prefix(&prefix).unwrap_or(target).to_owned());
+        }
+    }
+    let configured = git(path, &["config", "--get", "init.defaultBranch"])
+        .await
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let candidates = configured
+        .into_iter()
+        .chain(["main".to_owned(), "master".to_owned()]);
+    for name in candidates {
+        if exists(path, &format!("refs/heads/{name}")).await {
+            return Some(name);
+        }
+        if let Some(remote) = remote
+            && exists(path, &format!("refs/remotes/{remote}/{name}")).await
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// What a branch is to a tree's stack.
+enum Standing {
+    /// The repository's default branch: never a link.
+    Default,
+    /// No commit of its own beyond `base` yet: not a link until it has one.
+    Empty,
+    /// Work, on `base` if known.
+    Work(Option<String>),
+    /// Unrelated to the stack and to the default branch.
+    Apart,
+}
+
+/// What a tree knows of its repository to place a branch.
+struct Ground<'a> {
+    path: &'a Path,
+    remote: Option<&'a str>,
+    default: Option<&'a str>,
+}
+
+impl Ground<'_> {
+    /// Whether `branch` has commits that neither `base` (a local branch) nor,
+    /// for the default branch, its remote copy has.
+    async fn ahead(&self, branch: &str, base: &str) -> bool {
+        let mut args = vec![
+            "rev-list".to_owned(),
+            "--count".to_owned(),
+            "--ignore-missing".to_owned(),
+            format!("refs/heads/{branch}"),
+            "--not".to_owned(),
+            format!("refs/heads/{base}"),
+        ];
+        if let Some(remote) = self.remote
+            && Some(base) == self.default
+        {
+            args.push(format!("refs/remotes/{remote}/{base}"));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(self.path, &args)
+            .await
+            .is_none_or(|count| count.trim() != "0")
+    }
+
+    /// Where `branch` stands against `stack`: on its topmost link it builds on,
+    /// else on the default branch if it shares its history; `checked_out`
+    /// makes it work even when it is related to neither.
+    async fn standing(&self, stack: &[Link], branch: &str, checked_out: bool) -> Standing {
+        if Some(branch) == self.default {
+            return Standing::Default;
+        }
+        let base = match below(self.path, stack, branch).await {
+            Some(base) => Some(base),
+            None => match self.default {
+                Some(default)
+                    if git(self.path, &["merge-base", default, branch])
+                        .await
+                        .is_some() =>
+                {
+                    Some(default.to_owned())
+                }
+                _ => None,
+            },
+        };
+        match base {
+            Some(base) if !self.ahead(branch, &base).await => Standing::Empty,
+            Some(base) => Standing::Work(Some(base)),
+            None if checked_out => Standing::Work(None),
+            None => Standing::Apart,
+        }
+    }
+}
+
+/// What a tree at `path` is as found there: its repository (its context's,
+/// else its remote's when on GitHub), its remote, its checked-out branch as its
+/// stack when that is work (see [`Standing`]), its branches known but for a
+/// checked-out one that is no work yet, which joins once it is.
 pub async fn tree_meta(path: &Path, auto: bool) -> TreeMeta {
     let context = contexts::of(path).filter(|c| c.path == path);
+    let found = remote(path).await;
     let repo = match &context {
         Some(context) => Some(context.repo.clone()),
-        None => git(path, &["config", "--get", "remote.origin.url"])
-            .await
-            .and_then(|url| origin_repo(&url)),
+        None => found.repo.clone(),
     };
+    let mut known = branches(path).await;
     let mut stack = Vec::new();
-    if let Some(branch) = current(path).await {
-        let base = context.as_ref().and_then(|c| c.base.clone());
-        stack.push(Link::branch(&branch, base, auto));
-    }
-    if let Some(context) = &context {
-        overlay(&mut stack, context);
+    let checked_out = current(path).await;
+    match (&context, checked_out) {
+        (Some(context), branch) => {
+            if let Some(branch) = branch {
+                stack.push(Link::branch(&branch, context.base.clone(), auto));
+            }
+            overlay(&mut stack, context);
+        }
+        (None, Some(branch)) => {
+            let default = default_branch(path, found.name.as_deref()).await;
+            let ground = Ground {
+                path,
+                remote: found.name.as_deref(),
+                default: default.as_deref(),
+            };
+            match ground.standing(&[], &branch, true).await {
+                Standing::Work(base) => stack.push(Link::branch(&branch, base, auto)),
+                Standing::Empty => known.retain(|known| known != &branch),
+                Standing::Default | Standing::Apart => {}
+            }
+        }
+        (None, None) => {}
     }
     TreeMeta {
         path: path.to_path_buf(),
         repo,
+        remote: found.url,
         stack,
         auto,
-        known: branches(path).await,
-        session: None,
+        known,
+        ..TreeMeta::default()
     }
 }
 
@@ -148,6 +413,87 @@ pub async fn after_turn(daemon: &Daemon, home: &Path) {
     }
 }
 
+/// The git working trees directly in `dir`, by their resolved path.
+pub fn children(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| store::resolve(&entry.path()))
+        .filter(|path| path.is_dir() && path.join(".git").exists())
+        .collect();
+    found.sort();
+    found
+}
+
+/// What a tree's look found changed in it.
+struct Seen {
+    path: PathBuf,
+    repo: Option<String>,
+    remote: Option<String>,
+    known: Vec<String>,
+    joined: Vec<Link>,
+    /// Links that are no work: the default branch, joined before it was told apart.
+    dropped: Vec<String>,
+}
+
+/// Looks at the tree `tree` again: its remote, and its branches made since.
+async fn look(tree: &TreeMeta) -> Seen {
+    let path = &tree.path;
+    let context = contexts::of(path).filter(|c| &c.path == path);
+    let found = remote(path).await;
+    let default = default_branch(path, found.name.as_deref()).await;
+    let ground = Ground {
+        path,
+        remote: found.name.as_deref(),
+        default: default.as_deref(),
+    };
+    let mine = context.is_none() && tree.session.is_none();
+    let dropped: Vec<String> = tree
+        .stack
+        .iter()
+        .filter(|link| mine && link.pr.is_none() && Some(link.branch.as_str()) == ground.default)
+        .map(|link| link.branch.clone())
+        .collect();
+    let stack: Vec<Link> = tree
+        .stack
+        .iter()
+        .filter(|link| !dropped.contains(&link.branch))
+        .cloned()
+        .collect();
+    let all = branches(path).await;
+    let fresh: Vec<&String> = all.iter().filter(|b| !tree.known.contains(b)).collect();
+    let mut joined = Vec::new();
+    let mut pending = Vec::new();
+    if !fresh.is_empty() {
+        let head = current(path).await;
+        let elsewhere = checked_out_elsewhere(path).await;
+        for branch in fresh {
+            if stack.iter().any(|link| &link.branch == branch) || elsewhere.contains(branch) {
+                continue;
+            }
+            let checked_out = head.as_ref() == Some(branch);
+            match ground.standing(&stack, branch, checked_out).await {
+                Standing::Work(base) => joined.push(Link::branch(branch, base, true)),
+                Standing::Empty => pending.push(branch.clone()),
+                Standing::Default | Standing::Apart => {}
+            }
+        }
+    }
+    Seen {
+        path: path.clone(),
+        repo: match context {
+            Some(context) => Some(context.repo),
+            None => found.repo,
+        },
+        remote: found.url,
+        known: all.into_iter().filter(|b| !pending.contains(b)).collect(),
+        joined,
+        dropped,
+    }
+}
+
 /// Links what the agents of the named workspace at `home` made since it was
 /// last looked at; whether that changed it.
 pub async fn link(daemon: &Daemon, home: &Path) -> bool {
@@ -155,66 +501,52 @@ pub async fn link(daemon: &Daemon, home: &Path) -> bool {
         return false;
     };
     let mut found: Vec<TreeMeta> = Vec::new();
-    if workspace.made
-        && let Ok(entries) = std::fs::read_dir(home)
-    {
-        for entry in entries.flatten() {
-            let path = store::resolve(&entry.path());
-            let new = path.is_dir()
-                && path.join(".git").exists()
-                && workspace.tree(&path).is_none()
-                && daemon.workspaces.home_of(&path).is_none();
+    if workspace.made || workspace.children {
+        for path in children(home) {
+            let new = workspace.tree(&path).is_none() && daemon.workspaces.home_of(&path).is_none();
             if new {
                 tracing::info!("{} joins the workspace {}", path.display(), workspace.name);
                 found.push(tree_meta(&path, true).await);
             }
         }
     }
-    let mut grown: Vec<(PathBuf, Vec<String>, Vec<Link>)> = Vec::new();
+    let mut seen = Vec::new();
     for tree in workspace.trees.iter().filter(|tree| tree.path.is_dir()) {
-        let all = branches(&tree.path).await;
-        let fresh: Vec<&String> = all.iter().filter(|b| !tree.known.contains(b)).collect();
-        if fresh.is_empty() {
-            continue;
+        seen.push(look(tree).await);
+    }
+    let mut linked = !found.is_empty();
+    daemon.workspaces.update(|list| {
+        let Some(held) = list.iter_mut().find(|w| w.home == home) else {
+            return false;
+        };
+        let mut kept = false;
+        for meta in found {
+            if held.tree(&meta.path).is_none() {
+                held.trees.push(meta);
+                kept = true;
+            }
         }
-        let head = current(&tree.path).await;
-        let elsewhere = checked_out_elsewhere(&tree.path).await;
-        let mut joined = Vec::new();
-        for branch in fresh {
-            if tree.stack.iter().any(|link| &link.branch == branch) || elsewhere.contains(branch) {
+        for seen in seen {
+            let Some(tree) = held.tree_mut(&seen.path) else {
                 continue;
-            }
-            let base = below(&tree.path, &tree.stack, branch).await;
-            if head.as_ref() == Some(branch) || base.is_some() {
-                joined.push(Link::branch(branch, base, true));
-            }
-        }
-        grown.push((tree.path.clone(), all, joined));
-    }
-    let linked = !found.is_empty() || grown.iter().any(|(_, _, joined)| !joined.is_empty());
-    if !found.is_empty() || !grown.is_empty() {
-        daemon.workspaces.update(|list| {
-            let Some(held) = list.iter_mut().find(|w| w.home == home) else {
-                return false;
             };
-            for meta in found {
-                if held.tree(&meta.path).is_none() {
-                    held.trees.push(meta);
+            let before = (tree.repo.clone(), tree.remote.clone(), tree.stack.clone());
+            tree.repo = seen.repo;
+            tree.remote = seen.remote;
+            tree.stack
+                .retain(|link| !seen.dropped.contains(&link.branch));
+            for link in seen.joined {
+                if !tree.stack.iter().any(|l| l.branch == link.branch) {
+                    tree.stack.push(link);
                 }
             }
-            for (path, known, joined) in grown {
-                if let Some(tree) = held.tree_mut(&path) {
-                    tree.known = known;
-                    for link in joined {
-                        if !tree.stack.iter().any(|l| l.branch == link.branch) {
-                            tree.stack.push(link);
-                        }
-                    }
-                }
-            }
-            true
-        });
-    }
+            let changed = before != (tree.repo.clone(), tree.remote.clone(), tree.stack.clone());
+            linked |= changed;
+            kept |= changed || tree.known != seen.known;
+            tree.known = seen.known;
+        }
+        kept
+    });
     let attached = prs(daemon);
     linked || attached
 }
@@ -257,4 +589,75 @@ pub fn prs(daemon: &Daemon) -> bool {
         }
         changed
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repo_is_on_github_only_when_its_remote_is() {
+        let none: [String; 0] = [];
+        for url in [
+            "https://github.com/acme/widget.git",
+            "https://github.com/acme/widget",
+            "https://github.com/acme/widget/",
+            "https://x-access-token:secret@github.com/acme/widget.git",
+            "http://GitHub.com/acme/widget.git",
+            "git@github.com:acme/widget.git",
+            "github.com:acme/widget",
+            "ssh://git@github.com/acme/widget.git",
+            "ssh://git@ssh.github.com:443/acme/widget.git",
+            "git://github.com/acme/widget.git",
+        ] {
+            assert_eq!(
+                github_repo(url, &none).as_deref(),
+                Some("acme/widget"),
+                "{url}"
+            );
+        }
+        for url in [
+            "/home/me/remotes/beta",
+            "../beta.git",
+            "file:///srv/git/acme/widget.git",
+            "https://gitlab.com/acme/widget.git",
+            "git@gitlab.com:acme/widget.git",
+            "https://github.com/acme/widget/extra",
+            "https://github.com/acme",
+            "https://github.com.evil.example/acme/widget",
+            "https://ghe.example.com/acme/widget.git",
+        ] {
+            assert_eq!(github_repo(url, &none), None, "{url}");
+        }
+        let hosts =
+            hosts_of("github.com:\n    user: me\nghe.example.com:\n    git_protocol: ssh\n");
+        assert_eq!(hosts, ["github.com", "ghe.example.com"]);
+        assert_eq!(
+            github_repo("git@GHE.example.com:team/tool.git", &hosts).as_deref(),
+            Some("team/tool")
+        );
+    }
+
+    #[test]
+    fn credentials_are_stripped_from_remotes() {
+        assert_eq!(
+            without_credentials("https://me:ghp_secret@github.com/acme/widget.git"),
+            "https://github.com/acme/widget.git"
+        );
+        assert_eq!(
+            without_credentials("https://ghp_token@gitlab.com/acme/widget"),
+            "https://gitlab.com/acme/widget"
+        );
+        assert_eq!(
+            without_credentials("ssh://git:pass@host.example/x.git"),
+            "ssh://host.example/x.git"
+        );
+        for kept in [
+            "ssh://git@host.example/x.git",
+            "git@github.com:acme/widget.git",
+            "/srv/git/x.git",
+        ] {
+            assert_eq!(without_credentials(kept), kept);
+        }
+    }
 }

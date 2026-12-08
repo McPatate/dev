@@ -35,7 +35,7 @@ const FILE: &str = "workspaces.json";
 /// Where the homes of the workspaces dev makes go, in the data dir.
 pub const WORKSPACES: &str = "workspaces";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Workspace {
     pub name: String,
     /// Resolved.
@@ -50,15 +50,27 @@ pub struct Workspace {
     pub trees: Vec<TreeMeta>,
     #[serde(default)]
     pub created: u64,
+    /// An adopted folder whose direct children that are git working trees are
+    /// its trees, those that appear later too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub children: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TreeMeta {
     /// Resolved.
     pub path: PathBuf,
-    /// `owner/name` on GitHub, if known.
+    /// `owner/name` on GitHub: only when its remote is a GitHub one (see
+    /// [`link::github_repo`]), or it is a context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The URL of its remote, credentials stripped; `None` without a remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// An existing working tree the user linked by its path: removing it only
+    /// unlinks it, wherever it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
     /// Its stack, bottom first.
     #[serde(default)]
     pub stack: Vec<Link>,
@@ -333,12 +345,34 @@ fn context_name(context: &Context) -> String {
     }
 }
 
+/// The branch checked out in the working tree at `path`, as its `HEAD` file
+/// says: no git run. `None` when detached or unreadable.
+fn checked_out(path: &Path) -> Option<String> {
+    let dot_git = path.join(".git");
+    let admin = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let link = std::fs::read_to_string(&dot_git).ok()?;
+        let admin = PathBuf::from(link.trim().strip_prefix("gitdir: ")?);
+        if admin.is_absolute() {
+            admin
+        } else {
+            path.join(admin)
+        }
+    };
+    let head = std::fs::read_to_string(admin.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_owned)
+}
+
 fn tree_entry(daemon: &Daemon, path: &Path, layout: &Layout) -> Value {
     let review = daemon.tree(path).review().unwrap_or_default();
     let mut entry = json!({
         "path": path,
         "review": review.hunks,
         "review_files": review.files,
+        "branch": checked_out(path),
     });
     if layout.cwd == path {
         entry["cwd"] = true.into();
@@ -373,6 +407,12 @@ fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
             .into();
             if let Some(repo) = &tree.repo {
                 entry["repo"] = repo.as_str().into();
+            }
+            if let Some(remote) = &tree.remote {
+                entry["remote"] = remote.as_str().into();
+            }
+            if tree.linked {
+                entry["linked"] = true.into();
             }
             let mut stack = tree.stack.clone();
             if let Some(context) = &context {
@@ -559,6 +599,10 @@ pub struct Create {
     name: String,
     /// A folder to adopt as its home and first tree.
     adopt: Option<String>,
+    /// With `adopt`, a folder that is no repository but holds clones: its
+    /// direct children that are git working trees are its trees.
+    #[serde(default)]
+    adopt_children: bool,
     /// A first tree, as `dev/workspace/addTree` takes it.
     #[serde(flatten)]
     tree: trees::Add,
@@ -591,6 +635,12 @@ pub async fn create(
             .find(|dir| !dir.exists() && taken.iter().all(|w| &w.dir != dir))
             .expect("some name is free")
     };
+    if create.adopt_children && create.adopt.is_none() {
+        return Err(RpcError::invalid_params(
+            "adopt_children goes with adopt, the folder whose children to adopt",
+        ));
+    }
+    let mut skipped: Vec<Value> = Vec::new();
     let workspace = match create.adopt {
         Some(folder) => {
             if !create.tree.is_empty() {
@@ -612,8 +662,27 @@ pub async fn create(
                     owner.display()
                 )));
             }
+            let repo = crate::snapshot::Repo::open(&home).await.is_ok();
             let mut trees = Vec::new();
-            if crate::snapshot::Repo::open(&home).await.is_ok() {
+            if create.adopt_children {
+                if repo {
+                    return Err(RpcError::invalid_params(format!(
+                        "{} is in a git repository: adopt it without adopt_children",
+                        home.display()
+                    )));
+                }
+                for path in link::children(&home) {
+                    match daemon.workspaces.home_of(&path) {
+                        Some(owner) => {
+                            skipped.push(json!({ "path": path, "reason": format!("in the workspace at {} already", owner.display()) }));
+                        }
+                        None if store::has_conversation(daemon.sessions_dir(), &path) => {
+                            skipped.push(json!({ "path": path, "reason": "it has a conversation of its own" }));
+                        }
+                        None => trees.push(link::tree_meta(&path, false).await),
+                    }
+                }
+            } else if repo {
                 trees.push(link::tree_meta(&home, false).await);
             }
             Workspace {
@@ -623,6 +692,7 @@ pub async fn create(
                 made: false,
                 trees,
                 created: now(),
+                children: create.adopt_children,
             }
         }
         None => {
@@ -638,6 +708,7 @@ pub async fn create(
                 made: true,
                 trees: Vec::new(),
                 created: now(),
+                children: false,
             }
         }
     };
@@ -657,7 +728,11 @@ pub async fn create(
         }
     }
     changed(daemon);
-    Ok(entry(daemon, &home))
+    let mut made = entry(daemon, &home);
+    if !skipped.is_empty() {
+        made["skipped"] = skipped.into();
+    }
+    Ok(made)
 }
 
 #[derive(Deserialize)]
@@ -717,6 +792,7 @@ pub async fn rename(daemon: &Daemon, rename: Rename) -> Result<Value, RpcError> 
                     dir,
                     trees,
                     created: now(),
+                    children: false,
                 });
             });
             home
@@ -774,7 +850,11 @@ pub async fn delete(daemon: &Daemon, delete: Delete) -> Result<Value, RpcError> 
                 workspace.name
             )));
         }
-        for tree in workspace.trees.iter().filter(|t| t.path != home) {
+        let deleted = workspace
+            .trees
+            .iter()
+            .filter(|t| t.path != home && trees::deletes(daemon, t));
+        for tree in deleted {
             if let Some(why) = trees::unsafe_to_remove(daemon, &tree.path).await {
                 return Err(RpcError::new(format!(
                     "the workspace {} is kept: its tree {} {why}; delete it with force to lose that",
@@ -790,7 +870,7 @@ pub async fn delete(daemon: &Daemon, delete: Delete) -> Result<Value, RpcError> 
     let shared = workspace
         .trees
         .iter()
-        .filter(|t| t.path != home && t.session.is_none());
+        .filter(|t| t.path != home && t.session.is_none() && trees::deletes(daemon, t));
     for tree in shared {
         if let Err(error) = trees::drop_tree(daemon, &tree.path, true).await {
             tracing::warn!(

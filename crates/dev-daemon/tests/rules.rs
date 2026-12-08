@@ -209,3 +209,118 @@ fn always_allow_is_offered_when_missing_and_its_rule_answers_the_same_request() 
         json!([])
     );
 }
+
+/// A request as Antigravity (`agy acp` 1.5.26) sends it: no tool name in
+/// `_meta`, its own input keys, options `allow` / `deny` of the ACP kinds
+/// `allow_once` / `reject_once` and no always-allow of its own.
+fn agy(id: &str, kind: &str, input: Value, locations: &[&str]) -> String {
+    let spec = json!({
+        "id": id, "kind": kind, "input": input, "locations": locations,
+        "options": ["allow_once", "reject_once"],
+        "ids": { "allow_once": "allow", "reject_once": "deny" },
+    });
+    format!("[perm {spec}]")
+}
+
+#[test]
+fn antigravity_requests_get_the_daemons_always_allow() {
+    let fixture = Fixture::with_agent("r-agy", " --no-steering");
+    let run_command = |id: &str, command: &str| {
+        let input = json!({ "CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "Echo greeting output" });
+        agy(id, "execute", input, &[])
+    };
+    let write_file = |id: &str, path: &str| {
+        let input = json!({ "Content": "hi\n", "Overwrite": true, "Path": path });
+        agy(id, "edit", input, &[path])
+    };
+    let (asked, updates) = run(
+        &fixture,
+        &[run_command("a", "echo hi"), write_file("b", "/r/a.txt")],
+        |_| "dev:always".into(),
+    );
+    assert_eq!(ids(&asked[0]), ["allow", "deny", "dev:always"]);
+    assert_eq!(
+        asked[0]["options"][2]["dev_rule"],
+        json!({ "tool": "execute", "command": "echo hi" })
+    );
+    assert_eq!(asked[0]["command"], "echo hi");
+    assert_eq!(asked[0]["kind"], "execute");
+    assert_eq!(asked[0]["description"], Value::Null, "agy says toolSummary");
+    assert_eq!(asked[0]["input"]["CommandLine"], "echo hi");
+    assert_eq!(ids(&asked[1]), ["allow", "deny", "dev:always"]);
+    assert_eq!(asked[1]["path"], "/r/a.txt");
+    // Answered with the request's own allow-once option, whatever its id.
+    assert_eq!(answers(&updates), ["a:allow", "b:allow"]);
+
+    let (asked, updates) = run(
+        &fixture,
+        &[
+            run_command("c", "echo hi"),
+            run_command("d", "echo bye"),
+            write_file("e", "/r/a.txt"),
+        ],
+        |_| "deny".into(),
+    );
+    let asked: Vec<&str> = asked
+        .iter()
+        .map(|p| p["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["d"]);
+    assert_eq!(answers(&updates), ["c:allow", "d:deny", "e:allow"]);
+    let allowed: Vec<(Value, Value)> = updates
+        .iter()
+        .filter(|u| u["kind"] == "note")
+        .map(|u| (u["rule"].clone(), u["description"].clone()))
+        .collect();
+    assert_eq!(
+        allowed,
+        [
+            (json!(1), json!("execute: echo hi")),
+            (json!(2), json!("edit: /r/a.txt")),
+        ]
+    );
+}
+
+#[test]
+fn a_permission_request_carries_what_a_faithful_prompt_shows_bounded() {
+    let fixture = Fixture::with_agent("r-payload", " --no-steering");
+    let big = "x".repeat(20_000);
+    let spec = json!({
+        "id": "a", "tool": "Bash", "kind": "execute",
+        "input": { "command": "ls -la", "description": "List the files", "blob": big },
+        "content": "Runs ls", "locations": ["/r/src"],
+        "options": ["allow_once", "reject_once"],
+    });
+    // A shell call whose command is no string: never a rule.
+    let unnarrowed = perm(
+        "b",
+        "Terminal",
+        "execute",
+        json!({ "script": "rm -rf /tmp/x" }),
+        ASK,
+    );
+    let (asked, _) = run(&fixture, &[format!("[perm {spec}]"), unnarrowed], |_| {
+        "reject".into()
+    });
+    let asked_a = &asked[0];
+    assert_eq!(asked_a["tool_name"], "Bash");
+    assert_eq!(asked_a["kind"], "execute");
+    assert_eq!(asked_a["command"], "ls -la");
+    assert_eq!(asked_a["description"], "List the files");
+    assert_eq!(asked_a["locations"], json!([{ "path": "/r/src" }]));
+    assert_eq!(
+        asked_a["content"],
+        json!([{ "type": "content", "content": { "type": "text", "text": "Runs ls" } }])
+    );
+    assert_eq!(asked_a["input"]["command"], "ls -la");
+    let blob = asked_a["input"]["blob"].as_str().unwrap();
+    assert!(
+        blob.ends_with("…[truncated 16000 chars]"),
+        "{}",
+        &blob[3990..]
+    );
+    assert_eq!(asked_a["truncated"], true);
+    assert!(asked_a.to_string().len() < 8_000);
+    assert_eq!(ids(&asked[1]), ["once", "reject"], "nothing to narrow to");
+    assert_eq!(asked[1].get("command"), None);
+}

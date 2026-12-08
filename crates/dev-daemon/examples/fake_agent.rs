@@ -91,8 +91,9 @@ use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
     SessionConfigSelectOption, SessionForkCapabilities, SessionId, SessionNotification,
     SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, UsageUpdate,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallContent, ToolCallLocation,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
+    UsageUpdate,
 };
 use agent_client_protocol::{
     Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
@@ -855,8 +856,9 @@ fn mcp(server: Option<McpServer>, tool: &str, arguments: serde_json::Value) -> V
 
 /// Asks for the permission a `[perm <json>]` line describes: `id`, `tool` (as
 /// Claude Code's adapter names it in `_meta`), `kind`, `input` (its raw
-/// input), `locations` and the kinds of its `options` (ids `once`, `always`,
-/// `reject`); answers `<id>:<option id or cancelled>`.
+/// input), `content` (a text), `locations` and the kinds of its `options` (ids
+/// `once`, `always`, `reject`, unless `ids` maps a kind to another); answers
+/// `<id>:<option id or cancelled>`.
 async fn ask(cx: &ConnectionTo<Client>, session: &SessionId, spec: &str) -> Result<String> {
     let spec: serde_json::Value =
         serde_json::from_str(spec).map_err(agent_client_protocol::Error::into_internal_error)?;
@@ -864,6 +866,9 @@ async fn ask(cx: &ConnectionTo<Client>, session: &SessionId, spec: &str) -> Resu
     let mut fields = ToolCallUpdateFields::new().title(format!("Permission {id}"));
     if let Some(input) = spec.get("input") {
         fields = fields.raw_input(input.clone());
+    }
+    if let Some(text) = spec["content"].as_str() {
+        fields = fields.content(vec![ToolCallContent::from(text.to_owned())]);
     }
     match spec["kind"].as_str() {
         Some("execute") => fields = fields.kind(ToolKind::Execute),
@@ -883,23 +888,25 @@ async fn ask(cx: &ConnectionTo<Client>, session: &SessionId, spec: &str) -> Resu
     if let Some(tool) = spec["tool"].as_str() {
         call = call.meta(claude_code(Some(tool), None));
     }
+    let id_of =
+        |kind: &str, default: &str| spec["ids"][kind].as_str().unwrap_or(default).to_owned();
     let options = spec["options"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|kind| match kind.as_str()? {
             "allow_once" => Some(PermissionOption::new(
-                "once",
+                id_of("allow_once", "once"),
                 "Allow",
                 PermissionOptionKind::AllowOnce,
             )),
             "allow_always" => Some(PermissionOption::new(
-                "always",
+                id_of("allow_always", "always"),
                 "Always allow",
                 PermissionOptionKind::AllowAlways,
             )),
             "reject_once" => Some(PermissionOption::new(
-                "reject",
+                id_of("reject_once", "reject"),
                 "Reject",
                 PermissionOptionKind::RejectOnce,
             )),

@@ -55,29 +55,40 @@ impl Subject {
         input: Option<&Value>,
         locations: &[String],
     ) -> Option<Self> {
+        // Keys match whatever their case and underscores: Claude Code's
+        // `file_path`, Antigravity's `CommandLine` and `Path`.
         let field = |keys: &[&str]| {
+            let members = input?.as_object()?;
+            let normal = |key: &str| key.replace('_', "").to_ascii_lowercase();
             keys.iter()
-                .find_map(|key| input?.get(*key)?.as_str())
+                .find_map(|key| {
+                    members
+                        .iter()
+                        .find(|(name, _)| normal(name) == *key)
+                        .and_then(|(_, value)| value.as_str())
+                })
                 .filter(|value| !value.trim().is_empty())
                 .map(str::to_owned)
         };
         if let Some(name) = tool_name.filter(|name| name.starts_with("mcp__")) {
             return Some(Self::tool(name));
         }
-        let shell = tool_name.is_some_and(|name| SHELL_TOOLS.contains(&name))
-            || (tool_name.is_none() && kind == Some("execute"));
+        // The kind counts whatever the name: a shell or file tool the lists
+        // miss is never covered whole.
+        let shell =
+            tool_name.is_some_and(|name| SHELL_TOOLS.contains(&name)) || kind == Some("execute");
         let file = tool_name.is_some_and(|name| FILE_TOOLS.contains(&name))
-            || (tool_name.is_none() && matches!(kind, Some("edit" | "delete" | "move" | "read")));
+            || matches!(kind, Some("edit" | "delete" | "move" | "read"));
         let tool = tool_name.or(kind)?.to_owned();
         if shell {
-            let command = field(&["command", "cmd"])?;
+            let command = field(&["command", "cmd", "commandline"])?;
             return Some(Self {
                 command: Some(command),
                 ..Self::tool(&tool)
             });
         }
         if file {
-            let path = field(&["file_path", "path", "notebook_path"])
+            let path = field(&["filepath", "path", "notebookpath"])
                 .or_else(|| locations.first().cloned())?;
             return Some(Self {
                 path: Some(path),
@@ -102,6 +113,18 @@ impl Subject {
             (None, Some(path)) => format!("{}: {path}", self.tool),
             (None, None) => self.tool.clone(),
         }
+    }
+
+    /// [`Subject::describe`] cut to a line of 120 characters at most, for a
+    /// note an editor collapses with others of the same rule.
+    pub fn short(&self) -> String {
+        const MOST: usize = 120;
+        let line = self.describe().replace(['\n', '\r'], " ");
+        if line.chars().count() <= MOST {
+            return line;
+        }
+        let kept: String = line.chars().take(MOST - 1).collect();
+        format!("{kept}…")
     }
 
     /// The option the daemon adds to a request about it.
@@ -256,5 +279,43 @@ mod tests {
         assert_eq!(mcp.unwrap().describe(), "mcp__dev__send_message");
         assert!(Subject::of(None, Some("other"), None, &[]).is_none());
         assert!(Subject::of(None, Some("execute"), None, &[]).is_none());
+        // Not narrowed, never covered: a shell or file call by a name the
+        // lists miss, a command that is no string or is blank.
+        let unknown_shell = json!({ "cmd_line": "rm -rf /" });
+        let shell = Subject::of(Some("Terminal"), Some("execute"), Some(&unknown_shell), &[]);
+        assert!(shell.is_none());
+        let named = json!({ "command": "ls" });
+        let shell = Subject::of(Some("Terminal"), Some("execute"), Some(&named), &[]).unwrap();
+        assert_eq!(shell.describe(), "Terminal: ls");
+        assert!(Subject::of(Some("Writer"), Some("edit"), None, &[]).is_none());
+        let argv = json!({ "command": ["bash", "-lc", "ls"] });
+        assert!(Subject::of(Some("Bash"), Some("execute"), Some(&argv), &[]).is_none());
+        let blank = json!({ "command": "  " });
+        assert!(Subject::of(Some("Bash"), Some("execute"), Some(&blank), &[]).is_none());
+    }
+
+    /// As Antigravity (`agy acp` 1.5.26) asks: no tool name, its own input keys.
+    #[test]
+    fn antigravity_requests_are_narrowed() {
+        let run =
+            json!({ "CommandLine": "echo hi", "WaitMsBeforeAsync": 5000, "toolSummary": "Echo" });
+        let shell = Subject::of(None, Some("execute"), Some(&run), &[]).unwrap();
+        assert_eq!(shell.describe(), "execute: echo hi");
+        let write = json!({ "Content": "hi\n", "Overwrite": true, "Path": "/r/a.txt" });
+        let file = Subject::of(None, Some("edit"), Some(&write), &[]).unwrap();
+        assert_eq!(file.describe(), "edit: /r/a.txt");
+        let summary_only = json!({ "toolSummary": "Echo" });
+        assert!(Subject::of(None, Some("execute"), Some(&summary_only), &[]).is_none());
+        assert!(Subject::of(None, Some("fetch"), Some(&summary_only), &[]).is_none());
+    }
+
+    #[test]
+    fn short_descriptions_are_one_bounded_line() {
+        let long = json!({ "command": format!("echo {}\nrm x", "a".repeat(300)) });
+        let subject = Subject::of(Some("Bash"), None, Some(&long), &[]).unwrap();
+        let short = subject.short();
+        assert_eq!(short.chars().count(), 120);
+        assert!(short.starts_with("Bash: echo aaa") && short.ends_with('…'));
+        assert!(!short.contains('\n'));
     }
 }

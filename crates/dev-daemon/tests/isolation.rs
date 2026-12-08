@@ -381,6 +381,16 @@ fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
     assert_eq!(landed["into"], branch);
     assert_eq!(head(&repo, "HEAD"), tip);
     assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\n");
+    // What it landed waits for review in the origin, as `dev/roots` tells per tree.
+    let roots = client.call("dev/roots", json!({}));
+    let origin = roots["roots"][0]["trees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["path"] == json!(repo.canonicalize().unwrap()))
+        .cloned()
+        .unwrap_or_else(|| panic!("{roots}"));
+    assert_eq!(origin["review_files"], 1, "{roots}");
     let main_rs = std::fs::read_to_string(repo.join("main.rs")).unwrap();
     assert!(
         main_rs.contains("dev: print"),

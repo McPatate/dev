@@ -360,10 +360,11 @@ async fn drive(
                         input: fields.raw_input.clone(),
                         locations: fields
                             .locations
-                            .iter()
-                            .flatten()
-                            .map(|location| location.path.to_string_lossy().into_owned())
-                            .collect(),
+                            .as_deref()
+                            .map(locations)
+                            .and_then(|found| found.as_array().cloned())
+                            .unwrap_or_default(),
+                        content: fields.content.iter().flatten().map(snake).collect(),
                     };
                     root.add_permission(generation, title, tool_call_id, options, probe, responder);
                     Ok(())

@@ -407,9 +407,10 @@ impl Root {
     }
 
     /// Its `dev/roots` entry: its main session's summary, what waits for review
-    /// in its trees and, once it has other sessions, the list of all; `None`
-    /// while none of that tells anything.
-    pub fn summary(&self, tools: bool, review: Review) -> Option<Value> {
+    /// in its trees (in all, and per tree as `trees` gives it) and, once it has
+    /// other sessions, the list of all; `None` while none of that tells
+    /// anything, so a workspace absent has nothing to review in any tree.
+    pub fn summary(&self, tools: bool, review: Review, trees: Option<Value>) -> Option<Value> {
         let main = self.main();
         let others = self.has_others();
         if !main.state().active() && review.hunks == 0 && !others {
@@ -417,6 +418,9 @@ impl Root {
         }
         let mut summary = main.summary(tools);
         self.complete(&mut summary, review);
+        if let Some(trees) = trees {
+            summary["trees"] = trees;
+        }
         if others {
             summary["sessions"] = self.sessions(tools).into();
         }

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::link::{self, current, tree_meta};
-use super::{Link, Workspace};
+use super::{Link, TreeMeta, Workspace};
 use crate::contexts::{self, Context, PullRequest, Target, Wanted, same_repo};
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox};
@@ -46,6 +46,94 @@ pub async fn add(
     daemon.relayout(home);
     super::changed(daemon);
     Ok(json!({ "workspace": home, "tree": tree, "attached": attached }))
+}
+
+/// `dev/workspace/addTree {workspace, path}`: links the existing git working
+/// tree at `path` to the named workspace at `home` where it is, nothing moved
+/// or copied; removing it later only unlinks it. Refused for a folder that is
+/// no working tree's top, a tree or folder of another workspace, a folder
+/// inside a tree or holding one, and a folder with a conversation of its own.
+/// Answers as [`add`] does.
+pub async fn link_path(daemon: &Daemon, home: &Path, path: &str) -> Result<Value, RpcError> {
+    let workspace = daemon
+        .workspaces
+        .by_home(home)
+        .ok_or_else(|| RpcError::new(format!("{} is no named workspace", home.display())))?;
+    let given = Path::new(path);
+    if !given.is_absolute() || !given.is_dir() {
+        return Err(RpcError::invalid_params(format!(
+            "{path} is not an absolute path to a folder"
+        )));
+    }
+    let path = store::resolve(given);
+    if workspace.tree(&path).is_some() {
+        return Ok(json!({ "workspace": home, "tree": path, "attached": true }));
+    }
+    let top = Repo::at(&path)
+        .git(&["rev-parse", "--show-toplevel"], &[])
+        .await
+        .ok()
+        .map(|top| store::resolve(Path::new(top.trim())));
+    if top.as_ref() != Some(&path) {
+        return Err(RpcError::new(match top {
+            Some(top) => format!(
+                "{} is inside the git working tree {}: add that one",
+                path.display(),
+                top.display()
+            ),
+            None => format!("{} is not a git working tree", path.display()),
+        }));
+    }
+    for other in daemon.workspaces.all() {
+        let owns = other.tree(&path).is_some()
+            || other.home == path
+            || ((other.made || other.children) && path.starts_with(&other.home));
+        if owns && other.home != workspace.home {
+            return Err(RpcError::new(format!(
+                "{} belongs to the workspace {} already",
+                path.display(),
+                other.name
+            )));
+        }
+        for tree in &other.trees {
+            let why = if path.starts_with(&tree.path) {
+                "is inside"
+            } else if tree.path.starts_with(&path) {
+                "holds"
+            } else {
+                continue;
+            };
+            return Err(RpcError::new(format!(
+                "{} {why} the tree {} of the workspace {}",
+                path.display(),
+                tree.path.display(),
+                other.name
+            )));
+        }
+    }
+    if store::has_conversation(daemon.sessions_dir(), &path) {
+        return Err(RpcError::new(format!(
+            "{} has a conversation of its own: open it as its own workspace, or delete that first",
+            path.display()
+        )));
+    }
+    let mut meta = tree_meta(&path, false).await;
+    meta.linked = true;
+    daemon.workspaces.change(|list| {
+        if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home)
+            && held.tree(&path).is_none()
+        {
+            held.trees.push(meta);
+        }
+    });
+    tracing::info!(
+        "linked {} to the workspace {}",
+        path.display(),
+        workspace.name
+    );
+    daemon.relayout(home);
+    super::changed(daemon);
+    Ok(json!({ "workspace": home, "tree": path, "attached": false }))
 }
 
 fn of_repo<'a>(
@@ -165,17 +253,9 @@ async fn push(daemon: &Daemon, workspace: &Workspace, path: &Path) {
     });
 }
 
-/// The default branch of the repository of the tree at `path`, as `origin/HEAD` says.
+/// The default branch of the repository of the tree at `path`.
 async fn default_branch(path: &Path) -> Option<String> {
-    let head = Repo::at(path)
-        .git(
-            &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-            &[],
-        )
-        .await
-        .ok()?;
-    let head = head.trim();
-    Some(head.strip_prefix("origin/").unwrap_or(head).to_owned())
+    link::default_branch(path, link::remote(path).await.name.as_deref()).await
 }
 
 /// The tree of `workspace` whose stack PR `pr` of `repo` belongs to, with the
@@ -257,8 +337,8 @@ pub struct Remove {
 }
 
 /// `dev/workspace/removeTree`: removes the tree at `path` from its named
-/// workspace, and from disk when dev made it (a worktree, or a clone in the
-/// workspace's directory); refuses to lose uncommitted or unpushed work, a
+/// workspace, and from disk when dev made it (see [`deletes`]): anything else
+/// is only unlinked. Deleting refuses to lose uncommitted or unpushed work, a
 /// running turn or an unsubmitted review unless `force`.
 pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> {
     let path = store::resolve(&remove.path);
@@ -288,15 +368,22 @@ pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> 
             path.display()
         )));
     }
-    if !remove.force
-        && let Some(why) = unsafe_to_remove(daemon, &path).await
-    {
-        return Err(RpcError::new(format!(
-            "the tree at {} is kept: {why}; remove it with force to lose that",
-            path.display()
-        )));
+    let deleted = workspace
+        .tree(&path)
+        .is_some_and(|tree| deletes(daemon, tree));
+    if deleted {
+        if !remove.force
+            && let Some(why) = unsafe_to_remove(daemon, &path).await
+        {
+            return Err(RpcError::new(format!(
+                "the tree at {} is kept: {why}; remove it with force to lose that",
+                path.display()
+            )));
+        }
+        drop_tree(daemon, &path, true).await?;
+    } else {
+        tracing::info!("unlinked {} from {}", path.display(), workspace.name);
     }
-    drop_tree(daemon, &path, true).await?;
     daemon.workspaces.change(|list| {
         if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home) {
             held.trees.retain(|tree| tree.path != path);
@@ -326,8 +413,16 @@ pub async fn unsafe_to_remove(daemon: &Daemon, path: &Path) -> Option<String> {
     contexts::held(daemon, path)
 }
 
-/// Removes the tree at `path` from disk if dev made it, and what the daemon
-/// holds for it; a folder that is not dev's stays where it is.
+/// Whether removing `tree` from its workspace deletes it: dev made it (a
+/// context's worktree, or a folder in the data dir) and it was not linked.
+pub fn deletes(daemon: &Daemon, tree: &TreeMeta) -> bool {
+    !tree.linked
+        && (contexts::of(&tree.path).is_some_and(|c| c.path == tree.path)
+            || tree.path.starts_with(&daemon.data))
+}
+
+/// Removes the tree at `path`, one [`deletes`] holds for, from disk, and what
+/// the daemon holds for it.
 pub async fn drop_tree(daemon: &Daemon, path: &Path, force: bool) -> Result<(), RpcError> {
     if contexts::of(path).is_some_and(|c| c.path == path) {
         contexts::remove(daemon, path, force).await?;
@@ -337,8 +432,8 @@ pub async fn drop_tree(daemon: &Daemon, path: &Path, force: bool) -> Result<(), 
         std::fs::remove_dir_all(path)
             .map_err(|error| RpcError::new(format!("cannot remove {}: {error}", path.display())))?;
         tracing::info!("removed the tree at {}", path.display());
+        contexts::release(daemon, path);
     }
-    contexts::release(daemon, path);
     Ok(())
 }
 

@@ -137,6 +137,7 @@ async fn named(daemon: &Daemon, home: &Path) -> Workspace {
         dir,
         trees,
         created: now(),
+        children: false,
     };
     tracing::info!(
         "adopted {} as the workspace {} to hold a session's worktree",
@@ -237,7 +238,8 @@ pub async fn make(
     .await
     .map_err(|error| failed("cannot make the session's worktree", &error))?;
     let path = store::resolve(&path);
-    let remote = workspace.tree(from).and_then(|tree| tree.repo.clone());
+    let made_from = workspace.tree(from);
+    let remote = made_from.and_then(|tree| tree.repo.clone());
     if let Some(remote) = &remote
         && let Err(error) = contexts::mark(&path, remote, base.as_deref(), &branch).await
     {
@@ -249,14 +251,15 @@ pub async fn make(
     let meta = TreeMeta {
         path: path.clone(),
         repo: remote,
+        remote: made_from.and_then(|tree| tree.remote.clone()),
         stack: vec![Link::branch(&branch, base.clone(), false)],
-        auto: false,
         known: branches(&path).await,
         session: Some(SessionTree {
             id: id.clone(),
             from: from.to_path_buf(),
             base: base.clone(),
         }),
+        ..TreeMeta::default()
     };
     daemon.workspaces.change(|list| {
         if let Some(held) = list.iter_mut().find(|w| w.home == workspace.home) {

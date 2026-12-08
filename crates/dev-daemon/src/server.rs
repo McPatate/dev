@@ -295,6 +295,14 @@ fn home(daemon: &Daemon, params: &Value) -> Result<PathBuf, RpcError> {
     )))
 }
 
+/// [`pr_path`] for a request that reaches GitHub: refused, before any `gh`
+/// run, for a tree whose remote is not on GitHub.
+async fn github_pr_path(daemon: &Daemon, params: &Value) -> Result<PathBuf, RpcError> {
+    let path = pr_path(daemon, params)?;
+    workspaces::link::github_side(&path).await?;
+    Ok(path)
+}
+
 async fn pr_repo(root: &Path) -> Result<Repo, RpcError> {
     Repo::open(root)
         .await
@@ -499,6 +507,12 @@ async fn handle(
         "dev/workspace/delete" => workspaces::delete(daemon, parse(params)?).await?,
         "dev/workspace/addTree" => {
             let home = home(daemon, params)?;
+            if let Some(path) = params.get("path") {
+                let path = path
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("path must be a string"))?;
+                return Ok(Some(trees::link_path(daemon, &home, path).await?));
+            }
             let mut target = params.clone();
             if let Some(fields) = target.as_object_mut() {
                 fields.remove("workspace");
@@ -547,15 +561,15 @@ async fn handle(
         }
         "dev/pr/threads" => {
             let Threads { refresh } = parse(params)?;
-            comments::threads(&pr_path(daemon, params)?, refresh).await?
+            comments::threads(&github_pr_path(daemon, params).await?, refresh).await?
         }
         "dev/pr/pending" => comments::pending(&daemon.stored(&pr_path(daemon, params)?))?,
         "dev/pr/comment" => {
-            let root = pr_path(daemon, params)?;
+            let root = github_pr_path(daemon, params).await?;
             comments::comment(&root, &daemon.stored(&root), parse(params)?).await?
         }
         "dev/pr/reply" => {
-            let root = pr_path(daemon, params)?;
+            let root = github_pr_path(daemon, params).await?;
             let Reply { thread, body } = parse(params)?;
             comments::reply(&root, &daemon.stored(&root), thread, body).await?
         }
@@ -573,7 +587,7 @@ async fn handle(
             comments::body(&daemon.stored(&pr_path(daemon, params)?), body)?
         }
         "dev/pr/submit" => {
-            let root = pr_path(daemon, params)?;
+            let root = github_pr_path(daemon, params).await?;
             let Submit { event, confirm } = parse(params)?;
             comments::submit(&root, &daemon.stored(&root), event, confirm).await?
         }
@@ -583,7 +597,8 @@ async fn handle(
                 resolved,
                 confirm,
             } = parse(params)?;
-            comments::resolve(&pr_path(daemon, params)?, &thread, resolved, confirm).await?
+            let root = github_pr_path(daemon, params).await?;
+            comments::resolve(&root, &thread, resolved, confirm).await?
         }
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),

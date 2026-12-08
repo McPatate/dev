@@ -209,14 +209,143 @@ struct Pending {
     rule: Option<(Subject, String)>,
 }
 
-/// What a permission request tells of its tool call, for the rules: what it
-/// lacks is taken from the call's updates.
+/// What a permission request tells of its tool call, for the rules and the
+/// editors: what it lacks is taken from the call's updates.
 #[derive(Default)]
 pub struct Probe {
     pub tool_name: Option<String>,
     pub kind: Option<String>,
+    /// Its raw input.
     pub input: Option<Value>,
-    pub locations: Vec<String>,
+    /// `[{path, line?}]`
+    pub locations: Vec<Value>,
+    /// Its content (text, diffs, terminals), as ACP has it.
+    pub content: Vec<Value>,
+}
+
+/// The most characters a `dev/permission` forwards of the strings of a
+/// request's input and content, in all.
+const PERMISSION_TEXT: usize = 16_000;
+/// The most characters of one of those strings.
+const PERMISSION_STRING: usize = 4_000;
+/// The most items of an array, or members of an object, of those.
+const PERMISSION_ITEMS: usize = 64;
+/// How deep it goes in them.
+const PERMISSION_DEPTH: usize = 8;
+
+/// `value` cut to the bounds above, what is cut replaced or followed by a
+/// marker that says how much: a string ends with `…[truncated N chars]`, an
+/// array gets a last item `…[truncated N items]`, an object a member `…`.
+/// `budget` is what is left of [`PERMISSION_TEXT`]; `cut` tells whether
+/// anything was.
+fn bounded(value: &Value, depth: usize, budget: &mut usize, cut: &mut bool) -> Value {
+    match value {
+        Value::String(text) => {
+            let room = PERMISSION_STRING.min(*budget);
+            let length = text.chars().count();
+            if length <= room {
+                *budget -= length;
+                return value.clone();
+            }
+            *cut = true;
+            *budget -= room;
+            let kept: String = text.chars().take(room).collect();
+            format!("{kept}…[truncated {} chars]", length - room).into()
+        }
+        Value::Array(items) if depth < PERMISSION_DEPTH => {
+            let mut kept: Vec<Value> = items
+                .iter()
+                .take(PERMISSION_ITEMS)
+                .map(|item| bounded(item, depth + 1, budget, cut))
+                .collect();
+            if items.len() > PERMISSION_ITEMS {
+                *cut = true;
+                kept.push(format!("…[truncated {} items]", items.len() - PERMISSION_ITEMS).into());
+            }
+            kept.into()
+        }
+        Value::Object(members) if depth < PERMISSION_DEPTH => {
+            let mut kept: serde_json::Map<String, Value> = members
+                .iter()
+                .take(PERMISSION_ITEMS)
+                .map(|(key, member)| (key.clone(), bounded(member, depth + 1, budget, cut)))
+                .collect();
+            if members.len() > PERMISSION_ITEMS {
+                *cut = true;
+                let more = format!("[truncated {} members]", members.len() - PERMISSION_ITEMS);
+                kept.insert("…".to_owned(), more.into());
+            }
+            kept.into()
+        }
+        Value::Array(_) | Value::Object(_) => {
+            *cut = true;
+            "…[truncated: nested too deep]".into()
+        }
+        other => other.clone(),
+    }
+}
+
+impl Probe {
+    /// The paths of its locations.
+    fn paths(&self) -> Vec<String> {
+        self.locations
+            .iter()
+            .filter_map(|l| l["path"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// What a rule covering it would cover.
+    fn subject(&self) -> Option<Subject> {
+        Subject::of(
+            self.tool_name.as_deref(),
+            self.kind.as_deref(),
+            self.input.as_ref(),
+            &self.paths(),
+        )
+    }
+
+    /// Adds to the `dev/permission` params `params` what an editor shows of
+    /// the request besides its title, bounded: `tool_name`, `kind`,
+    /// `description` (the adapter's, from the input), `command` or `path` (what
+    /// `subject` narrows it to), `locations`, `content`, `input`, and
+    /// `truncated` when any of it was cut.
+    fn describe(&self, subject: Option<&Subject>, params: &mut Value) {
+        let mut budget = PERMISSION_TEXT;
+        let mut cut = false;
+        if let Some(name) = &self.tool_name {
+            params["tool_name"] = name.as_str().into();
+        }
+        if let Some(kind) = &self.kind {
+            params["kind"] = kind.as_str().into();
+        }
+        if let Some(subject) = subject {
+            for (key, value) in [("command", &subject.command), ("path", &subject.path)] {
+                if let Some(value) = value {
+                    params[key] = bounded(&value.as_str().into(), 0, &mut budget, &mut cut);
+                }
+            }
+        }
+        if let Some(description) = self
+            .input
+            .as_ref()
+            .and_then(|input| input["description"].as_str())
+            .filter(|d| !d.trim().is_empty())
+        {
+            params["description"] = bounded(&description.into(), 0, &mut budget, &mut cut);
+        }
+        if !self.locations.is_empty() {
+            params["locations"] = bounded(&self.locations.clone().into(), 0, &mut budget, &mut cut);
+        }
+        if !self.content.is_empty() {
+            params["content"] = bounded(&self.content.clone().into(), 0, &mut budget, &mut cut);
+        }
+        if let Some(input) = &self.input {
+            params["input"] = bounded(input, 0, &mut budget, &mut cut);
+        }
+        if cut {
+            params["truncated"] = true.into();
+        }
+    }
 }
 
 impl Conversation {
@@ -817,15 +946,20 @@ impl Conversation {
             .map(str::to_owned);
         let always = options.iter().any(|o| o["kind"] == "allow_always");
         let agent = state.agent().map(str::to_owned);
-        let subject = match (&once, &agent) {
-            (Some(_), Some(_)) if !always => state.subject(&tool_call_id, probe),
-            _ => None,
-        };
+        let probe = state.probe(&tool_call_id, probe);
+        let subject = probe.subject();
         let mut rule = None;
-        if let (Some(subject), Some(once), Some(agent)) = (subject, once, agent) {
+        if let (Some(subject), Some(once), Some(agent), false) =
+            (subject.clone(), once, agent, always)
+        {
             if let Some(found) = self.rules.find(&self.path, &agent, &subject) {
                 let text = format!("allowed by rule: {}", subject.describe());
-                let note = json!({ "kind": "note", "text": text, "rule": found });
+                let note = json!({
+                    "kind": "note",
+                    "text": text,
+                    "rule": found,
+                    "description": subject.short(),
+                });
                 state.push(&self.path, note);
                 drop(state);
                 tracing::info!(root = %self.path.display(), session = self.name(), tool_call_id, "allowed by rule {found}: {title}");
@@ -853,6 +987,7 @@ impl Conversation {
         if let Some(agent) = state.agent() {
             params["agent"] = agent.into();
         }
+        probe.describe(subject.as_ref(), &mut params);
         state.broadcast(&wire::notification("dev/permission", params.clone()));
         state.permissions.insert(
             id,
@@ -887,7 +1022,12 @@ impl Conversation {
                     .to_owned();
                 let rule = self.rules.add(&self.path, &agent, subject.clone());
                 let text = format!("always allowed from now on: {}", subject.describe());
-                self.push(json!({ "kind": "note", "text": text, "rule": rule }));
+                self.push(json!({
+                    "kind": "note",
+                    "text": text,
+                    "rule": rule,
+                    "description": subject.short(),
+                }));
                 Some(once)
             }
             (option_id, _) => option_id,
@@ -1272,9 +1412,9 @@ impl ConversationState {
         session
     }
 
-    /// What a rule covering the permission request about the tool call
-    /// `id` would cover, from `probe` and the call's updates.
-    fn subject(&self, id: &str, mut probe: Probe) -> Option<Subject> {
+    /// `probe`, of the permission request about the tool call `id`, with what
+    /// it lacks taken from the call's updates.
+    fn probe(&self, id: &str, mut probe: Probe) -> Probe {
         let logged = self
             .log
             .iter()
@@ -1285,20 +1425,10 @@ impl ConversationState {
             probe.tool_name = probe.tool_name.or_else(|| text("tool_name"));
             probe.kind = probe.kind.or_else(|| text("tool_kind"));
             if probe.locations.is_empty() {
-                probe.locations = logged["locations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|l| l["path"].as_str().map(str::to_owned))
-                    .collect();
+                probe.locations = logged["locations"].as_array().cloned().unwrap_or_default();
             }
         }
-        Subject::of(
-            probe.tool_name.as_deref(),
-            probe.kind.as_deref(),
-            probe.input.as_ref(),
-            &probe.locations,
-        )
+        probe
     }
 
     /// The `approvals` preference of the root's agent, if it has one.
