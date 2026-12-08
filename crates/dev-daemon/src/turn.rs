@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::changes::{self, Running};
-use crate::registry::AgentSpec;
+use crate::registry::{self, AgentSpec};
 use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Entry, Root, RootState, with_client_id};
@@ -221,13 +221,31 @@ async fn steer(
     sent.is_ok() && receiver.await.unwrap_or(false)
 }
 
-/// The agent a send runs with: the requested one, else the session's, else the default.
+/// The agent of the stored conversation of `state` when it cannot go on: none
+/// runs and the agent is no longer known or installed.
+fn unavailable(daemon: &Daemon, state: &RootState) -> Option<String> {
+    if state.session.is_some() {
+        return None;
+    }
+    let id = state.saved.agent.as_deref()?;
+    match daemon.registry.get(id) {
+        Some(spec) if registry::is_available(&spec.command[0]) => None,
+        _ => Some(id.to_owned()),
+    }
+}
+
+/// The agent a send runs with: the requested one, else the session's, else the
+/// default. A stored conversation with an agent that is [`unavailable`] counts
+/// as none, and so does asking for that agent.
 fn agent<'a>(
     daemon: &'a Daemon,
     state: &RootState,
     wanted: Option<&str>,
 ) -> Result<&'a AgentSpec, RpcError> {
-    let id = match (wanted, state.agent()) {
+    let gone = unavailable(daemon, state);
+    let wanted = wanted.filter(|wanted| gone.as_deref() != Some(*wanted));
+    let current = if gone.is_some() { None } else { state.agent() };
+    let id = match (wanted, current) {
         (Some(wanted), Some(current)) if wanted != current => {
             return Err(RpcError::new(format!(
                 "this root has a session with {current}; reset it to switch to {wanted}"
@@ -258,11 +276,29 @@ async fn prepare(
     queue_id: Option<u64>,
 ) -> Result<Prepared, RpcError> {
     let spec = {
-        let state = root.state();
+        let mut state = root.state();
         if state.epoch != epoch {
             return Err(RpcError::new("the session was reset"));
         }
-        agent(daemon, &state, params.agent.as_deref())?
+        let spec = agent(daemon, &state, params.agent.as_deref())?;
+        if let Some(gone) = unavailable(daemon, &state) {
+            let name = daemon
+                .registry
+                .get(&gone)
+                .map_or(gone.as_str(), |s| s.name.as_str());
+            let text = format!(
+                "{name} is no longer available: a new conversation starts with {}",
+                spec.name
+            );
+            tracing::warn!(root = %root.path.display(), "{text}");
+            // Its session id means nothing to another agent.
+            state.saved.agent = None;
+            state.saved.session_id = None;
+            state.saved.baseline = None;
+            state.save();
+            state.push(&root.path, json!({ "kind": "note", "text": text }));
+        }
+        spec
     };
     let diagnostics = params.diagnostics.filter(|d| !d.trim().is_empty());
     let (prompt, mut started, snapshot) = match note {

@@ -45,6 +45,8 @@ struct Tool {
     locations: Vec<Value>,
     status: String,
     subagent: bool,
+    /// Its line was printed while it ran.
+    announced: bool,
 }
 
 /// A subagent seen in the updates: a call of one of [`SUBAGENT_TOOLS`].
@@ -133,21 +135,27 @@ impl Tool {
         matches!(self.status.as_str(), "completed" | "failed")
     }
 
-    /// The title on one line, else its first location relative to `root`, else its id.
+    /// Its first location relative to `root`, with the number of the others, else
+    /// the title on one line, else its id.
     fn label(&self, root: &Path) -> String {
-        let title = flatten(&self.title);
-        if !title.is_empty() {
-            return title;
-        }
         let Some(location) = self.locations.first() else {
-            return self.id.clone();
+            let title = flatten(&self.title);
+            return if title.is_empty() {
+                self.id.clone()
+            } else {
+                title
+            };
         };
         let path = Path::new(location["path"].as_str().unwrap_or_default());
         let path = path.strip_prefix(root).unwrap_or(path).display();
-        match location["line"].as_u64() {
+        let mut label = match location["line"].as_u64() {
             Some(line) => format!("{path}:{line}"),
             None => path.to_string(),
+        };
+        if self.locations.len() > 1 {
+            label.push_str(&format!(" +{}", self.locations.len() - 1));
         }
+        label
     }
 }
 
@@ -215,15 +223,19 @@ impl<W: Write> Renderer<W> {
                     locations: update["locations"].as_array().cloned().unwrap_or_default(),
                     status: text("status").to_owned(),
                     subagent: SUBAGENT_TOOLS.contains(&text("tool_name")),
+                    announced: false,
                 });
                 let index = self.tools.len() - 1;
-                if live || self.tools[index].done() {
+                let tool = &self.tools[index];
+                if tool.subagent && !tool.done() {
+                    self.announce(index, live)
+                } else if live || tool.done() {
                     self.tool_line(index)
                 } else {
                     Ok(())
                 }
             }
-            "tool_call_update" => self.tool_call_update(update),
+            "tool_call_update" => self.tool_call_update(update, live),
             "compaction" => self.compaction(update, live),
             "queued" => {
                 let mut line = format!("+ queued #{} ({})", update["id"], text("mode"));
@@ -255,7 +267,7 @@ impl<W: Write> Renderer<W> {
     /// Announces the tool calls of the current turn that have not finished.
     pub fn running_tools(&mut self) -> io::Result<()> {
         for index in 0..self.tools.len() {
-            if !self.tools[index].done() {
+            if !self.tools[index].done() && !self.tools[index].announced {
                 self.tool_line(index)?;
             }
         }
@@ -346,7 +358,7 @@ impl<W: Write> Renderer<W> {
         Ok(())
     }
 
-    fn tool_call_update(&mut self, update: &Value) -> io::Result<()> {
+    fn tool_call_update(&mut self, update: &Value, live: bool) -> io::Result<()> {
         let id = update["id"].as_str().unwrap_or_default();
         let index = match self.tools.iter().position(|t| t.id == id) {
             Some(index) => index,
@@ -358,6 +370,7 @@ impl<W: Write> Renderer<W> {
                     locations: Vec::new(),
                     status: String::new(),
                     subagent: false,
+                    announced: false,
                 });
                 self.tools.len() - 1
             }
@@ -375,8 +388,24 @@ impl<W: Write> Renderer<W> {
         }
         if !was_done && tool.done() {
             self.tool_line(index)?;
+        } else if tool.subagent && !tool.done() {
+            self.announce(index, live)?;
         }
         Ok(())
+    }
+
+    /// Prints the line of the running subagent of tool call `index` once it has a
+    /// name, as it starts: live, or in a replay where it has not finished since.
+    fn announce(&mut self, index: usize, live: bool) -> io::Result<()> {
+        let tool = &self.tools[index];
+        let named =
+            !flatten(&tool.title).is_empty() && !SUBAGENT_TOOLS.contains(&tool.title.as_str());
+        let finished = self.subagents.get(&tool.id).is_some_and(|s| s.done);
+        if tool.announced || !named || (!live && finished) {
+            return Ok(());
+        }
+        self.tools[index].announced = true;
+        self.tool_line(index)
     }
 
     fn tool_line(&mut self, index: usize) -> io::Result<()> {

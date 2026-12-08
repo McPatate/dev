@@ -1159,6 +1159,74 @@ fn a_session_that_cannot_resume_is_replaced_with_a_notice() {
     assert_eq!(live.iter().filter(|u| u["kind"] == "error").count(), 1);
 }
 
+#[test]
+fn an_agent_failing_to_start_is_reported_readably() {
+    let fixture = Fixture::with_agent("failstart", " --fail-start");
+    let root = fixture.root().to_owned();
+    let (response, _) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "hi" }));
+    let message = error_message(&response);
+    assert_eq!(
+        message.lines().next(),
+        Some("agent connection failed: Authentication required"),
+        "{message}"
+    );
+    assert!(!message.contains('{'), "no JSON: {message}");
+}
+
+#[test]
+fn a_conversation_whose_agent_is_gone_goes_on_with_the_default_one() {
+    let mut fixture = Fixture::with_agent("gone", " --resume");
+    let root = fixture.root().to_owned();
+    let (response, _) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "first" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn");
+    fixture.client().call("dev/shutdown", json!({}));
+    fixture.daemon.0.wait().unwrap();
+
+    // `$DEV_AGENT_CMD` is unset and Claude Code is the only agent installed.
+    let bin = fixture.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(fake_agent(), bin.join("claude-agent-acp")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dev-daemon"));
+    command
+        .env("DEV_SOCKET", &fixture.socket)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env_remove("DEV_AGENT_CMD")
+        .env_remove("DEV_IDLE_STOP_SECS")
+        .stdin(Stdio::null());
+    fixture.daemon = Daemon(command.spawn().unwrap());
+
+    let (response, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(response["result"]["stop_reason"], "end_turn", "{response}");
+    let live = updates(&notifications);
+    assert_eq!(
+        (&live[0]["kind"], &live[0]["text"]),
+        (
+            &json!("note"),
+            &json!("custom is no longer available: a new conversation starts with Claude Code")
+        )
+    );
+    assert!(
+        live.iter().all(|u| u["kind"] != "error"),
+        "the old session id was not offered to the new agent: {live:#?}"
+    );
+    assert_eq!(subscribe(&fixture)["session"]["agent"], "claude");
+
+    let (_, notifications) = fixture
+        .client()
+        .turn(json!({ "root": root, "raw": true, "note": "third" }));
+    let notes = updates(&notifications);
+    assert!(
+        notes.iter().all(|u| u["kind"] != "note"),
+        "one note: {notes:#?}"
+    );
+}
+
 fn changes(client: &mut Client, root: &str, all: bool) -> Vec<Value> {
     let result = client.call("dev/changes", json!({ "root": root, "all": all }));
     result["segments"].as_array().unwrap().clone()
@@ -2179,7 +2247,9 @@ fn an_idle_agent_is_stopped_and_its_session_resumed() {
         (&last["kind"], &last["text"]),
         (
             &json!("note"),
-            &json!("custom stopped after 1 s of inactivity; the next prompt resumes it")
+            &json!(
+                "Custom ($DEV_AGENT_CMD) stopped after 1 s of inactivity; the next prompt resumes it"
+            )
         )
     );
 

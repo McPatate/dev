@@ -42,10 +42,13 @@ pub struct Running {
     pub title: String,
 }
 
-/// A segment title from a send's note: its first line, cut to [`TITLE`] chars.
+/// A segment title from a send's note: the first line of its own prose, cut to
+/// [`TITLE`] chars. Fenced blocks, blockquotes and `path:12-30` references are what
+/// the editor adds around a selection; the first line is taken when there is nothing else.
 pub fn title(note: Option<&str>) -> String {
-    let line = note
-        .and_then(|note| note.lines().map(str::trim).find(|line| !line.is_empty()))
+    let note = note.unwrap_or_default();
+    let line = prose(note)
+        .or_else(|| note.lines().map(str::trim).find(|line| !line.is_empty()))
         .unwrap_or("sketch");
     let line: String = line
         .chars()
@@ -57,6 +60,37 @@ pub fn title(note: Option<&str>) -> String {
     let mut cut: String = line.chars().take(TITLE - 1).collect();
     cut.push('…');
     cut
+}
+
+/// The first non-blank line of `note` outside fenced blocks, blockquotes and
+/// reference lines.
+fn prose(note: &str) -> Option<&str> {
+    let mut fence: Option<(char, usize)> = None;
+    for line in note.lines().map(str::trim) {
+        let marker = line.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = marker.map_or(0, |c| line.chars().take_while(|&x| x == c).count());
+        match (fence, marker) {
+            (Some((c, open)), Some(m)) if m == c && run >= open && run == line.len() => {
+                fence = None;
+            }
+            (Some(_), _) => {}
+            (None, Some(m)) if run >= 3 => fence = Some((m, run)),
+            _ if line.is_empty() || line.starts_with('>') || is_reference(line) => {}
+            _ => return Some(line),
+        }
+    }
+    None
+}
+
+/// Whether `line` is a `path:line` or `path:first-last` reference.
+fn is_reference(line: &str) -> bool {
+    let Some((path, lines)) = line.rsplit_once(':') else {
+        return false;
+    };
+    let mut bounds = lines.splitn(2, '-');
+    !path.is_empty()
+        && !path.contains(char::is_whitespace)
+        && bounds.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Serializes the snapshots and chain updates of a git dir, which roots may share.
@@ -375,4 +409,31 @@ fn segment(entry: &str) -> Option<Value> {
         segment["title"] = message.lines().next()?.into();
     }
     Some(segment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_skip_what_the_editor_adds() {
+        assert_eq!(title(Some("\n  fix it  \nmore")), "fix it");
+        assert_eq!(title(None), "sketch");
+        let hunk = "```diff\n--- a/x\n+++ b/x\n-old\n```\n\nwhy is this here?";
+        assert_eq!(title(Some(hunk)), "why is this here?");
+        let selection = "about this:\n\nsrc/q.lua:1-2\n````lua\n```x```\n````\n";
+        assert_eq!(title(Some(selection)), "about this:");
+        let after = "src/q.lua:1-2\n````lua\ns = [[\n```x```\n````\n\nexplain";
+        assert_eq!(title(Some(after)), "explain");
+        assert_eq!(
+            title(Some("> quoted\n>\n> text\nsrc/a.rs:3\nreply")),
+            "reply"
+        );
+        assert_eq!(title(Some("```diff\n-a\n```")), "```diff");
+        assert_eq!(title(Some("> only a quote")), "> only a quote");
+        assert_eq!(
+            title(Some("see main.rs:12 for it")),
+            "see main.rs:12 for it"
+        );
+    }
 }

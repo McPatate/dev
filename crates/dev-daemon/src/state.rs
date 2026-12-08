@@ -358,7 +358,7 @@ impl Root {
                 };
                 let text = format!(
                     "{} stopped after {idle} of inactivity; the next prompt resumes it",
-                    session.agent
+                    session.name
                 );
                 state.push(&self.path, json!({ "kind": "note", "text": text }));
             }

@@ -573,6 +573,7 @@ async fn main() {
     let steering = !flag("--no-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
     let (legacy_compaction, with_commands) = (flag("--legacy-compaction"), flag("--commands"));
+    let fail_start = flag("--fail-start");
     let session_set_up = move |cx: &ConnectionTo<Client>, id: SessionId| {
         if with_commands {
             cx.send_notification(SessionNotification::new(id, commands(false)))?;
@@ -614,6 +615,15 @@ async fn main() {
             {
                 let state = state.clone();
                 async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                    if fail_start {
+                        eprintln!("fake-agent: not logged in");
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::new(-32000, "Authentication required")
+                                .data(
+                                    json!({ "authMethods": [{ "id": "login", "name": "Log in" }] }),
+                                ),
+                        );
+                    }
                     let id = SessionId::new(format!("fake-session-{}", std::process::id()));
                     let options = {
                         let mut state = state.lock().unwrap();

@@ -32,6 +32,8 @@ const STDERR_TAIL: usize = 20;
 /// A live agent process for one root. Dropping it kills the agent's process group.
 pub struct Session {
     pub agent: String,
+    /// The agent's display name, as the registry has it.
+    pub name: String,
     pub generation: u64,
     /// Set once `initialize` and the session setup succeeded.
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
@@ -172,6 +174,7 @@ pub fn spawn(
 
     let session = Session {
         agent: spec.id.clone(),
+        name: spec.name.clone(),
         generation,
         conn: None,
         steering: false,
@@ -344,7 +347,10 @@ async fn drive(
         .collect();
     let mut message = match result {
         Ok(()) => format!("agent exited ({status})"),
-        Err(error) => format!("agent connection failed: {error}"),
+        Err(error) => {
+            tracing::warn!(root = %root.path.display(), "agent connection failed: {error}");
+            format!("agent connection failed: {}", readable(&error))
+        }
     };
     if !tail.is_empty() {
         message.push('\n');
@@ -355,6 +361,28 @@ async fn drive(
         let _ = ready.send(Err(message.clone()));
     }
     root.session_died(generation, &message);
+}
+
+/// Longest `data` of an error shown with its message.
+const ERROR_DATA: usize = 200;
+
+/// A JSON-RPC error from the agent as one would say it: its message, then its
+/// `data` when that is a short string (the rest only goes to the daemon's log).
+fn readable(error: &agent_client_protocol::Error) -> String {
+    let mut text = if error.message.is_empty() {
+        format!("error {}", i32::from(error.code))
+    } else {
+        error.message.clone()
+    };
+    if let Some(Value::String(data)) = &error.data
+        && !data.trim().is_empty()
+        && data.len() <= ERROR_DATA
+        && !data.contains('\n')
+    {
+        text.push_str(": ");
+        text.push_str(data.trim());
+    }
+    text
 }
 
 type Options = Option<Vec<SessionConfigOption>>;
@@ -374,7 +402,7 @@ async fn continue_session(
             .block_task()
             .await
             .map(|resumed| ("session/resume", resumed.config_options))
-            .map_err(|error| format!("session/resume failed: {error}"));
+            .map_err(|error| format!("session/resume failed: {}", readable(&error)));
     }
     if !capabilities.load_session {
         return Err("the agent cannot resume sessions".into());
@@ -387,7 +415,7 @@ async fn continue_session(
     replaying.store(false, Ordering::Relaxed);
     loaded
         .map(|loaded| ("session/load", loaded.config_options))
-        .map_err(|error| format!("session/load failed: {error}"))
+        .map_err(|error| format!("session/load failed: {}", readable(&error)))
 }
 
 fn find<'a>(
@@ -712,4 +740,29 @@ pub fn map_update(update: SessionUpdate) -> Option<Value> {
         }),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_read_as_their_message() {
+        let error =
+            |data: Value| agent_client_protocol::Error::new(-32603, "Internal error").data(data);
+        assert_eq!(
+            readable(&error(json!("token expired"))),
+            "Internal error: token expired"
+        );
+        assert_eq!(
+            readable(&error(json!({ "details": "x" }))),
+            "Internal error"
+        );
+        assert_eq!(readable(&error(json!("a\nb"))), "Internal error");
+        assert_eq!(readable(&error(json!("x".repeat(500)))), "Internal error");
+        assert_eq!(
+            readable(&agent_client_protocol::Error::new(-32000, "")),
+            "error -32000"
+        );
+    }
 }

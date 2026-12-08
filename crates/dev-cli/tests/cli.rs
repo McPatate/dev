@@ -318,7 +318,7 @@ fn ps_and_logs() {
     assert_eq!(
         stdout,
         "❯ say hi\n  briefly\n┊ thinking\nECHO:say hi\nbriefly\nworking on it\n\
-         PERMISSION:allow\n\n✓ edit  Write agent_output.txt\n"
+         PERMISSION:allow\n\n✓ edit  agent_output.txt:1\n"
     );
 
     let mut from_subdir = fixture.dev(&["logs"]);
@@ -346,7 +346,7 @@ fn logs_of_subagents() {
         second,
         "[subagent] again\n┊ thinking\nECHO:[subagent] again\nworking on it\nPERMISSION:allow\n\n\
          ✓ subagent  Explore the code  (2 tool calls)\n\nsubagent reported\n\n\
-         ✓ edit  Write agent_output.txt\n"
+         ✓ edit  agent_output.txt:1\n"
     );
     assert!(!stdout.contains("SUB:"), "{stdout}");
 
@@ -404,6 +404,55 @@ fn ps_lists_running_subagents() {
     }
     let (_, stdout, _) = run(fixture.dev(&["ps"]));
     assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+#[test]
+fn logs_show_a_running_subagent() {
+    let fixture = Fixture::new("runsub");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[subagent] go" }),
+    );
+    let permission = loop {
+        let message = client.read();
+        if message["method"] == "dev/permission" {
+            break message["params"].clone();
+        }
+    };
+    let running = "▸ subagent  Explore the code";
+    let (output, stdout, stderr) = run(fixture.dev(&["logs", "-p", root]));
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.lines().any(|line| line == running), "{stdout}");
+
+    let mut follow = fixture.dev(&["logs", "-f", "-p", root]);
+    let mut child = follow.stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = Lines::new(child.stdout.take().unwrap());
+    lines.wait_for("? permission requested: Write agent_output.txt", 1);
+    client.send(
+        "dev/permissionReply",
+        json!({ "root": root, "id": permission["id"], "option_id": "allow" }),
+    );
+    loop {
+        let message = client.read();
+        if message["id"] == send && message.get("method").is_none() {
+            break;
+        }
+    }
+    lines.wait_for("✓ edit  agent_output.txt:1", 1);
+    assert_eq!(client.call("dev/shutdown", json!({}))["result"], json!({}));
+    lines.wait_for_end();
+    let seen: Vec<&str> = lines.seen.iter().map(String::as_str).collect();
+    let at = |wanted: &str| seen.iter().position(|line| *line == wanted);
+    assert_eq!(
+        seen.iter().filter(|line| **line == running).count(),
+        1,
+        "printed once as it runs: {seen:#?}"
+    );
+    let done = at("✓ subagent  Explore the code  (2 tool calls)");
+    assert!(at(running) < done && done.is_some(), "{seen:#?}");
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -488,7 +537,7 @@ fn logs_follow() {
         .spawn()
         .unwrap();
     let mut lines = Lines::new(child.stdout.take().unwrap());
-    let done = "✓ edit  Write agent_output.txt";
+    let done = "✓ edit  agent_output.txt:1";
     // The replay's last line: from here on the CLI is subscribed.
     lines.wait_for(done, 1);
     let replayed = lines.seen.len();
@@ -506,7 +555,7 @@ fn logs_follow() {
             "ECHO:second",
             "working on it",
             "",
-            "▸ edit  Write agent_output.txt",
+            "▸ edit  agent_output.txt:1",
             "? permission requested: Write agent_output.txt",
             "",
             "PERMISSION:allow",
@@ -602,7 +651,7 @@ fn logs_show_compactions_in_one_line() {
     let mut follow = fixture.dev(&["logs", "-f", "-p", root]);
     let mut child = follow.stdout(Stdio::piped()).spawn().unwrap();
     let mut lines = Lines::new(child.stdout.take().unwrap());
-    lines.wait_for("✓ edit  Write agent_output.txt", 1);
+    lines.wait_for("✓ edit  agent_output.txt:1", 1);
     let replayed = lines.seen.len();
     client.turn(root, "/compact");
     client.turn(root, "/compact [fail]");
