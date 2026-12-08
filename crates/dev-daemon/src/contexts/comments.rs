@@ -13,8 +13,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::gh;
-use super::review::{context_number, merge_base};
+use super::review::merge_base;
+use super::{Gh, of};
 use crate::changes::relative;
 use crate::snapshot::Repo;
 use crate::store;
@@ -198,11 +198,21 @@ struct Number {
 
 /// The PR of `root`: its context's, else that of its branch, which `gh` looks up.
 async fn pr_number(root: &Path) -> Result<u64, RpcError> {
-    if let Some(number) = context_number(root) {
-        return Ok(number);
+    if let Some(context) = of(root) {
+        return context.number.ok_or_else(|| {
+            RpcError::new("this context has no PR yet: create it with dev/context/createPr")
+        });
     }
-    let found: Number = gh::json(root, &["pr", "view", "--json", "number"]).await?;
+    let found: Number = Gh::new(root, None)
+        .json(&["pr", "view", "--json", "number"])
+        .await?;
     Ok(found.number)
+}
+
+/// The repository `gh` is to use for `root`: its context's, else the one `gh`
+/// finds from `root`'s remotes.
+fn repo_of(root: &Path) -> Option<String> {
+    of(root).map(|context| context.repo)
 }
 
 async fn repo(root: &Path) -> Result<Repo, RpcError> {
@@ -238,6 +248,8 @@ fn comment_entry(node: &Value) -> Value {
 
 /// The `dev/pr/threads` result of PR `number`, all pages of it.
 async fn fetch(root: &Path, number: u64) -> Result<Value, RpcError> {
+    let repo = repo_of(root);
+    let gh = Gh::new(root, repo.as_deref());
     let number_arg = format!("number={number}");
     let query = format!("query={THREADS}");
     let mut cursors: [Option<String>; 2] = [None, None];
@@ -276,7 +288,7 @@ async fn fetch(root: &Path, number: u64) -> Result<Value, RpcError> {
             args.extend(["-f", after.as_str()]);
         }
         args.extend(["-f", &query]);
-        let answer: Value = gh::json(root, &args).await?;
+        let answer: Value = gh.json(&args).await?;
         let pr = &answer["data"]["repository"]["pullRequest"];
         if pr.is_null() {
             return Err(RpcError::new(format!(
@@ -309,7 +321,7 @@ async fn fetch(root: &Path, number: u64) -> Result<Value, RpcError> {
                 "-f",
                 &format!("query={MORE_COMMENTS}"),
             ];
-            let answer: Value = gh::json(root, &args).await?;
+            let answer: Value = gh.json(&args).await?;
             let found;
             (found, next) = page(&answer["data"]["node"]["comments"]);
             comments.extend(found);
@@ -353,7 +365,12 @@ async fn fetch(root: &Path, number: u64) -> Result<Value, RpcError> {
     }))
 }
 
-async fn refetch(root: &Path, number: u64) -> Result<Value, RpcError> {
+/// The threads last fetched for `root`, if they were.
+pub(super) fn cached(root: &Path) -> Option<Value> {
+    fetched().get(root).map(|(_, result)| result.clone())
+}
+
+pub(super) async fn refetch(root: &Path, number: u64) -> Result<Value, RpcError> {
     let result = fetch(root, number).await?;
     fetched().insert(root.to_path_buf(), (number, result.clone()));
     Ok(result)
@@ -657,6 +674,8 @@ async fn post(
     event: Event,
     pending: &Pending,
 ) -> Result<String, RpcError> {
+    let repo = repo_of(root);
+    let gh = Gh::new(root, repo.as_deref());
     let reviews = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
     let (replies, comments): (Vec<&Comment>, Vec<&Comment>) = pending
         .comments
@@ -685,7 +704,8 @@ async fn post(
     let post = ["api", "--method", "POST", &reviews, "--input", "-"];
     if comments.is_empty() && replies.is_empty() {
         review["event"] = json!(event);
-        let posted: Review = gh::send(root, &post, &review)
+        let posted: Review = gh
+            .send(&post, &review)
             .await
             .map_err(|error| RpcError::new(format!("nothing was posted: {}", error.message)))?;
         return Ok(posted.html_url);
@@ -695,17 +715,19 @@ async fn post(
     if !comments.is_empty() {
         review["comments"] = comments.into();
     }
-    let draft: Review = gh::send(root, &post, &review)
+    let draft: Review = gh
+        .send(&post, &review)
         .await
         .map_err(|error| RpcError::new(format!("nothing was posted: {}", error.message)))?;
     let published = async {
         if !replies.is_empty() {
             let mutation = replying(&draft.node_id, &replies);
-            gh::send::<Value>(root, &["api", "graphql", "--input", "-"], &mutation).await?;
+            gh.send::<Value>(&["api", "graphql", "--input", "-"], &mutation)
+                .await?;
         }
         let events = format!("{reviews}/{}/events", draft.id);
         let args = ["api", "--method", "POST", &events, "--input", "-"];
-        gh::send::<Review>(root, &args, &json!({ "event": event })).await
+        gh.send::<Review>(&args, &json!({ "event": event })).await
     }
     .await;
     let error = match published {
@@ -713,7 +735,9 @@ async fn post(
         Err(error) => error.message,
     };
     let draft_path = format!("{reviews}/{}", draft.id);
-    let deleted = gh::json::<Value>(root, &["api", "--method", "DELETE", &draft_path]).await;
+    let deleted = gh
+        .json::<Value>(&["api", "--method", "DELETE", &draft_path])
+        .await;
     Err(RpcError::new(match deleted {
         Ok(_) => format!("nothing was posted: {error}"),
         Err(left) => format!(
@@ -764,7 +788,10 @@ pub async fn resolve(
         "query=mutation($id: ID!) {{ {mutation}(input: {{threadId: $id}}) {{ thread {{ id isResolved }} }} }}"
     );
     let id = format!("id={thread}");
-    let answer: Value = gh::json(root, &["api", "graphql", "-f", &id, "-f", &query]).await?;
+    let repo = repo_of(root);
+    let answer: Value = Gh::new(root, repo.as_deref())
+        .json(&["api", "graphql", "-f", &id, "-f", &query])
+        .await?;
     let now = answer["data"][mutation]["thread"]["isResolved"]
         .as_bool()
         .unwrap_or(resolved);

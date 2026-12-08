@@ -11,7 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes;
-use crate::contexts::{self, comments, review as pr};
+use crate::contexts::{self, comments, poll, review as pr};
 use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
@@ -125,8 +125,7 @@ struct PrApprove {
 }
 
 #[derive(Deserialize)]
-struct Context {
-    number: u64,
+struct Remove {
     #[serde(default)]
     force: bool,
 }
@@ -268,6 +267,7 @@ async fn handle(
             let root = daemon.root(&root_path(params)?);
             changes::count(&root).await;
             root.subscribe(conn, outbox, id);
+            daemon.github.subscribed();
             return Ok(None);
         }
         "dev/send" => {
@@ -337,17 +337,20 @@ async fn handle(
             changes::saved(&root, &repo(&root).await?, &path, before.as_deref()).await?;
             json!({})
         }
-        "dev/prs" => contexts::prs(&root_path(params)?).await?,
-        "dev/contexts" => contexts::contexts(&root_path(params)?).await?,
-        "dev/context/open" => {
-            let Context { number, .. } = parse(params)?;
-            contexts::open(&root_path(params)?, number).await?
+        "dev/prs" => {
+            let Threads { refresh } = parse(params)?;
+            poll::prs(daemon, conn, outbox, refresh).await?
         }
+        "dev/contexts" => contexts::contexts(daemon).await?,
+        "dev/context/open" => contexts::open(daemon, outbox, parse(params)?).await?,
         "dev/context/remove" => {
-            let Context { number, force } = parse(params)?;
-            contexts::remove(daemon, &root_path(params)?, number, force).await?
+            let Remove { force } = parse(params)?;
+            contexts::remove(daemon, &root_path(params)?, force).await?
         }
-        "dev/context/sweep" => contexts::sweep(daemon, &root_path(params)?).await?,
+        "dev/context/sweep" => contexts::sweep(daemon).await?,
+        "dev/context/createPr" => {
+            contexts::create_pr(daemon, &root_path(params)?, parse(params)?).await?
+        }
         "dev/pr/review" => {
             let root = root_path(params)?;
             pr::review(&root, &pr_repo(&root).await?).await?

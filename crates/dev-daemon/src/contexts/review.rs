@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{base_remote, number, stored};
+use super::{base_remote, of, stored};
 use crate::changes::{self, Approved, Edit};
 use crate::snapshot::Repo;
 use crate::wire::RpcError;
@@ -167,13 +167,6 @@ async fn raw(repo: &Repo, from: &str, to: &str) -> Result<Vec<Edit>> {
     Ok(edits)
 }
 
-/// The PR number of a context root.
-pub(super) fn context_number(root: &Path) -> Option<u64> {
-    root.ancestors()
-        .find(|dir| dir.parent().and_then(Path::file_name) == Some(OsStr::new(super::DIR)))
-        .and_then(number)
-}
-
 /// `dev/pr/review`: the files that differ from the viewed state to a snapshot of
 /// the work tree, which `dev/pr/reviewFile` then reads.
 pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
@@ -208,7 +201,7 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
         })
         .collect();
     let mut result = json!({ "base": base, "files": files, "hunks": changes::total(&changes) });
-    if let Some(number) = context_number(root) {
+    if let Some(number) = of(root).and_then(|context| context.number) {
         result["number"] = number.into();
     }
     Ok(result)

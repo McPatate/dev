@@ -181,6 +181,7 @@ impl Fixture {
         let (daemon, agent) = daemon_and_agent();
         let daemon = Command::new(daemon)
             .env("DEV_SOCKET", &socket)
+            .env("DEV_DATA_DIR", dir.join("data"))
             .env("DEV_AGENT_CMD", format!("{}{args}", agent.display()))
             .stdin(Stdio::null())
             .spawn()
@@ -220,6 +221,7 @@ fn dev(socket: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .env("DEV_SOCKET", socket)
+        .env("DEV_DATA_DIR", socket.with_file_name("data"))
         .stdin(Stdio::null());
     command
 }

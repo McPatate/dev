@@ -1,6 +1,7 @@
-//! PR contexts and the PR review, against local bare repositories playing GitHub
+//! Contexts and the PR review, against local bare repositories playing GitHub
 //! (`gh/acme/widget.git` the base, `gh/alice/widget.git` a fork) and a fake `gh`
-//! answering from canned JSON and recording what it was asked.
+//! answering from canned JSON and recording what it was asked. The daemon's
+//! data and state dirs are the fixture's own.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -185,13 +186,17 @@ impl Drop for Daemon {
     }
 }
 
-/// A fixture: GitHub as bare repositories, the user's clone of the base, a fake
-/// `gh` and a daemon.
+/// A fixture: GitHub as bare repositories, a clone of the base the user has
+/// (which contexts have nothing to do with), a fake `gh` and a daemon.
 struct Hub {
     dir: PathBuf,
     base: PathBuf,
     fork: PathBuf,
     clone: PathBuf,
+    /// The daemon's data dir.
+    data: PathBuf,
+    /// Seconds between polls of the PR list and of the contexts' PRs.
+    polls: (f64, f64),
     /// The fake `gh`'s answers, and its `argv` record.
     answers: PathBuf,
     socket: PathBuf,
@@ -224,12 +229,21 @@ impl Hub {
             base,
             fork,
             clone,
+            data: dir.join("data"),
+            polls: (3600.0, 3600.0),
             answers,
             socket: dir.join("d.sock"),
             daemon: None,
             dir,
         };
         hub.git(&hub.base, &["init", "-q", "--bare"]);
+        // As GitHub does: partial clones, and their fetches of a blob by id.
+        for (key, value) in [
+            ("uploadpack.allowFilter", "true"),
+            ("uploadpack.allowAnySHA1InWant", "true"),
+        ] {
+            hub.git(&hub.base, &["config", key, value]);
+        }
         hub.git(&seed, &["init", "-q"]);
         std::fs::write(seed.join("README"), "hello\n").unwrap();
         std::fs::write(seed.join("lib.txt"), LIB).unwrap();
@@ -245,6 +259,11 @@ impl Hub {
                 base_url,
                 hub.fork.to_str().unwrap(),
             ],
+        );
+        hub.git(&hub.fork, &["config", "uploadpack.allowFilter", "true"]);
+        hub.git(
+            &hub.fork,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
         );
 
         // #1, same repository: `feature`, by Ada then Bob.
@@ -300,23 +319,43 @@ impl Hub {
         hub.answer("view-2", &view("patch", "alice", true, true));
         hub.answer("view-3", &view("main", "alice", true, false));
         hub.answer("view-4", &view("topic", "acme", false, false));
+        hub.answer(
+            "repo",
+            &json!({
+                "nameWithOwner": "acme/widget",
+                "url": hub.base,
+                "sshUrl": "git@nowhere.invalid:acme/widget.git",
+                "defaultBranchRef": { "name": "main" },
+            }),
+        );
 
-        // Each answer is `<key>.json`; `fail-<key>` makes that call fail with its text.
+        // Each answer is `<key>.json`; `fail-<key>` makes that call fail with its
+        // text. `api -i` is a conditional GET: `<key>.etag` is the answer's ETag,
+        // and a request with it gets `304`.
         let gh = format!(
             "#!/bin/sh\nd='{}'\nprintf '%s\\n' \"$*\" >> \"$d/argv\"\n\
              case \"$*\" in *'--input -'*) {{ cat; echo; }} >> \"$d/stdin\" ;; esac\n\
              if [ -f \"$d/fail\" ]; then cat \"$d/fail\" >&2; exit \"$(cat \"$d/fail-code\")\"; fi\n\
              case \"$*\" in\n\
-             *'--author @me'*) k=mine ;;\n\
-             *'review-requested:@me'*) k=review ;;\n\
+             'config get '*) echo https; exit 0 ;;\n\
+             'api -i '*)\n\
+               case \"$*\" in *'/comments'*) k=pull-comments ;; *'pulls?head='*) k=pulls-head ;; *) k=pull ;; esac\n\
+               e=$(cat \"$d/$k.etag\" 2>/dev/null)\n\
+               case \"$*\" in *\"If-None-Match: $e\") printf 'HTTP/2.0 304 Not Modified\\n\\n'; echo 'gh: HTTP 304' >&2; exit 1 ;; esac\n\
+               printf 'HTTP/2.0 200 OK\\nEtag: %s\\n\\n' \"$e\"; cat \"$d/$k.json\"; exit 0 ;;\n\
+             esac\n\
+             case \"$*\" in\n\
+             'repo view '*) k=repo ;;\n\
              'pr view --json number') k=current ;;\n\
              'pr view '*) k=\"view-$3\" ;;\n\
+             *'search(query'*) k=search ;;\n\
              *'-f threads=t1'*) k=threads-2 ;;\n\
              *reviewThreads*) k=threads ;;\n\
              *'node(id:'*) k=comments-2 ;;\n\
              *'ReviewThread(input'*) k=resolve ;;\n\
              'api graphql --input -') k=replies ;;\n\
              'api --method POST '*'/events --input -') k=submitted ;;\n\
+             'api --method POST repos/'*'/pulls --input -') k=created ;;\n\
              'api --method POST '*) k=draft ;;\n\
              'api --method DELETE '*) k=deleted ;;\n\
              'api graphql '*) k=graphql ;;\n\
@@ -338,6 +377,9 @@ impl Hub {
     fn start(&mut self, path: &str) {
         let child = Command::new(env!("CARGO_BIN_EXE_dev-daemon"))
             .env("DEV_SOCKET", &self.socket)
+            .env("DEV_DATA_DIR", &self.data)
+            .env("DEV_PRS_POLL_SECS", self.polls.0.to_string())
+            .env("DEV_PR_POLL_SECS", self.polls.1.to_string())
             .env("DEV_AGENT_CMD", fake_agent())
             .env("PATH", path)
             .env("GIT_CONFIG_GLOBAL", self.dir.join("gitconfig"))
@@ -396,23 +438,24 @@ impl Hub {
     }
 
     fn context(&self, number: u64) -> PathBuf {
-        self.clone.join(format!(".dev/pr-{number}"))
+        self.data.join(format!("worktrees/acme/widget/pr-{number}"))
+    }
+
+    /// The daemon's clone of `acme/widget`.
+    fn bare(&self) -> PathBuf {
+        self.data.join("repos/acme/widget")
     }
 
     fn open(&self, client: &mut Client, number: u64) -> PathBuf {
         let opened = client.call(
             "dev/context/open",
-            json!({ "root": self.root(), "number": number }),
+            json!({ "repo": "acme/widget", "number": number }),
         );
         PathBuf::from(opened["path"].as_str().unwrap())
     }
 
-    fn exclude(&self) -> String {
-        std::fs::read_to_string(self.clone.join(".git/info/exclude")).unwrap_or_default()
-    }
-
     fn config(&self, key: &str) -> String {
-        self.git(&self.clone, &["config", "--get", key])
+        self.git(&self.bare(), &["config", "--get", key])
             .trim()
             .to_owned()
     }
@@ -425,106 +468,67 @@ impl Drop for Hub {
     }
 }
 
-fn dev_lines(exclude: &str) -> usize {
-    exclude.lines().filter(|line| line.contains(".dev")).count()
-}
-
-#[test]
-fn dev_is_excluded_once_and_shared_by_worktrees() {
-    let mut hub = Hub::new("ctx-exclude");
-    let mut client = hub.client();
-    let root = hub.root().to_owned();
-    client.call("dev/contexts", json!({ "root": root }));
-    assert!(hub.exclude().ends_with("/.dev/\n"), "{}", hub.exclude());
-    client.call("dev/contexts", json!({ "root": root }));
-    let path = std::env::var("PATH").unwrap();
-    hub.restart(&path);
-    let mut client = hub.client();
-    client.call("dev/contexts", json!({ "root": root }));
-    assert_eq!(dev_lines(&hub.exclude()), 1);
-    let log = std::fs::read_to_string(hub.dir.join("daemon.log")).unwrap();
-    assert_eq!(log.matches(".dev/ is now ignored").count(), 1, "{log}");
-
-    // A linked worktree shares the main clone's exclude.
-    let linked = hub.dir.join("linked");
-    hub.git(
-        &hub.clone,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "other",
-            linked.to_str().unwrap(),
-        ],
-    );
-    client.call("dev/contexts", json!({ "root": linked }));
-    assert_eq!(dev_lines(&hub.exclude()), 1);
-    hub.git(&linked, &["check-ignore", "-q", ".dev/"]);
-
-    // An ignore the user has is enough, wherever it is.
-    let other = hub.dir.join("other");
-    std::fs::create_dir(&other).unwrap();
-    hub.git(&other, &["init", "-q"]);
-    std::fs::write(other.join(".gitignore"), "target/\n.dev\n").unwrap();
-    client.call("dev/contexts", json!({ "root": other }));
-    let exclude = std::fs::read_to_string(other.join(".git/info/exclude")).unwrap();
-    assert_eq!(dev_lines(&exclude), 0);
-    assert_eq!(
-        std::fs::read_to_string(other.join(".gitignore")).unwrap(),
-        "target/\n.dev\n"
-    );
-    let third = hub.dir.join("third");
-    std::fs::create_dir(&third).unwrap();
-    hub.git(&third, &["init", "-q"]);
-    std::fs::write(third.join(".git/info/exclude"), "*.log\n.dev/").unwrap();
-    client.call("dev/contexts", json!({ "root": third }));
-    let exclude = std::fs::read_to_string(third.join(".git/info/exclude")).unwrap();
-    assert_eq!(exclude, "*.log\n.dev/");
-}
-
-fn listed(number: u64, title: &str, author: &str, updated: &str) -> Value {
+/// A PR as GitHub's search gives it.
+fn found(repo: &str, number: u64, title: &str, author: &str, updated: &str) -> Value {
     json!({
         "number": number,
         "title": title,
-        "author": { "id": "U", "is_bot": false, "login": author, "name": author },
+        "isDraft": number == 3,
         "headRefName": format!("branch-{number}"),
         "baseRefName": "main",
-        "isDraft": number == 3,
         "updatedAt": updated,
-        "url": format!("https://github.com/acme/widget/pull/{number}"),
+        "url": format!("https://github.com/{repo}/pull/{number}"),
+        "author": { "login": author },
+        "repository": { "nameWithOwner": repo },
     })
 }
 
+fn search(authored: Vec<Value>, requested: Vec<Value>, assigned: Vec<Value>) -> Value {
+    let found = |nodes: Vec<Value>| json!({ "issueCount": nodes.len(), "nodes": nodes });
+    json!({ "data": {
+        "authored": found(authored),
+        "review_requested": found(requested),
+        "assigned": found(assigned),
+    } })
+}
+
 #[test]
-fn prs_merges_mine_and_review_requests() {
+fn prs_are_listed_across_github_from_a_cache() {
     let hub = Hub::new("ctx-prs");
     let mut client = hub.client();
     hub.answer(
-        "mine",
-        &json!([
-            listed(1, "Feature", "me", "2026-12-01T10:00:00Z"),
-            listed(3, "Draft", "me", "2026-11-01T10:00:00Z"),
-        ]),
-    );
-    hub.answer(
-        "review",
-        &json!([
-            listed(2, "Patch", "alice", "2026-12-05T10:00:00Z"),
-            listed(3, "Draft", "me", "2026-11-01T10:00:00Z"),
-        ]),
+        "search",
+        &search(
+            vec![
+                found("acme/widget", 1, "Feature", "me", "2026-12-01T10:00:00Z"),
+                found("acme/widget", 3, "Draft", "me", "2026-11-01T10:00:00Z"),
+            ],
+            vec![
+                found("bob/gadget", 2, "Patch", "bob", "2026-12-05T10:00:00Z"),
+                found("acme/widget", 3, "Draft", "me", "2026-11-01T10:00:00Z"),
+            ],
+            vec![found(
+                "acme/widget",
+                3,
+                "Draft",
+                "me",
+                "2026-11-01T10:00:00Z",
+            )],
+        ),
     );
     hub.open(&mut client, 1);
-    let prs = client.call("dev/prs", json!({ "root": hub.root() }));
-    let summary: Vec<(u64, bool, bool, bool)> = prs["prs"]
+    let before = hub.asked().len();
+    // No root: which folder the editor is in has nothing to do with it.
+    let prs = client.call("dev/prs", json!({}));
+    let summary: Vec<(String, u64, Value, bool)> = prs["prs"]
         .as_array()
         .unwrap()
         .iter()
         .map(|pr| {
             (
+                pr["repo"].as_str().unwrap().to_owned(),
                 pr["number"].as_u64().unwrap(),
-                pr["mine"].as_bool().unwrap(),
-                pr["review_requested"].as_bool().unwrap(),
+                pr["roles"].clone(),
                 pr["draft"].as_bool().unwrap(),
             )
         })
@@ -532,53 +536,76 @@ fn prs_merges_mine_and_review_requests() {
     assert_eq!(
         summary,
         [
-            (2, false, true, false),
-            (1, true, false, false),
-            (3, true, true, true)
+            (
+                "bob/gadget".to_owned(),
+                2,
+                json!(["review_requested"]),
+                false
+            ),
+            ("acme/widget".to_owned(), 1, json!(["authored"]), false),
+            (
+                "acme/widget".to_owned(),
+                3,
+                json!(["authored", "review_requested", "assigned"]),
+                true
+            ),
         ]
     );
     assert_eq!(
         prs["prs"][1],
         json!({
+            "repo": "acme/widget",
             "number": 1,
             "title": "Feature",
             "author": "me",
             "branch": "branch-1",
             "base": "main",
             "draft": false,
-            "mine": true,
-            "review_requested": false,
+            "roles": ["authored"],
             "updated": "2026-12-01T10:00:00Z",
             "url": "https://github.com/acme/widget/pull/1",
             "context": hub.context(1),
         })
     );
     assert!(prs["prs"][0].get("context").is_none());
-    let fields = "--json number,title,author,headRefName,baseRefName,isDraft,updatedAt,url";
-    // Both lists are asked at once.
-    let mut asked = hub.asked();
-    asked[1..].sort();
-    assert_eq!(
-        asked[1..],
-        [
-            format!("pr list --state open --limit 100 --author @me {fields}"),
-            format!("pr list --state open --limit 100 --search review-requested:@me {fields}"),
-        ]
+    assert!(prs["fetched"].as_u64().unwrap() > 0);
+    let asked = hub.asked()[before..].to_vec();
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    assert!(
+        asked[0].starts_with("api graphql -f query=query { authored: search(query: \"is:pr is:open archived:false author:@me"),
+        "{}",
+        asked[0]
     );
+
+    // From the cache, the contexts as they are now; refreshed, fetched again.
+    let three = client.call(
+        "dev/context/open",
+        json!({ "ref": "https://github.com/acme/widget/pull/3" }),
+    );
+    let prs = client.call("dev/prs", json!({}));
+    assert_eq!(prs["prs"][2]["context"], three["path"]);
+    assert_eq!(hub.asked().len(), before + 2);
+    client.call("dev/prs", json!({ "refresh": true }));
+    assert_eq!(hub.asked().len(), before + 3);
 }
 
 #[test]
 fn contexts_follow_their_pr_for_pull_and_push() {
     let hub = Hub::new("ctx-open");
     let mut client = hub.client();
+    let exclude = std::fs::read_to_string(hub.clone.join(".git/info/exclude")).unwrap();
 
-    // Same repository.
+    // Same repository. The first context clones the repository.
     let one = hub.open(&mut client, 1);
     assert_eq!(one, hub.context(1));
+    let mut asked = hub.asked();
+    asked.sort();
     assert_eq!(
-        hub.asked(),
+        asked,
         [
-            "pr view 1 --json headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName"
+            "config get git_protocol -h github.com",
+            "pr view 1 --json headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state",
+            "repo view acme/widget --json nameWithOwner,url,sshUrl,defaultBranchRef",
         ]
     );
     assert_eq!(
@@ -613,9 +640,17 @@ fn contexts_follow_their_pr_for_pull_and_push() {
     hub.git(&one, &["pull", "-q", "--ff-only"]);
     assert!(one.join("other.txt").exists());
 
-    // Opened again, it is there already: no network.
+    // Opened again, it is there already: no network, whichever way it is named.
     assert_eq!(hub.open(&mut client, 1), one);
-    assert_eq!(hub.asked().len(), 1);
+    for reference in [
+        "acme/widget#1",
+        "ACME/Widget#1",
+        "https://github.com/acme/widget/pull/1/files",
+    ] {
+        let opened = client.call("dev/context/open", json!({ "ref": reference }));
+        assert_eq!(opened["path"], json!(one));
+    }
+    assert_eq!(hub.asked().len(), 3);
 
     // A fork maintainers can push to: pushes go to the fork.
     let two = hub.open(&mut client, 2);
@@ -665,71 +700,187 @@ fn contexts_follow_their_pr_for_pull_and_push() {
     );
     // The base branch was fetched with the PR, for the merge base.
     hub.git(
-        &hub.clone,
+        &hub.bare(),
         &["rev-parse", "--verify", "refs/remotes/origin/main"],
     );
-
-    // A PR whose branch is checked out already is where it is.
-    hub.git(&hub.clone, &["checkout", "-q", "-b", "topic"]);
-    assert_eq!(hub.open(&mut client, 4), hub.clone);
-    assert!(!hub.context(4).exists());
 
     // The list: what is on disk, with its state.
     std::fs::write(one.join("lib.txt"), "dirty\n").unwrap();
     std::fs::write(two.join("unpushed.txt"), "x\n").unwrap();
     hub.commit(&two, "Me", "unpushed");
-    let contexts = client.call("dev/contexts", json!({ "root": three }));
+    let contexts = client.call("dev/contexts", json!({}));
+    let pr = |number: u64, path: &Path, branch: &str, dirty: bool, ahead: u64| {
+        json!({
+            "kind": "pr", "path": path, "repo": "acme/widget", "number": number,
+            "branch": branch, "base": "main", "dirty": dirty, "ahead": ahead, "behind": 0,
+        })
+    };
     assert_eq!(
         contexts,
         json!({
-            "main": hub.clone,
             "contexts": [
-                { "number": 1, "path": one, "branch": "feature", "dirty": true, "ahead": 0, "behind": 0 },
-                { "number": 2, "path": two, "branch": "patch", "dirty": false, "ahead": 1, "behind": 0 },
-                { "number": 3, "path": three, "branch": "alice/main", "dirty": false, "ahead": 0, "behind": 0 },
+                pr(1, &one, "feature", true, 0),
+                pr(2, &two, "patch", false, 1),
+                pr(3, &three, "alice/main", false, 0),
             ],
         })
     );
-    assert_eq!(hub.asked().len(), 4);
+    assert_eq!(hub.asked().len(), 5);
+
+    // The user's own clone is not touched.
+    assert!(!hub.clone.join(".dev").exists());
+    assert_eq!(
+        std::fs::read_to_string(hub.clone.join(".git/info/exclude")).unwrap(),
+        exclude
+    );
+    assert_eq!(
+        hub.git(&hub.clone, &["worktree", "list"]).lines().count(),
+        1
+    );
+}
+
+#[test]
+fn the_clone_is_bare_and_blobless_and_tells_how_it_goes() {
+    let hub = Hub::new("ctx-clone");
+    let mut client = hub.client();
+    let id = client.send(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "number": 1 }),
+    );
+    let mut progress = Vec::new();
+    let opened = loop {
+        let message = client.read();
+        if message["id"] == id {
+            break message;
+        }
+        assert_eq!(message["method"], "dev/clone/progress", "{message}");
+        progress.push(message["params"].clone());
+    };
+    assert!(opened.get("error").is_none(), "{opened}");
+    assert_eq!(
+        progress.last().unwrap(),
+        &json!({ "repo": "acme/widget", "done": true })
+    );
+    assert!(
+        progress[..progress.len() - 1]
+            .iter()
+            .all(|p| p["repo"] == "acme/widget" && p["phase"].is_string() && p["percent"].is_u64()),
+        "{progress:#?}"
+    );
+    assert_eq!(hub.config("core.bare"), "true");
+    assert_eq!(hub.config("remote.origin.promisor"), "true");
+    assert_eq!(hub.config("remote.origin.partialclonefilter"), "blob:none");
+    assert_eq!(
+        hub.git(&hub.bare(), &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/main\n"
+    );
+    // The blobs nothing read are not there: main's lib.txt, which the PR changes.
+    let missing = |hub: &Hub| {
+        hub.git(
+            &hub.bare(),
+            &[
+                "rev-list",
+                "--objects",
+                "--missing=print",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .lines()
+        .filter(|line| line.starts_with('?'))
+        .count()
+    };
+    assert!(missing(&hub) > 0);
+    // The PR's review reads them, fetched as it goes.
+    let one = hub.context(1);
+    let review = client.call("dev/pr/review", json!({ "root": one }));
+    assert_eq!(files(&review), ["A feature.txt 1", "M lib.txt 1"]);
+    let lib = client.call(
+        "dev/pr/reviewFile",
+        json!({ "root": one, "path": "lib.txt" }),
+    );
+    assert_eq!(lib["before"], LIB);
+    // A second context needs no clone, and says nothing of one.
+    let id = client.send(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "number": 2 }),
+    );
+    let message = client.read();
+    assert_eq!(message["id"], id, "{message}");
+    // Nothing half made is left from a clone that failed.
+    hub.answer(
+        "repo",
+        &json!({
+            "nameWithOwner": "acme/gone",
+            "url": hub.dir.join("gh/acme/gone.git"),
+            "sshUrl": "",
+            "defaultBranchRef": { "name": "main" },
+        }),
+    );
+    hub.answer(
+        "view-7",
+        &json!({
+            "headRefName": "x", "headRepository": { "name": "gone" },
+            "headRepositoryOwner": { "login": "acme" }, "isCrossRepository": false,
+            "maintainerCanModify": false, "baseRefName": "main",
+        }),
+    );
+    let error = client.error(
+        "dev/context/open",
+        json!({ "repo": "acme/gone", "number": 7 }),
+    );
+    assert!(
+        error.starts_with("cannot clone acme/gone: git fetch failed"),
+        "{error}"
+    );
+    let owner: Vec<_> = std::fs::read_dir(hub.data.join("repos/acme"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(owner, ["widget"]);
 }
 
 #[test]
 fn removal_keeps_work_unless_forced_and_sweep_takes_finished_prs() {
     let hub = Hub::new("ctx-remove");
     let mut client = hub.client();
-    let root = hub.root().to_owned();
     let one = hub.open(&mut client, 1);
     let two = hub.open(&mut client, 2);
     let three = hub.open(&mut client, 3);
+    let remove = |path: &Path| json!({ "root": path });
 
     std::fs::write(one.join("scratch.txt"), "x\n").unwrap();
-    let error = client.error("dev/context/remove", json!({ "root": root, "number": 1 }));
+    let error = client.error("dev/context/remove", remove(&one));
     assert_eq!(
         error,
-        "the context of PR #1 is kept: it has uncommitted changes; remove it with force to lose that"
+        format!(
+            "the context at {} is kept: it has uncommitted changes; remove it with force to lose that",
+            one.display()
+        )
     );
     hub.commit(&one, "Me", "local only");
-    let error = client.error("dev/context/remove", json!({ "root": root, "number": 1 }));
+    let error = client.error("dev/context/remove", remove(&one));
     assert!(
         error.contains("it has 1 commit not pushed to origin/feature"),
         "{error}"
     );
-    client.call(
-        "dev/context/remove",
-        json!({ "root": root, "number": 1, "force": true }),
-    );
+    client.call("dev/context/remove", json!({ "root": one, "force": true }));
     assert!(!one.exists());
     // The branch it made goes with it; the PR's own refs stay.
     assert!(
-        hub.git(&hub.clone, &["branch", "--list", "feature"])
+        hub.git(&hub.bare(), &["branch", "--list", "feature"])
             .is_empty()
     );
     hub.git(
-        &hub.clone,
+        &hub.bare(),
         &["rev-parse", "--verify", "refs/remotes/origin/feature"],
     );
-    let error = client.error("dev/context/remove", json!({ "root": root, "number": 1 }));
-    assert_eq!(error, "there is no context for PR #1");
+    let error = client.error("dev/context/remove", remove(&one));
+    assert_eq!(error, format!("there is no context at {}", one.display()));
+    let error = client.error("dev/context/remove", remove(&hub.clone));
+    assert_eq!(
+        error,
+        format!("there is no context at {}", hub.clone.display())
+    );
 
     // Reopened after its removal, it is made anew.
     let one = hub.open(&mut client, 1);
@@ -745,22 +896,26 @@ fn removal_keeps_work_unless_forced_and_sweep_takes_finished_prs() {
             "pr3": { "state": "OPEN", "headRefOid": "3333333333333333333333333333333333333333" },
         } } }),
     );
-    let swept = client.call("dev/context/sweep", json!({ "root": root }));
+    let swept = client.call("dev/context/sweep", json!({}));
+    let entry =
+        |number: u64, path: &Path| json!({ "repo": "acme/widget", "number": number, "path": path });
+    let kept = |number: u64, path: &Path, reason: &str| {
+        let mut entry = entry(number, path);
+        entry["reason"] = reason.into();
+        entry
+    };
     assert_eq!(
         swept,
         json!({
-            "removed": [1],
-            "kept": [
-                { "number": 2, "reason": "it has uncommitted changes" },
-                { "number": 3, "reason": "open" },
-            ],
+            "removed": [entry(1, &one)],
+            "kept": [kept(2, &two, "it has uncommitted changes"), kept(3, &three, "open")],
         })
     );
     assert!(!one.exists() && two.exists() && three.exists());
     let asked = hub.asked();
     let query = asked.last().unwrap();
     assert!(
-        query.starts_with("api graphql -F owner={owner} -F name={repo} -f query=query("),
+        query.starts_with("api graphql -F owner=acme -F name=widget -f query=query("),
         "{query}"
     );
     for number in 1..=3 {
@@ -770,28 +925,29 @@ fn removal_keeps_work_unless_forced_and_sweep_takes_finished_prs() {
     }
 
     // #3's setup is taken back: the refspec it added to origin and its ref.
-    client.call("dev/context/remove", json!({ "root": root, "number": 3 }));
-    let fetch = hub.git(&hub.clone, &["config", "--get-all", "remote.origin.fetch"]);
+    client.call("dev/context/remove", remove(&three));
+    let fetch = hub.git(&hub.bare(), &["config", "--get-all", "remote.origin.fetch"]);
     assert_eq!(fetch, "+refs/heads/*:refs/remotes/origin/*\n");
     assert!(
-        hub.git(&hub.clone, &["branch", "--list", "alice/main"])
+        hub.git(&hub.bare(), &["branch", "--list", "alice/main"])
             .is_empty()
     );
     // The fork remote it added goes once no branch uses it.
-    client.call(
-        "dev/context/remove",
-        json!({ "root": root, "number": 2, "force": true }),
-    );
+    client.call("dev/context/remove", json!({ "root": two, "force": true }));
     assert!(
-        hub.git(&hub.clone, &["remote"])
+        hub.git(&hub.bare(), &["remote"])
             .lines()
             .all(|r| r != "alice")
     );
     assert_eq!(
-        hub.git(&hub.clone, &["worktree", "list", "--porcelain"])
+        hub.git(&hub.bare(), &["worktree", "list", "--porcelain"])
             .matches("worktree ")
             .count(),
         1
+    );
+    assert_eq!(
+        client.call("dev/contexts", json!({})),
+        json!({ "contexts": [] })
     );
 }
 
@@ -826,16 +982,6 @@ fn a_context_is_a_root_of_its_own() {
     std::fs::write(one.join("scratch.txt"), "x\n").unwrap();
     std::fs::write(hub.clone.join("main.txt"), "y\n").unwrap();
     assert_eq!(files(&main_review(&mut client)), ["A main.txt 1"]);
-    let chain = hub.git(
-        &hub.clone,
-        &["ls-tree", "-r", "--name-only", "refs/dev/changes"],
-    );
-    assert!(!chain.contains(".dev"), "{chain}");
-    assert!(
-        hub.git(&hub.clone, &["status", "--porcelain"])
-            .lines()
-            .all(|l| !l.contains(".dev"))
-    );
 
     // A session in the context reviews its own changes.
     assert_eq!(
@@ -849,12 +995,17 @@ fn a_context_is_a_root_of_its_own() {
     );
     assert_eq!(files(&main_review(&mut client)), ["A main.txt 1"]);
     assert!(!hub.clone.join("agent_output.txt").exists());
-    let refs = hub.git(
-        &hub.clone,
-        &["for-each-ref", "--format=%(refname)", "refs/dev/"],
+    let refs = |dir: &Path| hub.git(dir, &["for-each-ref", "--format=%(refname)", "refs/dev/"]);
+    let (main, contexts) = (refs(&hub.clone), refs(&hub.bare()));
+    assert!(
+        main.contains("refs/dev/changes\n") && !main.contains("worktrees"),
+        "{main}"
     );
-    assert!(refs.contains("refs/dev/changes\n"), "{refs}");
-    assert!(refs.contains("refs/dev/worktrees/pr-1/changes\n"), "{refs}");
+    assert!(
+        contexts.contains("refs/dev/worktrees/pr-1/changes\n"),
+        "{contexts}"
+    );
+    assert!(!contexts.contains("refs/dev/changes"), "{contexts}");
 }
 
 /// The `dev/pr/reviewFile` lines as `(start, count, origin)`.
@@ -1000,8 +1151,15 @@ fn gh_failures_read_as_one_line() {
     .unwrap();
     std::fs::write(hub.answers.join("fail-code"), "4").unwrap();
     for (method, params) in [
-        ("dev/prs", json!({ "root": root })),
-        ("dev/context/open", json!({ "root": root, "number": 1 })),
+        ("dev/prs", json!({})),
+        (
+            "dev/context/open",
+            json!({ "repo": "acme/widget", "number": 1 }),
+        ),
+        (
+            "dev/context/open",
+            json!({ "repo": "acme/widget", "branch": "topic" }),
+        ),
     ] {
         assert_eq!(
             client.error(method, params),
@@ -1009,6 +1167,7 @@ fn gh_failures_read_as_one_line() {
         );
     }
     assert!(!hub.context(1).exists());
+    assert!(!hub.data.join("repos").exists());
 
     // Without gh at all: a PATH with git alone.
     let git = std::env::var("PATH")
@@ -1023,11 +1182,12 @@ fn gh_failures_read_as_one_line() {
     hub.restart(only_git.to_str().unwrap());
     let mut client = hub.client();
     assert_eq!(
-        client.error("dev/prs", json!({ "root": root })),
+        client.error("dev/prs", json!({})),
         "the GitHub CLI `gh` is not installed: install it (https://cli.github.com), then run `gh auth login`"
     );
     // What needs no network works without it.
-    client.call("dev/contexts", json!({ "root": root }));
+    client.call("dev/contexts", json!({}));
+    client.call("dev/review", json!({ "root": root }));
 }
 
 impl Hub {
@@ -1519,7 +1679,6 @@ fn threads_are_resolved_on_confirmation() {
 fn removing_a_context_ends_what_the_daemon_holds_there() {
     let hub = Hub::new("ctx-release");
     let mut client = hub.client();
-    let root = hub.root().to_owned();
     let one = hub.open(&mut client, 1);
     let context = one.to_str().unwrap().to_owned();
     client.turn(&context, "[write lib.txt] agent\\n");
@@ -1539,11 +1698,13 @@ fn removing_a_context_ends_what_the_daemon_holds_there() {
             break message["params"].clone();
         }
     };
-    let remove = json!({ "root": root, "number": 1 });
+    let remove = json!({ "root": context });
     let error = client.error("dev/context/remove", remove.clone());
     assert_eq!(
         error,
-        "the context of PR #1 is kept: an agent turn is running in it; remove it with force to lose that"
+        format!(
+            "the context at {context} is kept: an agent turn is running in it; remove it with force to lose that"
+        )
     );
     let mut permission = permission;
     loop {
@@ -1575,7 +1736,9 @@ fn removing_a_context_ends_what_the_daemon_holds_there() {
     let error = client.error("dev/context/remove", remove.clone());
     assert_eq!(
         error,
-        "the context of PR #1 is kept: it has a pending review not submitted (1 comment); remove it with force to lose that"
+        format!(
+            "the context at {context} is kept: it has a pending review not submitted (1 comment); remove it with force to lose that"
+        )
     );
     client.call("dev/pr/discard", json!({ "root": context, "id": "p1" }));
     let roots = client.call("dev/roots", json!({}));
@@ -1604,7 +1767,7 @@ fn removing_a_context_with_force_ends_its_turn() {
     let stored = hub.stored(&one);
     assert!(stored.join("meta.json").exists());
 
-    let remove = json!({ "root": hub.root(), "number": 1, "force": true });
+    let remove = json!({ "root": one, "force": true });
     let remove = client.send("dev/context/remove", remove);
     let (mut removed, mut ended, mut answered) = (false, false, false);
     while !(removed && answered) {
@@ -1644,21 +1807,374 @@ fn removing_a_context_with_force_ends_its_turn() {
     assert!(!log.contains("cannot"), "{log}");
 }
 
-#[test]
-fn dev_is_excluded_when_a_root_is_first_loaded() {
-    let hub = Hub::new("ctx-load");
-    let mut client = hub.client();
-    // Not a contexts request: any request that loads the root.
-    client.call("dev/subscribe", json!({ "root": hub.root() }));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.exclude().ends_with("/.dev/\n") {
-        assert!(Instant::now() < deadline, "{}", hub.exclude());
-        std::thread::sleep(Duration::from_millis(20));
+impl Client {
+    /// Reads until a notification `method` whose params satisfy `wanted`.
+    fn wait_for(&mut self, method: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let message = self.read();
+            if message["method"] == method && wanted(&message["params"]) {
+                return message["params"].clone();
+            }
+        }
     }
-    // A root that is no git work tree is fine.
-    let plain = hub.dir.join("plain");
-    std::fs::create_dir(&plain).unwrap();
-    client.call("dev/subscribe", json!({ "root": plain }));
-    client.call("dev/contexts", json!({ "root": hub.root() }));
-    assert_eq!(dev_lines(&hub.exclude()), 1);
+}
+
+/// Whether `dir`, a repository, has `reference`.
+fn has_ref(hub: &Hub, dir: &Path, reference: &str) -> bool {
+    git_command(&hub.dir, dir, &["rev-parse", "--verify", "-q", reference])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn branch_contexts_become_prs() {
+    let hub = Hub::new("ctx-branch");
+    let mut client = hub.client();
+    let opened = client.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "feat/new" }),
+    );
+    let path = hub.data.join("worktrees/acme/widget/feat%2Fnew");
+    assert_eq!(
+        opened,
+        json!({ "kind": "branch", "path": path, "repo": "acme/widget", "branch": "feat/new", "base": "main" })
+    );
+    let root = path.to_str().unwrap().to_owned();
+    assert_eq!(
+        hub.git(&path, &["rev-parse", "HEAD"]),
+        hub.git(&hub.base, &["rev-parse", "main"])
+    );
+    let again = client.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "feat/new" }),
+    );
+    assert_eq!(again, opened);
+
+    // The GitHub review walk is against the base, before the PR exists.
+    std::fs::write(path.join("new.txt"), "new\n").unwrap();
+    hub.commit(&path, "Me", "new");
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert_eq!(files(&review), ["A new.txt 1"]);
+    assert!(review.get("number").is_none());
+    let error = client.error("dev/pr/threads", json!({ "root": root }));
+    assert_eq!(
+        error,
+        "this context has no PR yet: create it with dev/context/createPr"
+    );
+    client.turn(&root, "[write lib.txt] agent\\n");
+    let stored = hub.stored(&path).join("meta.json");
+    assert!(stored.exists());
+
+    // Not without confirmation, and nothing is pushed.
+    let asked = hub.asked().len();
+    let create = json!({ "root": root, "title": "New thing", "body": "Why" });
+    let error = client.error("dev/context/createPr", create.clone());
+    assert_eq!(
+        error,
+        "creating the PR pushes the branch and opens a draft PR on GitHub: ask the user, then send confirm: true"
+    );
+    assert_eq!(hub.asked().len(), asked);
+    assert!(!has_ref(&hub, &hub.base, "refs/heads/feat/new"));
+
+    let mut create = create;
+    create["confirm"] = true.into();
+    hub.answer(
+        "created",
+        &json!({ "number": 9, "html_url": "https://github.com/acme/widget/pull/9" }),
+    );
+    let created = client.call("dev/context/createPr", create.clone());
+    assert_eq!(
+        created,
+        json!({ "number": 9, "url": "https://github.com/acme/widget/pull/9", "path": path })
+    );
+    assert_eq!(
+        hub.git(&hub.base, &["rev-parse", "feat/new"]),
+        hub.git(&path, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        hub.asked().last().unwrap(),
+        "api --method POST repos/acme/widget/pulls --input -"
+    );
+    assert_eq!(
+        hub.inputs().last().unwrap(),
+        &json!({ "title": "New thing", "body": "Why", "head": "feat/new", "base": "main", "draft": true })
+    );
+    // The same context, path and conversation: the PR's now.
+    assert!(stored.exists());
+    let contexts = client.call("dev/contexts", json!({}));
+    assert_eq!(contexts["contexts"][0]["kind"], "pr");
+    assert_eq!(contexts["contexts"][0]["number"], 9);
+    assert_eq!(contexts["contexts"][0]["path"], json!(path));
+    let asked = hub.asked().len();
+    let opened = client.call("dev/context/open", json!({ "ref": "acme/widget#9" }));
+    assert_eq!(opened["path"], json!(path));
+    assert_eq!(hub.asked().len(), asked);
+    let error = client.error("dev/context/createPr", create);
+    assert_eq!(error, "this context is PR #9 already");
+
+    // A branch pushed already starts from there; once its PR is opened, the
+    // context is that PR's.
+    let feature = client.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "feature" }),
+    );
+    let feature_path = PathBuf::from(feature["path"].as_str().unwrap());
+    assert!(feature_path.join("feature.txt").exists());
+    assert_eq!(hub.open(&mut client, 1), feature_path);
+    let contexts = client.call("dev/contexts", json!({}));
+    assert_eq!(contexts["contexts"][0]["number"], 1);
+    assert_eq!(contexts["contexts"][0]["path"], json!(feature_path));
+
+    // Names that are no branch, and requests that are no context.
+    for params in [
+        json!({ "repo": "acme/widget", "branch": "a..b" }),
+        json!({ "repo": "../widget", "branch": "x" }),
+        json!({ "repo": "acme/widget" }),
+        json!({ "ref": "acme/widget" }),
+    ] {
+        let response = client.call_raw("dev/context/open", params.clone());
+        assert!(response.get("error").is_some(), "{params}: {response}");
+    }
+}
+
+#[test]
+fn concurrent_opens_make_one_clone_and_one_context() {
+    let hub = Hub::new("ctx-concurrent");
+    let mut first = hub.client();
+    let mut second = hub.client();
+    let params = json!({ "repo": "acme/widget", "number": 1 });
+    let ids = [
+        first.send("dev/context/open", params.clone()),
+        second.send("dev/context/open", params),
+    ];
+    let mut paths = Vec::new();
+    for (client, id) in [(&mut first, ids[0]), (&mut second, ids[1])] {
+        let response = loop {
+            let message = client.read();
+            if message["id"] == id {
+                break message;
+            }
+        };
+        assert!(response.get("error").is_none(), "{response}");
+        paths.push(response["result"]["path"].clone());
+    }
+    assert_eq!(paths, [json!(hub.context(1)), json!(hub.context(1))]);
+    let views = hub
+        .asked()
+        .iter()
+        .filter(|asked| asked.starts_with("repo view"))
+        .count();
+    assert_eq!(views, 1);
+
+    // A merged PR whose branch is gone is had from its pull ref.
+    let seed = hub.dir.join("seed");
+    hub.git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            hub.base.to_str().unwrap(),
+            "feature:refs/pull/5/head",
+        ],
+    );
+    hub.answer(
+        "view-5",
+        &json!({
+            "headRefName": "gone", "headRepository": { "name": "widget" },
+            "headRepositoryOwner": { "login": "acme" }, "isCrossRepository": false,
+            "maintainerCanModify": false, "baseRefName": "main", "state": "MERGED",
+        }),
+    );
+    let five = hub.open(&mut first, 5);
+    assert!(five.join("feature.txt").exists());
+    assert_eq!(hub.config("branch.gone.merge"), "refs/pull/5/head");
+}
+
+#[test]
+fn contexts_list_the_folders_with_a_conversation() {
+    let hub = Hub::new("ctx-local");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    client.turn(one.to_str().unwrap(), "[write lib.txt] agent\\n");
+    client.turn(hub.root(), "[write lib.txt] agent\\n");
+
+    // A context as they were once made, in the user's clone.
+    let legacy = hub.clone.join(".dev/pr-7");
+    hub.git(
+        &hub.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "old",
+            legacy.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        hub.clone.join(".git/worktrees/pr-7/dev-context"),
+        "branch old\n",
+    )
+    .unwrap();
+    client.turn(legacy.to_str().unwrap(), "[write lib.txt] agent\\n");
+
+    let contexts = client.call("dev/contexts", json!({}));
+    let contexts = contexts["contexts"].as_array().unwrap();
+    assert_eq!(contexts.len(), 3, "{contexts:#?}");
+    assert_eq!(
+        (&contexts[0]["kind"], &contexts[0]["path"]),
+        (&json!("pr"), &json!(one))
+    );
+    let local = |entry: &Value| {
+        let mut entry = entry.clone();
+        entry.as_object_mut().unwrap().remove("agent");
+        entry
+    };
+    assert_eq!(
+        local(&contexts[1]),
+        json!({ "kind": "local", "path": hub.clone, "turns": 1 })
+    );
+    assert_eq!(
+        local(&contexts[2]),
+        json!({ "kind": "local", "path": legacy, "turns": 1, "legacy": true })
+    );
+    assert!(contexts[1]["agent"].is_string());
+
+    // Removed as a context is: its worktree, its branch, its conversation.
+    let error = client.error("dev/context/remove", json!({ "root": legacy }));
+    assert!(error.contains("it has uncommitted changes"), "{error}");
+    client.call(
+        "dev/context/remove",
+        json!({ "root": legacy, "force": true }),
+    );
+    assert!(!legacy.exists());
+    assert!(hub.git(&hub.clone, &["branch", "--list", "old"]).is_empty());
+    assert!(!hub.stored(&legacy).exists());
+    let contexts = client.call("dev/contexts", json!({}));
+    assert_eq!(contexts["contexts"].as_array().unwrap().len(), 2);
+    // Nothing of the user's clone moved.
+    assert!(hub.stored(&hub.clone).join("meta.json").exists());
+}
+
+#[test]
+fn the_poller_tells_what_changed_while_someone_listens() {
+    let mut hub = Hub::new("ctx-poll");
+    hub.polls = (0.3, 0.3);
+    let path = hub.gh_path();
+    hub.restart(&path);
+    let mut lists = hub.client();
+    let mut editor = hub.client();
+    let one = hub.open(&mut editor, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let pr = |sha: &str| json!({ "head": { "sha": sha }, "state": "open", "merged": false, "draft": true });
+    hub.answer("pull", &pr("a1"));
+    std::fs::write(hub.answers.join("pull.etag"), "p1").unwrap();
+    hub.answer("pull-comments", &json!([]));
+    std::fs::write(hub.answers.join("pull-comments.etag"), "c1").unwrap();
+    hub.answer_threads();
+    let threads = editor.call("dev/pr/threads", json!({ "root": root }));
+    // Nobody listens yet: no gh.
+    let quiet = hub.asked().len();
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(hub.asked().len(), quiet);
+
+    // The list, fetched again as it goes, and told when it changed.
+    let list = |title: &str| {
+        search(
+            vec![found("acme/widget", 1, title, "me", "2026-12-01T10:00:00Z")],
+            vec![],
+            vec![],
+        )
+    };
+    hub.answer("search", &list("Feature"));
+    lists.call("dev/prs", json!({}));
+    hub.answer("search", &list("Feature, renamed"));
+    let changed = lists.wait_for("dev/prs/changed", |params| {
+        params["prs"][0]["title"] == "Feature, renamed"
+    });
+    assert_eq!(changed["prs"][0]["context"], json!(one));
+
+    // The context's PR, while the editor is subscribed: unchanged answers are
+    // 304s, and say nothing.
+    editor.call("dev/subscribe", json!({ "root": root }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub
+        .asked()
+        .iter()
+        .any(|asked| asked == "api -i repos/acme/widget/pulls/1 -H If-None-Match: p1")
+    {
+        assert!(Instant::now() < deadline, "{:#?}", hub.asked());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(hub.asked().iter().any(|asked| asked
+        == "api -i repos/acme/widget/pulls/1/comments?per_page=100 -H If-None-Match: c1"));
+    hub.answer("pull", &pr("a2"));
+    std::fs::write(hub.answers.join("pull.etag"), "p2").unwrap();
+    let changed = editor.wait_for("dev/context/changed", |_| true);
+    assert_eq!(
+        changed,
+        json!({
+            "root": one, "repo": "acme/widget", "number": 1, "changes": ["head"],
+            "head": "a2", "state": "OPEN", "draft": true,
+        })
+    );
+    // New comments: the threads, which the editor fetched, are fetched again.
+    let fetched = hub
+        .asked()
+        .iter()
+        .filter(|a| a.contains("reviewThreads"))
+        .count();
+    std::fs::write(hub.answers.join("pull-comments.etag"), "c2").unwrap();
+    let changed = editor.wait_for("dev/context/changed", |_| true);
+    assert_eq!(changed["changes"], json!(["threads"]));
+    assert!(
+        hub.asked()
+            .iter()
+            .filter(|a| a.contains("reviewThreads"))
+            .count()
+            > fetched
+    );
+    assert_eq!(
+        editor.call("dev/pr/threads", json!({ "root": root })),
+        threads
+    );
+
+    // A branch context whose PR is opened elsewhere becomes that PR's.
+    let topic = editor.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "topic" }),
+    );
+    hub.answer("pulls-head", &json!([]));
+    std::fs::write(hub.answers.join("pulls-head.etag"), "h1").unwrap();
+    editor.call("dev/subscribe", json!({ "root": topic["path"] }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub.asked().iter().any(|asked| {
+        asked == "api -i repos/acme/widget/pulls?head=acme:topic&state=open&per_page=1 -H If-None-Match: h1"
+    }) {
+        assert!(Instant::now() < deadline, "{:#?}", hub.asked());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    hub.answer(
+        "pulls-head",
+        &json!([{ "number": 12, "base": { "ref": "main" } }]),
+    );
+    std::fs::write(hub.answers.join("pulls-head.etag"), "h2").unwrap();
+    let changed = editor.wait_for("dev/context/changed", |params| {
+        params["root"] == topic["path"]
+    });
+    assert_eq!(changed["changes"], json!(["pr"]));
+    assert_eq!(changed["number"], 12);
+    let contexts = editor.call("dev/contexts", json!({}));
+    assert_eq!(contexts["contexts"][1]["number"], 12);
+    assert_eq!(contexts["contexts"][1]["path"], topic["path"]);
+
+    // Nobody connected: nothing runs.
+    drop(lists);
+    drop(editor);
+    std::thread::sleep(Duration::from_millis(700));
+    let asked = hub.asked().len();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(hub.asked().len(), asked, "{:#?}", &hub.asked()[asked..]);
 }

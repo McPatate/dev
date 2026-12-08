@@ -10,6 +10,10 @@ use tokio::process::Command;
 
 const BASELINE_REF: &str = "refs/dev/baseline";
 
+/// Nobody sees a terminal prompt of the daemon's git (credentials for a fetch,
+/// a partial clone's lazy fetch included): it would hang the request.
+const NO_PROMPT: (&str, &str) = ("GIT_TERMINAL_PROMPT", "0");
+
 /// Keeps the user's hooks out of the daemon's git runs (`post-index-change` on the
 /// private index, `reference-transaction` on `refs/dev/*`).
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
@@ -61,6 +65,18 @@ impl Repo {
             refs,
             prefix,
         })
+    }
+
+    /// Runs git in `dir` (a bare repository, or any directory of one) without
+    /// a work tree's details: for commands that need neither a work tree nor
+    /// this work tree's `refs/dev/*`.
+    pub fn at(dir: &Path) -> Self {
+        Self {
+            root: dir.to_path_buf(),
+            git_dir: dir.to_path_buf(),
+            refs: "refs/dev".to_owned(),
+            prefix: String::new(),
+        }
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -225,18 +241,24 @@ fn program() -> &'static Path {
     })
 }
 
+/// A git command in `cwd`, with the daemon's settings: no hooks, no prompt.
+pub fn command(cwd: &Path) -> Command {
+    let mut command = Command::new(program());
+    command
+        .current_dir(cwd)
+        .args(NO_HOOKS)
+        .env(NO_PROMPT.0, NO_PROMPT.1);
+    command
+}
+
 async fn git(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<String> {
     let out = output(cwd, args, env).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 async fn output(cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<Vec<u8>> {
-    let mut command = Command::new(program());
-    command
-        .current_dir(cwd)
-        .args(NO_HOOKS)
-        .args(args)
-        .stdin(Stdio::null());
+    let mut command = command(cwd);
+    command.args(args).stdin(Stdio::null());
     for (key, value) in env {
         command.env(key, value);
     }
@@ -249,10 +271,8 @@ async fn git_stdin(
     input: &[u8],
     env: &[(&str, &OsStr)],
 ) -> Result<Vec<u8>> {
-    let mut command = Command::new(program());
+    let mut command = command(cwd);
     command
-        .current_dir(cwd)
-        .args(NO_HOOKS)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

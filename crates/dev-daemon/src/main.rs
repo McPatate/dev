@@ -105,12 +105,27 @@ async fn run(socket: &Path) -> Result<()> {
     tracing::info!(socket = %socket.display(), pid = std::process::id(), "dev-daemon listening");
 
     let sessions = socket.with_file_name("sessions");
-    let daemon = Arc::new(Daemon::new(Registry::from_env(), sessions, idle_stop()));
+    let data = contexts::data_dir()?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)?;
+    // Git writes worktree paths resolved: so must they be here, to compare.
+    let data = data
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", data.display()))?;
+    let daemon = Arc::new(Daemon::new(
+        Registry::from_env(),
+        sessions,
+        data,
+        idle_stop(),
+    ));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         () = server::serve(daemon.clone(), listener) => {}
         () = daemon.broadcast_summary() => {}
+        () = contexts::poll::run(daemon.clone()) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

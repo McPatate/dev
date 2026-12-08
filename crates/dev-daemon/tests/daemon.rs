@@ -284,6 +284,7 @@ fn spawn_daemon(
     let mut command = Command::new(env!("CARGO_BIN_EXE_dev-daemon"));
     command
         .env("DEV_SOCKET", socket)
+        .env("DEV_DATA_DIR", socket.with_file_name("data"))
         .env("DEV_AGENT_CMD", format!("{}{args}", fake_agent().display()))
         .env_remove("DEV_IDLE_STOP_SECS")
         .env_remove("DEV_AGENT_APPROVALS")
@@ -1209,6 +1210,7 @@ fn a_conversation_whose_agent_is_gone_goes_on_with_the_default_one() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dev-daemon"));
     command
         .env("DEV_SOCKET", &fixture.socket)
+        .env("DEV_DATA_DIR", fixture.dir.join("data"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env_remove("DEV_AGENT_CMD")
         .env_remove("DEV_IDLE_STOP_SECS")

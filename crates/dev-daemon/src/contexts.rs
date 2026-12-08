@@ -1,104 +1,366 @@
-//! Pull request contexts: a git worktree per PR at `<main work tree>/.dev/pr-<number>`,
-//! with the PR's head checked out and its branch set up as `gh pr checkout` would,
-//! so that `git pull` and `git push` follow the PR. GitHub is reached through `gh`,
-//! only by the requests that need it.
+//! Contexts: a pull request, or a branch whose PR does not exist yet, each a git
+//! worktree the daemon owns under its data dir, whatever folder the editor runs
+//! in. One clone per repository at `repos/<owner>/<name>` (bare and blobless, see
+//! [`clone`]), its contexts at `worktrees/<owner>/<name>/pr-<number>` and
+//! `worktrees/<owner>/<name>/<branch, escaped>`. A PR context has the PR's head
+//! checked out and its branch set up as `gh pr checkout` would, so that `git
+//! pull` and `git push` follow the PR. GitHub is reached through `gh`.
 //!
-//! What a context's creation added to the repository's config is listed in
-//! `dev-context` in the worktree's git dir, for its removal to take back.
+//! What a context is, and what its creation added to the clone's config, is in
+//! `dev-context` in the worktree's git dir: the context's path says nothing, a
+//! branch context keeps its path once its PR exists.
 
+pub mod clone;
 pub mod comments;
 mod gh;
+pub mod poll;
 pub mod review;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::snapshot::Repo;
-use crate::state::Daemon;
+use crate::state::{Daemon, Outbox};
 use crate::wire::RpcError;
 
-const DIR: &str = ".dev";
+pub use gh::Gh;
+
 const MARKER: &str = "dev-context";
+const REPOS: &str = "repos";
+const WORKTREES: &str = "worktrees";
 
-/// Git asking for credentials on a terminal nobody sees would hang the request.
-const NO_PROMPT: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
-
-/// The main work tree of a root's repository, with its worktrees.
-struct Main {
-    path: PathBuf,
-    repo: Repo,
-    worktrees: Vec<Worktree>,
+/// The daemon's data dir: `$DEV_DATA_DIR`, else `dev` under `$XDG_DATA_HOME`
+/// (default `~/.local/share`), resolved as far as it exists, as git resolves
+/// the worktree paths it writes. Made by the first clone, not before.
+pub fn data_dir() -> Result<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let data = match (var("DEV_DATA_DIR"), var("XDG_DATA_HOME")) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(dir)) => PathBuf::from(dir).join("dev"),
+        (None, None) => {
+            PathBuf::from(var("HOME").context("HOME is not set")?).join(".local/share/dev")
+        }
+    };
+    let existing = data
+        .ancestors()
+        .find_map(|dir| Some((dir, dir.canonicalize().ok()?)));
+    Ok(match existing {
+        Some((dir, resolved)) => resolved.join(data.strip_prefix(dir).unwrap_or(Path::new(""))),
+        None => data,
+    })
 }
 
-/// An entry of `git worktree list`.
-struct Worktree {
-    path: PathBuf,
-    /// Its full ref, unless detached.
+/// What `dev-context` says: what the context is, and what its creation added.
+#[derive(Default, Clone)]
+struct Marker {
+    /// `owner/name`; absent from the contexts of `<clone>/.dev/` of old.
+    repo: Option<String>,
+    number: Option<u64>,
+    base: Option<String>,
+    /// The branch it made, which its removal deletes.
     branch: Option<String>,
-    prunable: bool,
-    bare: bool,
+    remote: Option<String>,
+    /// `(remote, refspec)`
+    fetch: Vec<(String, String)>,
 }
 
-impl Main {
-    /// Also makes sure `.dev/` is ignored, before anything goes there.
-    async fn find(root: &Path) -> Result<Self, RpcError> {
-        let repo = Repo::open(root).await?;
-        let worktrees = worktrees(&repo).await?;
-        let path = match worktrees.first() {
-            Some(first) if !first.bare => first.path.clone(),
-            _ => {
-                return Err(RpcError::new(
-                    "the repository's main clone is bare: PR contexts need a main work tree",
-                ));
+impl Marker {
+    fn parse(text: &str) -> Self {
+        let mut marker = Self::default();
+        for line in text.lines() {
+            match line.split_once(' ') {
+                Some(("repo", repo)) => marker.repo = Some(repo.to_owned()),
+                Some(("pr", number)) => marker.number = number.parse().ok(),
+                Some(("base", base)) => marker.base = Some(base.to_owned()),
+                Some(("branch", branch)) => marker.branch = Some(branch.to_owned()),
+                Some(("remote", remote)) => marker.remote = Some(remote.to_owned()),
+                Some(("fetch", rest)) => {
+                    if let Some((remote, spec)) = rest.split_once(' ') {
+                        marker.fetch.push((remote.to_owned(), spec.to_owned()));
+                    }
+                }
+                _ => {}
             }
+        }
+        marker
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::new();
+        let mut line = |key: &str, value: &dyn std::fmt::Display| {
+            text.push_str(&format!("{key} {value}\n"));
         };
-        let repo = if path == root {
-            repo
-        } else {
-            Repo::open(&path).await?
-        };
-        exclude(&repo, &path).await;
-        Ok(Self {
+        if let Some(repo) = &self.repo {
+            line("repo", repo);
+        }
+        if let Some(number) = &self.number {
+            line("pr", number);
+        }
+        if let Some(base) = &self.base {
+            line("base", base);
+        }
+        if let Some(branch) = &self.branch {
+            line("branch", branch);
+        }
+        if let Some(remote) = &self.remote {
+            line("remote", remote);
+        }
+        for (remote, spec) in &self.fetch {
+            line("fetch", &format!("{remote} {spec}"));
+        }
+        text
+    }
+
+    fn write(&self, admin: &Path) -> Result<()> {
+        Ok(std::fs::write(admin.join(MARKER), self.text())?)
+    }
+
+    /// Takes back what the context's creation added to the clone, as far as it can.
+    async fn undo(&self, repo: &Repo) {
+        let mut undone = Vec::new();
+        if let Some(branch) = &self.branch {
+            undone.push(repo.git(&["branch", "-D", "--", branch], &[]).await);
+        }
+        for (remote, spec) in &self.fetch {
+            if self.remote.as_ref() == Some(remote) {
+                continue;
+            }
+            let key = format!("remote.{remote}.fetch");
+            undone.push(
+                repo.git(&["config", "--fixed-value", "--unset", &key, spec], &[])
+                    .await,
+            );
+            if let Some((_, stored)) = spec.split_once(':') {
+                undone.push(repo.git(&["update-ref", "-d", stored], &[]).await);
+            }
+        }
+        if let Some(remote) = &self.remote {
+            let used = repo
+                .git(&["config", "--get-regexp", r"^branch\..*\.remote$"], &[])
+                .await
+                .unwrap_or_default()
+                .lines()
+                .any(|line| {
+                    line.split_once(' ')
+                        .is_some_and(|(_, value)| value == remote)
+                });
+            if !used {
+                undone.push(repo.git(&["remote", "remove", remote], &[]).await);
+            }
+        }
+        for error in undone.into_iter().filter_map(Result::err) {
+            tracing::warn!("cannot take back a context's setup: {error:#}");
+        }
+    }
+}
+
+/// A context, as its worktree's git dir describes it.
+#[derive(Clone)]
+pub struct Context {
+    pub path: PathBuf,
+    /// The worktree's git dir, `<clone>/worktrees/<id>`.
+    admin: PathBuf,
+    /// `owner/name`
+    pub repo: String,
+    pub number: Option<u64>,
+    pub base: Option<String>,
+    /// The branch checked out, unless detached.
+    pub branch: Option<String>,
+    marker: Marker,
+}
+
+impl Context {
+    /// The context whose worktree git dir is `admin`, if it is one.
+    fn read(admin: &Path) -> Option<Self> {
+        let marker = Marker::parse(&std::fs::read_to_string(admin.join(MARKER)).ok()?);
+        let gitdir = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+        let path = Path::new(gitdir.trim()).parent()?.to_path_buf();
+        let branch = std::fs::read_to_string(admin.join("HEAD"))
+            .ok()
+            .and_then(|head| {
+                head.trim()
+                    .strip_prefix("ref: refs/heads/")
+                    .map(str::to_owned)
+            });
+        Some(Self {
             path,
-            repo,
-            worktrees,
+            admin: admin.to_path_buf(),
+            repo: marker.repo.clone()?,
+            number: marker.number,
+            base: marker.base.clone(),
+            branch,
+            marker,
         })
     }
 
-    fn context_path(&self, number: u64) -> PathBuf {
-        self.path.join(DIR).join(format!("pr-{number}"))
+    /// Its clone's git dir.
+    fn clone_dir(&self) -> PathBuf {
+        common_dir(&self.admin)
     }
 
-    /// The contexts on disk, by PR number.
-    fn contexts(&self) -> BTreeMap<u64, &Worktree> {
-        let dir = self.path.join(DIR);
-        self.worktrees
-            .iter()
-            .filter(|worktree| !worktree.prunable && worktree.path.parent() == Some(&dir))
-            .filter_map(|worktree| Some((number(&worktree.path)?, worktree)))
-            .collect()
+    fn kind(&self) -> &'static str {
+        if self.number.is_some() {
+            "pr"
+        } else {
+            "branch"
+        }
     }
 
-    fn context(&self, number: u64) -> Result<&Worktree, RpcError> {
-        self.contexts()
-            .remove(&number)
-            .ok_or_else(|| RpcError::new(format!("there is no context for PR #{number}")))
+    /// What `dev/context/open` answers, and `dev/contexts` starts its entry with.
+    fn entry(&self) -> Value {
+        let mut entry = json!({
+            "kind": self.kind(),
+            "path": self.path,
+            "repo": self.repo,
+            "branch": self.branch,
+        });
+        if let Some(number) = self.number {
+            entry["number"] = number.into();
+        }
+        if let Some(base) = &self.base {
+            entry["base"] = base.as_str().into();
+        }
+        entry
     }
+}
 
-    /// Runs git in `dir`, one of the repository's work trees.
-    async fn git_in(&self, dir: &Path, args: &[&str]) -> Result<String> {
-        let dir = utf8(dir)?;
-        let mut all = vec!["-C", dir];
-        all.extend(args);
-        self.repo.git(&all, &[]).await
+/// The common git dir of the worktree whose own git dir is `admin`.
+fn common_dir(admin: &Path) -> PathBuf {
+    admin
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(admin)
+        .to_path_buf()
+}
+
+/// The context at `root` or around it, if `root` is in one: no git run.
+pub fn of(root: &Path) -> Option<Context> {
+    let dot_git = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|dot_git| dot_git.exists())?;
+    let link = std::fs::read_to_string(&dot_git).ok()?;
+    let admin = PathBuf::from(link.trim().strip_prefix("gitdir: ")?);
+    Context::read(&admin).filter(|context| Some(context.path.as_path()) == dot_git.parent())
+}
+
+/// The contexts on disk, their worktree included, by repository then PR number
+/// then branch: no git run.
+pub fn scan(data: &Path) -> Vec<Context> {
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut contexts: Vec<Context> = dirs(&data.join(REPOS))
+        .iter()
+        .flat_map(|owner| dirs(owner))
+        .flat_map(|clone| dirs(&clone.join("worktrees")))
+        .filter_map(|admin| Context::read(&admin))
+        .filter(|context| context.path.join(".git").exists())
+        .collect();
+    contexts.sort_by(|a, b| {
+        (
+            a.repo.to_lowercase(),
+            a.number.is_none(),
+            a.number,
+            &a.branch,
+        )
+            .cmp(&(
+                b.repo.to_lowercase(),
+                b.number.is_none(),
+                b.number,
+                &b.branch,
+            ))
+    });
+    contexts
+}
+
+/// `owner/name`, checked to be one: it makes paths.
+fn repo_name(repo: &str) -> Result<(&str, &str), RpcError> {
+    let invalid = || {
+        RpcError::invalid_params(format!(
+            "{repo} is not a GitHub repository: give it as owner/name"
+        ))
+    };
+    let (owner, name) = repo.split_once('/').ok_or_else(invalid)?;
+    let valid = |part: &str, extra: &[u8]| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || extra.contains(&b))
+    };
+    if !valid(owner, b"") || !valid(name, b"_.") {
+        return Err(invalid());
     }
+    Ok((owner, name))
+}
+
+/// `owner/name#123`, or a PR's URL: `https://github.com/owner/name/pull/123`.
+fn reference(text: &str) -> Result<(String, u64), RpcError> {
+    let text = text.trim();
+    let invalid = || {
+        RpcError::invalid_params(format!(
+            "{text} is no PR reference: give owner/name#123 or the PR's URL"
+        ))
+    };
+    let (repo, number) = match text.split_once('#') {
+        Some((repo, number)) if !repo.contains("://") => (repo.to_owned(), number),
+        _ => {
+            let rest = text
+                .split_once("://")
+                .map_or(text, |(_, rest)| rest)
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default();
+            match rest.split('/').collect::<Vec<_>>()[..] {
+                [_host, owner, name, "pull" | "pulls", number, ..] => {
+                    (format!("{owner}/{name}"), number)
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    repo_name(&repo)?;
+    let number = number.parse().map_err(|_| invalid())?;
+    Ok((repo, number))
+}
+
+/// A branch as one path component, never `pr-<digits>` (a PR context's name).
+fn escape(branch: &str) -> String {
+    let escaped = branch.replace('%', "%25").replace('/', "%2F");
+    match escaped.strip_prefix("pr-") {
+        Some(rest) if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("pr%2D{rest}")
+        }
+        _ => escaped,
+    }
+}
+
+/// Serializes the requests that change a clone, or make it.
+async fn lock(dir: &Path) -> OwnedMutexGuard<()> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let lock = LOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone();
+    lock.lock_owned().await
 }
 
 fn utf8(path: &Path) -> Result<&str> {
@@ -106,202 +368,661 @@ fn utf8(path: &Path) -> Result<&str> {
         .with_context(|| format!("{} is not a UTF-8 path", path.display()))
 }
 
-/// The PR number of a context at `path`, from its name.
-fn number(path: &Path) -> Option<u64> {
-    let name = path.file_name()?.to_str()?.strip_prefix("pr-")?;
-    name.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| name.parse().ok())?
+/// What `dev/context/open` is asked for.
+#[derive(Deserialize)]
+pub struct Open {
+    repo: Option<String>,
+    number: Option<u64>,
+    /// `owner/name#123`, or a PR's URL.
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    branch: Option<String>,
+    base: Option<String>,
 }
 
-async fn worktrees(repo: &Repo) -> Result<Vec<Worktree>> {
-    let out = repo
-        .git(&["worktree", "list", "--porcelain", "-z"], &[])
+/// `dev/context/open`: the context of a PR, or of a branch of a repository whose
+/// PR does not exist yet, made unless it exists. `outbox` hears how a clone
+/// goes, if one is needed.
+pub async fn open(daemon: &Daemon, outbox: &Outbox, open: Open) -> Result<Value, RpcError> {
+    let result = match open {
+        Open {
+            reference: Some(text),
+            repo: None,
+            number: None,
+            branch: None,
+            base: None,
+        } => {
+            let (repo, number) = reference(&text)?;
+            open_pr(daemon, outbox, &repo, number).await
+        }
+        Open {
+            repo: Some(repo),
+            number: Some(number),
+            reference: None,
+            branch: None,
+            base: None,
+        } => open_pr(daemon, outbox, &repo, number).await,
+        Open {
+            repo: Some(repo),
+            branch: Some(branch),
+            base,
+            reference: None,
+            number: None,
+        } => open_branch(daemon, outbox, &repo, &branch, base.as_deref()).await,
+        _ => {
+            return Err(RpcError::invalid_params(
+                "give a PR as {repo, number} or {ref}, or a branch as {repo, branch, base?}",
+            ));
+        }
+    }?;
+    poll::contexts_changed(daemon);
+    Ok(result)
+}
+
+fn same_repo(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+async fn open_pr(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    repo: &str,
+    number: u64,
+) -> Result<Value, RpcError> {
+    repo_name(repo)?;
+    let opened = |data: &Path| {
+        scan(data)
+            .into_iter()
+            .find(|c| same_repo(&c.repo, repo) && c.number == Some(number))
+    };
+    if let Some(context) = opened(&daemon.data) {
+        return Ok(context.entry());
+    }
+    let pr: PullRequest = Gh::new(&daemon.data, Some(repo))
+        .json(&["pr", "view", &number.to_string(), "--json", VIEWED])
         .await?;
-    let mut worktrees = Vec::new();
-    let mut current: Option<Worktree> = None;
-    for line in out.split('\0') {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            worktrees.extend(current.take());
-            current = Some(Worktree {
-                path: path.into(),
-                branch: None,
-                prunable: false,
-                bare: false,
-            });
-        } else if let Some(worktree) = current.as_mut() {
-            if let Some(branch) = line.strip_prefix("branch ") {
-                worktree.branch = Some(branch.to_owned());
-            } else if line == "prunable" || line.starts_with("prunable ") {
-                worktree.prunable = true;
-            } else if line == "bare" {
-                worktree.bare = true;
+    let clone = clone::ensure(daemon, Some(outbox), repo).await?;
+    let _lock = lock(&clone.dir).await;
+    if let Some(context) = opened(&daemon.data) {
+        return Ok(context.entry());
+    }
+    let repo = Repo::at(&clone.dir);
+    let path = clone.worktrees(&daemon.data).join(format!("pr-{number}"));
+    prune(&repo, &path).await?;
+    let base = base_remote(&repo).await?;
+    let head = head(&repo, &base, number, &pr).await?;
+    let branch = branch(&repo, number, &pr, &head).await?;
+    if let Some(mut context) = checked_out(&daemon.data, &clone.name, &branch) {
+        // A branch context whose PR now exists: it becomes that PR's.
+        context.marker.number = Some(number);
+        context.marker.base = Some(pr.base_ref_name.clone());
+        context.marker.write(&context.admin)?;
+        let context = Context::read(&context.admin).context("the context just updated")?;
+        return Ok(context.entry());
+    }
+    let mut marker = Marker {
+        repo: Some(clone.name.clone()),
+        number: Some(number),
+        base: Some(pr.base_ref_name.clone()),
+        ..Marker::default()
+    };
+    let made = create(&repo, &base, &head, &pr, &branch, &path, &mut marker).await;
+    let context = finish(&repo, &path, made, &marker).await?;
+    tracing::info!(
+        "opened the context of {}#{number} at {}",
+        clone.name,
+        path.display()
+    );
+    Ok(context.entry())
+}
+
+/// The context of the clone `repo` that has `branch` checked out.
+fn checked_out(data: &Path, repo: &str, branch: &str) -> Option<Context> {
+    scan(data)
+        .into_iter()
+        .find(|c| same_repo(&c.repo, repo) && c.branch.as_deref() == Some(branch))
+}
+
+/// Prunes the worktree git knows at `path` if its directory is gone.
+async fn prune(repo: &Repo, path: &Path) -> Result<(), RpcError> {
+    if !path.exists() {
+        repo.git(&["worktree", "prune"], &[]).await?;
+    } else if !path.join(".git").exists() {
+        return Err(RpcError::new(format!(
+            "{} is in the way of the context: remove it",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The context made at `path`, or what its making left taken back.
+async fn finish(
+    repo: &Repo,
+    path: &Path,
+    made: Result<()>,
+    marker: &Marker,
+) -> Result<Context, RpcError> {
+    let made = match made {
+        Ok(()) => of(path).context("the context just made cannot be read"),
+        Err(error) => Err(error),
+    };
+    match made {
+        Ok(context) => Ok(context),
+        Err(error) => {
+            let target = path.to_string_lossy();
+            if path.exists()
+                && repo
+                    .git(&["worktree", "remove", "--force", &target], &[])
+                    .await
+                    .is_ok()
+            {
+                tracing::info!("removed the context {} left half made", path.display());
+            }
+            marker.undo(repo).await;
+            Err(error.into())
+        }
+    }
+}
+
+async fn open_branch(
+    daemon: &Daemon,
+    outbox: &Outbox,
+    repo: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<Value, RpcError> {
+    repo_name(repo)?;
+    if let Some(context) = checked_out(&daemon.data, repo, branch) {
+        return Ok(context.entry());
+    }
+    let clone = clone::ensure(daemon, Some(outbox), repo).await?;
+    let _lock = lock(&clone.dir).await;
+    if let Some(context) = checked_out(&daemon.data, &clone.name, branch) {
+        return Ok(context.entry());
+    }
+    let repo = Repo::at(&clone.dir);
+    let valid = repo
+        .git(&["check-ref-format", "--branch", branch], &[])
+        .await;
+    if valid.is_err() || branch.starts_with('-') {
+        return Err(RpcError::invalid_params(format!(
+            "{branch} is not a valid branch name"
+        )));
+    }
+    let base = match base {
+        Some(base) => base.to_owned(),
+        None => clone.default_branch().await?,
+    };
+    let path = clone.worktrees(&daemon.data).join(escape(branch));
+    prune(&repo, &path).await?;
+    let mut marker = Marker {
+        repo: Some(clone.name.clone()),
+        base: Some(base.clone()),
+        ..Marker::default()
+    };
+    let made = start(&repo, branch, &base, &path, &mut marker).await;
+    let context = finish(&repo, &path, made, &marker).await?;
+    tracing::info!(
+        "opened the context of {}:{branch} at {}",
+        clone.name,
+        path.display()
+    );
+    Ok(context.entry())
+}
+
+/// Makes the worktree of a new branch `branch` of the clone `repo`: from the
+/// remote branch of that name if there is one, else from `base`. The branch
+/// pushes to `origin` under its own name, and its review is against `base`.
+async fn start(
+    repo: &Repo,
+    branch: &str,
+    base: &str,
+    path: &Path,
+    marker: &mut Marker,
+) -> Result<()> {
+    let base_spec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
+    let head = format!("refs/heads/{branch}");
+    let specs = [base_spec.as_str()];
+    let list = ["ls-remote", "--heads", "origin", &head];
+    let (fetched, listed) = tokio::join!(fetch(repo, "origin", &specs), repo.git(&list, &[]));
+    fetched.with_context(|| format!("cannot fetch the base branch {base}"))?;
+    let pushed = !listed?.trim().is_empty();
+    let start = if pushed {
+        let spec = format!("+{head}:refs/remotes/origin/{branch}");
+        fetch(repo, "origin", &[&spec]).await?;
+        format!("refs/remotes/origin/{branch}")
+    } else {
+        format!("refs/remotes/origin/{base}")
+    };
+    if repo
+        .git(&["rev-parse", "--verify", "-q", &head], &[])
+        .await
+        .is_err()
+    {
+        repo.git(&["branch", "--no-track", branch, &start], &[])
+            .await?;
+        marker.branch = Some(branch.to_owned());
+    }
+    add_worktree(repo, path, branch).await?;
+    let set = |field: &'static str, value: String| {
+        let key = format!("branch.{branch}.{field}");
+        async move { repo.git(&["config", &key, &value], &[]).await }
+    };
+    set("remote", "origin".to_owned()).await?;
+    set("merge", head.clone()).await?;
+    set("gh-merge-base", base.to_owned()).await?;
+    marker.write(Repo::open(path).await?.git_dir())?;
+    Ok(())
+}
+
+async fn add_worktree(repo: &Repo, path: &Path, branch: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    repo.git(&["worktree", "add", "-q", utf8(path)?, branch], &[])
+        .await?;
+    Ok(())
+}
+
+async fn fetch(repo: &Repo, remote: &str, specs: &[&str]) -> Result<String> {
+    let mut args = vec!["fetch", "-q", "--no-tags", "--no-write-fetch-head", remote];
+    args.extend(specs);
+    repo.git(&args, &[]).await
+}
+
+async fn create(
+    repo: &Repo,
+    base: &Remote,
+    head: &Head,
+    pr: &PullRequest,
+    branch: &str,
+    path: &Path,
+    marker: &mut Marker,
+) -> Result<()> {
+    if let Some(url) = &head.add {
+        let tracked = pr.head_ref_name.as_str();
+        repo.git(
+            &[
+                "remote",
+                "add",
+                "--no-tags",
+                "-t",
+                tracked,
+                &head.remote,
+                url,
+            ],
+            &[],
+        )
+        .await?;
+        marker.remote = Some(head.remote.clone());
+    }
+    let (stored, added) = tracking(repo, &head.remote, &head.src, &head.fallback).await?;
+    marker
+        .fetch
+        .extend(added.map(|spec| (head.remote.clone(), spec)));
+    let base_src = format!("refs/heads/{}", pr.base_ref_name);
+    let base_fallback = format!("refs/remotes/{}/{}", base.name, pr.base_ref_name);
+    let (base_stored, added) = tracking(repo, &base.name, &base_src, &base_fallback).await?;
+    marker
+        .fetch
+        .extend(added.map(|spec| (base.name.clone(), spec)));
+
+    let head_spec = format!("+{}:{stored}", head.src);
+    let base_spec = format!("+{base_src}:{base_stored}");
+    if head.remote == base.name {
+        fetch(repo, &base.name, &[&head_spec, &base_spec]).await?;
+    } else {
+        let (head_specs, base_specs) = ([head_spec.as_str()], [base_spec.as_str()]);
+        tokio::try_join!(
+            fetch(repo, &head.remote, &head_specs),
+            fetch(repo, &base.name, &base_specs)
+        )?;
+    }
+
+    let full = format!("refs/heads/{branch}");
+    match repo.git(&["rev-parse", "--verify", "-q", &full], &[]).await {
+        Ok(old) => {
+            let old = old.trim();
+            let behind = repo
+                .git(&["merge-base", "--is-ancestor", old, &stored], &[])
+                .await
+                .is_ok();
+            if behind {
+                repo.git(&["update-ref", &full, &stored, old], &[]).await?;
             }
         }
-    }
-    worktrees.extend(current);
-    Ok(worktrees)
-}
-
-/// [`exclude`] for the repository of `root`, if it is in a git work tree with a
-/// main work tree.
-pub async fn exclude_root(root: PathBuf) {
-    let Ok(repo) = Repo::open(&root).await else {
-        return;
-    };
-    let main = match worktrees(&repo).await.as_deref() {
-        Ok([first, ..]) if !first.bare => first.path.clone(),
-        _ => return,
-    };
-    if main == root {
-        exclude(&repo, &main).await;
-    } else if let Ok(repo) = Repo::open(&main).await {
-        exclude(&repo, &main).await;
-    }
-}
-
-/// Makes sure git ignores `.dev/` in the main work tree at `main`, through the
-/// common git dir's `info/exclude` so that its worktrees share it, unless
-/// something ignores it already. Done once per repository; never fails.
-async fn exclude(repo: &Repo, main: &Path) {
-    static DONE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
-    // Roots of one repository load at once.
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let done = || DONE.lock().unwrap_or_else(PoisonError::into_inner);
-    if done().contains(main) {
-        return;
-    }
-    let _one = ONE.lock().await;
-    if done().contains(main) {
-        return;
-    }
-    let result = async {
-        let pattern = format!("{DIR}/");
-        if repo
-            .git(&["check-ignore", "-q", &pattern], &[])
-            .await
-            .is_ok()
-        {
-            return Ok(None);
+        Err(_) => {
+            repo.git(&["branch", "--no-track", branch, &stored], &[])
+                .await?;
+            marker.branch = Some(branch.to_owned());
         }
-        let common = repo
+    }
+    add_worktree(repo, path, branch).await?;
+    let set = |field: &'static str, value: String| {
+        let key = format!("branch.{branch}.{field}");
+        async move { repo.git(&["config", &key, &value], &[]).await }
+    };
+    set("remote", head.remote.clone()).await?;
+    if head.push_remote {
+        set("pushRemote", head.remote.clone()).await?;
+    }
+    set("merge", head.src.clone()).await?;
+    set("gh-merge-base", pr.base_ref_name.clone()).await?;
+    marker.write(Repo::open(path).await?.git_dir())?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct CreatePr {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    number: u64,
+    html_url: String,
+}
+
+/// `dev/context/createPr`: pushes the branch of the branch context at `root` to
+/// `origin` and opens a draft PR of it against its base; the context, its path
+/// and its conversation become the PR's. Without `confirm`, nothing.
+pub async fn create_pr(daemon: &Daemon, root: &Path, create: CreatePr) -> Result<Value, RpcError> {
+    if !create.confirm {
+        return Err(RpcError::new(
+            "creating the PR pushes the branch and opens a draft PR on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    let title = create.title.trim();
+    if title.is_empty() {
+        return Err(RpcError::invalid_params("the PR needs a title"));
+    }
+    let context =
+        of(root).ok_or_else(|| RpcError::new(format!("{} is not a context", root.display())))?;
+    if let Some(number) = context.number {
+        return Err(RpcError::new(format!(
+            "this context is PR #{number} already"
+        )));
+    }
+    let branch = context
+        .branch
+        .clone()
+        .ok_or_else(|| RpcError::new("HEAD is not on a branch: there is nothing to push"))?;
+    let clone = Repo::at(&context.clone_dir());
+    let _lock = lock(&context.clone_dir()).await;
+    let base = match &context.base {
+        Some(base) => base.clone(),
+        None => clone::default_branch(&clone).await?,
+    };
+    let spec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    Repo::at(&context.path)
+        .git(&["push", "-q", "origin", &spec], &[])
+        .await
+        .map_err(|error| RpcError::new(format!("nothing was created: {error:#}")))?;
+    let endpoint = format!("repos/{}/pulls", context.repo);
+    let request = json!({
+        "title": title,
+        "body": create.body,
+        "head": branch,
+        "base": base,
+        "draft": true,
+    });
+    let created: Created = Gh::new(&context.path, Some(&context.repo))
+        .send(
+            &["api", "--method", "POST", &endpoint, "--input", "-"],
+            &request,
+        )
+        .await
+        .map_err(|error| {
+            RpcError::new(format!(
+                "{branch} was pushed, but the PR was not created: {}",
+                error.message
+            ))
+        })?;
+    let mut marker = context.marker.clone();
+    marker.number = Some(created.number);
+    marker.base = Some(base);
+    marker.write(&context.admin).map_err(|error| {
+        RpcError::new(format!(
+            "PR #{} was created ({}), but this context does not know it: {error:#}",
+            created.number, created.html_url
+        ))
+    })?;
+    tracing::info!(
+        "created {}#{} from the context at {}",
+        context.repo,
+        created.number,
+        context.path.display()
+    );
+    poll::contexts_changed(daemon);
+    poll::refetch_soon(daemon);
+    Ok(json!({ "number": created.number, "url": created.html_url, "path": context.path }))
+}
+
+/// `dev/context/remove`: removes the context at `root`, what its creation added
+/// and what the daemon holds for it, refusing to lose uncommitted or unpushed
+/// work, a running turn or an unsubmitted review unless `force`. A context of
+/// `<clone>/.dev/` of old is removed the same way.
+pub async fn remove(daemon: &Daemon, root: &Path, force: bool) -> Result<Value, RpcError> {
+    let not_one = || RpcError::new(format!("there is no context at {}", root.display()));
+    let repo = Repo::open(root).await.map_err(|_| not_one())?;
+    let admin = repo.git_dir().to_path_buf();
+    let marker = std::fs::read_to_string(admin.join(MARKER)).map_err(|_| not_one())?;
+    let marker = Marker::parse(&marker);
+    let path = match std::fs::read_to_string(admin.join("gitdir")) {
+        Ok(gitdir) => Path::new(gitdir.trim())
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(not_one)?,
+        Err(_) => return Err(not_one()),
+    };
+    let clone = common_dir(&admin);
+    let _lock = lock(&clone).await;
+    if !force {
+        let why = status(&path).await?.unsafe_to_remove();
+        if let Some(why) = why.or_else(|| held(daemon, &path)) {
+            return Err(RpcError::new(format!(
+                "the context at {} is kept: {why}; remove it with force to lose that",
+                path.display()
+            )));
+        }
+    }
+    drop_context(&Repo::at(&clone), &path, &marker, force).await?;
+    release(daemon, &path);
+    poll::contexts_changed(daemon);
+    Ok(json!({}))
+}
+
+/// What the daemon holds for the context at `path` that its removal would lose.
+fn held(daemon: &Daemon, path: &Path) -> Option<String> {
+    if daemon.running_under(path).is_some() {
+        return Some("an agent turn is running in it".to_owned());
+    }
+    daemon
+        .stored_under(path)
+        .iter()
+        .find_map(|dir| comments::unsent(dir))
+}
+
+/// Ends what the daemon holds for the context at `path`, which is gone.
+fn release(daemon: &Daemon, path: &Path) {
+    daemon.forget(path);
+    comments::forget(path);
+    review::forget(path);
+    daemon.github.forget(path);
+}
+
+async fn drop_context(clone: &Repo, path: &Path, marker: &Marker, force: bool) -> Result<()> {
+    let dev_refs = Repo::open(path).await?.dev_ref("");
+    let target = utf8(path)?;
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(target);
+    clone.git(&args, &[]).await?;
+    marker.undo(clone).await;
+    // The daemon's own refs of that worktree, which a new one of that name would inherit.
+    if dev_refs != "refs/dev/" {
+        let refs = clone
             .git(
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                &["for-each-ref", "--format=delete %(refname)", &dev_refs],
                 &[],
             )
             .await?;
-        let info = Path::new(common.trim()).join("info");
-        std::fs::create_dir_all(&info)?;
-        let file = info.join("exclude");
-        let mut content = match std::fs::read_to_string(&file) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
+        if !refs.is_empty() {
+            clone
+                .git_stdin(&["update-ref", "--stdin"], refs.as_bytes())
+                .await?;
         }
-        content.push_str(&format!("/{DIR}/\n"));
-        std::fs::write(&file, content)?;
-        anyhow::Ok(Some(file))
     }
-    .await;
-    match result {
-        Ok(added) => {
-            done().insert(main.to_path_buf());
-            if let Some(file) = added {
-                tracing::info!("{DIR}/ is now ignored through {}", file.display());
+    tracing::info!("removed the context at {}", path.display());
+    Ok(())
+}
+
+/// `dev/context/sweep`: removes the contexts of merged or closed PRs that hold
+/// no work of their own, with one `gh` query per repository; tells why the
+/// others are kept. Branch contexts, whose PR does not exist, are left alone.
+pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
+    let mut by_repo: BTreeMap<String, Vec<(u64, Context)>> = BTreeMap::new();
+    for context in scan(&daemon.data) {
+        if let Some(number) = context.number {
+            by_repo
+                .entry(context.repo.clone())
+                .or_default()
+                .push((number, context));
+        }
+    }
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    for (repo, contexts) in by_repo {
+        let (owner, name) = repo_name(&repo)?;
+        let fields: String = contexts
+            .iter()
+            .map(|(n, _)| format!("pr{n}: pullRequest(number: {n}) {{ state headRefOid }} "))
+            .collect();
+        let query = format!(
+            "query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
+        );
+        let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+        let answer: Value = Gh::new(&daemon.data, None)
+            .json(&["api", "graphql", "-F", &owner, "-F", &name, "-f", &query])
+            .await?;
+        let Some(first) = contexts.first() else {
+            continue;
+        };
+        let clone = first.1.clone_dir();
+        let _lock = lock(&clone).await;
+        for (number, context) in contexts {
+            let entry = |reason: Option<String>| {
+                let mut entry = json!({ "repo": repo, "number": number, "path": context.path });
+                if let Some(reason) = reason {
+                    entry["reason"] = reason.into();
+                }
+                entry
+            };
+            let pr = &answer["data"]["repository"][format!("pr{number}")];
+            let state = pr["state"].as_str().unwrap_or_default();
+            if !matches!(state, "MERGED" | "CLOSED") {
+                let reason = if state.is_empty() {
+                    "unknown to GitHub"
+                } else {
+                    "open"
+                };
+                kept.push(entry(Some(reason.to_owned())));
+                continue;
+            }
+            let why = match status(&context.path).await {
+                // What GitHub has is all there is, whatever the local refs say.
+                Ok(status)
+                    if status.head.as_deref() == pr["headRefOid"].as_str() && !status.dirty =>
+                {
+                    None
+                }
+                Ok(status) => status.unsafe_to_remove(),
+                Err(error) => Some(format!("{error:#}")),
+            };
+            let why = why.or_else(|| held(daemon, &context.path));
+            let result = match why {
+                Some(why) => Err(why),
+                None => {
+                    match drop_context(&Repo::at(&clone), &context.path, &context.marker, false)
+                        .await
+                    {
+                        Ok(()) => {
+                            release(daemon, &context.path);
+                            Ok(())
+                        }
+                        Err(error) => Err(format!("{error:#}")),
+                    }
+                }
+            };
+            match result {
+                Ok(()) => removed.push(entry(None)),
+                Err(reason) => kept.push(entry(Some(reason))),
             }
         }
-        Err(error) => tracing::warn!("cannot make git ignore {DIR}/: {error:#}"),
     }
+    poll::contexts_changed(daemon);
+    Ok(json!({ "removed": removed, "kept": kept }))
 }
 
-/// Serializes the requests that change a repository's contexts.
-async fn lock(main: &Path) -> OwnedMutexGuard<()> {
-    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
-        LazyLock::new(Mutex::default);
-    let lock = LOCKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(main.to_path_buf())
-        .or_default()
-        .clone();
-    lock.lock_owned().await
-}
-
-#[derive(Deserialize)]
-struct Login {
-    login: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Listed {
-    number: u64,
-    title: String,
-    author: Login,
-    head_ref_name: String,
-    base_ref_name: String,
-    is_draft: bool,
-    updated_at: String,
-    url: String,
-}
-
-const LISTED: &str = "number,title,author,headRefName,baseRefName,isDraft,updatedAt,url";
-
-/// `dev/prs`: the user's open PRs and those waiting for his review, newest first.
-pub async fn prs(root: &Path) -> Result<Value, RpcError> {
-    let main = Main::find(root).await?;
-    let list = |filter: &'static [&'static str]| {
-        let mut args = vec!["pr", "list", "--state", "open", "--limit", "100"];
-        args.extend(filter);
-        args.extend(["--json", LISTED]);
-        let cwd = main.path.clone();
-        async move { gh::json::<Vec<Listed>>(&cwd, &args).await }
-    };
-    let (mine, asked) = tokio::try_join!(
-        list(&["--author", "@me"]),
-        list(&["--search", "review-requested:@me"])
-    )?;
-    let mut prs: BTreeMap<u64, (Listed, bool, bool)> = BTreeMap::new();
-    for (listed, mine) in mine
-        .into_iter()
-        .map(|pr| (pr, true))
-        .chain(asked.into_iter().map(|pr| (pr, false)))
-    {
-        let entry = prs.entry(listed.number).or_insert((listed, false, false));
-        if mine {
-            entry.1 = true;
-        } else {
-            entry.2 = true;
-        }
-    }
-    let contexts = main.contexts();
-    let mut prs: Vec<(Listed, bool, bool)> = prs.into_values().collect();
-    prs.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-    let prs: Vec<Value> = prs
-        .into_iter()
-        .map(|(pr, mine, review_requested)| {
-            let mut entry = json!({
-                "number": pr.number,
-                "title": pr.title,
-                "author": pr.author.login,
-                "branch": pr.head_ref_name,
-                "base": pr.base_ref_name,
-                "draft": pr.is_draft,
-                "mine": mine,
-                "review_requested": review_requested,
-                "updated": pr.updated_at,
-                "url": pr.url,
-            });
-            if let Some(context) = contexts.get(&pr.number) {
-                entry["context"] = context.path.to_string_lossy().into();
+/// `dev/contexts`: every context with its state, then the folders with a stored
+/// conversation that are no context (kind `local`). No network.
+pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
+    let contexts = scan(&daemon.data);
+    let statuses =
+        futures::future::join_all(contexts.iter().map(|context| status(&context.path))).await;
+    let mut entries: Vec<Value> = contexts
+        .iter()
+        .zip(statuses)
+        .map(|(context, status)| {
+            let mut entry = context.entry();
+            match status {
+                Ok(status) => {
+                    entry["dirty"] = status.dirty.into();
+                    entry["ahead"] = status.ahead.into();
+                    entry["behind"] = status.behind.into();
+                }
+                Err(error) => entry["error"] = format!("{error:#}").into(),
             }
             entry
         })
         .collect();
-    Ok(json!({ "prs": prs }))
+    let worktrees = daemon.data.join(WORKTREES);
+    for stored in daemon.stored_roots() {
+        if stored.root.starts_with(&worktrees) {
+            continue;
+        }
+        let mut entry = json!({ "kind": "local", "path": stored.root, "turns": stored.turns });
+        if let Some(agent) = stored.agent {
+            entry["agent"] = agent.into();
+        }
+        if !stored.root.is_dir() {
+            entry["missing"] = true.into();
+        }
+        if legacy(&stored.root) {
+            entry["legacy"] = true.into();
+        }
+        entries.push(entry);
+    }
+    Ok(json!({ "contexts": entries }))
+}
+
+/// Whether `path` is a context of `<clone>/.dev/pr-<n>`, as they were once made.
+fn legacy(path: &Path) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.strip_prefix("pr-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+    named && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".dev"))
 }
 
 /// A work tree's state against its upstream.
@@ -314,9 +1035,10 @@ struct Status {
     head: Option<String>,
 }
 
-async fn status(main: &Main, path: &Path) -> Result<Status> {
-    let out = main
-        .git_in(path, &["status", "--porcelain=v2", "--branch", "-z"])
+async fn status(path: &Path) -> Result<Status> {
+    let repo = Repo::at(path);
+    let out = repo
+        .git(&["status", "--porcelain=v2", "--branch", "-z"], &[])
         .await?;
     let mut status = Status {
         dirty: false,
@@ -345,8 +1067,8 @@ async fn status(main: &Main, path: &Path) -> Result<Status> {
         }
     }
     if !counted && status.head.is_some() {
-        let count = main
-            .git_in(path, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        let count = repo
+            .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"], &[])
             .await?;
         status.ahead = count.trim().parse().unwrap_or(0);
     }
@@ -371,37 +1093,9 @@ impl Status {
     }
 }
 
-/// `dev/contexts`: the contexts on disk, with their state. No network.
-pub async fn contexts(root: &Path) -> Result<Value, RpcError> {
-    let main = Main::find(root).await?;
-    let contexts = main.contexts();
-    let statuses = futures::future::join_all(
-        contexts
-            .values()
-            .map(|worktree| status(&main, &worktree.path)),
-    )
-    .await;
-    let contexts: Vec<Value> = contexts
-        .iter()
-        .zip(statuses)
-        .map(|((number, worktree), status)| {
-            let branch = worktree
-                .branch
-                .as_deref()
-                .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
-            let mut entry = json!({ "number": number, "path": worktree.path, "branch": branch });
-            match status {
-                Ok(status) => {
-                    entry["dirty"] = status.dirty.into();
-                    entry["ahead"] = status.ahead.into();
-                    entry["behind"] = status.behind.into();
-                }
-                Err(error) => entry["error"] = format!("{error:#}").into(),
-            }
-            entry
-        })
-        .collect();
-    Ok(json!({ "main": main.path, "contexts": contexts }))
+#[derive(Deserialize)]
+struct Login {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -418,9 +1112,11 @@ struct PullRequest {
     maintainer_can_modify: bool,
     head_repository: Option<Named>,
     head_repository_owner: Option<Login>,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    state: Option<String>,
 }
 
-const VIEWED: &str = "headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName";
+const VIEWED: &str = "headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state";
 
 struct Remote {
     name: String,
@@ -546,86 +1242,6 @@ async fn tracking(
     Ok((fallback.to_owned(), Some(spec)))
 }
 
-/// What a context's creation changed in the repository, as kept in [`MARKER`].
-#[derive(Default)]
-struct Created {
-    branch: Option<String>,
-    remote: Option<String>,
-    /// `(remote, refspec)`
-    fetch: Vec<(String, String)>,
-}
-
-impl Created {
-    fn parse(text: &str) -> Self {
-        let mut created = Self::default();
-        for line in text.lines() {
-            match line.split_once(' ') {
-                Some(("branch", branch)) => created.branch = Some(branch.to_owned()),
-                Some(("remote", remote)) => created.remote = Some(remote.to_owned()),
-                Some(("fetch", rest)) => {
-                    if let Some((remote, spec)) = rest.split_once(' ') {
-                        created.fetch.push((remote.to_owned(), spec.to_owned()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        created
-    }
-
-    fn text(&self) -> String {
-        let mut text = String::new();
-        if let Some(branch) = &self.branch {
-            text.push_str(&format!("branch {branch}\n"));
-        }
-        if let Some(remote) = &self.remote {
-            text.push_str(&format!("remote {remote}\n"));
-        }
-        for (remote, spec) in &self.fetch {
-            text.push_str(&format!("fetch {remote} {spec}\n"));
-        }
-        text
-    }
-
-    /// Takes the changes back, as far as it can.
-    async fn undo(&self, repo: &Repo) {
-        let mut undone = Vec::new();
-        if let Some(branch) = &self.branch {
-            undone.push(repo.git(&["branch", "-D", "--", branch], &[]).await);
-        }
-        for (remote, spec) in &self.fetch {
-            if self.remote.as_ref() == Some(remote) {
-                continue;
-            }
-            let key = format!("remote.{remote}.fetch");
-            undone.push(
-                repo.git(&["config", "--fixed-value", "--unset", &key, spec], &[])
-                    .await,
-            );
-            if let Some((_, stored)) = spec.split_once(':') {
-                undone.push(repo.git(&["update-ref", "-d", stored], &[]).await);
-            }
-        }
-        if let Some(remote) = &self.remote {
-            let used = repo
-                .git(&["config", "--get-regexp", r"^branch\..*\.remote$"], &[])
-                .await
-                .unwrap_or_default()
-                .lines()
-                .any(|line| {
-                    line.split_once(' ')
-                        .is_some_and(|(_, value)| value == remote)
-                });
-            if !used {
-                undone.push(repo.git(&["remote", "remove", remote], &[]).await);
-            }
-        }
-        for error in undone.into_iter().filter_map(Result::err) {
-            tracing::warn!("cannot take back a context's setup: {error:#}");
-        }
-    }
-}
-
 /// Where the PR's head comes from.
 struct Head {
     remote: String,
@@ -639,65 +1255,21 @@ struct Head {
     push_remote: bool,
 }
 
-/// `dev/context/open`: the context of PR `number`, created unless it exists, or
-/// the work tree that has its branch checked out already.
-pub async fn open(root: &Path, number: u64) -> Result<Value, RpcError> {
-    let mut main = Main::find(root).await?;
-    let _lock = lock(&main.path).await;
-    let path = main.context_path(number);
-    if let Some(existing) = main.worktrees.iter().find(|w| w.path == path) {
-        if !existing.prunable {
-            return Ok(json!({ "path": path }));
-        }
-        main.repo.git(&["worktree", "prune"], &[]).await?;
-        main.worktrees = worktrees(&main.repo).await?;
-    }
-    let pr: PullRequest = gh::json(
-        &main.path,
-        &["pr", "view", &number.to_string(), "--json", VIEWED],
-    )
-    .await?;
-    let base = base_remote(&main.repo).await?;
-    let head = head(&main.repo, &base, number, &pr).await?;
-    let branch = branch(&main.repo, number, &pr, &head).await?;
-    let full = format!("refs/heads/{branch}");
-    if let Some(worktree) = main
-        .worktrees
-        .iter()
-        .find(|w| w.branch.as_deref() == Some(full.as_str()))
-    {
-        return Ok(json!({ "path": worktree.path }));
-    }
-    let mut created = Created::default();
-    let result = create(&main, &base, &head, &pr, &branch, &path, &mut created).await;
-    if let Err(error) = result {
-        if main
-            .repo
-            .git(
-                &["worktree", "remove", "--force", &path.to_string_lossy()],
-                &[],
-            )
-            .await
-            .is_ok()
-        {
-            tracing::info!("removed the context {} left half made", path.display());
-        }
-        created.undo(&main.repo).await;
-        return Err(error.into());
-    }
-    tracing::info!("opened the context of PR #{number} at {}", path.display());
-    Ok(json!({ "path": path }))
-}
-
+/// Where the head of PR `number` is: its branch while the PR is open, else
+/// (its branch may be gone) or from a fork maintainers cannot push to, the
+/// base repository's `refs/pull/<number>/head`.
 async fn head(repo: &Repo, base: &Remote, number: u64, pr: &PullRequest) -> Result<Head> {
+    let closed = pr.state.as_deref().is_some_and(|state| state != "OPEN");
     let fork = match (&pr.head_repository, &pr.head_repository_owner) {
-        (Some(repository), Some(owner)) if pr.is_cross_repository && pr.maintainer_can_modify => {
+        (Some(repository), Some(owner))
+            if pr.is_cross_repository && pr.maintainer_can_modify && !closed =>
+        {
             Some((owner.login.as_str(), repository.name.as_str()))
         }
         _ => None,
     };
     let Some((owner, name)) = fork else {
-        let (src, fallback) = if pr.is_cross_repository {
+        let (src, fallback) = if pr.is_cross_repository || closed {
             let src = format!("refs/pull/{number}/head");
             (src, format!("refs/remotes/{}/pull/{number}", base.name))
         } else {
@@ -779,247 +1351,6 @@ async fn branch(repo: &Repo, number: u64, pr: &PullRequest, head: &Head) -> Resu
     )
 }
 
-async fn create(
-    main: &Main,
-    base: &Remote,
-    head: &Head,
-    pr: &PullRequest,
-    branch: &str,
-    path: &Path,
-    created: &mut Created,
-) -> Result<()> {
-    let repo = &main.repo;
-    if let Some(url) = &head.add {
-        let tracked = pr.head_ref_name.as_str();
-        repo.git(
-            &[
-                "remote",
-                "add",
-                "--no-tags",
-                "-t",
-                tracked,
-                &head.remote,
-                url,
-            ],
-            &[],
-        )
-        .await?;
-        created.remote = Some(head.remote.clone());
-    }
-    let (stored, added) = tracking(repo, &head.remote, &head.src, &head.fallback).await?;
-    created
-        .fetch
-        .extend(added.map(|spec| (head.remote.clone(), spec)));
-    let base_src = format!("refs/heads/{}", pr.base_ref_name);
-    let base_fallback = format!("refs/remotes/{}/{}", base.name, pr.base_ref_name);
-    let (base_stored, added) = tracking(repo, &base.name, &base_src, &base_fallback).await?;
-    created
-        .fetch
-        .extend(added.map(|spec| (base.name.clone(), spec)));
-
-    let head_spec = format!("+{}:{stored}", head.src);
-    let base_spec = format!("+{base_src}:{base_stored}");
-    let env = NO_PROMPT.map(|(key, value)| (key, OsStr::new(value)));
-    let fetch = |remote: &str, specs: Vec<&str>| {
-        let mut args = vec!["fetch", "--no-tags", "--no-write-fetch-head", remote];
-        args.extend(specs);
-        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        async move {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            repo.git(&args, &env).await
-        }
-    };
-    if head.remote == base.name {
-        fetch(&base.name, vec![&head_spec, &base_spec]).await?;
-    } else {
-        tokio::try_join!(
-            fetch(&head.remote, vec![&head_spec]),
-            fetch(&base.name, vec![&base_spec])
-        )?;
-    }
-
-    let full = format!("refs/heads/{branch}");
-    match repo.git(&["rev-parse", "--verify", "-q", &full], &[]).await {
-        Ok(old) => {
-            let old = old.trim();
-            let behind = repo
-                .git(&["merge-base", "--is-ancestor", old, &stored], &[])
-                .await
-                .is_ok();
-            if behind {
-                repo.git(&["update-ref", &full, &stored, old], &[]).await?;
-            }
-        }
-        Err(_) => {
-            repo.git(&["branch", "--no-track", branch, &stored], &[])
-                .await?;
-            created.branch = Some(branch.to_owned());
-        }
-    }
-    repo.git(&["worktree", "add", utf8(path)?, branch], &[])
-        .await?;
-    let set = |field: &'static str, value: String| {
-        let key = format!("branch.{branch}.{field}");
-        async move { repo.git(&["config", &key, &value], &[]).await }
-    };
-    set("remote", head.remote.clone()).await?;
-    if head.push_remote {
-        set("pushRemote", head.remote.clone()).await?;
-    }
-    set("merge", head.src.clone()).await?;
-    set("gh-merge-base", pr.base_ref_name.clone()).await?;
-    let context = Repo::open(path).await?;
-    std::fs::write(context.git_dir().join(MARKER), created.text())?;
-    Ok(())
-}
-
-/// `dev/context/remove`: removes the context of PR `number`, what its creation
-/// added and what the daemon holds for it, refusing to lose uncommitted or
-/// unpushed work, a running turn or an unsubmitted review unless `force`.
-pub async fn remove(
-    daemon: &Daemon,
-    root: &Path,
-    number: u64,
-    force: bool,
-) -> Result<Value, RpcError> {
-    let main = Main::find(root).await?;
-    let _lock = lock(&main.path).await;
-    let worktree = main.context(number)?;
-    if !force {
-        let why = status(&main, &worktree.path).await?.unsafe_to_remove();
-        if let Some(why) = why.or_else(|| held(daemon, &worktree.path)) {
-            return Err(RpcError::new(format!(
-                "the context of PR #{number} is kept: {why}; remove it with force to lose that"
-            )));
-        }
-    }
-    drop_context(&main, &worktree.path, force).await?;
-    release(daemon, &worktree.path);
-    Ok(json!({}))
-}
-
-/// What the daemon holds for the context at `path` that its removal would lose.
-fn held(daemon: &Daemon, path: &Path) -> Option<String> {
-    if daemon.running_under(path).is_some() {
-        return Some("an agent turn is running in it".to_owned());
-    }
-    daemon
-        .stored_under(path)
-        .iter()
-        .find_map(|dir| comments::unsent(dir))
-}
-
-/// Ends what the daemon holds for the context at `path`, which is gone.
-fn release(daemon: &Daemon, path: &Path) {
-    daemon.forget(path);
-    comments::forget(path);
-    review::forget(path);
-}
-
-async fn drop_context(main: &Main, path: &Path, force: bool) -> Result<()> {
-    let context = Repo::open(path).await?;
-    let created = std::fs::read_to_string(context.git_dir().join(MARKER))
-        .map(|text| Created::parse(&text))
-        .unwrap_or_default();
-    let dev_refs = context.dev_ref("");
-    let target = utf8(path)?;
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(target);
-    main.repo.git(&args, &[]).await?;
-    created.undo(&main.repo).await;
-    // The daemon's own refs of that worktree, which a new one of that name would inherit.
-    if dev_refs != "refs/dev/" {
-        let refs = main
-            .repo
-            .git(
-                &["for-each-ref", "--format=delete %(refname)", &dev_refs],
-                &[],
-            )
-            .await?;
-        if !refs.is_empty() {
-            main.repo
-                .git_stdin(&["update-ref", "--stdin"], refs.as_bytes())
-                .await?;
-        }
-    }
-    tracing::info!("removed the context at {}", path.display());
-    Ok(())
-}
-
-/// `dev/context/sweep`: removes the contexts of merged or closed PRs that hold
-/// no work of their own, with one `gh` query; tells why the others are kept.
-pub async fn sweep(daemon: &Daemon, root: &Path) -> Result<Value, RpcError> {
-    let main = Main::find(root).await?;
-    let _lock = lock(&main.path).await;
-    let contexts = main.contexts();
-    if contexts.is_empty() {
-        return Ok(json!({ "removed": [], "kept": [] }));
-    }
-    let fields: String = contexts
-        .keys()
-        .map(|n| format!("pr{n}: pullRequest(number: {n}) {{ state headRefOid }} "))
-        .collect();
-    let query = format!(
-        "query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
-    );
-    let answer: Value = gh::json(
-        &main.path,
-        &[
-            "api",
-            "graphql",
-            "-F",
-            "owner={owner}",
-            "-F",
-            "name={repo}",
-            "-f",
-            &query,
-        ],
-    )
-    .await?;
-    let mut removed = Vec::new();
-    let mut kept = Vec::new();
-    for (number, worktree) in contexts {
-        let pr = &answer["data"]["repository"][format!("pr{number}")];
-        let state = pr["state"].as_str().unwrap_or_default();
-        if !matches!(state, "MERGED" | "CLOSED") {
-            let reason = if state.is_empty() {
-                "unknown to GitHub"
-            } else {
-                "open"
-            };
-            kept.push(json!({ "number": number, "reason": reason }));
-            continue;
-        }
-        let why = match status(&main, &worktree.path).await {
-            // What GitHub has is all there is, whatever the local refs say.
-            Ok(status) if status.head.as_deref() == pr["headRefOid"].as_str() && !status.dirty => {
-                None
-            }
-            Ok(status) => status.unsafe_to_remove(),
-            Err(error) => Some(format!("{error:#}")),
-        };
-        let why = why.or_else(|| held(daemon, &worktree.path));
-        let result = match why {
-            Some(why) => Err(why),
-            None => match drop_context(&main, &worktree.path, false).await {
-                Ok(()) => {
-                    release(daemon, &worktree.path);
-                    Ok(())
-                }
-                Err(error) => Err(format!("{error:#}")),
-            },
-        };
-        match result {
-            Ok(()) => removed.push(number),
-            Err(reason) => kept.push(json!({ "number": number, "reason": reason })),
-        }
-    }
-    Ok(json!({ "removed": removed, "kept": kept }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,10 +1383,29 @@ mod tests {
     }
 
     #[test]
-    fn contexts_are_named_after_their_pr() {
-        assert_eq!(number(Path::new("/r/.dev/pr-12")), Some(12));
-        assert_eq!(number(Path::new("/r/.dev/pr-")), None);
-        assert_eq!(number(Path::new("/r/.dev/pr-1x")), None);
-        assert_eq!(number(Path::new("/r/.dev/other")), None);
+    fn prs_are_referenced_by_name_or_url() {
+        let pr = |text: &str| reference(text).ok();
+        let widget = Some(("acme/widget".to_owned(), 12));
+        assert_eq!(pr("acme/widget#12"), widget);
+        assert_eq!(pr(" https://github.com/acme/widget/pull/12 "), widget);
+        assert_eq!(
+            pr("https://github.com/acme/widget/pull/12/files#r1"),
+            widget
+        );
+        assert_eq!(pr("github.com/acme/widget/pull/12?w=1"), widget);
+        assert_eq!(pr("acme/widget#x"), None);
+        assert_eq!(pr("../etc#1"), None);
+        assert_eq!(pr("acme/..#1"), None);
+        assert_eq!(pr("https://github.com/acme/widget/issues/12"), None);
+    }
+
+    #[test]
+    fn branches_name_one_directory() {
+        assert_eq!(escape("feat/x%y"), "feat%2Fx%25y");
+        assert_eq!(escape("pr-12"), "pr%2D12");
+        assert_eq!(escape("pr-x"), "pr-x");
+        assert!(legacy(Path::new("/r/.dev/pr-12")));
+        assert!(!legacy(Path::new("/r/.dev/pr-")));
+        assert!(!legacy(Path::new("/r/dev/pr-1")));
     }
 }

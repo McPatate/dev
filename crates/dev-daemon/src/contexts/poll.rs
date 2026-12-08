@@ -1,0 +1,492 @@
+//! What changes on GitHub, polled only while an editor wants it, so that editors
+//! need not poll: the user's open PRs (`dev/prs`) while a connection that asked
+//! for them is open, and the PR of each context an editor is subscribed to.
+//! Nothing runs, `gh` least of all, while nobody wants either.
+//!
+//! The PR list is one GraphQL search, which has no conditional form. A context's
+//! PR is `GET`s of the PR and of its review comments with `If-None-Match`, whose
+//! `304` costs no rate limit; its threads (whose resolution only GraphQL tells)
+//! are fetched again when those changed, or at the list's pace, and only if an
+//! editor fetched them.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use super::gh::Fetched;
+use super::{Context, Gh, comments, of, same_repo, scan};
+use crate::state::{Daemon, Outbox, Outgoing, Root};
+use crate::wire::{self, RpcError};
+
+const SEARCH: &str = "query { \
+    authored: search(query: \"is:pr is:open archived:false author:@me sort:updated-desc\", type: ISSUE, first: 100) { ...prs } \
+    review_requested: search(query: \"is:pr is:open archived:false review-requested:@me sort:updated-desc\", type: ISSUE, first: 100) { ...prs } \
+    assigned: search(query: \"is:pr is:open archived:false assignee:@me sort:updated-desc\", type: ISSUE, first: 100) { ...prs } } \
+    fragment prs on SearchResultItemConnection { issueCount nodes { ... on PullRequest { \
+    number title isDraft headRefName baseRefName updatedAt url author { login } repository { nameWithOwner } } } }";
+
+const ROLES: [&str; 3] = ["authored", "review_requested", "assigned"];
+
+/// What is known of GitHub, and who wants to hear of it.
+pub struct GitHub {
+    /// The connections that asked for the PR list, which `dev/prs/changed` goes to.
+    watchers: Mutex<HashMap<u64, Outbox>>,
+    list: Mutex<List>,
+    /// By context path.
+    watched: Mutex<HashMap<PathBuf, Watched>>,
+    list_wake: Notify,
+    context_wake: Notify,
+    /// One fetch of the list at a time.
+    fetching: tokio::sync::Mutex<()>,
+    list_every: Duration,
+    context_every: Duration,
+}
+
+#[derive(Default)]
+struct List {
+    /// The entries as GitHub has them, without their contexts.
+    prs: Option<Vec<Value>>,
+    truncated: bool,
+    /// When `prs` was fetched, in seconds since the epoch.
+    fetched: u64,
+    /// When a fetch last started, which paces the next.
+    tried: Option<Instant>,
+}
+
+/// What the last checks of a context's PR saw.
+#[derive(Clone, Default)]
+struct Watched {
+    pr_etag: Option<String>,
+    comments_etag: Option<String>,
+    head: Option<String>,
+    state: Option<String>,
+    draft: Option<bool>,
+    threads_at: Option<Instant>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `$name` in seconds, if a positive number, else `default`.
+fn every(name: &str, default: u64) -> Duration {
+    let seconds = match std::env::var(name) {
+        Ok(value) => match value.trim().parse::<f64>() {
+            Ok(seconds) if seconds > 0.0 => seconds,
+            _ => {
+                tracing::warn!("ignoring {name}={value}: not a positive number of seconds");
+                default as f64
+            }
+        },
+        Err(_) => default as f64,
+    };
+    Duration::from_secs_f64(seconds)
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+impl GitHub {
+    /// Polls the list every `$DEV_PRS_POLL_SECS` (5 minutes) and the contexts'
+    /// PRs every `$DEV_PR_POLL_SECS` (a minute).
+    pub fn from_env() -> Self {
+        Self {
+            watchers: Mutex::default(),
+            list: Mutex::default(),
+            watched: Mutex::default(),
+            list_wake: Notify::new(),
+            context_wake: Notify::new(),
+            fetching: tokio::sync::Mutex::const_new(()),
+            list_every: every("DEV_PRS_POLL_SECS", 300),
+            context_every: every("DEV_PR_POLL_SECS", 60),
+        }
+    }
+
+    fn watch(&self, conn: u64, outbox: &Outbox) {
+        lock(&self.watchers).insert(conn, outbox.clone());
+        self.list_wake.notify_one();
+    }
+
+    pub fn disconnect(&self, conn: u64) {
+        lock(&self.watchers).remove(&conn);
+    }
+
+    /// An editor subscribed to a root, which may be a context.
+    pub fn subscribed(&self) {
+        self.context_wake.notify_one();
+    }
+
+    /// Forgets what was seen of the context at `path`, which is gone.
+    pub fn forget(&self, path: &Path) {
+        lock(&self.watched).remove(path);
+    }
+
+    fn listening(&self) -> bool {
+        !lock(&self.watchers).is_empty()
+    }
+
+    fn broadcast(&self, params: Value) {
+        let frame = wire::frame(&wire::notification("dev/prs/changed", params));
+        lock(&self.watchers)
+            .retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
+    }
+}
+
+/// `dev/prs`: the user's open PRs across GitHub, as last fetched unless
+/// `refresh` or never fetched; `conn` hears of changes from then on.
+pub async fn prs(
+    daemon: &Daemon,
+    conn: u64,
+    outbox: &Outbox,
+    refresh: bool,
+) -> Result<Value, RpcError> {
+    daemon.github.watch(conn, outbox);
+    if !refresh && let Some(result) = decorated(daemon) {
+        return Ok(result);
+    }
+    fetch(daemon).await
+}
+
+/// The cached list with each PR's context, if the list was fetched.
+fn decorated(daemon: &Daemon) -> Option<Value> {
+    let list = lock(&daemon.github.list);
+    let prs = list.prs.as_ref()?;
+    let contexts = scan(&daemon.data);
+    let prs: Vec<Value> = prs
+        .iter()
+        .map(|pr| {
+            let mut pr = pr.clone();
+            let found = contexts.iter().find(|context| {
+                pr["repo"]
+                    .as_str()
+                    .is_some_and(|repo| same_repo(&context.repo, repo))
+                    && context.number == pr["number"].as_u64()
+            });
+            if let Some(context) = found {
+                pr["context"] = json!(context.path);
+            }
+            pr
+        })
+        .collect();
+    let mut result = json!({ "prs": prs, "fetched": list.fetched });
+    if list.truncated {
+        result["truncated"] = true.into();
+    }
+    Some(result)
+}
+
+/// Fetches the list, telling the watchers if it changed since the last fetch.
+async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
+    let github = &daemon.github;
+    let _one = github.fetching.lock().await;
+    lock(&github.list).tried = Some(Instant::now());
+    let query = format!("query={SEARCH}");
+    let answer: Value = Gh::new(&daemon.data, None)
+        .json(&["api", "graphql", "-f", &query])
+        .await?;
+    let mut prs: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    for role in ROLES {
+        let found = &answer["data"][role];
+        let nodes = found["nodes"].as_array().cloned().unwrap_or_default();
+        truncated |= found["issueCount"].as_u64().unwrap_or(0) > nodes.len() as u64;
+        for node in nodes {
+            let (Some(repo), Some(number)) = (
+                node["repository"]["nameWithOwner"].as_str(),
+                node["number"].as_u64(),
+            ) else {
+                continue;
+            };
+            let known = prs
+                .iter_mut()
+                .find(|pr| pr["repo"] == repo && pr["number"] == number);
+            if let Some(pr) = known {
+                if let Some(roles) = pr["roles"].as_array_mut() {
+                    roles.push(role.into());
+                }
+                continue;
+            }
+            prs.push(json!({
+                "repo": repo,
+                "number": number,
+                "title": node["title"],
+                "author": node["author"]["login"].as_str().unwrap_or("ghost"),
+                "draft": node["isDraft"],
+                "branch": node["headRefName"],
+                "base": node["baseRefName"],
+                "updated": node["updatedAt"],
+                "url": node["url"],
+                "roles": [role],
+            }));
+        }
+    }
+    // GitHub's order of PRs updated at once varies: it is no change.
+    prs.sort_by_cached_key(|pr| {
+        let text = |key: &str| pr[key].as_str().unwrap_or_default().to_owned();
+        (
+            std::cmp::Reverse(text("updated")),
+            text("repo"),
+            pr["number"].as_u64(),
+        )
+    });
+    let changed = {
+        let mut list = lock(&github.list);
+        let changed = list.prs.as_ref().is_some_and(|old| *old != prs);
+        list.prs = Some(prs);
+        list.truncated = truncated;
+        list.fetched = now();
+        changed
+    };
+    let result = decorated(daemon).unwrap_or_default();
+    if changed {
+        github.broadcast(result.clone());
+    }
+    Ok(result)
+}
+
+/// Tells the list's watchers the contexts changed, if the list was fetched.
+pub fn contexts_changed(daemon: &Daemon) {
+    if let Some(result) = decorated(daemon) {
+        daemon.github.broadcast(result);
+    }
+}
+
+/// Has the list fetched at the poller's next turn, for a PR just created.
+pub fn refetch_soon(daemon: &Daemon) {
+    lock(&daemon.github.list).tried = None;
+    daemon.github.list_wake.notify_one();
+}
+
+/// Polls while someone wants it; never returns.
+pub async fn run(daemon: Arc<Daemon>) {
+    tokio::join!(poll_list(&daemon), poll_contexts(&daemon));
+}
+
+async fn poll_list(daemon: &Daemon) {
+    let github = &daemon.github;
+    loop {
+        if !github.listening() {
+            github.list_wake.notified().await;
+            continue;
+        }
+        let tried = lock(&github.list).tried;
+        let due = tried.map_or_else(Instant::now, |tried| tried + github.list_every);
+        tokio::select! {
+            () = tokio::time::sleep_until(due.into()) => {
+                if github.listening() && let Err(error) = fetch(daemon).await {
+                    tracing::info!("cannot poll the PR list: {}", error.message);
+                }
+            }
+            () = github.list_wake.notified() => {}
+        }
+    }
+}
+
+/// The contexts an editor is subscribed to, with their roots.
+fn subscribed(daemon: &Daemon) -> Vec<(Arc<Root>, Context)> {
+    daemon
+        .roots()
+        .into_iter()
+        .filter(|root| root.watched())
+        .filter_map(|root| {
+            let context = of(&root.path).filter(|context| context.path == root.path)?;
+            Some((root, context))
+        })
+        .collect()
+}
+
+async fn poll_contexts(daemon: &Daemon) {
+    let github = &daemon.github;
+    let mut due: Option<Instant> = None;
+    loop {
+        if subscribed(daemon).is_empty() {
+            due = None;
+            github.context_wake.notified().await;
+            continue;
+        }
+        let at = *due.get_or_insert_with(|| Instant::now() + github.context_every);
+        tokio::select! {
+            () = tokio::time::sleep_until(at.into()) => {
+                due = None;
+                for (root, context) in subscribed(daemon) {
+                    check(daemon, &root, &context).await;
+                }
+            }
+            () = github.context_wake.notified() => {}
+        }
+    }
+}
+
+/// Checks the PR of `context` and tells `root`'s subscribers what changed with
+/// `dev/context/changed`.
+async fn check(daemon: &Daemon, root: &Root, context: &Context) {
+    let github = &daemon.github;
+    let known = lock(&github.watched)
+        .get(&context.path)
+        .cloned()
+        .unwrap_or_default();
+    let gh = Gh::new(&context.path, Some(&context.repo));
+    let seen = match context.number {
+        Some(number) => check_pr(github, gh, context, number, &known).await,
+        None => check_branch(gh, context, &known).await,
+    };
+    let (seen, changes) = match seen {
+        Ok(seen) => seen,
+        Err(error) => {
+            tracing::info!(
+                "cannot check the PR of {}: {}",
+                context.path.display(),
+                error.message
+            );
+            return;
+        }
+    };
+    lock(&github.watched).insert(context.path.clone(), seen.clone());
+    if changes.is_empty() {
+        return;
+    }
+    let context = of(&context.path).unwrap_or_else(|| context.clone());
+    let mut params = json!({
+        "root": context.path,
+        "repo": context.repo,
+        "changes": changes,
+    });
+    if let Some(number) = context.number {
+        params["number"] = number.into();
+    }
+    if let Some(head) = seen.head {
+        params["head"] = head.into();
+    }
+    if let Some(state) = seen.state {
+        params["state"] = state.into();
+    }
+    if let Some(draft) = seen.draft {
+        params["draft"] = draft.into();
+    }
+    root.notify(&wire::notification("dev/context/changed", params));
+    if changes.contains(&"pr") {
+        contexts_changed(daemon);
+        refetch_soon(daemon);
+    }
+}
+
+async fn check_pr(
+    github: &GitHub,
+    gh: Gh<'_>,
+    context: &Context,
+    number: u64,
+    known: &Watched,
+) -> Result<(Watched, Vec<&'static str>), RpcError> {
+    let pull = format!("repos/{}/pulls/{number}", context.repo);
+    let review_comments = format!("{pull}/comments?per_page=100");
+    let (pr, review_comments) = tokio::join!(
+        gh.conditional(&pull, known.pr_etag.as_deref()),
+        gh.conditional(&review_comments, known.comments_etag.as_deref())
+    );
+    let mut seen = known.clone();
+    let mut changes = Vec::new();
+    if let Fetched::Changed { etag, body } = pr? {
+        let head = body["head"]["sha"].as_str().map(str::to_owned);
+        let state = if body["merged"] == true {
+            Some("MERGED".to_owned())
+        } else {
+            body["state"].as_str().map(str::to_uppercase)
+        };
+        let draft = body["draft"].as_bool();
+        if known.pr_etag.is_some() {
+            if head != known.head {
+                changes.push("head");
+            }
+            if state != known.state {
+                changes.push("state");
+            }
+            if draft != known.draft {
+                changes.push("draft");
+            }
+        }
+        (seen.pr_etag, seen.head, seen.state, seen.draft) = (etag, head, state, draft);
+    }
+    if let Fetched::Changed { etag, .. } = review_comments? {
+        if known.comments_etag.is_some() {
+            changes.push("threads");
+        }
+        seen.comments_etag = etag;
+    }
+    let due = match known.threads_at {
+        None => {
+            seen.threads_at = Some(Instant::now());
+            false
+        }
+        Some(at) => at.elapsed() >= github.list_every,
+    };
+    if (due || changes.contains(&"threads"))
+        && let Some(before) = comments::cached(&context.path)
+    {
+        let after = comments::refetch(&context.path, number).await?;
+        seen.threads_at = Some(Instant::now());
+        if after != before && !changes.contains(&"threads") {
+            changes.push("threads");
+        }
+    }
+    Ok((seen, changes))
+}
+
+/// Whether the PR of a branch context's branch was opened, elsewhere than
+/// through `dev/context/createPr`: the context then becomes the PR's.
+async fn check_branch(
+    gh: Gh<'_>,
+    context: &Context,
+    known: &Watched,
+) -> Result<(Watched, Vec<&'static str>), RpcError> {
+    let (Some(branch), Some((owner, _))) = (&context.branch, context.repo.split_once('/')) else {
+        return Ok((known.clone(), Vec::new()));
+    };
+    let endpoint = format!(
+        "repos/{}/pulls?head={}&state=open&per_page=1",
+        context.repo,
+        encode(&format!("{owner}:{branch}"))
+    );
+    let mut seen = known.clone();
+    let Fetched::Changed { etag, body } =
+        gh.conditional(&endpoint, known.pr_etag.as_deref()).await?
+    else {
+        return Ok((seen, Vec::new()));
+    };
+    seen.pr_etag = etag;
+    let Some(number) = body[0]["number"].as_u64() else {
+        return Ok((seen, Vec::new()));
+    };
+    let mut marker = context.marker.clone();
+    marker.number = Some(number);
+    if let Some(base) = body[0]["base"]["ref"].as_str() {
+        marker.base = Some(base.to_owned());
+    }
+    marker
+        .write(&context.admin)
+        .map_err(|error| RpcError::new(format!("{error:#}")))?;
+    tracing::info!(
+        "the context at {} is {}#{number} now",
+        context.path.display(),
+        context.repo
+    );
+    Ok((Watched::default(), vec!["pr"]))
+}
+
+/// `text` as a query string value.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}

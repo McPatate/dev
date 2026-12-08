@@ -82,6 +82,7 @@ fn relays_to_auto_spawned_daemon() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_dev-ls"))
         .env("DEV_SOCKET", &socket)
+        .env("DEV_DATA_DIR", dir.join("data"))
         .env_remove("DEV_AGENT_CMD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

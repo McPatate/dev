@@ -94,6 +94,34 @@ pub fn dirs_under(sessions: &Path, dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A root with a stored conversation.
+pub struct StoredRoot {
+    pub root: PathBuf,
+    pub agent: Option<String>,
+    pub turns: u64,
+}
+
+/// The roots with a stored conversation, by path.
+pub fn roots(sessions: &Path) -> Vec<StoredRoot> {
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<StoredRoot> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = fs::read(entry.path().join(META)).ok()?;
+            let meta: Meta = serde_json::from_slice(&meta).ok()?;
+            (dir(sessions, &meta.root) == entry.path()).then_some(StoredRoot {
+                root: meta.root,
+                agent: meta.saved.agent,
+                turns: meta.saved.turns,
+            })
+        })
+        .collect();
+    roots.sort_by(|a, b| a.root.cmp(&b.root));
+    roots
+}
+
 /// Deletes what is stored for `dir` and the roots under it.
 pub fn remove_under(sessions: &Path, dir: &Path) {
     for stored in dirs_under(sessions, dir) {

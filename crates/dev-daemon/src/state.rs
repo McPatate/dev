@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::changes::{Review, Running};
-use crate::contexts;
+use crate::contexts::poll::GitHub;
 use crate::registry::Registry;
 use crate::session::{self, Session};
 use crate::store::{self, Saved, Store};
@@ -48,6 +48,9 @@ pub struct Daemon {
     pub registry: Registry,
     /// Where each root's conversation is stored.
     sessions: PathBuf,
+    /// Where the clones and the contexts are.
+    pub data: PathBuf,
+    pub github: GitHub,
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     pub shutdown: Notify,
     /// Signalled by a [`Root`] when its [`Root::summary`] may have changed.
@@ -58,10 +61,17 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(registry: Registry, sessions: PathBuf, idle_stop: Option<Duration>) -> Self {
+    pub fn new(
+        registry: Registry,
+        sessions: PathBuf,
+        data: PathBuf,
+        idle_stop: Option<Duration>,
+    ) -> Self {
         Self {
             registry,
             sessions,
+            data,
+            github: GitHub::from_env(),
             roots: Mutex::default(),
             shutdown: Notify::new(),
             changed: Arc::default(),
@@ -70,16 +80,12 @@ impl Daemon {
         }
     }
 
-    /// The root at `path`, loaded from its stored conversation on first use, when
-    /// its repository also gets `.dev/` ignored.
+    /// The root at `path`, loaded from its stored conversation on first use.
     pub fn root(&self, path: &Path) -> Arc<Root> {
         let mut roots = lock(&self.roots);
         roots
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(contexts::exclude_root(path.to_path_buf()));
-                }
                 Arc::new(Root::load(
                     path.to_path_buf(),
                     self.changed.clone(),
@@ -93,6 +99,11 @@ impl Daemon {
     /// Where the root at `path` keeps what it stores.
     pub fn stored(&self, path: &Path) -> PathBuf {
         store::dir(&self.sessions, path)
+    }
+
+    /// The roots with a stored conversation.
+    pub fn stored_roots(&self) -> Vec<store::StoredRoot> {
+        store::roots(&self.sessions)
     }
 
     /// The directories of what the roots at or under `dir` stored.
@@ -206,6 +217,7 @@ impl Daemon {
 
     pub fn disconnect(&self, conn: u64) {
         lock(&self.watchers).remove(&conn);
+        self.github.disconnect(conn);
         for root in self.roots() {
             let mut state = root.state();
             state.subscribers.remove(&conn);
@@ -741,6 +753,16 @@ impl Root {
         state.save();
         self.changed.notify_one();
         Ok(())
+    }
+
+    /// Whether an editor is subscribed.
+    pub fn watched(&self) -> bool {
+        !self.state().subscribers.is_empty()
+    }
+
+    /// Sends `message` to the subscribers.
+    pub fn notify(&self, message: &Value) {
+        self.state().broadcast(message);
     }
 
     pub fn subscribe_quietly(self: &Arc<Self>, conn: u64, outbox: &Outbox) {
