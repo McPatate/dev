@@ -1,0 +1,16 @@
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"I"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" need respond to user"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" \"Reply with the"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" single word OK.\""}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" Should comply exact single"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" word OK. No"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" tools needed"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":". Respond only OK"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"."}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"OK"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"I need respond to user \"Reply with the single word OK.\" Should comply exact single word OK. No tools needed. Respond only OK."}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"OK"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"I need respond to user \"Reply with the single word OK.\" Should comply exact single word OK. No tools needed. Respond only OK."},{"type":"text","text":"OK"}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":6131,"output":42,"cacheRead":0,"cacheWrite":0,"reasoning":31,"totalTokens":6173,"cost":{"input":0.00760244,"output":0.00026040000000000004,"cacheRead":0,"cacheWrite":0,"total":0.00786284,"totalFromProvider":false}},"stopReason":"stop","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"stop","durationMs":1494,"thinkingLevel":"high"}}
+{"type":"agent_settled","aborted":false}

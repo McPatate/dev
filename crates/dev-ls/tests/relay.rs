@@ -123,7 +123,10 @@ fn relays_to_auto_spawned_daemon() {
         .iter()
         .map(|a| a["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["claude", "opencode", "gemini", "copilot", "codex"]);
+    assert_eq!(
+        ids,
+        ["claude", "opencode", "gemini", "copilot", "codex", "pi"]
+    );
 
     write(
         &mut stdin,

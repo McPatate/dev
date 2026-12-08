@@ -1,0 +1,60 @@
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Should"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" comply run"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" git log on"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"eline bash then inspect"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" main.rs and edit. Should use"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" tools. User"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" asks then"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" reply done. Should be careful"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" exact."}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" Should run bash"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" git log. Then read main"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":".rs. Sequential"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" because"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" inspect"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" after"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" command."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_cd82c95e96ed4ee197146b20","toolName":"bash"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Should comply run git log oneline bash then inspect main.rs and edit. Should use tools. User asks then reply done. Should be careful exact. Should run bash git log. Then read main.rs. Sequential because inspect after command."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"call_cd82c95e96ed4ee197146b20","name":"bash","arguments":{"command":"git log --oneline","timeout":30}}}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Should comply run git log oneline bash then inspect main.rs and edit. Should use tools. User asks then reply done. Should be careful exact. Should run bash git log. Then read main.rs. Sequential because inspect after command."},{"type":"toolCall","id":"call_cd82c95e96ed4ee197146b20","name":"bash","arguments":{"command":"git log --oneline","timeout":30}}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":6227,"output":110,"cacheRead":0,"cacheWrite":0,"reasoning":50,"totalTokens":6337,"cost":{"input":0.00772148,"output":0.000682,"cacheRead":0,"cacheWrite":0,"total":0.00840348,"totalFromProvider":false}},"stopReason":"toolUse","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"tool_calls","durationMs":1586,"thinkingLevel":"high"}}
+{"type":"tool_execution_start","toolCallId":"call_cd82c95e96ed4ee197146b20","toolName":"bash","args":{"command":"git log --oneline","timeout":30}}
+{"type":"extension_ui_request","id":"30696c81-b7f2-4990-82e4-80e645288c3f","method":"select","title":"pi-acp:permission {\"toolCallId\":\"call_cd82c95e96ed4ee197146b20\",\"toolName\":\"bash\",\"input\":{\"command\":\"git log --oneline\",\"timeout\":30}}","options":["allow_once","allow_always","reject_once"]}
+{"type":"tool_execution_update","toolCallId":"call_cd82c95e96ed4ee197146b20","toolName":"bash","args":{"command":"git log --oneline","timeout":30},"partialResult":{"content":[]}}
+{"type":"tool_execution_update","toolCallId":"call_cd82c95e96ed4ee197146b20","toolName":"bash","args":{"command":"git log --oneline","timeout":30},"partialResult":{"content":[{"type":"text","text":"b857efc init\n"}],"details":{}}}
+{"type":"tool_execution_end","toolCallId":"call_cd82c95e96ed4ee197146b20","toolName":"bash","result":{"content":[{"type":"text","text":"b857efc init\n"}],"structuredContent":{"output":"b857efc init\n","truncated":false,"exit_code":0,"wall_time_seconds":0}},"isError":false,"durationMs":14}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Should"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" find main.rs likely cwd"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":". Use read path"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" main.rs directly"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_a950fce891d5492d8837076e","toolName":"read"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Should find main.rs likely cwd. Use read path main.rs directly."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"call_a950fce891d5492d8837076e","name":"read","arguments":{"limit":200,"offset":1,"path":"main.rs"}}}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Should find main.rs likely cwd. Use read path main.rs directly."},{"type":"toolCall","id":"call_a950fce891d5492d8837076e","name":"read","arguments":{"limit":200,"offset":1,"path":"main.rs"}}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":167,"output":89,"cacheRead":6208,"cacheWrite":0,"reasoning":17,"totalTokens":6464,"cost":{"input":0.00020708,"output":0.0005518000000000001,"cacheRead":0,"cacheWrite":0,"total":0.0007588800000000001,"totalFromProvider":false}},"stopReason":"toolUse","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"tool_calls","durationMs":856,"thinkingLevel":"high"}}
+{"type":"tool_execution_start","toolCallId":"call_a950fce891d5492d8837076e","toolName":"read","args":{"limit":200,"offset":1,"path":"main.rs"}}
+{"type":"tool_execution_end","toolCallId":"call_a950fce891d5492d8837076e","toolName":"read","result":{"content":[{"type":"text","text":"fn main() {\n    println!(\"hello\");\n}\n"}],"structuredContent":"fn main() {\n    println!(\"hello\");\n}\n"},"isError":false,"durationMs":2}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Use"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" edit exact."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_1b26c971c8fb4cbc9cb69a97","toolName":"edit"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Use edit exact."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"call_1b26c971c8fb4cbc9cb69a97","name":"edit","arguments":{"edits":[{"newText":"    println!(\"hello pi\");","oldText":"    println!(\"hello\");"}],"path":"main.rs"}}}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Use edit exact."},{"type":"toolCall","id":"call_1b26c971c8fb4cbc9cb69a97","name":"edit","arguments":{"edits":[{"newText":"    println!(\"hello pi\");","oldText":"    println!(\"hello\");"}],"path":"main.rs"}}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":107,"output":92,"cacheRead":6400,"cacheWrite":0,"reasoning":7,"totalTokens":6599,"cost":{"input":0.00013268,"output":0.0005704,"cacheRead":0,"cacheWrite":0,"total":0.00070308,"totalFromProvider":false}},"stopReason":"toolUse","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"tool_calls","durationMs":1014,"thinkingLevel":"high"}}
+{"type":"tool_execution_start","toolCallId":"call_1b26c971c8fb4cbc9cb69a97","toolName":"edit","args":{"edits":[{"newText":"    println!(\"hello pi\");","oldText":"    println!(\"hello\");"}],"path":"main.rs"}}
+{"type":"extension_ui_request","id":"2e0a8d86-154a-47dc-bf4c-a4920f23e6a7","method":"select","title":"pi-acp:permission {\"toolCallId\":\"call_1b26c971c8fb4cbc9cb69a97\",\"toolName\":\"edit\",\"input\":{\"edits\":[{\"newText\":\"    println!(\\\"hello pi\\\");\",\"oldText\":\"    println!(\\\"hello\\\");\"}],\"path\":\"main.rs\"}}","options":["allow_once","allow_always","reject_once"]}
+{"type":"tool_execution_end","toolCallId":"call_1b26c971c8fb4cbc9cb69a97","toolName":"edit","result":{"content":[{"type":"text","text":"Successfully replaced 1 block(s) in main.rs."}],"details":{"diff":" 1 fn main() {\n-2     println!(\"hello\");\n+2     println!(\"hello pi\");\n 3 }","patch":"--- main.rs\n+++ main.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!(\"hello\");\n+    println!(\"hello pi\");\n }\n","firstChangedLine":2}},"isError":false,"durationMs":4}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"I'll"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" reply"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" done exactly;"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" perhaps lowercase"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"."}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"done"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"I'll reply done exactly; perhaps lowercase."}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"done"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"I'll reply done exactly; perhaps lowercase."},{"type":"text","text":"done"}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":6643,"output":22,"cacheRead":0,"cacheWrite":0,"reasoning":11,"totalTokens":6665,"cost":{"input":0.00823732,"output":0.0001364,"cacheRead":0,"cacheWrite":0,"total":0.00837372,"totalFromProvider":false}},"stopReason":"stop","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"stop","durationMs":2280,"thinkingLevel":"high"}}
+{"type":"agent_settled","aborted":false}

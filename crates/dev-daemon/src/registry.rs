@@ -24,6 +24,7 @@ const BUILTIN: &[(&str, &str, &[&str])] = &[
         &["copilot", "--acp", "--stdio"],
     ),
     ("codex", "Codex", &["codex-acp"]),
+    ("pi", "pi", &["pi-acp"]),
 ];
 
 impl Registry {

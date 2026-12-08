@@ -1,0 +1,18 @@
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"I"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" need"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" run sleep 30 bash"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" then reply finished. Tool timeout optional"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" perhaps 40"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":". Should have no"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" issue"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_ad7d583870a7492a90cb5681","toolName":"bash"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"I need run sleep 30 bash then reply finished. Tool timeout optional perhaps 40. Should have no issue."}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"call_ad7d583870a7492a90cb5681","name":"bash","arguments":{"command":"sleep 30","timeout":40}}}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"I need run sleep 30 bash then reply finished. Tool timeout optional perhaps 40. Should have no issue."},{"type":"toolCall","id":"call_ad7d583870a7492a90cb5681","name":"bash","arguments":{"command":"sleep 30","timeout":40}}],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":234,"output":84,"cacheRead":6656,"cacheWrite":0,"reasoning":26,"totalTokens":6974,"cost":{"input":0.00029016,"output":0.0005208000000000001,"cacheRead":0,"cacheWrite":0,"total":0.0008109600000000001,"totalFromProvider":false}},"stopReason":"toolUse","responseModel":"moonshotai/kimi-k3.1-pro","rawStopReason":"tool_calls","durationMs":930,"thinkingLevel":"high"}}
+{"type":"tool_execution_start","toolCallId":"call_ad7d583870a7492a90cb5681","toolName":"bash","args":{"command":"sleep 30","timeout":40}}
+{"type":"extension_ui_request","id":"1898736f-f1a7-422a-9f1c-7eb24b753ef0","method":"select","title":"pi-acp:permission {\"toolCallId\":\"call_ad7d583870a7492a90cb5681\",\"toolName\":\"bash\",\"input\":{\"command\":\"sleep 30\",\"timeout\":40}}","options":["allow_once","allow_always","reject_once"]}
+{"type":"tool_execution_end","toolCallId":"call_ad7d583870a7492a90cb5681","toolName":"bash","result":{"content":[{"type":"text","text":"Operation aborted"}],"details":{}},"isError":true}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"huggingface","model":"moonshotai/Kimi-K3.1-Pro","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"aborted","errorMessage":"This operation was aborted","durationMs":0,"thinkingLevel":"high"}}
+{"type":"agent_settled","aborted":true}

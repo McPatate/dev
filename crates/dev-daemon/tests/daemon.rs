@@ -412,9 +412,11 @@ fn daemon_end_to_end() {
         .collect();
     assert_eq!(
         ids,
-        ["claude", "opencode", "gemini", "copilot", "codex", "custom"]
+        [
+            "claude", "opencode", "gemini", "copilot", "codex", "pi", "custom"
+        ]
     );
-    let custom = &agents["agents"][5];
+    let custom = &agents["agents"][6];
     assert_eq!(custom["available"], true);
 
     // Turn 1: sketch mode sends the uncommitted edit.
