@@ -227,8 +227,8 @@ local fake = {
   },
   fetched = 1765000000,
   closed = {
-    ["acme/widget#1"] = { repo = "acme/widget", number = 1, branch = "old", base = "main" },
-    ["acme/gadget#3"] = { repo = "acme/gadget", number = 3, branch = "gadget", base = "main" },
+    ["acme/widget#1"] = { repo = "acme/widget", number = 1, branch = "old", base = "main", state = "CLOSED" },
+    ["acme/gadget#3"] = { repo = "acme/gadget", number = 3, branch = "gadget", base = "main", state = "MERGED" },
   },
   number = 12,
   url = URL,
@@ -1228,13 +1228,140 @@ test("removing the current context leaves it only once it is removed", function(
   ok(not vim.uv.fs_stat(ctx1), "the context is gone")
 end)
 
+test("a context is labelled from the PR state the daemon keeps with it, the PR list aside", function()
+  local opened
+  context.open({ ref = "acme/widget#1" }, function(c)
+    opened = c
+  end)
+  wait(function()
+    return opened ~= nil and vim.fn.getcwd() == ctx1
+  end, "the context of the closed PR")
+  eq("CLOSED", opened.state, "in the open answer")
+  eq("acme/widget#1 closed", pr.label(ctx1), "closed from the start, with no poll")
+  -- The load after the switch, done.
+  loaded()
+  fake = read_fake()
+  for _, c in ipairs(fake.contexts) do
+    if c.path == ctx1 then
+      c.state, c.draft, c.dirty, c.ahead = "OPEN", true, true, 1
+    end
+  end
+  write_fake()
+  loaded()
+  eq("acme/widget#1 draft", pr.label(ctx1), "what the daemon says wins; a draft not in the PR list")
+end)
+
+test("dev/contexts/changed: the labels and an open picker follow, the work trees' state kept", function()
+  local hits = 0
+  context.on_list = function()
+    hits = hits + 1
+  end
+  local ctx30 = worktrees .. "/acme/widget/pr-30"
+  fake = read_fake()
+  table.insert(fake.contexts, {
+    path = ctx30,
+    repo = "acme/widget",
+    branch = "thirty",
+    number = 30,
+    base = "main",
+    state = "OPEN",
+    draft = true,
+  })
+  write_fake()
+  local function contexts_changed()
+    local c = vim.lsp.get_clients({ name = "dev" })[1]
+    assert(c:request_sync("test/contextsChanged", {}, 2000))
+  end
+  contexts_changed()
+  wait(function()
+    return pr.label(ctx30) == "acme/widget#30 draft"
+  end, "the new context")
+  eq(1, hits, "the picker told")
+  eq(true, context.get(ctx1).dirty, "its work tree's state kept")
+  eq(1, context.get(ctx1).ahead)
+  ok(
+    vim.iter(context.lists()):any(function(c)
+      return c.path == ctx30
+    end),
+    "listed"
+  )
+  contexts_changed()
+  vim.wait(50)
+  eq(1, hits, "the same list from another client: taken once")
+  fake = read_fake()
+  table.remove(fake.contexts)
+  write_fake()
+  contexts_changed()
+  wait(function()
+    return context.get(ctx30) == nil
+  end, "the context gone")
+  eq(2, hits)
+  context.on_list = nil
+end)
+
+test("a folder reached through a link is one root, resolved as the daemon lists it", function()
+  local real, link = base .. "/real", base .. "/link"
+  vim.fn.mkdir(real, "p")
+  git(real, "init", "-q")
+  vim.fn.writefile({ "x" }, real .. "/x.txt")
+  assert(vim.uv.fs_symlink(real, link))
+  local buf = edit(link .. "/x.txt")
+  eq(real, conn.root(buf))
+  vim.cmd("bwipeout!")
+end)
+
 test(":DevPRRefresh fetches the list from GitHub, the contexts, and the threads", function()
-  local before = #received_any("dev/prs")
+  local function forced()
+    return #vim.tbl_filter(function(p)
+      return p.refresh == true
+    end, received_any("dev/prs"))
+  end
   vim.cmd("DevPRRefresh")
   wait(function()
-    return got_any("dev/prs", { refresh = true })
+    return forced() > 0
   end, "a forced fetch")
-  ok(#received_any("dev/prs") == before + 1, "once")
+  vim.wait(50)
+  eq(1, forced(), "once")
+end)
+
+test("the PR list subscription follows its connection to another, and to the next one started", function()
+  conn.ensure(proj)
+  conn.ensure(ctx1)
+  wait(function()
+    return conn.get(proj).initialized and conn.get(ctx1).initialized
+  end, "two clients")
+  wait(function()
+    return not context.prs_asking()
+  end, "no dev/prs in flight")
+  eq(ctx1, context.here())
+  local carrier = conn.get(ctx1)
+  assert(carrier:request_sync("test/hold", { methods = { "dev/prs" } }, 2000))
+  local answered = 0
+  context.fetch_prs(false, function()
+    answered = answered + 1
+  end)
+  wait(function()
+    return #received(ctx1, "dev/prs") > 0 and context.prs_carrier() == carrier.id
+  end, "a dev/prs in flight on the client of the context")
+  local elsewhere = #received_any("dev/prs") - #received(ctx1, "dev/prs")
+  carrier:stop(true)
+  wait(function()
+    return #received_any("dev/prs") > elsewhere and answered > 0
+  end, "the subscription asked again on another client, and answered")
+  vim.wait(50)
+  eq(1, answered, "its callback called once")
+  ok(context.prs_carrier() ~= carrier.id, "carried by another")
+
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
+    c:stop(true)
+  end
+  wait(function()
+    return #vim.lsp.get_clients({ name = "dev" }) == 0
+  end, "no client left")
+  local c = conn.ensure(proj)
+  wait(function()
+    return c.initialized and #received(proj, "dev/prs") == 1 and #received(proj, "dev/contexts") == 1
+  end, "subscribed again, the contexts loaded again")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

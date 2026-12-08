@@ -604,7 +604,7 @@ fn contexts_follow_their_pr_for_pull_and_push() {
         asked,
         [
             "config get git_protocol -h github.com",
-            "pr view 1 --json headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state",
+            "pr view 1 --json headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state,isDraft",
             "repo view acme/widget --json nameWithOwner,url,sshUrl,defaultBranchRef",
         ]
     );
@@ -920,7 +920,7 @@ fn removal_keeps_work_unless_forced_and_sweep_takes_finished_prs() {
     );
     for number in 1..=3 {
         assert!(query.contains(&format!(
-            "pr{number}: pullRequest(number: {number}) {{ state headRefOid }}"
+            "pr{number}: pullRequest(number: {number}) {{ state isDraft headRefOid }}"
         )));
     }
 
@@ -2058,6 +2058,181 @@ fn contexts_list_the_folders_with_a_conversation() {
     assert!(hub.stored(&hub.clone).join("meta.json").exists());
 }
 
+/// The `dev/contexts` entry of `path`.
+fn listed_at(contexts: &Value, path: &Path) -> Value {
+    contexts["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == json!(path))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_context_keeps_its_pr_state_and_editors_hear_its_changes() {
+    let mut hub = Hub::new("ctx-state");
+    hub.polls = (3600.0, 0.3);
+    let path = hub.gh_path();
+    hub.restart(&path);
+    let mut watcher = hub.client();
+    watcher.call("dev/watch", json!({}));
+    let mut editor = hub.client();
+    let mut view = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(hub.answers.join("view-1.json")).unwrap(),
+    )
+    .unwrap();
+    view["state"] = "OPEN".into();
+    view["isDraft"] = true.into();
+    hub.answer("view-1", &view);
+
+    // Opened: in the answer, and told to every editor without the work tree's
+    // state, which takes a git run.
+    let opened = editor.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "number": 1 }),
+    );
+    let one = hub.context(1);
+    assert_eq!(
+        (&opened["state"], &opened["draft"]),
+        (&json!("OPEN"), &json!(true))
+    );
+    let told = watcher.wait_for("dev/contexts/changed", |_| true);
+    assert_eq!(
+        listed_at(&told, &one),
+        json!({
+            "kind": "pr", "path": one, "repo": "acme/widget", "branch": "feature",
+            "number": 1, "base": "main", "state": "OPEN", "draft": true,
+        })
+    );
+    let asked = hub.asked().len();
+    let contexts = editor.call("dev/contexts", json!({}));
+    let entry = listed_at(&contexts, &one);
+    assert_eq!(
+        (&entry["state"], &entry["draft"], &entry["dirty"]),
+        (&json!("OPEN"), &json!(true), &json!(false))
+    );
+    assert_eq!(hub.asked().len(), asked, "no network");
+
+    // Closed on GitHub: the poller tells the editor subscribed, keeps it with the
+    // context, and every editor hears the contexts changed.
+    hub.answer(
+        "pull",
+        &json!({ "head": { "sha": "a1" }, "state": "closed", "merged": false, "draft": true }),
+    );
+    std::fs::write(hub.answers.join("pull.etag"), "p1").unwrap();
+    hub.answer("pull-comments", &json!([]));
+    std::fs::write(hub.answers.join("pull-comments.etag"), "c1").unwrap();
+    editor.call("dev/subscribe", json!({ "root": one }));
+    let changed = editor.wait_for("dev/context/changed", |_| true);
+    assert_eq!(changed["changes"], json!(["state"]));
+    assert_eq!(changed["state"], "CLOSED");
+    let told = watcher.wait_for("dev/contexts/changed", |_| true);
+    assert_eq!(listed_at(&told, &one)["state"], "CLOSED");
+    drop(editor);
+
+    // Known across a restart, without asking GitHub.
+    drop(watcher);
+    hub.restart(&path);
+    let asked = hub.asked().len();
+    let mut editor = hub.client();
+    let contexts = editor.call("dev/contexts", json!({}));
+    assert_eq!(listed_at(&contexts, &one)["state"], "CLOSED");
+    let opened = editor.call("dev/context/open", json!({ "ref": "acme/widget#1" }));
+    assert_eq!(
+        (&opened["state"], &opened["draft"]),
+        (&json!("CLOSED"), &json!(true))
+    );
+    assert_eq!(hub.asked().len(), asked, "no network");
+
+    // Removed by another editor: told, the context gone from the list.
+    let mut watcher = hub.client();
+    watcher.call("dev/watch", json!({}));
+    editor.call("dev/context/remove", json!({ "root": one, "force": true }));
+    let told = watcher.wait_for("dev/contexts/changed", |_| true);
+    assert_eq!(listed_at(&told, &one), Value::Null);
+
+    // A branch context: no PR state; its PR created, open and a draft.
+    let topic = editor.call(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "topic" }),
+    );
+    assert!(topic.get("state").is_none() && topic.get("draft").is_none());
+    let told = watcher.wait_for("dev/contexts/changed", |_| true);
+    let topic_path = PathBuf::from(topic["path"].as_str().unwrap());
+    assert_eq!(listed_at(&told, &topic_path)["kind"], "branch");
+    hub.answer(
+        "created",
+        &json!({ "number": 9, "html_url": "https://github.com/acme/widget/pull/9" }),
+    );
+    editor.call(
+        "dev/context/createPr",
+        json!({ "root": topic_path, "title": "Topic", "confirm": true }),
+    );
+    let told = watcher.wait_for("dev/contexts/changed", |_| true);
+    let entry = listed_at(&told, &topic_path);
+    assert_eq!(
+        (&entry["number"], &entry["state"], &entry["draft"]),
+        (&json!(9), &json!("OPEN"), &json!(true))
+    );
+}
+
+#[test]
+fn roots_are_resolved_and_conversations_stored_unresolved_stay_reachable() {
+    let mut hub = Hub::new("ctx-resolved");
+    let real = hub.dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    hub.git(&real, &["init", "-q"]);
+    std::fs::write(real.join("lib.txt"), LIB).unwrap();
+    hub.commit(&real, "Me", "init");
+    let link = hub.dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut client = hub.client();
+    client.turn(link.to_str().unwrap(), "[write lib.txt] agent\\n");
+    // Under the resolved path, however the editor spelled it.
+    assert!(hub.stored(&real).join("meta.json").exists());
+    assert!(!hub.stored(&link).exists());
+
+    // As a daemon that did not resolve roots stored it: under the link.
+    let path = hub.gh_path();
+    hub.client().call("dev/shutdown", json!({}));
+    if let Some(mut daemon) = hub.daemon.take() {
+        daemon.0.wait().unwrap();
+    }
+    std::fs::rename(hub.stored(&real), hub.stored(&link)).unwrap();
+    let meta = hub.stored(&link).join("meta.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    stored["root"] = json!(link);
+    std::fs::write(&meta, stored.to_string()).unwrap();
+    hub.start(&path);
+
+    // Listed resolved, as contexts are; reached either way; kept where it was.
+    let mut client = hub.client();
+    let contexts = client.call("dev/contexts", json!({}));
+    let locals: Vec<&Value> = contexts["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "local")
+        .collect();
+    assert_eq!(locals.len(), 1, "{locals:#?}");
+    assert_eq!(locals[0]["path"], json!(real));
+    assert_eq!(locals[0]["turns"], 1);
+    for root in [&link, &real] {
+        let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+        assert_eq!(subscribed["session"]["turns"], 1, "{}", root.display());
+    }
+    client.turn(real.to_str().unwrap(), "[write lib.txt] again\\n");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(
+        (&stored["root"], &stored["turns"]),
+        (&json!(link), &json!(2))
+    );
+    assert!(!hub.stored(&real).exists());
+    let roots = client.call("dev/roots", json!({}));
+    assert_eq!(roots["roots"][0]["root"], json!(real));
+}
+
 #[test]
 fn the_poller_tells_what_changed_while_someone_listens() {
     let mut hub = Hub::new("ctx-poll");
@@ -2096,9 +2271,18 @@ fn the_poller_tells_what_changed_while_someone_listens() {
     });
     assert_eq!(changed["prs"][0]["context"], json!(one));
 
-    // The context's PR, while the editor is subscribed: unchanged answers are
-    // 304s, and say nothing.
+    // The context's PR, while the editor is subscribed. The first check tells
+    // what differs from what the editors know (the list said no draft); then
+    // unchanged answers are 304s, and say nothing.
     editor.call("dev/subscribe", json!({ "root": root }));
+    let changed = editor.wait_for("dev/context/changed", |_| true);
+    assert_eq!(
+        changed,
+        json!({
+            "root": one, "repo": "acme/widget", "number": 1, "changes": ["draft"],
+            "head": "a1", "state": "OPEN", "draft": true,
+        })
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !hub
         .asked()

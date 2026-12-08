@@ -97,7 +97,7 @@ impl Daemon {
 
     /// Where the root at `path` keeps what it stores.
     pub fn stored(&self, path: &Path) -> PathBuf {
-        store::dir(&self.sessions, path)
+        store::dir(&self.sessions, &store::spelling(&self.sessions, path))
     }
 
     /// The roots with a stored conversation.
@@ -171,6 +171,13 @@ impl Daemon {
         let mut watchers = lock(&self.watchers);
         watchers.insert(conn, outbox.clone());
         let _ = outbox.send(Outgoing::Message(wire::response(id, self.summary())));
+    }
+
+    /// Sends the notification `method` to the watchers.
+    pub fn tell_watchers(&self, method: &str, params: Value) {
+        let frame = wire::frame(&wire::notification(method, params));
+        lock(&self.watchers)
+            .retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
     }
 
     /// Sends [`Daemon::summary`] to the watchers each time it changes, a change of
@@ -375,7 +382,7 @@ impl Root {
         sessions: &Path,
         idle_stop: Option<Duration>,
     ) -> Self {
-        let mut store = Store::new(sessions, &path);
+        let mut store = Store::new(sessions, &store::spelling(sessions, &path));
         let loaded = store.load();
         let mut state = RootState {
             seq: loaded.seq,

@@ -68,6 +68,9 @@ struct Marker {
     remote: Option<String>,
     /// `(remote, refspec)`
     fetch: Vec<(String, String)>,
+    /// What the PR was last seen as: `OPEN`, `CLOSED` or `MERGED`.
+    state: Option<String>,
+    draft: Option<bool>,
 }
 
 impl Marker {
@@ -80,6 +83,8 @@ impl Marker {
                 Some(("base", base)) => marker.base = Some(base.to_owned()),
                 Some(("branch", branch)) => marker.branch = Some(branch.to_owned()),
                 Some(("remote", remote)) => marker.remote = Some(remote.to_owned()),
+                Some(("state", state)) => marker.state = Some(state.to_owned()),
+                Some(("draft", draft)) => marker.draft = draft.parse().ok(),
                 Some(("fetch", rest)) => {
                     if let Some((remote, spec)) = rest.split_once(' ') {
                         marker.fetch.push((remote.to_owned(), spec.to_owned()));
@@ -114,11 +119,32 @@ impl Marker {
         for (remote, spec) in &self.fetch {
             line("fetch", &format!("{remote} {spec}"));
         }
+        if let Some(state) = &self.state {
+            line("state", state);
+        }
+        if let Some(draft) = &self.draft {
+            line("draft", draft);
+        }
         text
     }
 
+    /// Replaced at once: [`scan`] reads it meanwhile.
     fn write(&self, admin: &Path) -> Result<()> {
-        Ok(std::fs::write(admin.join(MARKER), self.text())?)
+        let temporary = admin.join(format!("{MARKER}.tmp"));
+        std::fs::write(&temporary, self.text())?;
+        Ok(std::fs::rename(&temporary, admin.join(MARKER))?)
+    }
+
+    /// Takes in what the PR was seen as; whether that changed anything.
+    fn saw(&mut self, state: Option<&str>, draft: Option<bool>) -> bool {
+        let before = (self.state.clone(), self.draft);
+        if let Some(state) = state {
+            self.state = Some(state.to_owned());
+        }
+        if draft.is_some() {
+            self.draft = draft;
+        }
+        before != (self.state.clone(), self.draft)
     }
 
     /// Takes back what the context's creation added to the clone, as far as it can.
@@ -226,7 +252,42 @@ impl Context {
         if let Some(base) = &self.base {
             entry["base"] = base.as_str().into();
         }
+        if self.number.is_some() {
+            if let Some(state) = &self.marker.state {
+                entry["state"] = state.as_str().into();
+            }
+            if let Some(draft) = self.marker.draft {
+                entry["draft"] = draft.into();
+            }
+        }
         entry
+    }
+
+    /// Keeps in its marker what its PR was seen as; whether that changed it.
+    fn saw(&self, state: Option<&str>, draft: Option<bool>) -> bool {
+        if !self.marker.clone().saw(state, draft) {
+            return false;
+        }
+        // Read again: what was read before may be stale.
+        let Some(mut marker) = std::fs::read_to_string(self.admin.join(MARKER))
+            .ok()
+            .map(|text| Marker::parse(&text))
+        else {
+            return false;
+        };
+        if marker.number != self.number || !marker.saw(state, draft) {
+            return false;
+        }
+        match marker.write(&self.admin) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "cannot keep the PR state of {}: {error:#}",
+                    self.path.display()
+                );
+                false
+            }
+        }
     }
 }
 
@@ -456,6 +517,7 @@ async fn open_pr(
         // A branch context whose PR now exists: it becomes that PR's.
         context.marker.number = Some(number);
         context.marker.base = Some(pr.base_ref_name.clone());
+        context.marker.saw(pr.state.as_deref(), pr.is_draft);
         context.marker.write(&context.admin)?;
         let context = Context::read(&context.admin).context("the context just updated")?;
         return Ok(context.entry());
@@ -464,6 +526,8 @@ async fn open_pr(
         repo: Some(clone.name.clone()),
         number: Some(number),
         base: Some(pr.base_ref_name.clone()),
+        state: pr.state.clone(),
+        draft: pr.is_draft,
         ..Marker::default()
     };
     let made = create(&repo, &base, &head, &pr, &branch, &path, &mut marker).await;
@@ -786,6 +850,8 @@ pub async fn create_pr(daemon: &Daemon, root: &Path, create: CreatePr) -> Result
     let mut marker = context.marker.clone();
     marker.number = Some(created.number);
     marker.base = Some(base);
+    marker.state = Some("OPEN".to_owned());
+    marker.draft = Some(true);
     marker.write(&context.admin).map_err(|error| {
         RpcError::new(format!(
             "PR #{} was created ({}), but this context does not know it: {error:#}",
@@ -903,7 +969,9 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
         let (owner, name) = repo_name(&repo)?;
         let fields: String = contexts
             .iter()
-            .map(|(n, _)| format!("pr{n}: pullRequest(number: {n}) {{ state headRefOid }} "))
+            .map(|(n, _)| {
+                format!("pr{n}: pullRequest(number: {n}) {{ state isDraft headRefOid }} ")
+            })
             .collect();
         let query = format!(
             "query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
@@ -926,6 +994,7 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
                 entry
             };
             let pr = &answer["data"]["repository"][format!("pr{number}")];
+            context.saw(pr["state"].as_str(), pr["isDraft"].as_bool());
             let state = pr["state"].as_str().unwrap_or_default();
             if !matches!(state, "MERGED" | "CLOSED") {
                 let reason = if state.is_empty() {
@@ -971,8 +1040,8 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
     Ok(json!({ "removed": removed, "kept": kept }))
 }
 
-/// `dev/contexts`: every context with its state, then the folders with a stored
-/// conversation that are no context (kind `local`). No network.
+/// `dev/contexts`: every context with the state of its work tree, then the
+/// folders with a stored conversation that are no context (kind `local`). No network.
 pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
     let contexts = scan(&daemon.data);
     let statuses =
@@ -993,7 +1062,21 @@ pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
             entry
         })
         .collect();
+    entries.extend(locals(daemon));
+    Ok(json!({ "contexts": entries }))
+}
+
+/// [`contexts`] without the state of the work trees, which takes a git run each:
+/// what `dev/contexts/changed` tells. No git run.
+pub fn listed(daemon: &Daemon) -> Value {
+    let mut entries: Vec<Value> = scan(&daemon.data).iter().map(Context::entry).collect();
+    entries.extend(locals(daemon));
+    json!({ "contexts": entries })
+}
+
+fn locals(daemon: &Daemon) -> Vec<Value> {
     let worktrees = daemon.data.join(WORKTREES);
+    let mut entries = Vec::new();
     for stored in daemon.stored_roots() {
         if stored.root.starts_with(&worktrees) {
             continue;
@@ -1010,7 +1093,7 @@ pub async fn contexts(daemon: &Daemon) -> Result<Value, RpcError> {
         }
         entries.push(entry);
     }
-    Ok(json!({ "contexts": entries }))
+    entries
 }
 
 /// Whether `path` is a context of `<clone>/.dev/pr-<n>`, as they were once made.
@@ -1114,9 +1197,10 @@ struct PullRequest {
     head_repository_owner: Option<Login>,
     /// `OPEN`, `CLOSED` or `MERGED`.
     state: Option<String>,
+    is_draft: Option<bool>,
 }
 
-const VIEWED: &str = "headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state";
+const VIEWED: &str = "headRefName,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,baseRefName,state,isDraft";
 
 struct Remote {
     name: String,

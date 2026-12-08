@@ -15,6 +15,7 @@ use crate::contexts::{self, comments, poll, review as pr};
 use crate::session;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
+use crate::store;
 use crate::turn;
 use crate::wire::{self, RpcError};
 
@@ -197,13 +198,15 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(RpcError::invalid_params)
 }
 
+/// The `root` of the params, resolved: one directory is one root, however the
+/// editor spelled it.
 fn root_path(params: &Value) -> Result<PathBuf, RpcError> {
     let RootParams { root } = parse(params)?;
     let path = Path::new(&root);
     if !path.is_absolute() {
         return Err(RpcError::invalid_params("root must be an absolute path"));
     }
-    Ok(path.components().collect())
+    Ok(store::resolve(&path.components().collect::<PathBuf>()))
 }
 
 /// The root's git work tree, for the change sets and their review which need one.

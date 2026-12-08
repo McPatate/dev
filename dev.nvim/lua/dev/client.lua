@@ -65,7 +65,22 @@ end
 
 local root_cache = {}
 
---- Workspace root of `buf` (default: current buffer): nearest `.git` ancestor, else cwd.
+--- `dir` with its symbolic links resolved, as the daemon keys roots and lists contexts.
+local function resolved(dir)
+  return vim.fs.normalize(vim.uv.fs_realpath(dir) or dir)
+end
+
+local cwd_cache = {}
+
+local function cwd()
+  local dir = vim.fn.getcwd()
+  if cwd_cache.dir ~= dir then
+    cwd_cache = { dir = dir, root = resolved(dir) }
+  end
+  return cwd_cache.root
+end
+
+--- Workspace root of `buf` (default: current buffer): nearest `.git` ancestor, else cwd; resolved.
 function M.root(buf)
   if buf == nil or buf == 0 then
     buf = api.nvim_get_current_buf()
@@ -81,9 +96,9 @@ function M.root(buf)
   end
   local ok, root = pcall(vim.fs.root, buf, ".git")
   if not ok or not root then
-    return vim.fs.normalize(vim.fn.getcwd())
+    return cwd()
   end
-  root = vim.fs.normalize(root)
+  root = resolved(root)
   -- Cached because status() calls this on every statusline redraw.
   root_cache[buf] = { name = name, root = root }
   return root
@@ -249,8 +264,8 @@ local function on_init(client)
   for _, fn in ipairs(queue) do
     fn(client)
   end
-  -- For the labels: which roots are contexts.
-  require("dev.pr.context").ensure_loaded()
+  -- For the labels: which roots are contexts; and the PR list subscription, if its connection went.
+  require("dev.pr.context").client_ready(client)
 end
 
 local warned = false
@@ -283,6 +298,9 @@ function M.config()
       ["dev/prs/changed"] = function(_, params)
         require("dev.pr.context").prs_changed(params)
       end,
+      ["dev/contexts/changed"] = function(_, params)
+        require("dev.pr.context").contexts_changed(params)
+      end,
       ["dev/context/changed"] = function(_, params)
         require("dev.pr.context").changed(params)
       end,
@@ -295,6 +313,7 @@ function M.config()
       local client = vim.lsp.get_client_by_id(client_id)
       local root = client and client.root_dir
       vim.schedule(function()
+        require("dev.pr.context").client_gone(client_id)
         if root and not M.get(root) then
           M.state(root).session = nil
           M.state(root).compacting = nil

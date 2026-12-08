@@ -76,7 +76,45 @@ pub fn dir(sessions: &Path, root: &Path) -> PathBuf {
     sessions.join(escape(root))
 }
 
-/// The directories of what is stored for `dir` and the roots under it.
+/// `root` with its symbolic links resolved, as the daemon keys roots; as given
+/// if it cannot be. Conversations stored before roots were resolved stay under
+/// the path they were stored for: see [`spelling`].
+pub fn resolve(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// What is stored for each root, the root as it was given, by path.
+fn stored(sessions: &Path) -> Vec<Meta> {
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    let mut stored: Vec<Meta> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = fs::read(entry.path().join(META)).ok()?;
+            let meta: Meta = serde_json::from_slice(&meta).ok()?;
+            (dir(sessions, &meta.root) == entry.path()).then_some(meta)
+        })
+        .collect();
+    stored.sort_by(|a, b| a.root.cmp(&b.root));
+    stored
+}
+
+/// The path the conversation of the resolved `root` is stored for: `root`, unless
+/// only another spelling of it has one (the first by path, if several).
+pub fn spelling(sessions: &Path, root: &Path) -> PathBuf {
+    if dir(sessions, root).join(META).exists() {
+        return root.to_path_buf();
+    }
+    stored(sessions)
+        .into_iter()
+        .map(|meta| meta.root)
+        .find(|stored| stored != root && resolve(stored) == root)
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
+/// The directories of what is stored for `dir` and the roots under it, however
+/// their paths were spelled.
 pub fn dirs_under(sessions: &Path, dir: &Path) -> Vec<PathBuf> {
     let name = escape(dir);
     let mut nested = name.clone();
@@ -88,7 +126,12 @@ pub fn dirs_under(sessions: &Path, dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter(|entry| {
             let found = entry.file_name();
-            found == name || found.as_bytes().starts_with(nested.as_bytes())
+            found == name
+                || found.as_bytes().starts_with(nested.as_bytes())
+                || fs::read(entry.path().join(META))
+                    .ok()
+                    .and_then(|meta| serde_json::from_slice::<Meta>(&meta).ok())
+                    .is_some_and(|meta| resolve(&meta.root).starts_with(dir))
         })
         .map(|entry| entry.path())
         .collect()
@@ -96,30 +139,31 @@ pub fn dirs_under(sessions: &Path, dir: &Path) -> Vec<PathBuf> {
 
 /// A root with a stored conversation.
 pub struct StoredRoot {
+    /// Resolved.
     pub root: PathBuf,
     pub agent: Option<String>,
     pub turns: u64,
 }
 
-/// The roots with a stored conversation, by path.
+/// The roots with a stored conversation, resolved, by path: for a root stored
+/// under several spellings, the one [`spelling`] reaches.
 pub fn roots(sessions: &Path) -> Vec<StoredRoot> {
-    let Ok(entries) = fs::read_dir(sessions) else {
-        return Vec::new();
-    };
-    let mut roots: Vec<StoredRoot> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let meta = fs::read(entry.path().join(META)).ok()?;
-            let meta: Meta = serde_json::from_slice(&meta).ok()?;
-            (dir(sessions, &meta.root) == entry.path()).then_some(StoredRoot {
-                root: meta.root,
-                agent: meta.saved.agent,
-                turns: meta.saved.turns,
-            })
-        })
-        .collect();
-    roots.sort_by(|a, b| a.root.cmp(&b.root));
-    roots
+    let mut roots: BTreeMap<PathBuf, StoredRoot> = BTreeMap::new();
+    for meta in stored(sessions) {
+        let root = resolve(&meta.root);
+        let exact = root == meta.root;
+        if exact || !roots.contains_key(&root) {
+            roots.insert(
+                root.clone(),
+                StoredRoot {
+                    root,
+                    agent: meta.saved.agent,
+                    turns: meta.saved.turns,
+                },
+            );
+        }
+    }
+    roots.into_values().collect()
 }
 
 /// Deletes what is stored for `dir` and the roots under it.

@@ -3,6 +3,7 @@
 -- `{ clone, worktrees, contexts, locals, prs, prs_error?, fetched, closed = { [ref] = pr },
 -- cloned = { [repo] = true }, number, url, viewer, threads, pending, body?, next, next_pr,
 -- diff = { [path] = { first, last } }, remove_refusal?, sweep?, submit_error?, create_error? }`.
+-- A context is `{ path, repo, branch, number?, base, state?, draft?, dirty?, ahead?, behind? }`.
 -- `clone` is a real repository whose branches the contexts check out as worktrees under
 -- `worktrees`. Without the file, there is no context and no PR.
 
@@ -53,6 +54,8 @@ local function entry(c)
     branch = c.branch,
     number = c.number,
     base = c.base,
+    state = c.number and c.state or nil,
+    draft = c.number and c.draft,
   }
 end
 
@@ -138,7 +141,15 @@ handlers["dev/context/open"] = function(s, p, notify)
     if not ok then
       return nil, err
     end
-    c = { path = path, repo = repo, branch = pr.branch, number = number, base = pr.base }
+    c = {
+      path = path,
+      repo = repo,
+      branch = pr.branch,
+      number = number,
+      base = pr.base,
+      state = pr.state or "OPEN",
+      draft = pr.draft,
+    }
     table.insert(s.contexts, c)
     return entry(c)
   end
@@ -174,7 +185,7 @@ handlers["dev/context/createPr"] = function(s, p)
   if s.create_error then
     return nil, s.create_error
   end
-  c.number = s.next_pr
+  c.number, c.state, c.draft = s.next_pr, "OPEN", true
   s.next_pr = s.next_pr + 1
   s.created = { title = p.title, body = p.body }
   return { number = c.number, url = ("https://github.com/%s/pull/%d"):format(c.repo, c.number), path = c.path }
@@ -317,6 +328,17 @@ return function(requests, notify)
       save(s)
       return result, err
     end
+  end
+  -- Sends `dev/contexts/changed` with the contexts as they are, as the daemon does to every editor.
+  requests["test/contextsChanged"] = function()
+    local s = load()
+    local out = {}
+    for _, c in ipairs(s.contexts) do
+      out[#out + 1] = entry(c)
+    end
+    vim.list_extend(out, s.locals or {})
+    notify("dev/contexts/changed", { contexts = out })
+    return vim.empty_dict()
   end
   -- Sends `{ method, params }` to the editor, as the daemon's poller would.
   requests["test/notify"] = function(params)

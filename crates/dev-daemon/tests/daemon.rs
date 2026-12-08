@@ -223,6 +223,11 @@ impl Client {
     /// Runs a `dev/send` turn, allowing the one permission the fake agent asks for.
     fn turn(&mut self, params: Value) -> (Value, Vec<Value>) {
         let root = params["root"].clone();
+        // The daemon names a root resolved.
+        let named = root
+            .as_str()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .map_or_else(|| root.clone(), |root| json!(root));
         self.notifications.clear();
         let send = self.send("dev/send", params);
         loop {
@@ -233,7 +238,7 @@ impl Client {
             }
             if message["method"] == "dev/permission" {
                 let permission = &message["params"];
-                assert_eq!(permission["root"], root);
+                assert_eq!(permission["root"], named);
                 assert_eq!(permission["title"], "Write agent_output.txt");
                 assert_eq!(permission["tool_call_id"], "call-1");
                 assert_eq!(permission["options"][0]["kind"], "allow_once");
@@ -3246,8 +3251,15 @@ fn an_edit_named_by_another_spelling_of_the_root_is_attributed_to_its_call() {
     review(&mut client, &root);
     let real = fixture.repo.join("real.txt");
     let note = format!("spelled\n[edit {}] real\\n", real.display());
-    let (response, _) = client.turn(json!({ "root": root, "raw": true, "note": note }));
+    let (response, notifications) = client.turn(json!({ "root": root, "raw": true, "note": note }));
     assert_eq!(response["result"]["stop_reason"], "end_turn");
+    // One root, named resolved, however the editor spelled it.
+    assert!(
+        notifications
+            .iter()
+            .all(|n| n["params"]["root"] == json!(fixture.repo)),
+        "{notifications:#?}"
+    );
     review(&mut client, &root);
     let file = review_file(&mut client, &root, "real.txt");
     assert_eq!(

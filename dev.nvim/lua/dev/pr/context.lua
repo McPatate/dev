@@ -14,9 +14,10 @@ local M = {}
 --- The session options of a context's session: what is safe to restore in another directory.
 M.SESSION_OPTIONS = "buffers,curdir,folds,tabpages,winsize"
 
---- The entries of the last `dev/contexts`, normalized, by path: `{ kind = "pr"|"branch"|"local",
---- path, repo?, branch?, number?, base?, dirty?, ahead?, behind?, error?, turns?, agent?,
---- missing?, legacy?, state?, draft? }`, `state` and `draft` as the poller or the PR list told.
+--- The entries of the last `dev/contexts` or `dev/contexts/changed`, normalized, by path:
+--- `{ kind = "pr"|"branch"|"local", path, repo?, branch?, number?, base?, state?, draft?, dirty?,
+--- ahead?, behind?, error?, turns?, agent?, missing?, legacy? }`. `state` and `draft` are what the
+--- daemon last saw of the PR, kept with the context.
 local known = {}
 --- Those entries in the daemon's order; nil before the first answer.
 local listed
@@ -25,6 +26,12 @@ local loading
 
 --- The last `dev/prs` answer (`{ prs, fetched, truncated? }`), its error, and whether one is asked.
 local prs, prs_error, prs_asking
+--- The id of the client whose connection the last `dev/prs` subscribed, once one was asked.
+local prs_client
+--- The callbacks of a `dev/prs` whose connection went before it was answered, for the next one.
+local adrift = {}
+--- The contexts the last `dev/contexts/changed` told, which every dev client carries.
+local told
 
 --- The directory the editor switched to last, and the one before.
 local here, previous
@@ -174,12 +181,26 @@ local function normalize(e)
   return c
 end
 
---- Takes in a context the daemon answered, keeping what the poller told of it.
-local function take(e)
+--- The state of a work tree, which `dev/contexts` alone carries.
+local WORK_TREE = { "dirty", "ahead", "behind", "error" }
+
+--- Takes in a context the daemon answered, keeping what it does not tell of what was known: the
+--- PR's state, and the work tree's when `work_tree`.
+local function take(e, work_tree)
   local c = normalize(e)
   local old = known[c.path]
   if old and old.number == c.number then
-    c.state, c.draft = old.state, old.draft
+    if c.state == nil then
+      c.state = old.state
+    end
+    if c.draft == nil then
+      c.draft = old.draft
+    end
+    for _, k in ipairs(work_tree and WORK_TREE or {}) do
+      if c[k] == nil then
+        c[k] = old[k]
+      end
+    end
   end
   if c.number and c.draft == nil then
     local pr = M.pr_of(c)
@@ -196,6 +217,20 @@ local function list_changed()
   end
 end
 
+--- Replaces the contexts with `entries`.
+local function take_all(entries, work_tree)
+  local fresh = {}
+  listed = {}
+  for _, e in ipairs(entries) do
+    local c = take(e, work_tree)
+    fresh[c.path] = c
+    listed[#listed + 1] = c
+  end
+  known = fresh
+  list_changed()
+  require("dev.pr.threads").contexts_known()
+end
+
 --- Asks the daemon for its contexts (no network), then `cb(listed)`.
 function M.load(cb)
   if loading then
@@ -207,16 +242,7 @@ function M.load(cb)
     local cbs = loading
     loading = nil
     if not err and r then
-      local fresh = {}
-      listed = {}
-      for _, e in ipairs(val(r.contexts) or {}) do
-        local c = take(e)
-        fresh[c.path] = c
-        listed[#listed + 1] = c
-      end
-      known = fresh
-      list_changed()
-      require("dev.pr.threads").contexts_known()
+      take_all(val(r.contexts) or {}, false)
     end
     for _, f in ipairs(cbs) do
       f(listed)
@@ -239,7 +265,7 @@ end
 local function take_prs(r)
   prs, prs_error = r, nil
   for _, c in pairs(known) do
-    local pr = c.number and M.pr_of(c)
+    local pr = c.number and c.draft == nil and M.pr_of(c)
     if pr then
       c.draft = val(pr.draft)
     end
@@ -256,7 +282,11 @@ function M.fetch_prs(refresh, cb)
   end
   local waiting = { cb }
   prs_asking = waiting
-  M.request("dev/prs", refresh and { refresh = true } or vim.empty_dict(), function(err, r)
+  local root = transport()
+  conn.request(root, "dev/prs", refresh and { refresh = true } or vim.empty_dict(), function(err, r)
+    if waiting.adrift then
+      return
+    end
     if prs_asking == waiting then
       prs_asking = nil
     end
@@ -270,6 +300,13 @@ function M.fetch_prs(refresh, cb)
       f()
     end
   end, true)
+  local carrier = conn.get(root)
+  prs_client = carrier and carrier.id or prs_client
+end
+
+--- The id of the client whose connection carries the `dev/prs/changed` subscription, if any.
+function M.prs_carrier()
+  return prs_client
 end
 
 --- Whether a `dev/prs` is in flight.
@@ -281,6 +318,69 @@ end
 function M.prs_changed(params)
   take_prs(params)
   list_changed()
+end
+
+--- `dev/contexts/changed`: the contexts as they are now (opened, removed, swept, become a PR, their
+--- PR's state changed), from this editor or another. Their work trees' state is not told, a git
+--- run each: it is kept from the last `dev/contexts`, which opening the picker asks for. Every dev
+--- client carries it: the same list again is taken once.
+function M.contexts_changed(params)
+  local entries = val(params.contexts) or {}
+  if vim.deep_equal(entries, told) then
+    return
+  end
+  told = entries
+  take_all(entries, true)
+end
+
+local function running(c)
+  return c ~= nil and not c:is_stopped()
+end
+
+--- Asks for the PR list again, from the daemon's cache, when the connection that subscribed to
+--- `dev/prs/changed` is gone and another client runs: the subscription lives with its connection.
+local function resubscribe()
+  if not prs_client or running(vim.lsp.get_client_by_id(prs_client)) then
+    return
+  end
+  if not vim.iter(vim.lsp.get_clients({ name = "dev" })):any(running) then
+    return
+  end
+  local waiting = adrift
+  adrift = {}
+  M.fetch_prs(false, function()
+    for _, f in ipairs(waiting) do
+      f()
+    end
+  end)
+end
+
+--- A dev client is initialized: the contexts are loaded unless they are, again when no other
+--- client was connected (they may have changed meanwhile), and the PR list subscription renewed if
+--- its connection is gone. `dev/contexts/changed` needs nothing: every client watches.
+function M.client_ready(client)
+  local others = vim.iter(vim.lsp.get_clients({ name = "dev" })):any(function(c)
+    return c.id ~= client.id and running(c) and c.initialized
+  end)
+  if not listed or not others then
+    if not loading then
+      M.load()
+    end
+  end
+  resubscribe()
+end
+
+--- A dev client exited: a `dev/prs` it carried is asked again, its callbacks with it.
+function M.client_gone(id)
+  if id ~= prs_client then
+    return
+  end
+  if prs_asking then
+    prs_asking.adrift = true
+    vim.list_extend(adrift, prs_asking)
+    prs_asking = nil
+  end
+  resubscribe()
 end
 
 local function has(list, x)

@@ -1,7 +1,9 @@
 //! What changes on GitHub, polled only while an editor wants it, so that editors
 //! need not poll: the user's open PRs (`dev/prs`) while a connection that asked
 //! for them is open, and the PR of each context an editor is subscribed to.
-//! Nothing runs, `gh` least of all, while nobody wants either.
+//! Nothing runs, `gh` least of all, while nobody wants either. What a context's
+//! PR was last seen as (state, draft) is kept in its marker, and every change
+//! of the contexts is told to the watchers of `dev/roots` as `dev/contexts/changed`.
 //!
 //! The PR list is one GraphQL search, which has no conditional form. A context's
 //! PR is `GET`s of the PR and of its review comments with `If-None-Match`, whose
@@ -18,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::gh::Fetched;
-use super::{Context, Gh, comments, of, same_repo, scan};
+use super::{Context, Gh, comments, listed, of, same_repo, scan};
 use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::wire::{self, RpcError};
 
@@ -36,6 +38,8 @@ pub struct GitHub {
     /// The connections that asked for the PR list, which `dev/prs/changed` goes to.
     watchers: Mutex<HashMap<u64, Outbox>>,
     list: Mutex<List>,
+    /// What `dev/contexts/changed` last told, so that what did not change is not told.
+    told: Mutex<Option<Value>>,
     /// By context path.
     watched: Mutex<HashMap<PathBuf, Watched>>,
     list_wake: Notify,
@@ -100,6 +104,7 @@ impl GitHub {
         Self {
             watchers: Mutex::default(),
             list: Mutex::default(),
+            told: Mutex::default(),
             watched: Mutex::default(),
             list_wake: Notify::new(),
             context_wake: Notify::new(),
@@ -236,6 +241,7 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
             pr["number"].as_u64(),
         )
     });
+    let marked = saw_listed(daemon, &prs);
     let changed = {
         let mut list = lock(&github.list);
         let changed = list.prs.as_ref().is_some_and(|old| *old != prs);
@@ -244,18 +250,59 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
         list.fetched = now();
         changed
     };
+    let told = marked && contexts_changed(daemon);
     let result = decorated(daemon).unwrap_or_default();
-    if changed {
+    if changed && !told {
         github.broadcast(result.clone());
     }
     Ok(result)
 }
 
-/// Tells the list's watchers the contexts changed, if the list was fetched.
-pub fn contexts_changed(daemon: &Daemon) {
+/// Keeps in the markers of the contexts of the PRs listed that they are open,
+/// and whether they are drafts; whether that changed any. The contexts whose PR
+/// is polled are left to that poll, fresher than GitHub's search.
+fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
+    let polled: Vec<PathBuf> = subscribed(daemon)
+        .into_iter()
+        .map(|(_, context)| context.path)
+        .collect();
+    let mut marked = false;
+    for context in scan(&daemon.data) {
+        if polled.contains(&context.path) {
+            continue;
+        }
+        let listed = prs.iter().find(|pr| {
+            pr["repo"]
+                .as_str()
+                .is_some_and(|repo| same_repo(&context.repo, repo))
+                && context.number.is_some()
+                && context.number == pr["number"].as_u64()
+        });
+        if let Some(pr) = listed {
+            marked |= context.saw(Some("OPEN"), pr["draft"].as_bool());
+        }
+    }
+    marked
+}
+
+/// Tells the editors the contexts changed, unless they are as last told:
+/// `dev/contexts/changed` to the watchers of `dev/roots`, and the PR list, whose
+/// entries name their contexts, to its watchers if it was fetched. Whether it told.
+pub fn contexts_changed(daemon: &Daemon) -> bool {
+    {
+        let mut told = lock(&daemon.github.told);
+        let now = listed(daemon);
+        if told.as_ref() == Some(&now) {
+            return false;
+        }
+        // Under the lock: what is told goes out in the order it was seen.
+        daemon.tell_watchers("dev/contexts/changed", now.clone());
+        *told = Some(now);
+    }
     if let Some(result) = decorated(daemon) {
         daemon.github.broadcast(result);
     }
+    true
 }
 
 /// Has the list fetched at the poller's next turn, for a PR just created.
@@ -349,6 +396,10 @@ async fn check(daemon: &Daemon, root: &Root, context: &Context) {
         }
     };
     lock(&github.watched).insert(context.path.clone(), seen.clone());
+    let marked = context.number.is_some() && context.saw(seen.state.as_deref(), seen.draft);
+    if marked || changes.contains(&"pr") {
+        contexts_changed(daemon);
+    }
     if changes.is_empty() {
         return;
     }
@@ -372,7 +423,6 @@ async fn check(daemon: &Daemon, root: &Root, context: &Context) {
     }
     root.notify(&wire::notification("dev/context/changed", params));
     if changes.contains(&"pr") {
-        contexts_changed(daemon);
         refetch_soon(daemon);
     }
 }
@@ -400,16 +450,16 @@ async fn check_pr(
             body["state"].as_str().map(str::to_uppercase)
         };
         let draft = body["draft"].as_bool();
-        if known.pr_etag.is_some() {
-            if head != known.head {
-                changes.push("head");
-            }
-            if state != known.state {
-                changes.push("state");
-            }
-            if draft != known.draft {
-                changes.push("draft");
-            }
+        if known.pr_etag.is_some() && head != known.head {
+            changes.push("head");
+        }
+        // Against what the editors were told, from the first check on.
+        let told = &context.marker;
+        if told.state.is_some() && state.is_some() && state != told.state {
+            changes.push("state");
+        }
+        if told.draft.is_some() && draft.is_some() && draft != told.draft {
+            changes.push("draft");
         }
         (seen.pr_etag, seen.head, seen.state, seen.draft) = (etag, head, state, draft);
     }
@@ -468,6 +518,10 @@ async fn check_branch(
     if let Some(base) = body[0]["base"]["ref"].as_str() {
         marker.base = Some(base.to_owned());
     }
+    marker.saw(
+        body[0]["state"].as_str().map(str::to_uppercase).as_deref(),
+        body[0]["draft"].as_bool(),
+    );
     marker
         .write(&context.admin)
         .map_err(|error| RpcError::new(format!("{error:#}")))?;
