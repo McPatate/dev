@@ -28,9 +28,12 @@
 //! What a landing brings into a tree from an isolated session's worktree is
 //! recorded as that worktree's chain tells it: its segments that made the
 //! landed files' contents are recorded again, with their message and a
-//! `Dev-Landed: <branch>` trailer, and what they do not explain (a merge's
-//! result) as one segment by the session; the approvals of the worktree's
-//! review carry over (see [`landed`]).
+//! `Dev-Landed: <branch>` trailer, and what they do not explain (a file the
+//! origin changed too, replayed on its version) as one segment by the
+//! session; the approvals of the worktree's review carry over by the files'
+//! contents, whatever commits brought them (see [`landed`]). The worktree,
+//! whose branch then follows what landed, keeps its own review (see
+//! [`rebased`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -782,6 +785,113 @@ pub async fn landed(tree: &Tree, repo: &Repo, before: &str, landing: Landing<'_>
     }
     recount(tree, repo, &after).await;
     Ok(json!({ "approved": approved, "partly": partly, "to_review": pending }))
+}
+
+/// A landing moving the branch of an isolated session's worktree onto the
+/// origin's branch: rebased or squashed `onto` its commit, the tip of `into`,
+/// from `base`, where the branch had started; `before` is the snapshot
+/// recorded just ahead of the move.
+pub struct Rebased<'a> {
+    pub before: &'a str,
+    pub base: &'a str,
+    pub onto: &'a str,
+    pub into: &'a str,
+}
+
+/// Records in the chain of `tree` what the move changed, as one segment by
+/// the user, and keeps its review as it was: a file approved there stays
+/// approved with its new content (what the origin brought in included), and
+/// one whose changes all awaited review awaits them on `onto`'s version of
+/// it; one partly approved is left so.
+pub async fn rebased(tree: &Tree, repo: &Repo, moved: Rebased<'_>) -> Result<()> {
+    let _lock = lock(repo).await;
+    flush(&tree.path, repo).await;
+    let after = repo.snapshot().await?;
+    let paths: Vec<String> = net(repo, moved.before, &after)
+        .await?
+        .into_iter()
+        .map(|change| format!("{}{}", repo.prefix(), change.path))
+        .collect();
+    if paths.is_empty() {
+        recount(tree, repo, &after).await;
+        return Ok(());
+    }
+    let env = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+    let chain = repo.dev_ref(CHAIN);
+    let tip = repo
+        .git(
+            &["for-each-ref", "--format=%(objectname) %(tree)", &chain],
+            &[],
+        )
+        .await?;
+    if let [tip, tip_tree] = tip.split_whitespace().collect::<Vec<_>>()[..]
+        && tip_tree != after
+    {
+        let subject = format!("rebased onto {}", line(moved.into));
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &after,
+            "-p",
+            tip,
+            "-m",
+            &subject,
+            "-m",
+            "Dev-Author: user",
+        ];
+        let commit = repo.git(&args, &env).await?;
+        repo.git(&["update-ref", &chain, commit.trim(), tip], &[])
+            .await?;
+    }
+    let Some((approval, ours)) = reviewed(repo).await? else {
+        recount(tree, repo, &after).await;
+        return Ok(());
+    };
+    let (approved, was, now, base, onto) = tokio::try_join!(
+        versions(repo, &ours, &paths),
+        versions(repo, moved.before, &paths),
+        versions(repo, &after, &paths),
+        versions(repo, moved.base, &paths),
+        versions(repo, moved.onto, &paths),
+    )?;
+    let edits: Vec<Edit> = paths
+        .iter()
+        .filter_map(|path| {
+            let blob = if approved[path] == was[path] {
+                now[path].clone()
+            } else if approved[path] == base[path] {
+                onto[path].clone()
+            } else {
+                return None;
+            };
+            Some(Edit {
+                path: path.clone(),
+                blob,
+            })
+        })
+        .collect();
+    let carried = edit_tree(repo, &ours, &edits).await?;
+    if carried != ours {
+        let args = [
+            "commit-tree",
+            "--no-gpg-sign",
+            &carried,
+            "-p",
+            &approval,
+            "-m",
+            "approved",
+        ];
+        let commit = repo.git(&args, &env).await?;
+        let args = [
+            "update-ref",
+            &repo.dev_ref(REVIEWED),
+            commit.trim(),
+            &approval,
+        ];
+        repo.git(&args, &[]).await?;
+    }
+    recount(tree, repo, &after).await;
+    Ok(())
 }
 
 /// `dev/saved`: during a turn, splits the user's write of `path` off the agent's work,

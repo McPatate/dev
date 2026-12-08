@@ -54,10 +54,15 @@ pub struct Isolate {
 pub struct Land {
     session: String,
     #[serde(default)]
-    confirm: bool,
+    pub confirm: bool,
     /// Tells what a landing would do, changing nothing.
     #[serde(default)]
-    dry_run: bool,
+    pub dry_run: bool,
+    /// Lands the session's work as one commit.
+    #[serde(default)]
+    pub squash: bool,
+    /// The squashed commit's message.
+    pub message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -413,5 +418,5 @@ pub async fn isolate(
 /// `dev/session/land`: see [`isolation::land`].
 pub async fn land(daemon: &Daemon, root: &Arc<Root>, land: Land) -> Result<Value, RpcError> {
     let conversation = root.session(Some(&land.session))?;
-    isolation::land(daemon, root, &conversation, land.confirm, land.dry_run).await
+    isolation::land(daemon, root, &conversation, &land).await
 }

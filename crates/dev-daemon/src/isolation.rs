@@ -8,15 +8,18 @@
 //! trees dev makes go, a workspace without a name being adopted as one first.
 //! Its work comes back to the origin by [`land`], or as its own PR.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dev_socket::MAIN_SESSION;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use crate::changes;
 use crate::contexts;
 use crate::conversation::Conversation;
+use crate::sessions::Land;
 use crate::snapshot::{self, Repo};
 use crate::state::{Daemon, Root, now};
 use crate::store::{self, Isolated, Origin};
@@ -408,14 +411,24 @@ async fn git_status(dir: &Path, args: &[&str]) -> Result<(i32, String, String), 
 
 /// `dev/session/land`: brings the commits of the branch of the isolated
 /// session `conversation` into the branch of its origin tree, which must have
-/// it checked out: a fast-forward, else a merge commit when the merge is
-/// clean. The origin's uncommitted changes stay, unless they touch a file the
-/// landing changes: it is then refused, and so it is on a conflict, while a
-/// turn of another session that shares the origin runs, and with
-/// uncommitted changes in the session's worktree. Never forced.
+/// it checked out, keeping its history linear, never with a merge commit: a
+/// fast-forward when that branch has not moved, else the session's commits
+/// replayed onto it as `git rebase` replays them (patches it has already and
+/// commits left empty dropped, merges flattened, authors, dates and messages
+/// kept, signed as the user's config says), then a fast-forward. With
+/// `squash`, the session's work lands as one commit by the user instead.
+///
+/// It is all computed in the object store before anything moves: a conflict
+/// refuses it with nothing moved, as do signing that would need a prompt,
+/// uncommitted changes in the origin touching a file the landing changes, a
+/// turn of another session sharing the origin, a turn of this session when
+/// its branch is to move, and uncommitted changes in its worktree. Never
+/// forced. Once landed, the session's branch points at what landed, its
+/// worktree following it, so the session goes on on top of it.
 ///
 /// With `dry_run`, nothing changes and no confirmation is needed: it answers
-/// `{dry_run, how, branch, into, tree, commits}` or refuses as landing would.
+/// `{dry_run, how, branch, into, tree, commits, conflicts}` or refuses as
+/// landing would.
 ///
 /// The landed changes wait for review in the origin as they did in the
 /// worktree: by whom its chain says, approved where they were approved there
@@ -424,10 +437,19 @@ pub async fn land(
     daemon: &Daemon,
     root: &Arc<Root>,
     conversation: &Arc<Conversation>,
-    confirm: bool,
-    dry_run: bool,
+    land: &Land,
 ) -> Result<Value, RpcError> {
-    let (isolated, name, id, agent) = {
+    let dry_run = land.dry_run;
+    let message = match &land.message {
+        Some(_) if !land.squash => {
+            return Err(RpcError::invalid_params("message goes with squash: true"));
+        }
+        Some(message) if message.trim().is_empty() => {
+            return Err(RpcError::invalid_params("message is empty"));
+        }
+        message => message.as_deref().map(|m| format!("{}\n", m.trim_end())),
+    };
+    let (isolated, name, id, agent, busy) = {
         let state = conversation.state();
         let isolated = state.saved.isolated.clone().ok_or_else(|| {
             RpcError::new(format!(
@@ -436,7 +458,13 @@ pub async fn land(
             ))
         })?;
         let agent = state.saved.agent.clone();
-        (isolated, state.name.clone(), state.id.clone(), agent)
+        (
+            isolated,
+            state.name.clone(),
+            state.id.clone(),
+            agent,
+            state.busy(),
+        )
     };
     let origin = &isolated.from.tree;
     let Some(into) = isolated.from.branch.clone() else {
@@ -447,7 +475,7 @@ pub async fn land(
             isolated.branch
         )));
     };
-    if !confirm && !dry_run {
+    if !land.confirm && !dry_run {
         return Err(RpcError::new(format!(
             "landing moves {into} in {}, a branch the user works on: ask the user, then send confirm: true",
             origin.display()
@@ -497,20 +525,8 @@ pub async fn land(
             )));
         }
     }
-    let rev = |name: String| {
-        let repo = &repo;
-        async move {
-            repo.git(
-                &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")],
-                &[],
-            )
-            .await
-            .map(|oid| oid.trim().to_owned())
-            .map_err(|_| RpcError::new(format!("{name} does not resolve to a commit")))
-        }
-    };
-    let old = rev(format!("refs/heads/{into}")).await?;
-    let tip = rev(format!("refs/heads/{}", isolated.branch)).await?;
+    let old = rev(&repo, &format!("refs/heads/{into}^{{commit}}")).await?;
+    let tip = rev(&repo, &format!("refs/heads/{}^{{commit}}", isolated.branch)).await?;
     let ancestor = |a: &str, b: &str| {
         let (a, b) = (a.to_owned(), b.to_owned());
         async move {
@@ -519,11 +535,14 @@ pub async fn land(
                 .map(|(code, _, _)| code == 0)
         }
     };
-    if ancestor(&tip, &old).await? {
-        return Err(RpcError::new(format!(
-            "nothing to land: {into} has every commit of {} already",
+    let nothing = || {
+        RpcError::new(format!(
+            "nothing to land: {into} has every change of {} already",
             isolated.branch
-        )));
+        ))
+    };
+    if ancestor(&tip, &old).await? {
+        return Err(nothing());
     }
     let commits = repo
         .git(&["rev-list", "--count", &tip, "--not", &old], &[])
@@ -532,61 +551,72 @@ pub async fn land(
         .trim()
         .parse::<u64>()
         .unwrap_or_default();
-    let (result, how) = if ancestor(&old, &tip).await? {
-        (tip.clone(), "fast-forward")
+    let how = if land.squash {
+        "squash"
+    } else if ancestor(&old, &tip).await? {
+        "fast-forward"
     } else {
-        let (code, out, err) = git_status(
-            origin,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                &old,
-                &tip,
-            ],
-        )
-        .await?;
-        match code {
-            0 => {
-                let tree = out.lines().next().unwrap_or_default().to_owned();
-                if dry_run {
-                    return dry(
-                        origin,
-                        &old,
-                        &tree,
-                        "merge",
-                        &isolated.branch,
-                        &into,
-                        commits,
-                    )
-                    .await;
-                }
-                let message = format!("Merge branch '{}' into {into}", isolated.branch);
-                let commit = repo
-                    .git(
-                        &["commit-tree", &tree, "-p", &old, "-p", &tip, "-m", &message],
-                        &[],
-                    )
-                    .await
-                    .map_err(|error| failed("cannot make the merge commit", &error))?;
-                (commit.trim().to_owned(), "merge")
-            }
-            1 => {
-                let files: Vec<&str> = out.lines().skip(1).filter(|l| !l.is_empty()).collect();
-                return Err(RpcError::new(format!(
-                    "landing {} into {into} conflicts in {}: rebase {} on {into} in the session's worktree (ask its agent), then land again; or push it and open a PR",
-                    isolated.branch,
-                    files.join(", "),
-                    isolated.branch
-                )));
-            }
-            _ => return Err(RpcError::new(format!("git merge-tree failed: {err}"))),
-        }
+        "rebase"
     };
-    if dry_run {
-        return dry(origin, &old, &result, how, &isolated.branch, &into, commits).await;
+    if busy && how != "fast-forward" {
+        return Err(RpcError::new(format!(
+            "a turn of the session {name} runs in its worktree {}, which landing moves to what lands: land once it is done",
+            isolated.tree.display()
+        )));
     }
+    let replay = match how {
+        "fast-forward" => Replay::Clean(Vec::new()),
+        "squash" => squashed(origin, &repo, &old, &tip).await?,
+        _ => rebased(origin, &repo, &old, &tip).await?,
+    };
+    let answer = |how: &str, conflicts: &[String]| {
+        json!({
+            "dry_run": true,
+            "how": how,
+            "branch": isolated.branch,
+            "into": into,
+            "tree": origin,
+            "commits": commits,
+            "conflicts": conflicts,
+        })
+    };
+    let trees = match replay {
+        Replay::Conflict(files) if dry_run => return Ok(answer(how, &files)),
+        Replay::Conflict(files) => {
+            return Err(RpcError::new(format!(
+                "landing {branch} into {into} conflicts in {files}, so nothing moved: rebase {branch} by hand in the session's worktree (`git -C {tree} rebase {into}`, or ask its agent), then land again; or push {branch} and open a PR",
+                branch = isolated.branch,
+                files = files.join(", "),
+                tree = shell_word(&isolated.tree.to_string_lossy()),
+            )));
+        }
+        Replay::Clean(trees) => trees,
+    };
+    if how != "fast-forward" && trees.is_empty() {
+        return Err(nothing());
+    }
+    let landed_tree = match trees.last() {
+        Some((tree, _)) => tree.clone(),
+        None => format!("{tip}^{{tree}}"),
+    };
+    let sign = how != "fast-forward" && signing(origin).await?;
+    if dry_run {
+        let (code, _, err) =
+            git_status(origin, &["read-tree", "-m", "-u", "-n", &old, &landed_tree]).await?;
+        if code != 0 {
+            return Err(dirty_origin(origin, &err));
+        }
+        return Ok(answer(how, &[]));
+    }
+    let result = if how == "fast-forward" {
+        tip.clone()
+    } else {
+        let message = match message {
+            Some(message) => message,
+            None => squash_message(&repo, &old, &tip, &isolated.branch).await?,
+        };
+        write(&repo, &old, &trees, sign, &message).await?
+    };
     // What both trees hold now is recorded before the landing changes the origin.
     let worktree = match Repo::open(&isolated.tree).await {
         Ok(worktree) => {
@@ -599,10 +629,7 @@ pub async fn land(
     let before = changes::turn_started(origin, &repo, None, &root.running_for(origin)).await;
     let (code, _, err) = git_status(origin, &["read-tree", "-m", "-u", &old, &result]).await?;
     if code != 0 {
-        return Err(RpcError::new(format!(
-            "uncommitted changes in {} touch files the landing changes ({err}): commit or stash them, then land again",
-            origin.display()
-        )));
+        return Err(dirty_origin(origin, &err));
     }
     let reason = format!("dev: land {}", isolated.branch);
     let head = format!("refs/heads/{into}");
@@ -639,6 +666,17 @@ pub async fn land(
     if review.is_none() {
         changes::turn_ended(&daemon.tree(origin), &repo, &root.running_for(origin)).await;
     }
+    let branch_commit = if result == tip {
+        tip.clone()
+    } else {
+        let moved = Moved {
+            from: &tip,
+            to: &result,
+            onto: &old,
+            into: &into,
+        };
+        follow(daemon, root, &isolated, worktree.as_ref(), moved).await
+    };
     let text = format!(
         "landed {} into {into} of {} ({how}, {})",
         isolated.branch,
@@ -652,6 +690,7 @@ pub async fn land(
         "tree": origin,
         "how": how,
         "commit": result,
+        "branch_commit": branch_commit,
     });
     conversation.push(json!({ "kind": "note", "text": text, "landed": landed }));
     let mut event = landed.clone();
@@ -667,32 +706,410 @@ pub async fn land(
     Ok(result)
 }
 
-/// The answer of a dry run that would make the origin's work tree go from
-/// `old` to `result`, or the refusal a landing would meet there.
-async fn dry(
-    origin: &Path,
-    old: &str,
-    result: &str,
-    how: &str,
-    branch: &str,
-    into: &str,
-    commits: u64,
-) -> Result<Value, RpcError> {
-    let (code, _, err) = git_status(origin, &["read-tree", "-m", "-u", "-n", old, result]).await?;
-    if code != 0 {
-        return Err(RpcError::new(format!(
-            "uncommitted changes in {} touch files the landing changes ({err}): commit or stash them, then land again",
-            origin.display()
-        )));
+fn dirty_origin(origin: &Path, err: &str) -> RpcError {
+    RpcError::new(format!(
+        "uncommitted changes in {} touch files the landing changes ({err}): commit or stash them, then land again",
+        origin.display()
+    ))
+}
+
+/// `word` quoted for a POSIX shell when it needs to be.
+fn shell_word(word: &str) -> String {
+    let plain = word
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c));
+    if plain && !word.is_empty() {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
     }
-    Ok(json!({
-        "dry_run": true,
-        "how": how,
-        "branch": branch,
-        "into": into,
-        "tree": origin,
-        "commits": commits,
-    }))
+}
+
+async fn rev(repo: &Repo, name: &str) -> Result<String, RpcError> {
+    repo.git(&["rev-parse", "--verify", "-q", name], &[])
+        .await
+        .map(|oid| oid.trim().to_owned())
+        .map_err(|_| RpcError::new(format!("{name} does not resolve")))
+}
+
+/// What the session's commits become on top of the origin's branch, as trees
+/// alone: nothing is written yet.
+enum Replay {
+    /// The trees to commit in order, each with the commit it replays; none
+    /// for a squash.
+    Clean(Vec<(String, Option<String>)>),
+    /// The files in conflict.
+    Conflict(Vec<String>),
+}
+
+/// `theirs` merged into `ours` from `base` (tree-ishes) by `git merge-tree`:
+/// the tree, or the files in conflict.
+async fn merge(
+    dir: &Path,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<Result<String, Vec<String>>, RpcError> {
+    let merge_base = format!("--merge-base={base}");
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        &merge_base,
+        ours,
+        theirs,
+    ];
+    let (code, out, err) = git_status(dir, &args).await?;
+    let mut lines = out.lines();
+    let tree = lines.next().unwrap_or_default().to_owned();
+    match code {
+        0 => Ok(Ok(tree)),
+        1 => Ok(Err(lines
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())),
+        _ => Err(RpcError::new(format!("git merge-tree failed: {err}"))),
+    }
+}
+
+/// The commits of `tip` that `old` lacks replayed onto `old` as `git rebase`
+/// replays them: those whose patch `old` has already, and merges, left out;
+/// those the replay leaves empty dropped.
+async fn rebased(origin: &Path, repo: &Repo, old: &str, tip: &str) -> Result<Replay, RpcError> {
+    let range = format!("{old}...{tip}");
+    let args = [
+        "rev-list",
+        "--reverse",
+        "--topo-order",
+        "--right-only",
+        "--cherry-pick",
+        "--no-merges",
+        &range,
+    ];
+    let list = repo
+        .git(&args, &[])
+        .await
+        .map_err(|error| failed("cannot list the commits to land", &error))?;
+    let mut onto = rev(repo, &format!("{old}^{{tree}}")).await?;
+    let mut trees = Vec::new();
+    for commit in list.split_whitespace() {
+        let parent = format!("{commit}^");
+        let own = rev(repo, &format!("{commit}^{{tree}}")).await?;
+        let was = rev(repo, &format!("{parent}^{{tree}}")).await?;
+        match merge(origin, &parent, &onto, commit).await? {
+            Err(files) => return Ok(Replay::Conflict(files)),
+            Ok(tree) if tree == onto && own != was => {}
+            Ok(tree) => {
+                onto.clone_from(&tree);
+                trees.push((tree, Some(commit.to_owned())));
+            }
+        }
+    }
+    Ok(Replay::Clean(trees))
+}
+
+/// The work of `tip` since it left `old`'s history, on top of `old` as one tree.
+async fn squashed(origin: &Path, repo: &Repo, old: &str, tip: &str) -> Result<Replay, RpcError> {
+    let base = repo
+        .git(&["merge-base", old, tip], &[])
+        .await
+        .map_err(|error| failed("cannot land", &error))?;
+    let old_tree = rev(repo, &format!("{old}^{{tree}}")).await?;
+    Ok(match merge(origin, base.trim(), old, tip).await? {
+        Err(files) => Replay::Conflict(files),
+        Ok(tree) if tree == old_tree => Replay::Clean(Vec::new()),
+        Ok(tree) => Replay::Clean(vec![(tree, None)]),
+    })
+}
+
+/// The message of a squash of the commits of `tip` that `old` lacks: the
+/// first one's subject, then every subject.
+async fn squash_message(
+    repo: &Repo,
+    old: &str,
+    tip: &str,
+    branch: &str,
+) -> Result<String, RpcError> {
+    let range = format!("{old}..{tip}");
+    let log = repo
+        .git(
+            &["log", "--reverse", "--no-merges", "--format=%s", &range],
+            &[],
+        )
+        .await
+        .map_err(|error| failed("cannot land", &error))?;
+    let subjects: Vec<&str> = log.lines().filter(|line| !line.is_empty()).collect();
+    Ok(match subjects[..] {
+        [] => format!("Land {branch}\n"),
+        [one] => format!("{one}\n"),
+        [first, ..] => {
+            let list: Vec<String> = subjects.iter().map(|s| format!("* {s}")).collect();
+            format!("{first}\n\n{}\n", list.join("\n"))
+        }
+    })
+}
+
+/// Writes the commits of `trees` on top of `onto`, a replayed one with the
+/// author, date and message of the commit it replays, a squash with
+/// `message`, by the user's identity; signed with `sign`. Answers the last.
+async fn write(
+    repo: &Repo,
+    onto: &str,
+    trees: &[(String, Option<String>)],
+    sign: bool,
+    message: &str,
+) -> Result<String, RpcError> {
+    let mut parent = onto.to_owned();
+    for (tree, source) in trees {
+        let mut args = vec!["commit-tree", tree, "-p", &parent, "-F", "-"];
+        if sign {
+            args.push("-S");
+        }
+        let written = match source {
+            Some(source) => {
+                let raw = repo
+                    .git_bytes(&["cat-file", "commit", source])
+                    .await
+                    .map_err(|error| failed("cannot read a commit to land", &error))?;
+                let Some(([name, email, date], message)) = authored(&raw) else {
+                    return Err(RpcError::new(format!("cannot read the commit {source}")));
+                };
+                let env = [
+                    ("GIT_AUTHOR_NAME", OsStr::new(&name)),
+                    ("GIT_AUTHOR_EMAIL", OsStr::new(&email)),
+                    ("GIT_AUTHOR_DATE", OsStr::new(&date)),
+                ];
+                repo.git_stdin_bytes(&args, message, &env).await
+            }
+            None => repo.git_stdin_bytes(&args, message.as_bytes(), &[]).await,
+        };
+        let written =
+            written.map_err(|error| failed("cannot write the commits to land", &error))?;
+        parent = String::from_utf8_lossy(&written).trim().to_owned();
+    }
+    Ok(parent)
+}
+
+/// The author's name, email and date (`@<seconds> <zone>`) of the raw commit
+/// `raw`, and its message.
+fn authored(raw: &[u8]) -> Option<([String; 3], &[u8])> {
+    let split = raw.windows(2).position(|pair| pair == b"\n\n")?;
+    let (headers, message) = (String::from_utf8_lossy(&raw[..split]), &raw[split + 2..]);
+    let author = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("author "))?;
+    let (who, date) = author.rsplit_once("> ")?;
+    let (name, email) = who.rsplit_once('<')?;
+    let fields = [
+        name.trim_end().to_owned(),
+        email.to_owned(),
+        format!("@{date}"),
+    ];
+    Some((fields, message))
+}
+
+async fn config(dir: &Path, args: &[&str]) -> Option<String> {
+    let args = [&["config"], args].concat();
+    let (code, out, _) = git_status(dir, &args).await.ok()?;
+    let value = out.trim();
+    (code == 0 && !value.is_empty()).then(|| value.to_owned())
+}
+
+/// Whether commits written in `dir` are signed, as `git commit` and `git
+/// rebase` sign them there (`commit.gpgsign`). Signing is tried first in a
+/// way that never prompts: when it fails, a locked key or a signer that
+/// cannot run, the landing is refused rather than left waiting on a prompt.
+async fn signing(dir: &Path) -> Result<bool, RpcError> {
+    if config(dir, &["--type=bool", "--get", "commit.gpgsign"])
+        .await
+        .as_deref()
+        != Some("true")
+    {
+        return Ok(false);
+    }
+    let format = config(dir, &["--get", "gpg.format"])
+        .await
+        .unwrap_or_else(|| "openpgp".to_owned());
+    let mut program = config(dir, &["--get", &format!("gpg.{format}.program")]).await;
+    if program.is_none() && format == "openpgp" {
+        program = config(dir, &["--get", "gpg.program"]).await;
+    }
+    let key = config(dir, &["--get", "user.signingkey"]).await;
+    let mut literal = None;
+    let (program, args) = if format == "ssh" {
+        // Without a key git asks `gpg.ssh.defaultKeyCommand`, which may prompt itself.
+        let Some(key) = key else {
+            return Ok(true);
+        };
+        let file = match key.strip_prefix("key::") {
+            Some(public) => Some(public.to_owned()),
+            None => key.starts_with("ssh-").then(|| key.clone()),
+        };
+        let file = match file {
+            Some(public) => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos());
+                let path = std::env::temp_dir()
+                    .join(format!("dev-signing-{}-{nanos}.pub", std::process::id()));
+                std::fs::write(&path, public)
+                    .map_err(|error| RpcError::new(format!("cannot try signing: {error}")))?;
+                literal = Some(path.clone());
+                path
+            }
+            None => match key.strip_prefix("~/") {
+                Some(rest) => {
+                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
+                }
+                None => PathBuf::from(&key),
+            },
+        };
+        let args = vec![
+            "-Y".into(),
+            "sign".into(),
+            "-n".into(),
+            "git".into(),
+            "-f".into(),
+            file.to_string_lossy().into_owned(),
+        ];
+        (program.unwrap_or_else(|| "ssh-keygen".to_owned()), args)
+    } else {
+        let key = match key {
+            Some(key) => key,
+            None => {
+                let ident = Repo::at(dir)
+                    .git(&["var", "GIT_COMMITTER_IDENT"], &[])
+                    .await
+                    .map_err(|error| failed("cannot try signing", &error))?;
+                match ident.rfind('>') {
+                    Some(end) => ident[..=end].to_owned(),
+                    None => ident.trim().to_owned(),
+                }
+            }
+        };
+        let default = if format == "x509" { "gpgsm" } else { "gpg" };
+        let args = [
+            "--batch",
+            "--pinentry-mode",
+            "error",
+            "--status-fd=2",
+            "-bsau",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([key])
+        .collect();
+        (program.unwrap_or_else(|| default.to_owned()), args)
+    };
+    let mut command = tokio::process::Command::new(&program);
+    command
+        .current_dir(dir)
+        .args(&args)
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let tried = async {
+        let mut child = command.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"dev: signing\n").await;
+        }
+        child.wait_with_output().await
+    };
+    let tried = tokio::time::timeout(std::time::Duration::from_secs(10), tried).await;
+    if let Some(path) = literal {
+        let _ = std::fs::remove_file(path);
+    }
+    let why = match tried {
+        Ok(Ok(output)) if output.status.success() => return Ok(true),
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty() && !line.starts_with("[GNUPG:]"))
+            .map_or_else(
+                || format!("{program} failed ({})", output.status),
+                |line| format!("{program}: {}", line.trim()),
+            ),
+        Ok(Err(error)) => format!("cannot run {program}: {error}"),
+        Err(_) => format!("{program} did not answer"),
+    };
+    Err(RpcError::new(format!(
+        "the landed commits are to be signed (commit.gpgsign) and signing does not work without a prompt ({why}): unlock your signing key, then land again"
+    )))
+}
+
+/// The session's branch moving `from` its tip `to` what landed, rebased or
+/// squashed `onto` the origin's commit that was the tip of `into`.
+struct Moved<'a> {
+    from: &'a str,
+    to: &'a str,
+    onto: &'a str,
+    into: &'a str,
+}
+
+/// Moves the session's branch to what landed, its worktree with it, keeping
+/// the worktree's review as it was (see [`changes::rebased`]). Answers where
+/// the branch is: still at its tip when its worktree cannot follow.
+async fn follow(
+    daemon: &Daemon,
+    root: &Root,
+    isolated: &Isolated,
+    worktree: Option<&Repo>,
+    moved: Moved<'_>,
+) -> String {
+    let Moved {
+        from,
+        to,
+        onto,
+        into,
+    } = moved;
+    let head = format!("refs/heads/{}", isolated.branch);
+    let reason = format!("dev: land {} into {into}", isolated.branch);
+    let kept = |error: &dyn std::fmt::Display| {
+        tracing::warn!("cannot move {} to what landed: {error:#}", isolated.branch);
+        from.to_owned()
+    };
+    let Some(worktree) = worktree else {
+        return match Repo::at(&isolated.from.tree)
+            .git(&["update-ref", "-m", &reason, &head, to, from], &[])
+            .await
+        {
+            Ok(_) => to.to_owned(),
+            Err(error) => kept(&format!("{error:#}")),
+        };
+    };
+    let tree = &isolated.tree;
+    let base = Repo::at(tree).git(&["merge-base", onto, from], &[]).await;
+    let before = changes::turn_started(tree, worktree, None, &root.running_for(tree)).await;
+    match git_status(tree, &["read-tree", "-m", "-u", from, to]).await {
+        Ok((0, _, _)) => {}
+        Ok((_, _, err)) => return kept(&err),
+        Err(error) => return kept(&error.message),
+    }
+    if let Err(error) = worktree
+        .git(&["update-ref", "-m", &reason, &head, to, from], &[])
+        .await
+    {
+        let _ = git_status(tree, &["read-tree", "-m", "-u", to, from]).await;
+        return kept(&format!("{error:#}"));
+    }
+    if let (Some(before), Ok(base)) = (before, base) {
+        let rebased = changes::Rebased {
+            before: &before,
+            base: base.trim(),
+            onto,
+            into,
+        };
+        if let Err(error) = changes::rebased(&daemon.tree(tree), worktree, rebased).await {
+            tracing::warn!(
+                "cannot keep the review of {} as it was: {error:#}",
+                tree.display()
+            );
+        }
+    }
+    to.to_owned()
 }
 
 /// Whether the session `session` may be isolated: `main` never is.

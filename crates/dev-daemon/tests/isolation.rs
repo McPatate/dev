@@ -121,6 +121,12 @@ fn commit(dir: &Path, file: &str, text: &str) -> String {
     head(dir, "HEAD")
 }
 
+/// That no commit reachable from `rev` has two parents.
+fn assert_linear(repo: &Path, rev: &str) {
+    let merges = git_out(repo, &["rev-list", "--min-parents=2", rev]);
+    assert_eq!(merges, "", "merge commits in {rev}");
+}
+
 fn isolated_tree(entry: &Value) -> PathBuf {
     PathBuf::from(entry["isolated"]["tree"].as_str().unwrap())
 }
@@ -349,7 +355,7 @@ fn a_promoted_session_whose_agent_cannot_resume_is_handed_over() {
 }
 
 #[test]
-fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
+fn landing_fast_forwards_or_rebases_and_refuses_what_it_cannot_do_cleanly() {
     let fixture = Fixture::with_agent("i-land", " --no-steering");
     let root = fixture.root().to_owned();
     let repo = fixture.repo.clone();
@@ -399,14 +405,67 @@ fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
         "the origin's own edit stays"
     );
 
-    // Both moved on: a clean merge.
-    commit(&tree, "b.txt", "b\n");
-    commit(&repo, "c.txt", "c\n");
+    // Both moved on: the session's commits are replayed onto the origin's.
+    std::fs::write(tree.join("b.txt"), "b\n").unwrap();
+    git_out(&tree, &["add", "b.txt"]);
+    git_out(
+        &tree,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "commit",
+            "-q",
+            "--date=2001-02-03T04:05:06+0100",
+            "-m",
+            "add b\n\nwith a body",
+        ],
+    );
+    let source = head(&tree, "HEAD");
+    commit(&tree, "b2.txt", "b2\n");
+    let theirs = commit(&repo, "c.txt", "c\n");
     let landed = land(&mut client, true)["result"].clone();
-    assert_eq!(landed["how"], "merge", "{landed}");
-    let parents = git_out(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
-    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    assert_eq!(landed["how"], "rebase", "{landed}");
+    assert_eq!(landed["commits"], 2, "{landed}");
+    let landed_at = head(&repo, "HEAD");
+    assert_eq!(landed["commit"], landed_at);
+    assert_linear(&repo, "HEAD");
+    assert_eq!(
+        head(&repo, "HEAD~2"),
+        theirs,
+        "on top of the origin's commit"
+    );
+    let kept = |dir: &Path, commit: &str| {
+        git_out(
+            dir,
+            &[
+                "log",
+                "-1",
+                "--date=raw",
+                "--format=%an <%ae> %ad%n%B",
+                commit,
+            ],
+        )
+    };
+    assert_eq!(kept(&repo, "HEAD~1"), kept(&tree, &source));
+    assert_eq!(
+        kept(&repo, "HEAD~1"),
+        "Ada <ada@example.com> 981169506 +0100\nadd b\n\nwith a body\n\n"
+    );
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%cn", "HEAD~1"]),
+        "test\n"
+    );
     assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
+    // The session's branch follows, its worktree with it.
+    assert_eq!(landed["branch_commit"], landed_at);
+    assert_eq!(head(&repo, "refs/heads/dev/oak"), landed_at);
+    assert_eq!(head(&tree, "HEAD"), landed_at);
+    assert!(tree.join("c.txt").exists());
+    assert_eq!(git_out(&tree, &["status", "--porcelain"]), "");
 
     // A commit touching the file the origin has uncommitted changes to.
     commit(&tree, "main.rs", "fn main() { println!(\"oak\"); }\n");
@@ -426,11 +485,20 @@ fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
     commit(&tree, "d.txt", "from oak\n");
     commit(&repo, "d.txt", "from main\n");
     let before = head(&repo, "HEAD");
+    let session = head(&tree, "HEAD");
     let refused = land(&mut client, true);
     let message = error(&refused);
     assert!(message.contains("conflicts in d.txt"), "{message}");
-    assert!(message.contains("rebase dev/oak"), "{message}");
+    assert!(message.contains("nothing moved"), "{message}");
+    let by_hand = format!("`git -C {} rebase {branch}`", tree.display());
+    assert!(message.contains(&by_hand), "{message}");
     assert_eq!(head(&repo, "HEAD"), before);
+    assert_eq!(head(&repo, "refs/heads/dev/oak"), session);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("d.txt")).unwrap(),
+        "from main\n"
+    );
+    assert_eq!(git_out(&tree, &["status", "--porcelain"]), "");
 
     // Uncommitted work in its worktree, and a turn of a session sharing the origin.
     git_out(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
@@ -444,7 +512,8 @@ fn landing_fast_forwards_or_merges_and_refuses_what_it_cannot_do_cleanly() {
     assert!(error(&land(&mut client, true)).contains("a turn of the session main runs"));
     busy.allow(&permission);
     busy.response(running);
-    assert_eq!(land(&mut client, true)["result"]["how"], "merge");
+    assert_eq!(land(&mut client, true)["result"]["how"], "rebase");
+    assert_linear(&repo, "HEAD");
 }
 
 #[test]
@@ -565,6 +634,12 @@ fn a_dry_run_tells_what_landing_would_do_and_changes_nothing() {
             json!({ "root": root, "session": "oak", "dry_run": true }),
         )
     };
+    let squash = |client: &mut Client| {
+        client.call_raw(
+            "dev/session/land",
+            json!({ "root": root, "session": "oak", "dry_run": true, "squash": true }),
+        )
+    };
     assert!(error(&dry(&mut client)).contains("nothing to land"));
     commit(&tree, "a.txt", "a\n");
     commit(&tree, "b.txt", "b\n");
@@ -574,7 +649,7 @@ fn a_dry_run_tells_what_landing_would_do_and_changes_nothing() {
         told,
         json!({
             "dry_run": true, "how": "fast-forward", "branch": "dev/oak", "into": branch,
-            "tree": repo.canonicalize().unwrap(), "commits": 2,
+            "tree": repo.canonicalize().unwrap(), "commits": 2, "conflicts": [],
         })
     );
     assert_eq!(head(&repo, "HEAD"), before, "nothing moved");
@@ -582,7 +657,11 @@ fn a_dry_run_tells_what_landing_would_do_and_changes_nothing() {
 
     commit(&repo, "c.txt", "c\n");
     let told = dry(&mut client)["result"].clone();
-    assert_eq!(told["how"], "merge", "{told}");
+    assert_eq!(told["how"], "rebase", "{told}");
+    assert_eq!(told["commits"], 2);
+    assert_eq!(told["conflicts"], json!([]));
+    let told = squash(&mut client)["result"].clone();
+    assert_eq!(told["how"], "squash", "{told}");
     assert_eq!(told["commits"], 2);
     let before = head(&repo, "HEAD");
     // The same refusals as a landing.
@@ -593,7 +672,21 @@ fn a_dry_run_tells_what_landing_would_do_and_changes_nothing() {
     assert!(error(&dry(&mut client)).contains("uncommitted changes, which landing"));
     std::fs::remove_file(tree.join("e.txt")).unwrap();
     assert_eq!(head(&repo, "HEAD"), before);
-    assert_eq!(dry(&mut client)["result"]["how"], "merge");
+    assert_eq!(dry(&mut client)["result"]["how"], "rebase");
+
+    // A conflict is told, not refused.
+    commit(&tree, "d.txt", "from oak\n");
+    commit(&repo, "d.txt", "from main\n");
+    let before = head(&repo, "HEAD");
+    for told in [dry(&mut client), squash(&mut client)] {
+        let told = told["result"].clone();
+        assert_eq!(told["conflicts"], json!(["d.txt"]), "{told}");
+    }
+    assert_eq!(head(&repo, "HEAD"), before);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("d.txt")).unwrap(),
+        "from main\n"
+    );
 }
 
 #[test]
@@ -688,4 +781,214 @@ fn landed_changes_keep_their_authors_and_approvals() {
         json!({ "root": root, "files": ["done.txt"] }),
     );
     assert_eq!(back["unapproved"], json!(["done.txt"]), "{back}");
+}
+
+#[test]
+fn a_squash_lands_the_sessions_work_as_one_commit() {
+    let fixture = Fixture::with_agent("i-squash", " --no-steering");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let land = |client: &mut Client, extra: Value| {
+        let mut params = json!({ "root": root, "session": "oak", "confirm": true });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.call_raw("dev/session/land", params)
+    };
+    commit(&tree, "a.txt", "a\n");
+    commit(&tree, "b.txt", "b\n");
+    let old = commit(&repo, "c.txt", "c\n");
+    let refused = land(&mut client, json!({ "message": "x" }));
+    assert!(
+        error(&refused).contains("message goes with squash"),
+        "{refused}"
+    );
+    assert_eq!(head(&repo, "HEAD"), old);
+
+    let landed = land(&mut client, json!({ "squash": true }))["result"].clone();
+    assert_eq!(landed["how"], "squash", "{landed}");
+    assert_eq!(landed["commits"], 2);
+    let squashed = head(&repo, "HEAD");
+    assert_eq!(landed["commit"], squashed);
+    assert_eq!(head(&repo, "HEAD~1"), old, "one commit on top");
+    assert_linear(&repo, "HEAD");
+    let message = git_out(&repo, &["log", "-1", "--format=%an <%ae>%n%B"]);
+    assert_eq!(
+        message.trim_end(),
+        "test <test@example.com>\na.txt\n\n* a.txt\n* b.txt"
+    );
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        assert!(repo.join(file).exists(), "{file}");
+    }
+    assert_eq!(head(&repo, "refs/heads/dev/oak"), squashed);
+    assert_eq!(head(&tree, "HEAD"), squashed);
+    assert!(tree.join("c.txt").exists());
+
+    // With a message, and the origin not moved: still one commit.
+    commit(&tree, "d.txt", "d\n");
+    commit(&tree, "e.txt", "e\n");
+    let landed = land(
+        &mut client,
+        json!({ "squash": true, "message": "Add d and e" }),
+    )["result"]
+        .clone();
+    assert_eq!(landed["how"], "squash", "{landed}");
+    assert_eq!(head(&repo, "HEAD~1"), squashed);
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%B"]).trim_end(),
+        "Add d and e"
+    );
+    assert!(repo.join("e.txt").exists());
+    let refused = land(&mut client, json!({ "squash": true }));
+    assert!(error(&refused).contains("nothing to land"), "{refused}");
+}
+
+#[test]
+fn the_review_is_carried_over_a_rebase_and_a_squash() {
+    let fixture = Fixture::with_agent("i-carry-rebase", " --no-steering");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let worktree = tree.to_str().unwrap().to_owned();
+    let commit_all = |message: &str| {
+        git_out(&tree, &["add", "-A"]);
+        git_out(
+            &tree,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", message],
+        );
+    };
+    turn(&fixture, "oak", "[edit agent.txt] by oak");
+    turn(&fixture, "oak", "[edit done.txt] approved");
+    client.call(
+        "dev/approve",
+        json!({ "root": worktree, "files": [{ "path": "done.txt", "content": "approved" }] }),
+    );
+    commit_all("oak's work");
+    commit(&repo, "c.txt", "c\n");
+
+    let landed = client.call(
+        "dev/session/land",
+        json!({ "root": root, "session": "oak", "confirm": true }),
+    );
+    assert_eq!(landed["how"], "rebase", "{landed}");
+    assert_eq!(
+        landed["review"]["approved"],
+        json!(["done.txt"]),
+        "{landed}"
+    );
+    let to_review = landed["review"]["to_review"].clone();
+    assert_eq!(
+        to_review,
+        json!(["agent.txt", "agent_output.txt"]),
+        "{landed}"
+    );
+    let agent = origin(&mut client, &root, "agent.txt");
+    assert_eq!(agent["author"], "agent", "{agent}");
+    assert_eq!(agent["session"], "oak");
+    assert_eq!(agent["landed"], "dev/oak");
+    assert!(!review(&mut client, &root).contains(&"done.txt".to_owned()));
+    // The worktree followed: what the origin brought in waits for no review there.
+    assert!(tree.join("c.txt").exists());
+    assert_eq!(
+        review(&mut client, &worktree),
+        ["agent.txt", "agent_output.txt"]
+    );
+
+    turn(&fixture, "oak", "[edit more.txt] more");
+    client.call(
+        "dev/approve",
+        json!({ "root": worktree, "files": [{ "path": "more.txt", "content": "more" }] }),
+    );
+    commit_all("wip");
+    commit(&repo, "d.txt", "d\n");
+    let landed = client.call(
+        "dev/session/land",
+        json!({ "root": root, "session": "oak", "confirm": true, "squash": true }),
+    );
+    assert_eq!(landed["how"], "squash", "{landed}");
+    assert_eq!(
+        landed["review"]["approved"],
+        json!(["more.txt"]),
+        "{landed}"
+    );
+    assert!(!review(&mut client, &root).contains(&"more.txt".to_owned()));
+    assert!(!review(&mut client, &worktree).contains(&"d.txt".to_owned()));
+}
+
+#[test]
+fn a_landing_whose_commits_cannot_be_signed_is_refused() {
+    let fixture = Fixture::with_agent("i-sign", " --no-steering");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    // The fixture's repo signs its commits with `gpg.program = false`.
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let land = |client: &mut Client, extra: Value| {
+        let mut params = json!({ "root": root, "session": "oak", "confirm": true });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.call_raw("dev/session/land", params)
+    };
+    // A fast-forward writes no commit.
+    commit(&tree, "a.txt", "a\n");
+    let landed = land(&mut client, json!({}))["result"].clone();
+    assert_eq!(landed["how"], "fast-forward", "{landed}");
+
+    commit(&tree, "b.txt", "b\n");
+    let before = commit(&repo, "c.txt", "c\n");
+    let session = head(&tree, "HEAD");
+    for extra in [
+        json!({}),
+        json!({ "squash": true }),
+        json!({ "dry_run": true }),
+    ] {
+        let refused = land(&mut client, extra.clone());
+        let message = error(&refused);
+        assert!(
+            message.contains("unlock your signing key, then land again"),
+            "{extra}: {message}"
+        );
+        assert_eq!(head(&repo, "HEAD"), before);
+        assert_eq!(head(&repo, "refs/heads/dev/oak"), session);
+        assert!(!repo.join("b.txt").exists());
+    }
+
+    // A signer that works signs the replayed commits, as `git rebase` would.
+    let signer = fixture.dir.join("gpg-ok");
+    std::fs::write(
+        &signer,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D 1 8 00 0 FP\\n' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'dGVzdA==' '-----END PGP SIGNATURE-----'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo, &["config", "gpg.program", signer.to_str().unwrap()]);
+    let landed = land(&mut client, json!({}))["result"].clone();
+    assert_eq!(landed["how"], "rebase", "{landed}");
+    let raw = git_out(&repo, &["cat-file", "commit", "HEAD"]);
+    assert!(raw.contains("\ngpgsig "), "{raw}");
+    assert_linear(&repo, "HEAD");
 }
