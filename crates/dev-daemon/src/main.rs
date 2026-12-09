@@ -136,6 +136,7 @@ async fn run(socket: &Path) -> Result<()> {
         data,
         idle_stop(),
     ));
+    std::thread::spawn(store::back_up);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {

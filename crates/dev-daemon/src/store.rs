@@ -10,7 +10,8 @@
 //! again at the compaction. Archives go to
 //! `<state dir>/archives/<escaped root>/<main or id>/`, a tree nothing here
 //! ever deletes from: a transcript that is reset or deleted is archived there
-//! too.
+//! too. Each new archive is backed up by `dev-archive`, as are those a
+//! daemon finds when it starts.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -799,10 +800,32 @@ fn compress(path: PathBuf) {
             fs::rename(&temporary, &compressed)?;
             fs::remove_file(&path)
         })();
-        if let Err(error) = result {
-            tracing::warn!(archive = %path.display(), "cannot compress the transcript: {error}");
+        match result {
+            Ok(()) => back_up(),
+            Err(error) => {
+                tracing::warn!(archive = %path.display(), "cannot compress the transcript: {error}");
+            }
         }
     });
+}
+
+/// Runs `dev-archive sync`, the program next to this one that backs the
+/// archives up where the config file says, if it is there; waits for it.
+pub fn back_up() {
+    let Ok(program) = std::env::current_exe().map(|exe| exe.with_file_name("dev-archive")) else {
+        return;
+    };
+    if !program.exists() {
+        return;
+    }
+    match std::process::Command::new(&program).arg("sync").output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!("the archives are not backed up: {}", error.trim());
+        }
+        Err(error) => tracing::warn!("cannot run {}: {error}", program.display()),
+    }
 }
 
 /// The unix time `seconds` as a UTC date for a file name: `20261209T014500Z`.
