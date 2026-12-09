@@ -1,7 +1,8 @@
 //! When the daemon has an agent compact its context without being asked, as
 //! Claude Code does by itself: an agent that offers `/compact` runs it
 //!
-//! - once a turn leaves its context past `threshold`, and
+//! - once a turn leaves its context past `threshold`, or past `max_tokens`
+//!   whatever its window (Claude Code compacts a 1M window at 400k), and
 //! - once it has sat idle for `idle_minutes` with a context past
 //!   `idle_threshold`: just before its provider forgets the cached context,
 //!   so that the compaction reads it cheaply and the next prompt, which reads
@@ -39,6 +40,7 @@ pub struct Policy {
     idle_minutes: u64,
     idle_threshold: f64,
     fork_threshold: f64,
+    max_tokens: u64,
 }
 
 impl Default for Policy {
@@ -48,6 +50,7 @@ impl Default for Policy {
             idle_minutes: 50,
             idle_threshold: 0.3,
             fork_threshold: 0.3,
+            max_tokens: 400_000,
         }
     }
 }
@@ -126,7 +129,7 @@ pub async fn after_turn(daemon: &Arc<Daemon>, context: &Arc<Root>, root: &Arc<Co
         };
         (used, size, state.saved.turns)
     };
-    if past(policy.threshold, used, size) {
+    if past(policy.threshold, used, size) || (policy.max_tokens > 0 && used >= policy.max_tokens) {
         turn::compact(daemon, context, root, why(used, size, None)).await;
         return;
     }
