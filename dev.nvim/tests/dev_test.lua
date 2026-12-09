@@ -5286,10 +5286,22 @@ test("a workspace of a peer: picked, its conversation shows and the editor's com
   vim.ui.input = ui_input
   eq({
     { "dev: name of the new workspace on home: " },
-    { "dev: its directory on home: ", "~/Documents/work/tools" },
+    { "dev: its directory on home, or owner/name@branch to clone there: ", "~/Documents/work/tools" },
   }, asked)
   local made = received("dev/workspace/create")
   eq({ host = "home", name = "tools", adopt = "~/Documents/work/tools", make = true }, made[#made].params)
+  vim.cmd("DevPeer!")
+  -- Or a branch of a repository, cloned there.
+  vim.ui.input = function(opts, cb)
+    cb(opts.default and "acme/gadget@fix-it" or "gadget")
+  end
+  vim.cmd("DevPeer")
+  wait(function()
+    return dev_client.pinned == "dev://home/home/me/.local/share/dev/workspaces/gadget"
+  end, "in the workspace cloned: " .. tostring(dev_client.pinned))
+  vim.ui.input = ui_input
+  made = received("dev/workspace/create")
+  eq({ host = "home", name = "gadget", repo = "acme/gadget", branch = "fix-it" }, made[#made].params)
   vim.cmd("DevPeer!")
   selects.session = nil
 end)

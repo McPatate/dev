@@ -422,6 +422,9 @@ return function(requests, notify)
     requests[method] = function(params)
       -- A workspace made on a peer: its own path comes back.
       if method == "dev/workspace/create" and params.host then
+        if params.repo then
+          return { name = params.name, kind = "made", home = "/home/me/.local/share/dev/workspaces/" .. params.name }
+        end
         return { name = params.name, kind = "adopted", home = "/home/me" .. params.adopt:sub(2) }
       end
       local s = load()

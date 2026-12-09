@@ -49,23 +49,48 @@ function M.leave()
   notify("back in the local workspace")
 end
 
---- Makes a workspace on peer `host`, asking its name then the directory the work happens in
---- (made there when it does not exist), then `cb(root)`.
-local function create(host, cb)
+--- The GitHub repository and the branch checked out of the git tree at `tree`, as
+--- `owner/name@branch`; nil when it has none.
+local function checked_out(tree)
+  local function git(...)
+    local out = vim.system({ "git", ... }, { cwd = tree, text = true }):wait()
+    return out.code == 0 and vim.trim(out.stdout) or ""
+  end
+  local repo = git("remote", "get-url", "origin"):match("github%.com[:/]([^/]+/[^/]+)$")
+  local branch = git("branch", "--show-current")
+  if repo and branch ~= "" then
+    return ("%s@%s"):format(repo:gsub("%.git$", ""), branch)
+  end
+end
+
+--- Makes a workspace on peer `host`, then `cb(root)`. Its name is asked, then where the work
+--- happens: a directory there (made when it does not exist), or a branch of a GitHub
+--- repository as `owner/name@branch`, cloned there. `like` is the default of the latter.
+local function create(host, cb, like)
   vim.ui.input({ prompt = ("dev: name of the new workspace on %s: "):format(host) }, function(name)
     name = name and vim.trim(name) or ""
     if name == "" then
       return
     end
-    local opts = { prompt = ("dev: its directory on %s: "):format(host), default = "~/Documents/work/" .. name }
-    vim.ui.input(opts, function(dir)
-      dir = dir and vim.trim(dir) or ""
-      if dir == "" then
+    local opts = {
+      prompt = ("dev: its directory on %s, or owner/name@branch to clone there: "):format(host),
+      default = like or "~/Documents/work/" .. name,
+    }
+    vim.ui.input(opts, function(where)
+      where = where and vim.trim(where) or ""
+      if where == "" then
         return
-      elseif not (dir:sub(1, 1) == "/" or dir:sub(1, 2) == "~/") then
-        return notify("an absolute path there is needed, or one under ~/", vim.log.levels.WARN)
       end
-      local params = { host = host, name = name, adopt = dir, make = true }
+      local params = { host = host, name = name }
+      local repo, branch = where:match("^([%w._-]+/[%w._-]+)@(%S+)$")
+      if repo then
+        params.repo, params.branch = repo, branch
+        notify(("cloning %s on %s…"):format(repo, host))
+      elseif where:sub(1, 1) == "/" or where:sub(1, 2) == "~/" then
+        params.adopt, params.make = where, true
+      else
+        return notify("a path there (absolute, or under ~/) or owner/name@branch is needed", vim.log.levels.WARN)
+      end
       conn.request(M.local_root(), "dev/workspace/create", params, function(err, made)
         if err then
           return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
@@ -116,8 +141,9 @@ function M.local_root()
   return conn.home(conn.tree())
 end
 
---- Asks for a workspace of a peer, one to make there included, then `cb(root)`.
-local function choose(prompt, cb)
+--- Asks for a workspace of a peer, one to make there included (`like` what `create` takes),
+--- then `cb(root)`.
+local function choose(prompt, cb, like)
   conn.request(M.local_root(), "dev/peers", {}, function(err, res)
     if err then
       local message = err.message or vim.inspect(err)
@@ -151,7 +177,7 @@ local function choose(prompt, cb)
         elseif item.root then
           return cb(item.root)
         end
-        create(item.host, cb)
+        create(item.host, cb, like)
       end)
     end)
   end, true)
@@ -194,7 +220,7 @@ function M.move()
   if conn.pinned then
     return notify("in a workspace of a peer: :DevPeer! first, a session of this host is what moves")
   end
-  local root = M.local_root()
+  local root, tree = M.local_root(), conn.tree()
   local session = require("dev.sessions").current_name(root)
   local function failed(err)
     notify(err.message or vim.inspect(err), vim.log.levels.WARN)
@@ -217,7 +243,7 @@ function M.move()
           end, true)
         end, true)
       end
-      local left = unpushed(conn.tree())
+      local left = unpushed(tree)
       if not left then
         return go()
       end
@@ -230,7 +256,7 @@ function M.move()
           go()
         end
       end)
-    end)
+    end, checked_out(tree))
   end, true)
 end
 
