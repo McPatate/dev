@@ -2644,12 +2644,16 @@ fn compactions_are_logged_with_their_summary() {
         names.sort();
         names
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while archives().iter().any(|name| !name.ends_with(".jsonl.gz")) {
-        assert!(Instant::now() < deadline, "{:?}", archives());
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(archives().len(), 2, "{:?}", archives());
+    // Once each is compressed.
+    let compressed = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while archives().iter().any(|name| !name.ends_with(".jsonl.gz")) {
+            assert!(Instant::now() < deadline, "{:?}", archives());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        archives()
+    };
+    assert_eq!(compressed().len(), 2, "{:?}", archives());
     let transcript = std::fs::read_to_string(stored.join("transcript.jsonl")).unwrap();
     let first: Value = serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
     assert_eq!(first["kind"], "compaction");
@@ -2664,7 +2668,7 @@ fn compactions_are_logged_with_their_summary() {
 
     // A reset archives the transcript too, and replays none of it.
     fixture.client().call("dev/reset", json!({ "root": root }));
-    assert_eq!(archives().len(), 3, "{:?}", archives());
+    assert_eq!(compressed().len(), 3, "{:?}", archives());
     assert!(!stored.join("transcript.jsonl").exists());
     fixture.restart(false);
     assert_eq!(subscribe(&fixture)["events"], json!([]));

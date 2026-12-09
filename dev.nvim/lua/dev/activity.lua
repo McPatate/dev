@@ -924,8 +924,11 @@ local function edit(v, fn)
   local away = #wins > 0 and #follow == 0 and not v.unseen
   local tail = away and api.nvim_buf_get_lines(buf, last - 1, last, false)[1]
   vim.bo[buf].modifiable = true
-  fn()
+  local ok, err = pcall(fn)
   vim.bo[buf].modifiable = false
+  if not ok then
+    error(err, 0)
+  end
   regions(v, v.split)
   v.split = nil
   local lo, hi, new = refold(v)
@@ -1920,7 +1923,7 @@ function M.permission_done(key, id, option)
   local v = view(key)
   local text = ("%s permission: %s"):format(
     option.kind and option.kind:match("^reject") and "✗" or "✓",
-    option.name
+    oneline(option.name)
   )
   local tool = asked_about[key] and asked_about[key][id]
   if tool then

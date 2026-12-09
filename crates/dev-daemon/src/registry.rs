@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub struct AgentSpec {
@@ -78,12 +80,48 @@ const OPENCODE_ASK: &str = r#"{"permissions":[
 {"action":"grep","resource":"*","effect":"allow"},
 {"action":"question","resource":"*","effect":"allow"}]}"#;
 
+/// What dev's config file says of the agents: `[agents.ID]` tables.
+#[derive(Default, Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    agents: BTreeMap<String, Configured>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configured {
+    /// Arguments added to the agent's command line.
+    #[serde(default)]
+    args: Vec<String>,
+}
+
 impl Registry {
+    /// [`Registry::from_env`], each agent run with the `args` that the config
+    /// file at `config` gives it, if any: `[agents.agy] args = ["--sandbox"]`.
+    pub fn load(config: Option<&Path>) -> Self {
+        let mut registry = Self::from_env();
+        let Some(path) = config else { return registry };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return registry;
+        };
+        let parsed: ConfigFile = toml_edit::de::from_str(&text).unwrap_or_else(|error| {
+            tracing::warn!("{}: its agents are ignored: {error}", path.display());
+            ConfigFile::default()
+        });
+        for (id, configured) in parsed.agents {
+            match registry.agents.iter_mut().find(|agent| agent.id == id) {
+                Some(agent) => agent.command.extend(configured.args),
+                None => tracing::warn!("{}: no agent named {id}", path.display()),
+            }
+        }
+        registry
+    }
+
     /// The built-in agents, and `custom` when `$DEV_AGENT_CMD` gives its
     /// command; `$DEV_AGENT_APPROVALS=1` gives it the `approvals` option, and
     /// `$DEV_AGENT_STEERING` (`extension`, the default, `prompt` or `none`) its
     /// [`Steering`].
-    pub fn from_env() -> Self {
+    fn from_env() -> Self {
         let mut agents: Vec<AgentSpec> = BUILTIN
             .iter()
             .map(|(id, name, command)| AgentSpec {
@@ -191,6 +229,23 @@ pub fn is_available(program: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_config_file_adds_arguments_to_an_agent() {
+        let path = std::env::temp_dir().join(format!("dev-registry-{}.toml", std::process::id()));
+        let text = "[plugins]\n[agents.agy]\nargs = [\"--sandbox\", \"-x\"]\n[agents.nobody]\n";
+        std::fs::write(&path, text).unwrap();
+        let registry = super::Registry::load(Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            registry.get("agy").unwrap().command,
+            ["agy", "acp", "--sandbox", "-x"]
+        );
+        assert_eq!(
+            registry.get("claude").unwrap().command,
+            ["claude-agent-acp"]
+        );
+    }
+
     #[test]
     fn the_opencode_rules_are_json() {
         let rules: serde_json::Value = serde_json::from_str(super::OPENCODE_ASK).unwrap();

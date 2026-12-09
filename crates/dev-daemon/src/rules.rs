@@ -133,7 +133,7 @@ impl Subject {
             "id": ALWAYS,
             "name": format!(
                 "Always allow {} (in this workspace, for {agent})",
-                self.describe()
+                self.short()
             ),
             "kind": "allow_always",
             "dev_rule": self,
