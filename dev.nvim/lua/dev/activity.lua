@@ -1521,7 +1521,7 @@ local function message(v, u)
   api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #head, hl_group = "DevMessage" })
   -- Prose under it, wrapped by the window; none for one that runs here: its turn's prompt
   -- shows it.
-  if not sent and (delivery == "started" or delivery == "queued") then
+  if not sent and (delivery == "started" or delivery == "queued" or delivery == "steered") then
     text = {}
   end
   local lines = vim.tbl_map(function(l)
@@ -1609,7 +1609,7 @@ local function show(v, u, live)
     prompt(v, u)
   elseif kind == "steered" then
     take(v, val(u.client_id))
-    prompt(v, { mode = "raw", note = u.note })
+    prompt(v, { mode = "raw", note = u.note, from = u.from, from_workspace = u.from_workspace })
   elseif kind == "queued" then
     local client_id = val(u.client_id)
     local p

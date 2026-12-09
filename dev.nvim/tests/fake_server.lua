@@ -914,27 +914,38 @@ local function session_requests()
     end,
     ["dev/session/land"] = function(params)
       local o = assert(other(params.session))
-      if not params.confirm then
-        return nil, "landing moves main: ask the user, then send confirm: true"
-      end
+      local i = o.isolated
       if o.refuse_land then
         return nil, o.refuse_land
       end
-      local i = o.isolated
+      if params.dry_run then
+        return {
+          dry_run = true,
+          how = "rebase",
+          branch = i.branch,
+          into = "main",
+          tree = i.from.tree,
+          commits = 2,
+          conflicts = o.conflicts or {},
+        }
+      end
+      if not params.confirm then
+        return nil, "landing moves main: ask the user, then send confirm: true"
+      end
       return {
         landed = true,
         branch = i.branch,
         into = "main",
         tree = i.from.tree,
-        how = "merge",
+        how = params.squash and "squash" or "rebase",
         commit = "fedcba9876543210",
       }
     end,
     -- Keeps messages in session `session`: `held`, `drafts` (lists of messages), `dirty` (a
-    -- worktree a delete without force refuses), `refuse_land`.
+    -- worktree a delete without force refuses), `refuse_land`, `conflicts` (of a landing).
     ["test/kept"] = function(params)
       local o = assert(other(params.session))
-      for _, k in ipairs({ "held", "drafts", "dirty", "refuse_land" }) do
+      for _, k in ipairs({ "held", "drafts", "dirty", "refuse_land", "conflicts" }) do
         if params[k] ~= nil then
           o[k] = params[k]
         end

@@ -733,6 +733,11 @@ function M.ask_in()
   end)
 end
 
+--- Sends `text` to the session of `key` as a prompt of the user's.
+function M.prompt(key, text)
+  send(key, { note = text, raw = true })
+end
+
 --- Sends `text` to session `to` of `root` at once, as a message from the current session: it
 --- runs there now, or after the running turn.
 function M.tell(root, to, text)

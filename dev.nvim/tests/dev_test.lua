@@ -5924,25 +5924,74 @@ test(
     sessions.switch(sroot, name)
     eq(tree, ws.focus(sroot), "and back to the worktree")
 
-    selects.confirm = "yes"
+    -- Landing asks the daemon what it would do, then offers that.
+    local home = vim.fn.fnamemodify(sroot, ":~")
     local before = #notifications
+    choose(function(items)
+      return items[1]
+    end)
     vim.cmd("DevSessionLand")
     wait(function()
       return #notifications > before
     end, "landed")
     eq(
-      ("dev: land dev/%s into main of %s? a fast-forward, else a merge commit"):format(
-        name,
-        vim.fn.fnamemodify(sroot, ":~")
-      ),
-      selects.confirm_shown[1],
-      "the question names the branch, where and how"
+      {
+        prompt = ("dev: land dev/%s into main of %s> "):format(name, home),
+        items = { "land 2 commits (rebase onto main)", "land as one commit (squash 2 commits)", "cancel" },
+      },
+      selects.session_shown,
+      "the branch, where and how, with a squash"
     )
+    eq(("dev: landed dev/%s into main of %s (rebase, fedcba987654)"):format(name, home), messages()[#messages()])
+    local lands = sreceived("dev/session/land")
+    eq({ root = sroot, session = name, confirm = true }, lands[#lands].params, "confirmed by the choice")
+
+    local ui_input = vim.ui.input
+    vim.ui.input = function(_, cb)
+      cb("one commit")
+    end
+    before = #notifications
+    choose(item("squash", true))
+    vim.cmd("DevSessionLand")
+    wait(function()
+      return #notifications > before
+    end, "squashed")
+    vim.ui.input = ui_input
+    lands = sreceived("dev/session/land")
     eq(
-      ("dev: landed dev/%s into main of %s (merge, fedcba987654)"):format(name, vim.fn.fnamemodify(sroot, ":~")),
-      messages()[#messages()],
-      "what happened"
+      { root = sroot, session = name, confirm = true, squash = true, message = "one commit" },
+      lands[#lands].params,
+      "as one commit, with its message"
     )
+    eq(("dev: landed dev/%s into main of %s (squash, fedcba987654)"):format(name, home), messages()[#messages()])
+
+    -- In conflict, nothing lands: the session is asked to rebase.
+    srequest("test/kept", { session = name, conflicts = { "a.rs", "b.rs" } })
+    local sends = #sreceived("dev/send")
+    choose(item("ask", true))
+    vim.cmd("DevSessionLand")
+    wait(function()
+      return #sreceived("dev/send") > sends
+    end, "the session asked")
+    eq(
+      {
+        prompt = ("dev: dev/%s conflicts with main in a.rs, b.rs> "):format(name),
+        items = { ("ask %s to rebase on main and resolve the conflicts"):format(name), "cancel" },
+      },
+      selects.session_shown,
+      "no landing offered"
+    )
+    local sent = sreceived("dev/send")
+    sent = sent[#sent].params
+    eq(name, sent.session, "to the session")
+    ok(sent.note:find("resolve the conflicts in a.rs, b.rs", 1, true), "what to do: " .. sent.note)
+    eq(#lands + 1, #sreceived("dev/session/land"), "the dry run alone")
+    srequest("test/kept", { session = name, conflicts = {} })
+    srequest("test/release", { session = name })
+    wait(function()
+      return sessions.state(key_of(name)) == "idle"
+    end, "its turn over")
+
     local refusal = "the worktree has uncommitted changes, which landing would leave behind: commit them first"
     srequest("test/kept", { session = name, refuse_land = refusal })
     before = #notifications
@@ -5953,6 +6002,7 @@ test(
     eq("dev: " .. refusal, messages()[#messages()], "the refusal as the daemon says it")
 
     srequest("test/kept", { session = name, dirty = true })
+    selects.confirm = "yes"
     sessions.delete(sroot, name)
     wait(function()
       local d = sreceived("dev/session/delete")

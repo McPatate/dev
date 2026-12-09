@@ -776,21 +776,19 @@ function M.isolate(root, name)
 end
 
 --- Lands the branch of the isolated session `name` of `root` in the branch of the tree it was
---- made from, once confirmed.
+--- made from, as the user picks among what the daemon says a landing would do: as it is
+--- (a fast-forward, else a rebase), as one commit, or, in conflict, asking the session to
+--- rebase.
 function M.land(root, name)
-  local e = M.entry(M.key(root, name))
+  local key = M.key(root, name)
+  local e = M.entry(key)
   local isolated = e and conn.val(e.isolated)
   if not isolated then
     return notify(("%s is not isolated: its edits are in the workspace's trees already"):format(name))
   end
-  local from = conn.val(isolated.from) or {}
-  local into = conn.val(from.branch)
-  local where = vim.fn.fnamemodify(from.tree or "", ":~")
-  local question = into
-      and ("dev: land %s into %s of %s? a fast-forward, else a merge commit"):format(isolated.branch, into, where)
-    or ("dev: land %s into %s?"):format(isolated.branch, where)
-  confirm(question, function()
-    call(root, "dev/session/land", { session = name, confirm = true }, "land sessions", function(err, r)
+  local function land(params, what)
+    params.session, params.confirm = name, true
+    call(root, "dev/session/land", params, "land sessions", function(err, r)
       if err then
         return
       end
@@ -799,10 +797,62 @@ function M.land(root, name)
           r.branch,
           r.into,
           vim.fn.fnamemodify(r.tree or "", ":~"),
-          r.how,
+          r.how or what,
           tostring(r.commit or ""):sub(1, 12)
         )
       )
+    end)
+  end
+  -- What a landing would do, before anything moves.
+  call(root, "dev/session/land", { session = name, dry_run = true }, "land sessions", function(err, r)
+    if err then
+      return
+    end
+    local branch, into = conn.val(r.branch) or isolated.branch, conn.val(r.into) or "its branch"
+    local count = tonumber(conn.val(r.commits)) or 0
+    local commits = ("%d commit%s"):format(count, count == 1 and "" or "s")
+    local conflicts = conn.val(r.conflicts) or {}
+    local squash = { squash = true, text = ("land as one commit (squash %s)"):format(commits) }
+    local items, prompt
+    if #conflicts > 0 then
+      prompt = ("dev: %s conflicts with %s in %s> "):format(branch, into, table.concat(conflicts, ", "))
+      items = { { ask = true, text = ("ask %s to rebase on %s and resolve the conflicts"):format(name, into) } }
+    else
+      prompt = ("dev: land %s into %s of %s> "):format(branch, into, vim.fn.fnamemodify(conn.val(r.tree) or "", ":~"))
+      local how = conn.val(r.how) == "fast-forward" and "fast-forward" or ("rebase onto %s"):format(into)
+      items = { { text = ("land %s (%s)"):format(commits, how) } }
+      if count > 1 then
+        items[#items + 1] = squash
+      end
+    end
+    items[#items + 1] = { cancel = true, text = "cancel" }
+    M.choose(items, {
+      prompt = prompt,
+      kind = "dev.session.land",
+      format_item = function(item)
+        return item.text
+      end,
+    }, function(item)
+      if not item or item.cancel then
+        return
+      elseif item.ask then
+        local text = ("Rebase %s on %s in your worktree and resolve the conflicts in %s. Keep the history linear: no merge commit."):format(
+          branch,
+          into,
+          table.concat(conflicts, ", ")
+        )
+        M.go(root, name, function()
+          require("dev").prompt(key, text)
+        end)
+      elseif item.squash then
+        vim.ui.input({ prompt = "dev: message of the squashed commit: " }, function(message)
+          if message and vim.trim(message) ~= "" then
+            land({ squash = true, message = message }, "squash")
+          end
+        end)
+      else
+        land({}, conn.val(r.how))
+      end
     end)
   end)
 end
