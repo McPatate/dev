@@ -157,7 +157,8 @@ local function render(job)
       -- Without its timestamp: the order says enough.
       rest = (rest or l):gsub("^\239\187\191", ""):gsub("^%d%d%d%d%-%d%d%-%d%dT[%d:.]+Z ?", "")
       -- As a terminal would show it: without its colours, GitHub's markers as marks.
-      rest = rest:gsub("\27%[[%d;?]*%a", ""):gsub("[\r\n]", " ")
+      -- Some tools' codes reach the log spelled out, `^[[0m`.
+      rest = rest:gsub("\27%[[%d;?]*%a", ""):gsub("%^%[%[[%d;?]*%a", ""):gsub("[\r\n]", " ")
       local marker, text = rest:match("^##%[(%a+)%](.*)$")
       if marker == "endgroup" then
         rest = nil
