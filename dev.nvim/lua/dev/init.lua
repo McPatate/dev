@@ -1584,16 +1584,13 @@ function M.setup(opts)
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
-  -- At UIEnter, as other start screens: by then stdin is read and a session restored. What was
-  -- open when the editor left this directory comes back; the landing page shows without it.
-  if vim.v.vim_did_enter == 0 and vim.fn.argc(-1) == 0 then
+  -- At UIEnter, as other start screens: by then stdin is read and a session restored.
+  if M.opts.landing and vim.v.vim_did_enter == 0 and vim.fn.argc(-1) == 0 then
     api.nvim_create_autocmd("UIEnter", {
       group = group,
       once = true,
       callback = function()
-        if not require("dev.pr.context").resume() and M.opts.landing then
-          require("dev.landing").start()
-        end
+        require("dev.landing").start()
       end,
     })
   end

@@ -565,7 +565,7 @@ test("switching back restores each session where it was left", function()
   ok(not session:find("dev://", 1, true), "no panel buffer in the session")
 end)
 
-test("the layout is kept as the editor exits and comes back when it starts there, the panel with it", function()
+test("the layout is kept as the editor exits and comes back when its workspace is picked, the panel with it", function()
   to_editor()
   edit(ctx12 .. "/src/a.lua")
   api.nvim_win_set_cursor(0, { 7, 0 })
@@ -579,8 +579,10 @@ test("the layout is kept as the editor exits and comes back when it starts there
   -- A new editor: one empty buffer.
   vim.cmd("silent! %bwipeout!")
   eq("", api.nvim_buf_get_name(0))
-  ok(context.resume(), "resumed")
+  -- Picking the workspace the editor is in brings back what it left.
+  context.switch(ctx12)
   eq(ctx12 .. "/src/a.lua", api.nvim_buf_get_name(0))
+  ok(vim.bo.filetype == "lua", "read as any file: its filetype is set")
   eq(7, api.nvim_win_get_cursor(0)[1])
   wait(function()
     return panel.is_open()

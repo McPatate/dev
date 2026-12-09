@@ -106,7 +106,6 @@ local DADS = {
 local KEYS = {
   { "p", "pick a workspace or PR", "<leader>aP" },
   { "w", "new workspace", nil },
-  { "a", "ask in the panel", "<leader>aa" },
   { "q", "quit", nil },
 }
 
@@ -367,9 +366,6 @@ local function actions(buf)
   map("w", function()
     require("dev.pr.picker").new_workspace()
   end, "new workspace")
-  map("a", function()
-    require("dev").ask()
-  end, "ask in the panel")
   map("q", "<Cmd>qa<CR>", "quit")
   for i = 1, 5 do
     map(tostring(i), function()

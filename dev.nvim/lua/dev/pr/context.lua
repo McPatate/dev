@@ -558,7 +558,10 @@ function M.switch(target, from)
   from = from or M.here()
   if target == from then
     here = target
-    util.notify("already in " .. describe(target))
+    -- The editor started there: what it left comes back when the workspace is picked.
+    if not M.resume() then
+      util.notify("already in " .. describe(target))
+    end
     return true
   end
   if refuse_unsaved("not switching to " .. describe(target)) then
@@ -610,6 +613,10 @@ function M.switch(target, from)
     end
     -- The session's own `cd` may have been an older path of the directory.
     vim.cmd.cd(vim.fn.fnameescape(target))
+  end
+  -- Nothing was open there: its page, as where the editor starts.
+  if not restored and require("dev").opts.landing then
+    require("dev.landing").show()
   end
   local threads = require("dev.pr.threads")
   threads.reset(target)
@@ -700,14 +707,17 @@ function M.keep()
   end
 end
 
---- As the editor starts without a file to open, in a directory `M.keep` saved the session of:
---- restores it, the panel and the review in use with it. True when it did.
+--- With nothing open yet (the landing page, or the empty buffer the editor started with), in a
+--- directory `M.keep` saved the session of: restores it, the panel and the review in use with
+--- it. True when it did. Not to be called from an autocommand: the files it opens would be read
+--- without theirs.
 function M.resume()
   local dir = M.here()
   local file = M.session_file(dir)
   local buf = api.nvim_get_current_buf()
-  local empty = api.nvim_buf_get_name(buf) == "" and not vim.bo[buf].modified and api.nvim_buf_line_count(buf) == 1
-  if vim.fn.argc(-1) > 0 or not empty or not vim.uv.fs_stat(file) then
+  local empty = vim.b[buf].dev_landing
+    or (api.nvim_buf_get_name(buf) == "" and not vim.bo[buf].modified and api.nvim_buf_line_count(buf) == 1)
+  if not empty or not vim.uv.fs_stat(file) then
     return false
   end
   vim.g.dev_left = nil
