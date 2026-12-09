@@ -249,6 +249,138 @@ fn a_peer_s_conversation_is_mirrored_and_outlives_it() {
     assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
 }
 
+/// Every update mirrored on `mac`, of all the sessions, once `done` holds.
+fn all_mirrored(pair: &Pair, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    fn read(dir: &std::path::Path, updates: &mut Vec<Value>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                read(&path, updates);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "transcript.jsonl")
+            {
+                let transcript = std::fs::read_to_string(&path).unwrap();
+                updates.extend(
+                    transcript
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+                );
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut updates = Vec::new();
+        read(&pair.mac.dir.join("mirrors/home/sessions"), &mut updates);
+        if done(&updates) {
+            return updates;
+        }
+        assert!(Instant::now() < deadline, "not mirrored: {updates:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_session_here_takes_over_a_peer_s_which_is_told_and_stops() {
+    let pair = Pair::new("peer-takeover");
+    pair.linked("connected");
+    let home_root = std::fs::canonicalize(&pair.home.repo).unwrap();
+    let home_root = home_root.to_str().unwrap();
+
+    // On home: a session with a turn done, and one stuck on its permission.
+    let mut at_home = pair.home.client();
+    let made = at_home.call(
+        "dev/session/create",
+        json!({ "root": home_root, "mode": "blank", "name": "oak" }),
+    );
+    at_home.call(
+        "dev/subscribe",
+        json!({ "root": home_root, "session": "oak" }),
+    );
+    at_home
+        .turn(json!({ "root": home_root, "session": "oak", "raw": true, "note": "work in oak" }));
+    at_home.send(
+        "dev/send",
+        json!({ "root": home_root, "session": "oak", "raw": true, "note": "and then got stuck" }),
+    );
+    at_home.permission();
+    all_mirrored(&pair, |updates| {
+        updates.iter().any(|u| u["note"] == "and then got stuck")
+    });
+
+    // Nothing of a session that is not mirrored, or of a peer that is not one.
+    let mut client = pair.mac.client();
+    let takeover = |source: &str, peer: &str| {
+        json!({
+            "root": pair.mac.root(), "mode": "takeover", "peer": peer, "from": home_root,
+            "source": source, "name": "oak-here",
+        })
+    };
+    let unknown = client.call_raw("dev/session/create", takeover("elm", "home"));
+    let why = unknown["error"]["message"].as_str().unwrap();
+    assert!(why.starts_with("no session elm of"), "{why}");
+    let unknown = client.call_raw("dev/session/create", takeover("oak", "work"));
+    let why = unknown["error"]["message"].as_str().unwrap();
+    assert!(why.contains("on work is mirrored here"), "{why}");
+
+    let taken = client.call("dev/session/create", takeover("oak", "home"));
+    assert_eq!(taken["name"], "oak-here");
+    assert_eq!(taken["origin"]["peer"], "home");
+    assert_eq!(taken["origin"]["from"], "oak");
+    assert_eq!(taken["origin"]["root"], home_root);
+
+    // Its first prompt carries the conversation of the session it took over.
+    client.call(
+        "dev/subscribe",
+        json!({ "root": pair.mac.root(), "session": "oak-here" }),
+    );
+    let (_, updates) = client.turn(
+        json!({ "root": pair.mac.root(), "session": "oak-here", "raw": true, "note": "carry on" }),
+    );
+    let prompt = echoed_prompt(&common::updates(&updates));
+    assert!(
+        prompt.contains("taken over from the session \"oak\" of this user on the host home"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("User: work in oak"), "{prompt}");
+    assert!(prompt.contains("User: and then got stuck"), "{prompt}");
+    assert!(prompt.ends_with("carry on"), "{prompt}");
+
+    // Home is told: its transcript says why, its turn ends, it is closed.
+    let told = at_home.update(|u| u["superseded"].is_object());
+    assert!(
+        told["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("taken over on another host by oak-here of "),
+        "{told}"
+    );
+    at_home.update(|u| u["kind"] == "turn_ended");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = pair
+            .home
+            .client()
+            .call("dev/session/list", json!({ "root": home_root }));
+        let oak = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == made["id"])
+            .unwrap()
+            .clone();
+        if oak["state"] == "closed" && !pair.mac.dir.join("peers/home.fences.json").exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not closed, or the fence is kept: {oak}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_peer_that_refuses_the_token_is_unreachable() {
     let pair = Pair::new("peer-token");

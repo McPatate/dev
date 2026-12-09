@@ -125,6 +125,8 @@ pub struct Rendered {
     delta: bool,
     /// The handover is to a session forked from this one.
     fork: Option<String>,
+    /// The handover is to a session that takes over this one, of the peer named.
+    taken: Option<String>,
 }
 
 /// Renders the main agent's `log` entries after `seq`, for an agent that saw
@@ -235,6 +237,7 @@ pub fn render<'a>(
         lines,
         delta: seq > 0,
         fork: None,
+        taken: None,
     })
 }
 
@@ -246,6 +249,14 @@ impl Rendered {
     /// It goes to a new session forked from the session `from`.
     pub fn forked(mut self, from: &str) -> Self {
         self.fork = Some(from.to_owned());
+        self
+    }
+
+    /// It goes to a new session that takes over the session `from` of the
+    /// host `peer`, as far as it was mirrored.
+    pub fn taken_over(mut self, peer: &str, from: &str) -> Self {
+        self.fork = Some(from.to_owned());
+        self.taken = Some(peer.to_owned());
         self
     }
 
@@ -321,7 +332,18 @@ impl Rendered {
 
     fn compose(&self, body: Option<String>, lines: &[Line], how: How) -> Handover {
         let forked;
-        let intro = if let Some(from) = &self.fork {
+        let intro = if let (Some(from), Some(peer)) = (&self.fork, &self.taken) {
+            forked = format!(
+                "This conversation was taken over from the session \"{from}\" of this user on \
+                 the host {peer}, which cannot be reached. Here is that conversation as far as \
+                 it was copied to this host, for context: the user's prompts, the agents' \
+                 replies and their tool calls, one line each and without their output. What \
+                 that session changed in its files on {peer} is not on this host unless it \
+                 was pushed: check the state of the files here before building on it. It is \
+                 not a request by itself: the user's prompt follows it."
+            );
+            forked.as_str()
+        } else if let Some(from) = &self.fork {
             forked = format!(
                 "This conversation was forked from the session \"{from}\" of this workspace, \
                  which goes on separately. Here is that conversation up to the fork, for \

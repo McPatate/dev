@@ -7,16 +7,25 @@
 //! `dev/mirror/sessions` lists its sessions, `dev/mirror/tail` gives the
 //! updates one stored after a `seq`. A mirror is behind its conversation by
 //! what the peer has not stored yet: the message being streamed.
+//!
+//! A session here can take over a mirrored one while its peer cannot be
+//! reached (see `takeover` in [`crate::sessions`]). The peer has to learn of
+//! it, or its session would go on beside the one that replaced it: a fence is
+//! kept for it in `peers/<peer>.fences.json`, and delivered with
+//! `dev/mirror/supersede` as soon as the peer is reached, until it
+//! acknowledges it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::peers::Socket;
-use crate::state::Daemon;
+use crate::conversation::Conversation;
+use crate::peers::{Peers, Socket};
+use crate::state::{Daemon, Root};
 use crate::store::{self, Saved, Store};
 use crate::wire::RpcError;
 
@@ -71,6 +80,115 @@ fn session_dir(main: &Path, id: u64) -> PathBuf {
     }
 }
 
+/// A mirrored session, as [`mirrored`] found it.
+pub struct Mirrored {
+    pub id: u64,
+    pub name: String,
+    pub updates: Vec<Value>,
+}
+
+/// What is mirrored here of the session `session` (its name or its id, the
+/// main one when `None`) of the root `root` of `peer`.
+pub fn mirrored(
+    peers: &Peers,
+    peer: &str,
+    root: &Path,
+    session: Option<&str>,
+) -> Result<Mirrored, RpcError> {
+    let (mirror, _) = peers
+        .kept(peer)
+        .ok_or_else(|| RpcError::new(format!("there is no peer named {peer}")))?;
+    let main = store::dir(&mirror.join("sessions"), root);
+    let session = session.unwrap_or(dev_socket::MAIN_SESSION);
+    let (id, name, dir) = if session == dev_socket::MAIN_SESSION || session == "0" {
+        (0, dev_socket::MAIN_SESSION.to_owned(), main)
+    } else {
+        store::sessions(&main, root)
+            .into_iter()
+            .find(|(id, _, saved)| {
+                id.to_string() == session || saved.name.as_deref() == Some(session)
+            })
+            .map(|(id, dir, saved)| (id, saved.name.unwrap_or_default(), dir))
+            .ok_or_else(|| {
+                RpcError::new(format!(
+                    "no session {session} of {} on {peer} is mirrored here",
+                    root.display()
+                ))
+            })?
+    };
+    let updates = store::tail(&dir, root, 0, 0)
+        .map_err(|error| RpcError::new(format!("cannot read the mirror: {error}")))?
+        .updates;
+    if updates.is_empty() {
+        return Err(RpcError::new(format!(
+            "nothing of {name} of {} on {peer} is mirrored here",
+            root.display()
+        )));
+    }
+    Ok(Mirrored { id, name, updates })
+}
+
+/// A session of a peer that a session here took over.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub struct Fence {
+    root: PathBuf,
+    #[serde(default)]
+    id: u64,
+    /// The session that took it over, for its transcript.
+    by: String,
+    /// The last update of it that session knows.
+    #[serde(default)]
+    seq: u64,
+}
+
+fn fences(path: &Path) -> Vec<Fence> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn keep_fences(path: &Path, fences: &[Fence]) {
+    let written = if fences.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    } else {
+        store::write_private(
+            path,
+            &serde_json::to_vec_pretty(fences).expect("fences serialize"),
+        )
+    };
+    if let Err(error) = written {
+        tracing::warn!("cannot write {}: {error}", path.display());
+    }
+}
+
+/// Keeps a fence for the session `id` of the root `root` of `peer`, which
+/// [`follow`] delivers.
+pub fn fence(peers: &Peers, peer: &str, root: &Path, id: u64, by: &str, seq: u64) {
+    let Some((_, path)) = peers.kept(peer) else {
+        return;
+    };
+    let mut kept = fences(&path);
+    kept.retain(|fence| !(fence.root == root && fence.id == id));
+    kept.push(Fence {
+        root: root.to_path_buf(),
+        id,
+        by: by.to_owned(),
+        seq,
+    });
+    keep_fences(&path, &kept);
+}
+
+/// `dev/mirror/supersede`: the session a [`Fence`] names, and the fence.
+pub fn fenced(root: &Root, fence: &Fence) -> Result<(Arc<Conversation>, String, u64), RpcError> {
+    let session = (fence.id != 0).then(|| fence.id.to_string());
+    let conversation = root.session(session.as_deref())?;
+    Ok((conversation, fence.by.clone(), fence.seq))
+}
+
 /// A session of the peer, as far as it is mirrored.
 struct Followed {
     store: Store,
@@ -85,11 +203,12 @@ enum Asked {
     Roots,
     Sessions,
     Tail(PathBuf, u64),
+    Supersede(Fence),
 }
 
-/// Mirrors under `mirrors` what the peer behind `socket` stores, until the
-/// connection closes.
-pub async fn follow(mirrors: &Path, socket: &mut Socket) {
+/// Mirrors under `mirrors` what the peer behind `socket` stores, and delivers
+/// the fences kept for it at `fenced`, until the connection closes.
+pub async fn follow(mirrors: &Path, fenced: &Path, socket: &mut Socket) {
     let sessions_dir = mirrors.join("sessions");
     let mut followed: HashMap<(PathBuf, u64), Followed> = HashMap::new();
     // The roots of the peer's last `dev/roots`: where something may be stored.
@@ -152,6 +271,12 @@ pub async fn follow(mirrors: &Path, socket: &mut Socket) {
                             }
                         }
                     }
+                    Some(Asked::Supersede(delivered)) => {
+                        // Refused, it is not asked again: its session is gone there.
+                        let mut kept = fences(fenced);
+                        kept.retain(|fence| *fence != delivered);
+                        keep_fences(fenced, &kept);
+                    }
                     Some(Asked::Tail(root, id)) => {
                         if let Some(session) = followed.get_mut(&(root, id)) {
                             session.asked = false;
@@ -170,6 +295,14 @@ pub async fn follow(mirrors: &Path, socket: &mut Socket) {
             }
             _ = tick.tick() => {
                 stale.extend(followed.keys().filter(|(root, _)| busy.contains(root)).cloned());
+                for fence in fences(fenced) {
+                    let waiting = asked.values().any(|asked| matches!(asked, Asked::Supersede(sent) if *sent == fence));
+                    if !waiting {
+                        requests += 1;
+                        send(socket, requests, "dev/mirror/supersede", json!(fence));
+                        asked.insert(requests, Asked::Supersede(fence));
+                    }
+                }
             }
         }
         for key in stale {

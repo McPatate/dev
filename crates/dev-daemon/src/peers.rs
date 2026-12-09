@@ -220,6 +220,17 @@ impl Peers {
         let _ = state.relays[&key].requests.send(request);
     }
 
+    /// Where the peer `name` is mirrored and where what is owed to it is
+    /// kept, whether it is still declared or not.
+    pub fn kept(&self, name: &str) -> Option<(PathBuf, PathBuf)> {
+        valid_name(name).then(|| {
+            (
+                self.mirrors.join(name),
+                self.tokens.join(format!("{name}.fences.json")),
+            )
+        })
+    }
+
     /// Closes the relays of a client connection that went away.
     pub fn disconnect(&self, conn: u64) {
         lock(&self.state).relays.retain(|(of, _), _| *of != conn);
@@ -360,7 +371,9 @@ async fn watch(daemon: Arc<Daemon>, name: String, target: Target) {
             Ok(mut socket) => {
                 daemon.peers.set_link(&daemon, &name, Link::Connected);
                 retry = RETRY_MIN;
-                mirror::follow(&daemon.peers.mirrors.join(&name), &mut socket).await;
+                if let Some((mirror, fences)) = daemon.peers.kept(&name) {
+                    mirror::follow(&mirror, &fences, &mut socket).await;
+                }
                 "the connection closed".to_owned()
             }
             Err(error) => error.to_string(),

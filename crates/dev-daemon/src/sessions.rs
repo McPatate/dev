@@ -3,7 +3,7 @@
 //! one's conversation: forked by the agent itself when it can, else with that
 //! conversation rendered ahead of its first prompt (see [`crate::handover`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::SessionId;
@@ -15,6 +15,7 @@ use crate::contexts::poll;
 use crate::conversation::Conversation;
 use crate::handover;
 use crate::isolation;
+use crate::mirror;
 use crate::registry;
 use crate::state::{Daemon, Root};
 use crate::store::Saved;
@@ -27,6 +28,8 @@ enum Mode {
     #[default]
     Fork,
     Blank,
+    /// From a session of a peer, as far as it is mirrored here.
+    Takeover,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +45,9 @@ pub struct Create {
     isolated: bool,
     /// The tree its worktree is made from, for an isolated one.
     tree: Option<String>,
+    /// For a takeover: the peer, and the root on it of the session `source`.
+    peer: Option<String>,
+    from: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +132,7 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
     let origin = if create.isolated {
         let source = match create.mode {
             Mode::Fork => root.session(create.source.as_deref())?,
-            Mode::Blank => root.main().clone(),
+            Mode::Blank | Mode::Takeover => root.main().clone(),
         };
         Some(isolation::origin(root, &source, create.tree.as_deref())?)
     } else {
@@ -150,6 +156,7 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
             conversation
         }
         Mode::Fork => fork(daemon, root, create, origin.as_deref()).await?,
+        Mode::Takeover => takeover(daemon, root, create, origin.as_deref()).await?,
     };
     let event =
         json!({ "kind": "created", "session": conversation.name(), "id": conversation.id() });
@@ -269,6 +276,103 @@ async fn fork(
         }
     }
     Ok(conversation)
+}
+
+/// A session that goes on here from the session `source` of the root `from`
+/// of a peer, as far as that one is mirrored (see [`crate::mirror`]): its
+/// conversation goes ahead of the first prompt. Made by the user when the
+/// peer cannot be reached; the peer is told once it can be (see
+/// [`crate::mirror::fence`]), so that the two do not go on side by side.
+async fn takeover(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    create: Create,
+    origin: Option<&Path>,
+) -> Result<Arc<Conversation>, RpcError> {
+    let (Some(peer), Some(from)) = (&create.peer, &create.from) else {
+        return Err(RpcError::invalid_params(
+            "a takeover names the peer and, as from, the root of the session on it",
+        ));
+    };
+    let mirrored = mirror::mirrored(&daemon.peers, peer, from, create.source.as_deref())?;
+    let seq = mirrored
+        .updates
+        .last()
+        .and_then(|update| update["seq"].as_u64());
+    let rendered = handover::render(mirrored.updates.iter(), 0, |id| turn::name(daemon, id))
+        .ok_or_else(|| {
+            RpcError::new(format!(
+                "{} of {peer} had no conversation yet: start a blank session",
+                mirrored.name
+            ))
+        })?;
+    let last = mirrored
+        .updates
+        .iter()
+        .rev()
+        .find_map(|update| update["agent"].as_str());
+    let agent = create.agent.clone().or_else(|| {
+        last.filter(|agent| {
+            let spec = daemon.registry.get(agent);
+            spec.is_some_and(|spec| registry::is_available(&spec.command[0]))
+        })
+        .map(str::to_owned)
+    });
+    let saved = Saved {
+        agent,
+        preferences: root.main().state().saved.preferences.clone(),
+        ..Saved::default()
+    };
+    let conversation = root.create(create.name.as_deref(), saved)?;
+    if let Some(origin) = origin {
+        isolate_new(daemon, root, &conversation, origin).await?;
+    }
+    let handover = rendered
+        .taken_over(peer, &mirrored.name)
+        .bounded(handover::budget());
+    let mut how = handover.estimate();
+    how["from"] = mirrored.name.as_str().into();
+    how["peer"] = peer.as_str().into();
+    how["root"] = json!(from);
+    how["seq"] = json!(seq);
+    let text = format!(
+        "taken over from {} of {peer}, as far as it was mirrored here: its conversation goes \
+         ahead of the first prompt, ~{} tokens. What it changed in its files there is not here \
+         unless it was pushed",
+        mirrored.name,
+        handover.tokens()
+    );
+    seed(&conversation, how, text, Some(handover.text));
+    let by = format!("{} of {}", conversation.name(), root.path.display());
+    mirror::fence(
+        &daemon.peers,
+        peer,
+        from,
+        mirrored.id,
+        &by,
+        seq.unwrap_or(0),
+    );
+    Ok(conversation)
+}
+
+/// `dev/mirror/supersede`, from a daemon one of whose sessions took over
+/// `conversation`: its transcript says so, and it is closed, what it is at
+/// cancelled. False for the main session, which cannot be closed.
+pub fn superseded(root: &Root, conversation: &Arc<Conversation>, by: &str, seq: u64) -> bool {
+    conversation.push(json!({
+        "kind": "note",
+        "text": format!(
+            "taken over on another host by {by}, from update {seq} on: what was done here after it is not there"
+        ),
+        "superseded": { "by": by, "seq": seq },
+    }));
+    if conversation.name() == MAIN_SESSION || conversation.stop(false, true).is_err() {
+        return false;
+    }
+    let event =
+        json!({ "kind": "closed", "session": conversation.name(), "id": conversation.id() });
+    root.tell_sessions(Some(event));
+    true
 }
 
 /// Records how `conversation` was forked, with the `seed` its first prompt

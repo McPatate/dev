@@ -324,6 +324,24 @@ async fn pr_repo(root: &Path) -> Result<Repo, RpcError> {
         .map_err(|error| RpcError::new(format!("the PR review is unavailable: {error:#}")))
 }
 
+/// Cancels what `conversation` is at: its turn, the sends that wait, its
+/// permissions.
+fn cancel(conversation: &Arc<Conversation>) -> Result<(), RpcError> {
+    conversation.unqueue_all();
+    conversation.cancel_handover.notify_waiters();
+    let conn = conversation
+        .state()
+        .session
+        .as_ref()
+        .and_then(|s| s.conn.clone());
+    if let Some((cx, session_id)) = conn {
+        cx.send_notification(CancelNotification::new(session_id))
+            .map_err(|e| RpcError::new(e.to_string()))?;
+    }
+    conversation.cancel_permissions();
+    Ok(())
+}
+
 async fn request(
     daemon: Arc<Daemon>,
     outbox: Outbox,
@@ -397,15 +415,7 @@ async fn handle(
             turn::send(daemon, &root, &conversation, send).await?
         }
         "dev/cancel" => {
-            let (_, root) = conversation(daemon, params)?;
-            root.unqueue_all();
-            root.cancel_handover.notify_waiters();
-            let conn = root.state().session.as_ref().and_then(|s| s.conn.clone());
-            if let Some((cx, session_id)) = conn {
-                cx.send_notification(CancelNotification::new(session_id))
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-            }
-            root.cancel_permissions();
+            cancel(&conversation(daemon, params)?.1)?;
             json!({})
         }
         "dev/reset" => {
@@ -652,6 +662,15 @@ async fn handle(
         }
         "dev/mirror/sessions" => mirror::sessions(daemon),
         "dev/mirror/tail" => mirror::tail(daemon, parse(params)?).await?,
+        "dev/mirror/supersede" => {
+            let root = workspace(daemon, params)?;
+            let (conversation, by, seq) = mirror::fenced(&root, &parse(params)?)?;
+            // The main session stays open: only what it is at is cancelled.
+            if !sessions::superseded(&root, &conversation, &by, seq) {
+                cancel(&conversation)?;
+            }
+            json!({})
+        }
         "dev/peers" => daemon.peers.list(),
         "dev/peers/reload" => daemon.peers.reload(daemon),
         "dev/remote/status" => {
