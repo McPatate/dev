@@ -684,6 +684,36 @@ function M.ready(c)
   end)
 end
 
+--- Marks the PR of the review tree's `node` ready for review, or a draft again, once
+--- confirmed: its context's, or one of a stack the tree holds.
+function M.ready_node(node)
+  local number, root = node.link.pr, node.root or node.tree.path
+  local ready = node.link.draft ~= false
+  local question = ready and ("dev: mark PR #%d ready for review? Its reviewers are told"):format(number)
+    or ("dev: turn PR #%d back into a draft?"):format(number)
+  util.confirm(question, ready and "mark ready" or "back to draft", function()
+    local params = { root = root, ready = ready, confirm = true, number = number, repo = node.repo }
+    conn.request(root, "dev/pr/ready", params, function(err)
+      if err then
+        local message = err.message or vim.inspect(err)
+        if message:find("unknown", 1, true) then
+          message = "this daemon cannot mark this PR ready: update it and :DevRestart"
+        end
+        return util.notify(message, vim.log.levels.ERROR)
+      end
+      node.link.draft = not ready
+      local c = M.github(root)
+      if c and c.number == number then
+        c.draft = not ready
+      end
+      util.notify(("PR #%d is %s"):format(number, ready and "ready for review" or "a draft again"))
+      require("dev.pr.checks").fetch(node)
+      require("dev.tree").refresh()
+      redraw()
+    end, true)
+  end)
+end
+
 --- As the editor exits in a workspace or a context: saves the session of its directory, with
 --- whether the panel was open and which review was in use, for `M.resume` at the next start.
 function M.keep()

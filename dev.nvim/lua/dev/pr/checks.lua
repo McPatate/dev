@@ -1,0 +1,239 @@
+--- The checks of a PR (its CI): counted and listed in the review tree, a job of GitHub
+--- Actions shown in a buffer that follows it: its steps while it runs, its log once done.
+--- GitHub serves no log of a job that runs.
+local api = vim.api
+local conn = require("dev.client")
+
+local val = conn.val
+
+local M = {}
+
+--- How often the checks of a PR are asked again while some run, and a job that runs, in ms.
+M.EVERY, M.FOLLOW = 30000, 5000
+
+M.MARKS = {
+  failed = { "✗", "DevCheckFailed" },
+  running = { "◌", "DevCheckRunning" },
+  passed = { "✓", "DevCheckPassed" },
+  skipped = { "–", "DevTreeGone" },
+}
+
+--- What is known of the checks of each PR, by the key of its node: `{ checks, counts, draft,
+--- review, loading, at }`.
+local known = {}
+
+local function notify(msg, level)
+  vim.notify("dev: " .. msg, level or vim.log.levels.INFO)
+end
+
+--- Where a request about the PR of `node` goes, and what names the PR.
+local function target(node)
+  local root = node.root or node.tree.path
+  return root, { root = root, number = node.link and node.link.pr, repo = node.repo }
+end
+
+--- The checks of the PR of `node` as last fetched; nil before.
+function M.of(node)
+  local s = known[node.key]
+  return s and s.checks and s or nil
+end
+
+--- Asks the checks of the PR of `node` again, then redraws the tree.
+function M.fetch(node)
+  if not (node.link and node.link.pr) then
+    return
+  end
+  local s = known[node.key] or {}
+  known[node.key] = s
+  if s.loading then
+    return
+  end
+  s.loading = true
+  local root, params = target(node)
+  conn.request(root, "dev/pr/checks", params, function(err, res)
+    s.loading, s.at = false, vim.uv.now()
+    if err or not res then
+      s.error = err and err.message or "no answer"
+      return
+    end
+    s.error, s.checks = nil, val(res.checks) or {}
+    s.draft, s.review = val(res.draft), val(res.review)
+    s.counts = { failed = 0, running = 0, passed = 0, skipped = 0 }
+    for _, c in ipairs(s.checks) do
+      s.counts[c.state] = (s.counts[c.state] or 0) + 1
+    end
+    -- What GitHub says now, the workspace's list lagging behind it.
+    if s.draft ~= nil then
+      node.link.draft = s.draft
+    end
+    local tree = require("dev.tree")
+    tree.refresh()
+    -- While some run, asked again as long as the tree shows them.
+    if s.counts.running > 0 then
+      vim.defer_fn(function()
+        if tree.is_open() then
+          tree.refresh()
+        end
+      end, M.EVERY)
+    end
+  end, true)
+end
+
+--- The checks of the PR of `node` for the tree, fetched when they are not known yet, and
+--- again when some run and were last asked a while ago.
+function M.want(node)
+  local s = known[node.key]
+  local stale = s and s.at and s.counts and s.counts.running > 0 and vim.uv.now() - s.at >= M.EVERY
+  if not s or stale then
+    M.fetch(node)
+  end
+  return M.of(node)
+end
+
+--- The counts of `s` for the line of a PR: ` ✗ 2 ◌ 3`, ` ✓ 12` when all passed; with the
+--- highlight of each part as `{ text, group }`.
+function M.summary(s)
+  local parts = {}
+  if not (s and s.counts) then
+    return parts
+  end
+  for _, state in ipairs({ "failed", "running" }) do
+    if s.counts[state] > 0 then
+      parts[#parts + 1] = { (" %s %d"):format(M.MARKS[state][1], s.counts[state]), M.MARKS[state][2] }
+    end
+  end
+  if #parts == 0 and s.counts.passed > 0 then
+    parts[1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
+  end
+  return parts
+end
+
+local views = {}
+
+--- The lines of a job as the daemon told it, and their highlights `{ row, group }`.
+local function render(job)
+  local lines, hls = {}, {}
+  local state = not val(job.done) and "running" or val(job.failed) and "failed" or "passed"
+  lines[1] = ("%s %s · %s"):format(M.MARKS[state][1], val(job.name) or "job", state)
+  hls[1] = { 0, M.MARKS[state][2] }
+  lines[2] = val(job.url) or ""
+  lines[3] = ""
+  for _, step in ipairs(val(job.steps) or {}) do
+    local mark = M.MARKS[step.state] or M.MARKS.skipped
+    lines[#lines + 1] = ("  %s %s"):format(mark[1], step.name)
+    hls[#hls + 1] = { #lines - 1, mark[2] }
+  end
+  local log = val(job.log)
+  if log then
+    lines[#lines + 1] = ""
+    local title = val(log.failed_only) and "log of the failed steps" or "log"
+    lines[#lines + 1] = ("── %s%s"):format(title, val(log.cut) and ", its end" or "")
+    hls[#hls + 1] = { #lines - 1, "DevTreeTitle" }
+    local step
+    for _, l in ipairs(val(log.lines) or {}) do
+      local name, rest = l:match("^([^\t]*)\t(.*)$")
+      if name and name ~= step then
+        step = name
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "▸ " .. name
+        hls[#hls + 1] = { #lines - 1, "DevTreeDir" }
+      end
+      -- Without its timestamp: the order says enough.
+      rest = (rest or l):gsub("^%d%d%d%d%-%d%d%-%d%dT[%d:.]+Z ?", "")
+      lines[#lines + 1] = (rest:gsub("[\r\n]", " "))
+    end
+  elseif not val(job.done) then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "running: GitHub gives its log once it is done · followed here"
+    hls[#hls + 1] = { #lines - 1, "DevTreeTitle" }
+  end
+  return lines, hls
+end
+
+local ns = api.nvim_create_namespace("dev.pr.checks")
+
+--- Shows the job `job` of the PR of `node` in a buffer, followed until it is done.
+function M.open(node, check)
+  if not val(check.job) then
+    if val(check.url) and check.url ~= "" then
+      return vim.ui.open(check.url)
+    end
+    return notify("this check has no log nor link")
+  end
+  local root, params = target(node)
+  local name = ("dev://checks/%s/%s"):format(node.repo or "", check.job)
+  local v = views[name]
+  if not (v and api.nvim_buf_is_valid(v.buf)) then
+    local buf = api.nvim_create_buf(false, true)
+    require("dev.activity").free_name(name, buf)
+    api.nvim_buf_set_name(buf, name)
+    vim.bo[buf].bufhidden, vim.bo[buf].modifiable, vim.bo[buf].filetype = "wipe", false, "dev-checks"
+    v = { buf = buf }
+    views[name] = v
+    vim.keymap.set("n", "q", "<cmd>bwipeout<cr>", { buf = buf, nowait = true, desc = "dev: close the job" })
+    vim.keymap.set("n", "gx", function()
+      if v.url then
+        vim.ui.open(v.url)
+      end
+    end, { buf = buf, desc = "dev: open the job on GitHub" })
+    api.nvim_create_autocmd("BufWipeout", {
+      buf = buf,
+      callback = function()
+        views[name] = nil
+      end,
+    })
+  end
+  local panel = require("dev.panel")
+  local win = panel.editor_win(vim.fn.win_getid(vim.fn.winnr("#"))) or panel.new_editor_win()
+  api.nvim_set_current_win(win)
+  api.nvim_win_set_buf(win, v.buf)
+  local function load()
+    if views[name] ~= v then
+      return
+    end
+    conn.request(root, "dev/pr/checkLog", { root = root, job = check.job, repo = params.repo }, function(err, job)
+      if views[name] ~= v or not api.nvim_buf_is_valid(v.buf) then
+        return
+      end
+      if err or not job then
+        return notify(("the job was not read: %s"):format(err and err.message or "no answer"), vim.log.levels.WARN)
+      end
+      v.url = val(job.url)
+      local lines, hls = render(job)
+      -- At its end, it stays there as the job goes on.
+      local follow = {}
+      for _, w in ipairs(vim.fn.win_findbuf(v.buf)) do
+        follow[w] = api.nvim_win_get_cursor(w)[1] >= api.nvim_buf_line_count(v.buf)
+      end
+      vim.bo[v.buf].modifiable = true
+      api.nvim_buf_set_lines(v.buf, 0, -1, false, lines)
+      vim.bo[v.buf].modifiable = false
+      api.nvim_buf_clear_namespace(v.buf, ns, 0, -1)
+      for _, h in ipairs(hls) do
+        api.nvim_buf_set_extmark(v.buf, ns, h[1], 0, { end_col = #lines[h[1] + 1], hl_group = h[2] })
+      end
+      for w, at_end in pairs(follow) do
+        if at_end or val(job.done) and not v.shown then
+          api.nvim_win_set_cursor(w, { #lines, 0 })
+        end
+      end
+      v.shown = true
+      if not val(job.done) then
+        vim.defer_fn(load, M.FOLLOW)
+      else
+        M.fetch(node)
+      end
+    end, true)
+  end
+  load()
+end
+
+function M.highlights()
+  local links =
+    { DevCheckFailed = "DiagnosticError", DevCheckRunning = "DiagnosticWarn", DevCheckPassed = "DiagnosticOk" }
+  for group, link in pairs(links) do
+    api.nvim_set_hl(0, group, { link = link, default = true })
+  end
+end
+
+return M

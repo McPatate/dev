@@ -233,6 +233,12 @@ local fake = {
   number = 12,
   url = URL,
   viewer = "me",
+  checks = {
+    { name = "build", workflow = "CI", state = "failed", url = "https://ci/13", job = 13 },
+    { name = "test", workflow = "CI", state = "running", url = "https://ci/12", job = 12 },
+    { name = "lint", workflow = "CI", state = "passed", url = "https://ci/11", job = 11 },
+    { name = "docs", state = "skipped", url = "" },
+  },
   threads = {
     {
       id = "T1",
@@ -629,8 +635,64 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   tree.open()
   local tbuf = vim.fn.bufnr("dev://review-tree")
   wait(function()
-    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1"
-  end, "the threads on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
+    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1"
+  end, "the threads and the checks on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
+  -- Open, the PR lists its checks: those that failed or run, the others behind one line.
+  local twin = vim.fn.win_findbuf(tbuf)[1]
+  api.nvim_set_current_win(twin)
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  local function tree_lines()
+    return api.nvim_buf_get_lines(tbuf, 0, -1, false)
+  end
+  local function line_of(text)
+    for i, l in ipairs(tree_lines()) do
+      if l == text then
+        return i
+      end
+    end
+  end
+  wait(function()
+    return line_of("   ▸ 2 passed or skipped") ~= nil
+  end, "its checks: " .. vim.inspect(tree_lines()))
+  ok(line_of("   ✗ CI / build") < line_of("   ◌ CI / test"), "failed first: " .. vim.inspect(tree_lines()))
+  eq(nil, line_of("   ✓ CI / lint"), "the passed ones are not listed")
+  api.nvim_win_set_cursor(twin, { line_of("   ▸ 2 passed or skipped"), 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  ok(line_of("   ✓ CI / lint") and line_of("   – docs"), "until asked: " .. vim.inspect(tree_lines()))
+  -- A job is followed: its steps while it runs, then the log of what failed.
+  local checks = require("dev.pr.checks")
+  checks.FOLLOW = 50
+  api.nvim_win_set_cursor(twin, { line_of("   ◌ CI / test"), 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  local jbuf
+  wait(function()
+    jbuf = vim.fn.bufnr("dev://checks/acme/widget/12")
+    return jbuf > 0 and api.nvim_buf_get_lines(jbuf, 0, 1, false)[1] == "◌ test · running"
+  end, "the job that runs")
+  eq(jbuf, api.nvim_get_current_buf(), "in the editor window")
+  wait(function()
+    return api.nvim_buf_get_lines(jbuf, 0, 1, false)[1] == "✗ test · failed"
+  end, "followed until it is done")
+  eq({
+    "✗ test · failed",
+    "https://github.com/acme/widget/actions/runs/9/job/12",
+    "",
+    "  ✓ Set up job",
+    "  ✗ cargo test",
+    "",
+    "── log of the failed steps",
+    "",
+    "▸ cargo test",
+    "error[E0308]: mismatched types",
+    "exit 101",
+  }, api.nvim_buf_get_lines(jbuf, 0, -1, false))
+  -- Hidden, the job's buffer is gone.
+  api.nvim_win_set_buf(0, abuf)
+  ok(not api.nvim_buf_is_valid(jbuf), "wiped once hidden")
+  api.nvim_set_current_win(twin)
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   tree.close()
   to_editor()
 end)
@@ -1659,7 +1721,7 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
     return #shown() >= 4
   end, "the reviews: " .. vim.inspect(shown()))
   ok(shown()[1]:match("^ ▸ widget · %d files? left$"), "tree A's changes: " .. shown()[1])
-  eq(" ▸ #12", shown()[2], "its PR")
+  eq(" ▸ #12 ✗ 1 ◌ 1", shown()[2], "its PR, with its checks")
   eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
   ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
   local function pr_reviews(root)

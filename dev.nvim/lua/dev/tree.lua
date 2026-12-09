@@ -33,10 +33,12 @@ function M.highlights()
     DevTreeGone = "Comment",
     DevTreeNumber = "Comment",
     DevTreeCurrent = "Title",
+    DevTreeDraft = "Comment",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
+  require("dev.pr.checks").highlights()
 end
 
 --- The windows of the current tab showing the tree.
@@ -177,15 +179,53 @@ local function layout(h)
     local at = 2 + #arrow
     local threads = node.source == "pr" and node.root and require("dev.pr.threads").counts(node.root) or nil
     local unresolved, pending = thread_marks(threads)
-    add(
-      line .. unresolved .. pending,
-      { node = node },
+    local checks = require("dev.pr.checks")
+    local ci = node.source == "pr" and node.link.pr and checks.want(node) or nil
+    local draft = node.source == "pr" and node.link.draft
+    local full = line .. unresolved .. pending
+    local marks = {
       { 1, at - 1, "DevTreeDir" },
-      active and { at, at + #mark - 1, "DevTreeActive" } or nil,
-      { at + #mark, #line, done and "DevTreeGone" or "DevTreeReview" },
+      active and { at, at + #mark - 1, "DevTreeActive" } or false,
+      -- A draft is not up for review yet: dimmed.
+      { at + #mark, #line, (done or draft) and (draft and "DevTreeDraft" or "DevTreeGone") or "DevTreeReview" },
       { #line, #line + #unresolved, "DevThread" },
-      { #line + #unresolved, nil, "DevThreadPending" }
+      { #line + #unresolved, #full, "DevThreadPending" },
+    }
+    for _, part in ipairs(checks.summary(ci)) do
+      marks[#marks + 1] = { #full, #full + #part[1], part[2] }
+      full = full .. part[1]
+    end
+    add(
+      full,
+      { node = node },
+      unpack(vim.tbl_filter(function(m)
+        return m ~= false
+      end, marks))
     )
+    if open and ci then
+      local passed = {}
+      local function check_line(c)
+        local m = checks.MARKS[c.state] or checks.MARKS.skipped
+        local workflow = type(c.workflow) == "string" and c.workflow ~= "" and c.workflow .. " / " or ""
+        local l = ("   %s %s%s"):format(m[1], workflow, c.name or "?")
+        add(l, { node = node, check = c }, { 3, 3 + #m[1], m[2] })
+      end
+      for _, c in ipairs(ci.checks) do
+        if c.state == "failed" or c.state == "running" then
+          check_line(c)
+        else
+          passed[#passed + 1] = c
+        end
+      end
+      if #passed > 0 then
+        local shown = view.collapsed[node.key .. "\0passed"]
+        local l = ("   %s %d passed or skipped"):format(shown and "▾" or "▸", #passed)
+        add(l, { node = node, passed = true }, { 0, nil, "DevTreeGone" })
+        if shown then
+          vim.iter(passed):each(check_line)
+        end
+      end
+    end
     local walk = open and review.node_walk(node)
     -- Its count changed since its files were fetched: they are asked for again.
     local r = open and review.of_node(node)
@@ -402,6 +442,14 @@ local function enter()
   if r.slot then
     return review.open_node(r.node, r.slot.path)
   end
+  if r.check then
+    return require("dev.pr.checks").open(r.node, r.check)
+  end
+  if r.passed then
+    local key = r.node.key .. "\0passed"
+    view.collapsed[key] = not view.collapsed[key] or nil
+    return draw()
+  end
   if r.dir then
     local key = r.node.key .. "\0" .. r.dir
     view.collapsed[key] = not view.collapsed[key] or nil
@@ -455,13 +503,18 @@ local function buffer()
   map("n", "r", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local node = row and row.node
-    local context = require("dev.pr.context")
-    local c = node and node.source == "pr" and node.root and context.github(node.root)
-    if not c then
-      return require("dev.pr.util").notify("r marks a PR ready for review: put the cursor on one that is checked out")
+    if not (node and node.source == "pr" and node.link.pr) then
+      return require("dev.pr.util").notify("r marks a PR ready for review: put the cursor on one")
     end
-    context.ready(c)
+    require("dev.pr.context").ready_node(node)
   end, "mark the PR on the line ready for review, or a draft again")
+  map("n", "gx", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local url = row and row.check and row.check.url
+    if url and url ~= "" then
+      vim.ui.open(url)
+    end
+  end, "open the check on the line in the browser")
   map("n", "q", M.close, "close the review tree")
   -- Its window has a jump list of its own, that leads nowhere else.
   map("n", "<C-o>", function()

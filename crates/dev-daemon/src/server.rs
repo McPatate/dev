@@ -204,6 +204,9 @@ struct Ready {
     ready: bool,
     #[serde(default)]
     confirm: bool,
+    /// The PR, when it is not the one of the root's context or branch.
+    number: Option<u64>,
+    repo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -657,9 +660,20 @@ async fn handle(
             comments::submit(&root, &daemon.stored(&root), event, confirm).await?
         }
         "dev/pr/ready" => {
-            let Ready { ready, confirm } = parse(params)?;
+            let Ready {
+                ready,
+                confirm,
+                number,
+                repo,
+            } = parse(params)?;
             let root = github_pr_path(daemon, params).await?;
-            contexts::ready(daemon, &root, ready, confirm).await?
+            contexts::ready(daemon, &root, (number, repo), ready, confirm).await?
+        }
+        "dev/pr/checks" => {
+            contexts::checks::checks(&github_pr_path(daemon, params).await?, parse(params)?).await?
+        }
+        "dev/pr/checkLog" => {
+            contexts::checks::log(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }
         "dev/pr/resolve" => {
             let Resolve {

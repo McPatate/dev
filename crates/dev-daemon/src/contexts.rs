@@ -10,6 +10,7 @@
 //! `dev-context` in the worktree's git dir: the context's path says nothing, a
 //! branch context keeps its path once its PR exists.
 
+pub mod checks;
 pub mod clone;
 pub mod comments;
 mod gh;
@@ -1033,11 +1034,12 @@ struct Created {
 /// `dev/context/createPr`: pushes the branch of the branch context at `root` to
 /// `origin` and opens a draft PR of it against its base; the context, its path
 /// and its conversation become the PR's. Without `confirm`, nothing.
-/// `dev/pr/ready`: marks the PR of the context at `root` ready for review, or a
-/// draft again.
+/// `dev/pr/ready`: marks a PR ready for review, or a draft again: the PR
+/// `number` of `repo` when given, else that of the context or branch at `root`.
 pub async fn ready(
     daemon: &Daemon,
     root: &Path,
+    pr: (Option<u64>, Option<String>),
     ready: bool,
     confirm: bool,
 ) -> Result<Value, RpcError> {
@@ -1046,21 +1048,26 @@ pub async fn ready(
             "marking a PR ready for review, or a draft again, changes it on GitHub: ask the user, then send confirm: true",
         ));
     }
-    let context =
-        of(root).ok_or_else(|| RpcError::new(format!("{} is not a context", root.display())))?;
-    let number = context
-        .number
-        .ok_or_else(|| RpcError::new("this branch has no PR yet"))?
-        .to_string();
-    let mut args = vec!["pr", "ready", number.as_str()];
+    let context = of(root);
+    let (number, repo) = pr;
+    let number = match number {
+        Some(number) => number,
+        None => comments::pr_number(root).await?,
+    };
+    let repo = repo.or_else(|| context.as_ref().map(|context| context.repo.clone()));
+    let number_text = number.to_string();
+    let mut args = vec!["pr", "ready", number_text.as_str()];
     if !ready {
         args.push("--undo");
     }
-    Gh::new(root, Some(&context.repo)).text(&args).await?;
-    if context.saw(None, Some(!ready)) {
+    Gh::new(root, repo.as_deref()).text(&args).await?;
+    if let Some(context) = context
+        && context.number == Some(number)
+        && context.saw(None, Some(!ready))
+    {
         poll::contexts_changed(daemon);
     }
-    Ok(json!({ "draft": !ready }))
+    Ok(json!({ "draft": !ready, "number": number }))
 }
 
 pub async fn create_pr(daemon: &Daemon, root: &Path, create: CreatePr) -> Result<Value, RpcError> {

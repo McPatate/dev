@@ -12,7 +12,8 @@ local M = {}
 M.TIMEOUT = 5000
 
 --- Hosts dev's own buffers are named after (`dev://activity/…`): never a peer's files.
-local OWN = { activity = true, input = true, agents = true, top = true, pr = true, ["review-tree"] = true }
+local OWN =
+  { activity = true, input = true, agents = true, top = true, pr = true, checks = true, ["review-tree"] = true }
 
 local function notify(msg, level)
   vim.notify("dev: " .. msg, level or vim.log.levels.INFO)

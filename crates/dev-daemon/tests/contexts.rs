@@ -347,7 +347,10 @@ impl Hub {
              case \"$*\" in\n\
              'repo view '*) k=repo ;;\n\
              'pr view --json number') k=current ;;\n\
+             'pr view '*statusCheckRollup*) k=checks ;;\n\
              'pr view '*) k=\"view-$3\" ;;\n\
+             'api repos/'*'/actions/jobs/'*) k=job ;;\n\
+             'run view --job '*) k=joblog ;;\n\
              *'search(query'*) k=search ;;\n\
              *'-f threads=t1'*) k=threads-2 ;;\n\
              *reviewThreads*) k=threads ;;\n\
@@ -1765,18 +1768,126 @@ fn a_pr_is_marked_ready_for_review_or_a_draft_again_once_confirmed() {
         "dev/pr/ready",
         json!({ "root": root, "ready": true, "confirm": true }),
     );
-    assert_eq!(done, json!({ "draft": false }));
+    assert_eq!(done, json!({ "draft": false, "number": 1 }));
     let done = client.call(
         "dev/pr/ready",
         json!({ "root": root, "ready": false, "confirm": true }),
     );
-    assert_eq!(done, json!({ "draft": true }));
+    assert_eq!(done, json!({ "draft": true, "number": 1 }));
+    // Another PR than the context's, of a stack the tree holds: named.
+    client.call(
+        "dev/pr/ready",
+        json!({ "root": root, "ready": true, "confirm": true, "number": 7, "repo": "acme/widget" }),
+    );
     let said: Vec<String> = hub.asked()[asked..]
         .iter()
         .filter(|line| line.starts_with("pr ready"))
         .cloned()
         .collect();
-    assert_eq!(said, ["pr ready 1", "pr ready 1 --undo"]);
+    assert_eq!(said, ["pr ready 1", "pr ready 1 --undo", "pr ready 7"]);
+}
+
+#[test]
+fn the_checks_of_a_pr_are_listed_and_a_job_gives_its_steps_then_its_log() {
+    let hub = Hub::new("ctx-checks");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let run = |name: &str, status: &str, conclusion: &str, job: u64| {
+        json!({
+            "__typename": "CheckRun", "name": name, "workflowName": "CI",
+            "status": status, "conclusion": conclusion,
+            "detailsUrl": format!("https://github.com/acme/widget/actions/runs/9/job/{job}"),
+        })
+    };
+    let rollup = json!({
+        "isDraft": true, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "state": "OPEN",
+        "statusCheckRollup": [
+            run("lint", "COMPLETED", "SUCCESS", 11),
+            run("test", "IN_PROGRESS", "", 12),
+            run("build", "COMPLETED", "FAILURE", 13),
+            { "__typename": "StatusContext", "context": "docs", "state": "SUCCESS", "targetUrl": "https://docs.example.com/1" },
+        ],
+    });
+    std::fs::write(hub.answers.join("checks.json"), rollup.to_string()).unwrap();
+    let listed = client.call("dev/pr/checks", json!({ "root": root }));
+    assert_eq!(listed["draft"], true);
+    assert_eq!(listed["review"], "REVIEW_REQUIRED");
+    let brief: Vec<(String, String, Value)> = listed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| {
+            (
+                check["name"].as_str().unwrap().to_owned(),
+                check["state"].as_str().unwrap().to_owned(),
+                check["job"].clone(),
+            )
+        })
+        .collect();
+    let expected = [
+        ("build", "failed", json!(13)),
+        ("test", "running", json!(12)),
+        ("docs", "passed", Value::Null),
+        ("lint", "passed", json!(11)),
+    ];
+    assert_eq!(brief.len(), expected.len());
+    for (got, (name, state, job)) in brief.iter().zip(expected) {
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), &got.2),
+            (name, state, &job)
+        );
+    }
+
+    // A job that runs has steps to follow, and no log yet.
+    let job = json!({
+        "name": "test", "status": "in_progress", "conclusion": null,
+        "html_url": "https://github.com/acme/widget/actions/runs/9/job/12",
+        "steps": [
+            { "name": "Set up job", "status": "completed", "conclusion": "success" },
+            { "name": "cargo test", "status": "in_progress", "conclusion": null },
+        ],
+    });
+    std::fs::write(hub.answers.join("job.json"), job.to_string()).unwrap();
+    let running = client.call("dev/pr/checkLog", json!({ "root": root, "job": 12 }));
+    assert_eq!(running["done"], false);
+    assert_eq!(running["log"], Value::Null);
+    assert_eq!(
+        running["steps"],
+        json!([
+            { "name": "Set up job", "state": "passed" },
+            { "name": "cargo test", "state": "running" },
+        ])
+    );
+
+    // Done and failed: the log of its failed steps, without the job's name on each line.
+    let mut failed = job.clone();
+    failed["status"] = "completed".into();
+    failed["conclusion"] = "failure".into();
+    std::fs::write(hub.answers.join("job.json"), failed.to_string()).unwrap();
+    std::fs::write(
+        hub.answers.join("joblog.json"),
+        "test\tcargo test\t2026-12-09T20:00:00Z error[E0308]: mismatched types\ntest\tcargo test\t2026-12-09T20:00:01Z exit 101\n",
+    )
+    .unwrap();
+    let done = client.call("dev/pr/checkLog", json!({ "root": root, "job": 12 }));
+    assert_eq!(done["failed"], true);
+    assert_eq!(
+        done["log"],
+        json!({
+            "lines": [
+                "cargo test\t2026-12-09T20:00:00Z error[E0308]: mismatched types",
+                "cargo test\t2026-12-09T20:00:01Z exit 101",
+            ],
+            "cut": false,
+            "failed_only": true,
+        })
+    );
+    assert!(
+        hub.asked()
+            .iter()
+            .any(|line| line == "run view --job 12 --log-failed")
+    );
 }
 
 #[test]

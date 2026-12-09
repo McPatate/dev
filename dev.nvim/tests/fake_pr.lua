@@ -336,6 +336,35 @@ handlers["dev/pr/threads"] = function(s, p)
   return { number = c.number, url = s.url, viewer = s.viewer, threads = s.threads, reviews = {} }
 end
 
+-- The checks of PR 12 alone, and the job of one of them: running, then done and failed.
+handlers["dev/pr/checks"] = function(s, p)
+  if p.number ~= 12 then
+    return { number = p.number, draft = p.number == 40, checks = {} }
+  end
+  return { number = 12, draft = s.draft12 or false, review = "REVIEW_REQUIRED", checks = s.checks or {} }
+end
+
+handlers["dev/pr/checkLog"] = function(s, p)
+  s.job_asked = (s.job_asked or 0) + 1
+  local steps = { { name = "Set up job", state = "passed" }, { name = "cargo test", state = "running" } }
+  if s.job_asked == 1 then
+    return { name = "test", url = "https://github.com/acme/widget/actions/runs/9/job/" .. p.job, done = false, steps = steps }
+  end
+  steps[2].state = "failed"
+  return {
+    name = "test",
+    url = "https://github.com/acme/widget/actions/runs/9/job/" .. p.job,
+    done = true,
+    failed = true,
+    steps = steps,
+    log = {
+      failed_only = true,
+      cut = false,
+      lines = { "cargo test\t2026-12-09T20:00:00Z error[E0308]: mismatched types", "cargo test\t2026-12-09T20:00:01Z exit 101" },
+    },
+  }
+end
+
 handlers["dev/pr/pending"] = function(s)
   return { comments = s.pending, body = s.body, number = s.number }
 end

@@ -197,7 +197,7 @@ struct Number {
 }
 
 /// The PR of `root`: its context's, else that of its branch, which `gh` looks up.
-async fn pr_number(root: &Path) -> Result<u64, RpcError> {
+pub(super) async fn pr_number(root: &Path) -> Result<u64, RpcError> {
     if let Some(context) = of(root) {
         return context.number.ok_or_else(|| {
             RpcError::new("this context has no PR yet: create it with dev/context/createPr")
@@ -211,7 +211,7 @@ async fn pr_number(root: &Path) -> Result<u64, RpcError> {
 
 /// The repository `gh` is to use for `root`: its context's, else the one `gh`
 /// finds from `root`'s remotes.
-fn repo_of(root: &Path) -> Option<String> {
+pub(super) fn repo_of(root: &Path) -> Option<String> {
     of(root).map(|context| context.repo)
 }
 
