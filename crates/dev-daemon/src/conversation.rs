@@ -443,11 +443,18 @@ impl Conversation {
             saved: loaded.saved,
             ..ConversationState::default()
         };
-        state.restore(&path, loaded.transcript);
-        if !state.log.is_empty() || state.saved.agent.is_some() {
-            store.rewrite(state.seq, &state.saved, state.log.iter());
+        if loaded.archived {
+            // The transcript stays as it is, short of its archives: what the
+            // restore adds is appended to it.
+            state.store = Some(store);
+            state.restore(&path, loaded.transcript);
+        } else {
+            state.restore(&path, loaded.transcript);
+            if !state.log.is_empty() || state.saved.agent.is_some() {
+                store.rewrite(state.seq, &state.saved, state.log.iter());
+            }
+            state.store = Some(store);
         }
-        state.store = Some(store);
         Self {
             path,
             layout,
@@ -1604,7 +1611,7 @@ impl ConversationState {
             }
             if store.bloated(self.log.len()) {
                 let stored = self.log.len() - usize::from(self.unstored);
-                store.rewrite(self.seq, &self.saved, self.log.iter().take(stored));
+                store.rotate(self.seq, &self.saved, self.log.iter().take(stored));
             }
         }
         self.log.trim();
@@ -1742,7 +1749,12 @@ impl ConversationState {
             );
         }
         if !held {
+            let done = entry["status"] == "completed";
+            let id = entry["id"].clone();
             self.append(root, entry);
+            if done {
+                self.rotate(&id);
+            }
         }
         compacting != self.compacting()
     }
@@ -1754,8 +1766,32 @@ impl ConversationState {
         {
             compaction.held = false;
             let entry = compaction.entry.clone();
+            let id = entry["id"].clone();
             self.append(root, entry);
+            self.rotate(&id);
         }
+    }
+
+    /// Rotates the stored transcript now that the compaction `id` completed:
+    /// it starts again where that compaction did. The log keeps what came
+    /// before, as the archives do.
+    fn rotate(&mut self, id: &Value) {
+        let Some(store) = &mut self.store else { return };
+        let of_compaction = |update: &Value| {
+            matches!(
+                update["kind"].as_str(),
+                Some("compaction" | "compaction_summary")
+            ) && update["id"] == *id
+        };
+        let Some(from) = self.log.iter().position(of_compaction) else {
+            return;
+        };
+        let stored = self.log.len() - usize::from(self.unstored);
+        store.rotate(
+            self.seq,
+            &self.saved,
+            self.log.iter().take(stored).skip(from),
+        );
     }
 
     /// Logs the running compaction, if any, as cancelled: nothing will end it.

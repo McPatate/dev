@@ -3,21 +3,34 @@
 //! `transcript.jsonl` of its main session, and `sessions/<id>/` beneath it
 //! those of each other session, `<id>` a number that a rename leaves alone and
 //! no later session takes again.
+//!
+//! A transcript is rotated ([`Store::rotate`]) each time its agent compacts
+//! its context: what was stored becomes the archive
+//! `transcript-<UTC date>-<seq>.jsonl.gz` next to it, and `transcript.jsonl`
+//! starts again at the compaction.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
+/// What the name of a transcript's archive starts with.
+const ARCHIVE: &str = "transcript-";
+/// The stored lines a load reads back from the archives at most, whole
+/// archives at a time: about what the replay log keeps.
+const ARCHIVED_LINES: usize = 4000;
 const SESSIONS: &str = "sessions";
 /// In `sessions/`: the id last given to a session.
 const LAST: &str = "last";
@@ -244,8 +257,11 @@ pub struct Store {
 pub struct Loaded {
     pub seq: u64,
     pub saved: Saved,
-    /// The updates in the order they were pushed, each with its `seq`.
+    /// The updates in the order they were pushed, each with its `seq`: the
+    /// latest of the archives, then the transcript.
     pub transcript: Vec<Value>,
+    /// Some of them came from the archives.
+    pub archived: bool,
 }
 
 /// Where the conversation of `root` is stored.
@@ -459,7 +475,7 @@ impl Store {
     }
 
     /// Reads what was stored for the root; nothing if it was stored for another
-    /// path or cannot be read. A torn last line is skipped.
+    /// path or cannot be read. A torn last line is cut off.
     pub fn load(&mut self) -> Loaded {
         let meta = fs::read(self.dir.join(META))
             .ok()
@@ -467,12 +483,8 @@ impl Store {
         let Some(meta) = meta.filter(|meta| meta.root == self.root) else {
             return Loaded::default();
         };
-        let transcript = match File::open(self.dir.join(TRANSCRIPT)) {
-            Ok(file) => BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|line| serde_json::from_str(&line).ok())
-                .collect(),
+        let live = match self.read_transcript() {
+            Ok(live) => live,
             Err(error) => {
                 if error.kind() != io::ErrorKind::NotFound {
                     self.warn("read", &error);
@@ -480,11 +492,93 @@ impl Store {
                 Vec::new()
             }
         };
+        self.lines = live.len();
+        let first = live.first().and_then(|update| update["seq"].as_u64());
+        let mut transcript = self.archived(first);
+        let archived = !transcript.is_empty();
+        transcript.extend(live);
         Loaded {
             seq: meta.seq,
             saved: meta.saved,
             transcript,
+            archived,
         }
+    }
+
+    /// The transcript's updates, once a last line torn by a kill is cut off
+    /// the file, for the next append to start a line.
+    fn read_transcript(&self) -> io::Result<Vec<Value>> {
+        let path = self.dir.join(TRANSCRIPT);
+        let bytes = fs::read(&path)?;
+        let whole = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        if whole < bytes.len() {
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(whole as u64)?;
+        }
+        Ok(parse(&bytes[..whole]))
+    }
+
+    /// The archives of the transcript, oldest first, each with the `seq` in its name.
+    fn archives(&self) -> Vec<(u64, PathBuf)> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut archives: Vec<(u64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name
+                    .strip_suffix(".jsonl.gz")
+                    .or_else(|| name.strip_suffix(".jsonl"))?;
+                let (_, seq) = stem.strip_prefix(ARCHIVE)?.rsplit_once('-')?;
+                Some((seq.parse().ok()?, entry.path()))
+            })
+            .collect();
+        archives.sort();
+        archives
+    }
+
+    /// The updates of the latest archives that came before the update `before`.
+    /// An archive starts with the end of the one before it, which is left
+    /// out. One that a kill left uncompressed is compressed.
+    fn archived(&self, mut before: Option<u64>) -> Vec<Value> {
+        let mut archives = self.archives();
+        let mut read: Vec<Vec<Value>> = Vec::new();
+        let mut lines = 0;
+        while lines < ARCHIVED_LINES
+            && let Some((_, path)) = archives.pop()
+        {
+            let compressed = path.extension().is_some_and(|extension| extension == "gz");
+            let bytes = File::open(&path).and_then(|file| {
+                let mut bytes = Vec::new();
+                if compressed {
+                    GzDecoder::new(file).read_to_end(&mut bytes)?;
+                } else {
+                    BufReader::new(file).read_to_end(&mut bytes)?;
+                }
+                Ok(bytes)
+            });
+            let Ok(bytes) = bytes else { continue };
+            if !compressed {
+                compress(path);
+            }
+            let mut updates = parse(&bytes);
+            if let Some(before) = before {
+                updates.retain(|update| update["seq"].as_u64().is_some_and(|seq| seq < before));
+            }
+            before = updates
+                .first()
+                .and_then(|update| update["seq"].as_u64())
+                .or(before);
+            lines += updates.len();
+            read.push(updates);
+        }
+        read.into_iter().rev().flatten().collect()
     }
 
     pub fn save(&mut self, seq: u64, saved: &Saved) {
@@ -539,10 +633,28 @@ impl Store {
         self.check("rewrite", result);
     }
 
-    /// Forgets the transcript, leaving `seq` and `saved`.
+    /// Sets what is stored of the transcript aside as an archive, compressed
+    /// apart, and starts the transcript again with the `log` entries.
+    pub fn rotate<'a>(&mut self, seq: u64, saved: &Saved, log: impl Iterator<Item = &'a Value>) {
+        self.transcript = None;
+        let name = format!("{ARCHIVE}{}-{seq}.jsonl", stamp(crate::state::now()));
+        let archive = self.dir.join(name);
+        match fs::rename(self.dir.join(TRANSCRIPT), &archive) {
+            Ok(()) => compress(archive),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Rewritten, it would be lost: it keeps growing instead.
+            Err(error) => return self.warn("archive", &error),
+        }
+        self.rewrite(seq, saved, log);
+    }
+
+    /// Forgets the transcript and its archives, leaving `seq` and `saved`.
     pub fn clear(&mut self, seq: u64, saved: &Saved) {
         self.transcript = None;
         self.lines = 0;
+        for (_, archive) in self.archives() {
+            let _ = fs::remove_file(archive);
+        }
         let result = match fs::remove_file(self.dir.join(TRANSCRIPT)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ if self.dir.exists() => self.write_meta(seq, saved),
@@ -591,6 +703,61 @@ struct MetaRef<'a> {
     saved: &'a Saved,
 }
 
+/// The updates of a transcript's `bytes`, one a line.
+fn parse(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// Compresses the archive at `path` into `<path>.gz` on a thread of its own,
+/// then deletes it.
+fn compress(path: PathBuf) {
+    std::thread::spawn(move || {
+        let mut name = path.clone().into_os_string();
+        name.push(".gz");
+        let compressed = PathBuf::from(name);
+        let temporary = compressed.with_extension("gz.tmp");
+        let result = (|| {
+            let mut plain = File::open(&path)?;
+            let mut encoder = GzEncoder::new(create(&temporary)?, Compression::default());
+            io::copy(&mut plain, &mut encoder)?;
+            encoder.finish()?;
+            fs::rename(&temporary, &compressed)?;
+            fs::remove_file(&path)
+        })();
+        if let Err(error) = result {
+            tracing::warn!(archive = %path.display(), "cannot compress the transcript: {error}");
+        }
+    });
+}
+
+/// The unix time `seconds` as a UTC date for a file name: `20261209T014500Z`.
+fn stamp(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86400, seconds % 86400);
+    // Days to a civil date, after Howard Hinnant's `civil_from_days`.
+    let days = days + 719_468;
+    let (era, day_of_era) = (days / 146_097, days % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
 fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -634,6 +801,13 @@ mod tests {
             (Some("pi"), 2)
         );
         assert!(meta.saved.preferences.is_empty());
+    }
+
+    #[test]
+    fn stamps_are_utc_dates() {
+        assert_eq!(stamp(0), "19700101T000000Z");
+        assert_eq!(stamp(1_796_780_700), "20261209T014500Z");
+        assert_eq!(stamp(1_709_251_199), "20240229T235959Z");
     }
 
     #[test]

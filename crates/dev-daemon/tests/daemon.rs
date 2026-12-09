@@ -2623,9 +2623,43 @@ fn compactions_are_logged_with_their_summary() {
     );
     assert!(top(&mut other).get("compacting").is_none());
 
+    // Each completed compaction rotated the stored transcript, which starts
+    // again at the last one; what came before is replayed from the archives.
+    let stored = std::fs::read_dir(fixture.dir.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archives = || {
+        let mut names: Vec<String> = std::fs::read_dir(&stored)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("transcript-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while archives().iter().any(|name| !name.ends_with(".jsonl.gz")) {
+        assert!(Instant::now() < deadline, "{:?}", archives());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(archives().len(), 2, "{:?}", archives());
+    let transcript = std::fs::read_to_string(stored.join("transcript.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
+    assert_eq!(first["kind"], "compaction");
+    assert_eq!(first["id"], "compact-3");
+    assert_eq!(first["status"], "started");
+
     let events = subscribe(&fixture)["events"].clone();
     fixture.restart(false);
     assert_eq!(subscribe(&fixture)["events"], events);
+    fixture.restart(true);
+    assert_eq!(subscribe(&fixture)["events"], events);
+
+    fixture.client().call("dev/reset", json!({ "root": root }));
+    assert_eq!(archives(), Vec::<String>::new());
 }
 
 #[test]
