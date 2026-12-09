@@ -1,6 +1,9 @@
 //! What the daemon and its clients share: where dev-daemon listens, and the
 //! short names of sessions and subagents.
 
+pub mod qr;
+pub mod ws;
+
 use std::io;
 use std::path::PathBuf;
 
