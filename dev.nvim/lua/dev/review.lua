@@ -2329,6 +2329,24 @@ local function use(node, root)
   require("dev.workspace").set_focus(node.home, root)
 end
 
+--- The review in use in the workspace at `home`, to keep across editor sessions: `{ root, source? }`;
+--- nil when none was picked.
+function M.in_use(home)
+  local root = require("dev.workspace").focused(home)
+  return root and { root = root, source = chosen[root] } or nil
+end
+
+--- Makes the review `kept` (of `M.in_use`) the one in use in the workspace at `home`.
+function M.set_in_use(home, kept)
+  if type(kept.root) ~= "string" then
+    return
+  end
+  if kept.source == "pr" or kept.source == "changes" then
+    chosen[kept.root] = kept.source
+  end
+  require("dev.workspace").set_focus(home, kept.root)
+end
+
 --- Makes `node` the review in use in its workspace, without going anywhere.
 function M.select_node(node)
   resolve(node, function(root)

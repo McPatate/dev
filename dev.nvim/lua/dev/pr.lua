@@ -115,6 +115,16 @@ function M.setup(group)
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = M.highlights })
   require("dev.pr.threads").setup(group)
   require("dev.pr.editor").setup(group)
+  local context = require("dev.pr.context")
+  api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      -- Without a UI there is no layout to keep.
+      if #api.nvim_list_uis() > 0 then
+        context.keep()
+      end
+    end,
+  })
   commands()
   if require("dev").opts.keys then
     keymaps()

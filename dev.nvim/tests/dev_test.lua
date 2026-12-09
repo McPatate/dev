@@ -5212,6 +5212,13 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
     return #received("dev/contexts") > contexts
   end, "the contexts asked once shown")
 
+  -- Not a file (the panel, a scratch buffer) beside it: the page stays.
+  vim.cmd("new")
+  vim.bo.buftype, vim.bo.bufhidden = "nofile", "wipe"
+  vim.wait(50)
+  ok(landing.is_open(), "still there beside a buffer that is no file")
+  vim.cmd("close")
+
   vim.cmd.edit(vim.fn.fnameescape(main))
   wait(function()
     return not landing.is_open()
@@ -5228,7 +5235,7 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
     "no empty buffer left listed"
   )
 
-  -- A buffer opened in another window: the page gives its window an empty buffer.
+  -- A file opened in another window: the page goes with its window.
   vim.cmd("enew")
   landing.show()
   buf = vim.api.nvim_get_current_buf()
@@ -5237,10 +5244,7 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
     return not landing.is_open()
   end, "gone with a split")
   eq(false, vim.api.nvim_buf_is_valid(buf), "wiped")
-  ok(
-    vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)) == "",
-    "an empty buffer instead"
-  )
+  ok(not vim.api.nvim_win_is_valid(win), "its window is closed: the file has its own")
   vim.cmd("tabclose")
 end)
 

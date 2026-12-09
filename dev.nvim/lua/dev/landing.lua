@@ -265,7 +265,8 @@ local function redraw()
   end
 end
 
---- Takes the page away: the windows that show it get an empty buffer.
+--- Takes the page away: a window that shows it is closed, the last one of its tabpage getting
+--- an empty buffer.
 function M.close()
   local p = page
   page = nil
@@ -275,7 +276,12 @@ function M.close()
   pcall(api.nvim_del_augroup_by_id, p.group)
   if api.nvim_buf_is_valid(p.buf) then
     for _, w in ipairs(vim.fn.win_findbuf(p.buf)) do
-      api.nvim_win_set_buf(w, api.nvim_create_buf(true, false))
+      local others = vim.iter(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(w))):any(function(o)
+        return o ~= w and api.nvim_win_get_config(o).relative == "" and require("dev.client").is_file_buf(api.nvim_win_get_buf(o))
+      end)
+      if not (others and pcall(api.nvim_win_close, w, true)) then
+        api.nvim_win_set_buf(w, api.nvim_create_buf(true, false))
+      end
     end
     pcall(api.nvim_buf_delete, p.buf, { force = true })
   end
@@ -414,7 +420,8 @@ function M.show(win)
   api.nvim_create_autocmd("BufWinEnter", {
     group = group,
     callback = function(ev)
-      if ev.buf ~= buf and api.nvim_win_get_config(0).relative == "" then
+      -- The page stays until a file is opened: the panel beside it is no reason to leave.
+      if ev.buf ~= buf and api.nvim_win_get_config(0).relative == "" and require("dev.client").is_file_buf(ev.buf) then
         vim.schedule(M.close)
       end
     end,

@@ -508,6 +508,20 @@ local function save_session(root)
   return ok, err
 end
 
+--- Closes what a session must not keep: the panel, the review tree, the floats, the arguments.
+local function bare()
+  require("dev.panel").close()
+  require("dev.tree").hide()
+  for _, w in ipairs(api.nvim_list_wins()) do
+    -- Closing one float can close others with it (a picker's preview).
+    if api.nvim_win_is_valid(w) and api.nvim_win_get_config(w).relative ~= "" then
+      pcall(api.nvim_win_close, w, false)
+    end
+  end
+  -- Sessions keep the argument list, whose files would come back in every directory.
+  vim.cmd("silent! %argdelete")
+end
+
 local function within(dir, root)
   return dir == root or conn.under(root, dir)
 end
@@ -558,16 +572,7 @@ function M.switch(target, from)
   if kept then
     require("dev.activity").leave(kept, panel.conv_of(panel.input_win()))
   end
-  panel.close()
-  require("dev.tree").hide()
-  for _, w in ipairs(api.nvim_list_wins()) do
-    -- Closing one float can close others with it (a picker's preview).
-    if api.nvim_win_is_valid(w) and api.nvim_win_get_config(w).relative ~= "" then
-      pcall(api.nvim_win_close, w, false)
-    end
-  end
-  -- Sessions keep the argument list, whose files would come back in every directory.
-  vim.cmd("silent! %argdelete")
+  bare()
   -- A context removed under the editor has nothing left to come back to.
   local ok, err = true, nil
   if vim.uv.fs_stat(from) then
@@ -634,6 +639,67 @@ function M.switch(target, from)
     end
     util.notify(message)
   end)
+  return true
+end
+
+--- As the editor exits in a workspace or a context: saves the session of its directory, with
+--- whether the panel was open and which review was in use, for `M.resume` at the next start.
+function M.keep()
+  local dir = M.here()
+  -- Killed by a signal, the buffers are gone already.
+  if vim.v.dying > 0 or not ((conn.homes or {})[dir] or M.get(dir)) then
+    return
+  end
+  -- Without a file open there is nothing to come back to: the next start shows its page.
+  local files = vim.iter(api.nvim_list_bufs()):any(function(buf)
+    return vim.bo[buf].buflisted and conn.is_file_buf(buf) and api.nvim_buf_get_name(buf) ~= ""
+  end)
+  if not files then
+    os.remove(M.session_file(dir))
+    return
+  end
+  local home = conn.home(dir)
+  local left = {
+    panel = require("dev.panel").is_open() or nil,
+    review = require("dev.review").in_use(home),
+  }
+  bare()
+  if save_session(dir) then
+    local file = io.open(M.session_file(dir), "a")
+    if file then
+      file:write(("let g:dev_left = %s\n"):format(vim.fn.string(vim.json.encode(left))))
+      file:close()
+    end
+  end
+end
+
+--- As the editor starts without a file to open, in a directory `M.keep` saved the session of:
+--- restores it, the panel and the review in use with it. True when it did.
+function M.resume()
+  local dir = M.here()
+  local file = M.session_file(dir)
+  local buf = api.nvim_get_current_buf()
+  local empty = api.nvim_buf_get_name(buf) == "" and not vim.bo[buf].modified and api.nvim_buf_line_count(buf) == 1
+  if vim.fn.argc(-1) > 0 or not empty or not vim.uv.fs_stat(file) then
+    return false
+  end
+  vim.g.dev_left = nil
+  local sourced, err = pcall(vim.cmd.source, vim.fn.fnameescape(file))
+  if not sourced then
+    util.notify("the session of " .. util.tilde(dir) .. " did not load fully: " .. err, WARN)
+  end
+  vim.cmd.cd(vim.fn.fnameescape(dir))
+  local decoded, left = pcall(vim.json.decode, vim.g.dev_left or "{}")
+  vim.g.dev_left = nil
+  left = decoded and type(left) == "table" and left or {}
+  local home = conn.home(dir)
+  if type(left.review) == "table" then
+    require("dev.review").set_in_use(home, left.review)
+  end
+  if left.panel then
+    conn.ensure(home)
+    require("dev.panel").open(home)
+  end
   return true
 end
 
