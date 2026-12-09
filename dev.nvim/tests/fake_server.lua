@@ -449,6 +449,8 @@ local function pr_of()
   return pr or { error = "not a context" }
 end
 
+local remote_files = { ["notes.md"] = "# notes\n\nfirst\n", ["src/main.rs"] = "fn main() {}" }
+
 local requests = {
   -- One peer, `home`, with one workspace.
   ["dev/peers"] = function()
@@ -459,6 +461,27 @@ local requests = {
       return { roots = { { root = "dev://home/srv/proj", name = "proj", state = "idle" } } }
     end
     return { roots = {} }
+  end,
+  -- The files of the root, as a peer's are read and written; those of the review are there.
+  ["dev/file/read"] = function(params)
+    local text = remote_files[params.path]
+    if text == nil then
+      for _, f in ipairs(reviewed) do
+        if f.path == params.path then
+          text = f.after
+        end
+      end
+    end
+    return { text = text == nil and vim.NIL or text }
+  end,
+  ["dev/file/write"] = function(params)
+    remote_files[params.path] = params.text
+    return vim.empty_dict()
+  end,
+  ["dev/file/list"] = function()
+    local files = vim.tbl_keys(remote_files)
+    table.sort(files)
+    return { files = files, truncated = false }
   end,
   ["dev/review"] = function()
     return list(reviewed)

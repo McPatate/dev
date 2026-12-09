@@ -382,6 +382,52 @@ fn a_session_here_takes_over_a_peer_s_which_is_told_and_stops() {
 }
 
 #[test]
+fn the_files_of_a_peer_s_root_are_read_written_and_listed() {
+    let pair = Pair::new("peer-files");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+    std::fs::write(pair.home.repo.join("there.txt"), "on home\n").unwrap();
+
+    let read = client.call(
+        "dev/file/read",
+        json!({ "root": pair.root, "path": "there.txt" }),
+    );
+    assert_eq!(read["text"], "on home\n");
+    let missing = client.call(
+        "dev/file/read",
+        json!({ "root": pair.root, "path": "no.txt" }),
+    );
+    assert_eq!(missing["text"], Value::Null);
+
+    client.call(
+        "dev/file/write",
+        json!({ "root": pair.root, "path": "made/new.txt", "text": "from mac\n" }),
+    );
+    let written = std::fs::read_to_string(pair.home.repo.join("made/new.txt")).unwrap();
+    assert_eq!(written, "from mac\n");
+    assert!(!pair.mac.repo.join("made").exists());
+
+    let listed = client.call("dev/file/list", json!({ "root": pair.root }));
+    let files: Vec<&str> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file.as_str().unwrap())
+        .collect();
+    assert!(files.contains(&"there.txt"), "{files:?}");
+    assert!(files.contains(&"made/new.txt"), "{files:?}");
+
+    // Nothing outside the root is reached.
+    for path in ["../out.txt", "/etc/hosts", ""] {
+        let refused = client.call_raw("dev/file/read", json!({ "root": pair.root, "path": path }));
+        assert_eq!(
+            refused["error"]["message"],
+            "invalid params: path must be a file under the root"
+        );
+    }
+}
+
+#[test]
 fn a_peer_that_refuses_the_token_is_unreachable() {
     let pair = Pair::new("peer-token");
     pair.linked("connected");

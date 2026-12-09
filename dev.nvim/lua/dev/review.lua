@@ -370,7 +370,7 @@ local function loaded_bufs()
     if api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
       local name = api.nvim_buf_get_name(b)
       if name ~= "" then
-        out[vim.fs.normalize(name)] = b
+        out[conn.normal(name)] = b
       end
     end
   end
@@ -385,6 +385,19 @@ local function read(path)
   local text = f:read("*a")
   f:close()
   return text
+end
+
+--- Whether review `r` is of a peer's tree, whose files are not on this host.
+local function remote(r)
+  return require("dev.files").is(r.root .. "/")
+end
+
+--- Whether file `f` of review `r` is no longer there, rather than empty.
+local function missing(r, f)
+  if remote(r) then
+    return not f.buf and not f.after
+  end
+  return not vim.uv.fs_stat(r.root .. "/" .. f.path)
 end
 
 --- The files of review `r` with hunks to review, in order, those not fetched yet included.
@@ -443,7 +456,10 @@ local function entries_of(r)
           end
           f.cur_nl = vim.bo[buf].fixeol or vim.bo[buf].eol
         else
-          if f.disk == nil then
+          if f.disk == nil and remote(r) then
+            -- Nobody else writes there: what the agent left is what the file holds.
+            f.disk, f.disk_nl = f.after or (f.status == "D" and {} or false), true
+          elseif f.disk == nil then
             local text = read(r.root .. "/" .. f.path)
             if text then
               f.disk, f.disk_nl = lines_of(text)
@@ -463,7 +479,7 @@ local function entries_of(r)
     for fi, f in ipairs(r.files) do
       if not (f.before or f.skipped) and f.exists == nil then
         local path = r.root .. "/" .. f.path
-        f.exists = bufs[path] ~= nil or f.status == "D" or vim.uv.fs_stat(path) ~= nil
+        f.exists = bufs[path] ~= nil or f.status == "D" or remote(r) or vim.uv.fs_stat(path) ~= nil
       end
       if f.skipped then
         entries[#entries + 1] = { file = f, fi = fi, start = 0, skipped = f.skipped }
@@ -1019,7 +1035,7 @@ end
 --- The file of the walk the cursor is in, else the one the walk went to last.
 local function current_slot()
   local w = review.walk
-  local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+  local path = conn.normal(api.nvim_buf_get_name(0))
   for _, slot in ipairs(w.slots) do
     if abs(slot.path) == path and w.by_path[slot.path] == slot then
       return slot
@@ -1107,6 +1123,7 @@ local function fetched(r, files)
     local buf = bufs[r.root .. "/" .. f.path]
     if buf and not vim.bo[buf].modified then
       pcall(vim.cmd.checktime, buf)
+      require("dev.files").reload(buf)
     end
   end
   entries_of(r)
@@ -1174,7 +1191,7 @@ local function in_view(r)
   for _, d in ipairs(diffs) do
     out[d.entry.file.path] = true
   end
-  local here = vim.fs.normalize(api.nvim_buf_get_name(0))
+  local here = conn.normal(api.nvim_buf_get_name(0))
   if conn.under(r.root, here) then
     out[here:sub(#r.root + 2)] = true
   end
@@ -1371,7 +1388,7 @@ end
 --- going round within it.
 function M.hunk(dir)
   with_review(function()
-    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+    local path = conn.normal(api.nvim_buf_get_name(0))
     local mine = {}
     for i, e in ipairs(entries_of(review)) do
       if e.hunk and abs(e.file.path) == path then
@@ -1406,7 +1423,7 @@ function M.hunk_at_cursor()
     return nil
   end
   local buf = api.nvim_get_current_buf()
-  local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+  local name = conn.normal(api.nvim_buf_get_name(buf))
   local row = api.nvim_win_get_cursor(0)[1]
   local count = api.nvim_buf_line_count(buf)
   for _, e in ipairs(entries_of(review)) do
@@ -1658,7 +1675,7 @@ function M.approve(first, last)
   with_review(function()
     local picked = {}
     if first then
-      local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+      local path = conn.normal(api.nvim_buf_get_name(0))
       local count = api.nvim_buf_line_count(0)
       for _, e in ipairs(entries_of(review)) do
         if e.hunk and abs(e.file.path) == path then
@@ -1682,7 +1699,7 @@ end
 --- to the next file.
 function M.approve_file()
   with_review(function()
-    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+    local path = conn.normal(api.nvim_buf_get_name(0))
     entries_of(review)
     local f = vim.iter(review.files):find(function(x)
       return abs(x.path) == path
@@ -1690,7 +1707,7 @@ function M.approve_file()
     if not (f and f.cur and not f.skipped and #f.hunks > 0) then
       return notify("nothing to review in this file")
     end
-    local gone = #f.cur == 0 and not vim.uv.fs_stat(path)
+    local gone = #f.cur == 0 and missing(review, f)
     send_approval(review, { files = { { path = f.path, content = gone and vim.NIL or content(f.cur, f.cur_nl) } } })
     f.before, f.before_nl = f.cur, f.cur_nl
     f.hunks = nil
@@ -1989,7 +2006,7 @@ local function inside(r, buf)
   end
   r.inside = r.inside or {}
   if r.inside[buf] == nil then
-    local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
+    local path = conn.normal(api.nvim_buf_get_name(buf))
     local f = vim.iter(r.files):find(function(x)
       return r.root .. "/" .. x.path == path
     end)
@@ -2141,7 +2158,7 @@ function M.setup(group)
         if not conn.is_file_buf(ev.buf) then
           return
         end
-        local path = vim.fs.normalize(vim.fn.fnamemodify(ev.match, ":p"))
+        local path = conn.normal(vim.fn.fnamemodify(ev.match, ":p"))
         local root = conn.tree(ev.buf)
         if not (conn.under(root, path) and working(conn.home(root))) then
           return
@@ -2406,7 +2423,7 @@ local function approve_paths(r, paths, tries)
     local files = {}
     for _, f in ipairs(fs) do
       if f.before and f.cur and #f.hunks > 0 then
-        local gone = #f.cur == 0 and not vim.uv.fs_stat(r.root .. "/" .. f.path)
+        local gone = #f.cur == 0 and missing(r, f)
         files[#files + 1] = { path = f.path, content = gone and vim.NIL or content(f.cur, f.cur_nl) }
         f.before, f.before_nl, f.hunks = f.cur, f.cur_nl, nil
         local slot = r.walk and r.walk.by_path[f.path]
@@ -2507,7 +2524,7 @@ end
 --- Takes back the approval of the file of the current buffer in the review in use.
 function M.unapprove_file()
   with_review(function()
-    local path = vim.fs.normalize(api.nvim_buf_get_name(0))
+    local path = conn.normal(api.nvim_buf_get_name(0))
     if not conn.under(review.root, path) then
       return notify("this file is not in the review")
     end

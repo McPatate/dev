@@ -254,7 +254,12 @@ function M.focus(home)
   end
   local buf = api.nvim_get_current_buf()
   if conn.is_file_buf(buf) and conn.root(buf) == home then
-    return conn.tree(buf)
+    local tree = conn.tree(buf)
+    -- In a workspace of a peer, the file open may be one of this host.
+    local peers = require("dev.peers")
+    if not peers.parse(home) or peers.parse(tree) then
+      return tree
+    end
   end
   local w = by_home[home]
   local first = w and (vim.iter(w.trees):find(function(t)

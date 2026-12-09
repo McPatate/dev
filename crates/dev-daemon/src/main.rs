@@ -2,6 +2,7 @@ mod changes;
 mod compaction;
 mod contexts;
 mod conversation;
+mod files;
 mod handover;
 mod isolation;
 mod mcp;

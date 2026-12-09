@@ -5294,6 +5294,81 @@ test("a workspace of a peer: picked, its conversation shows and the editor's com
   selects.session = nil
 end)
 
+test("a file of a peer's workspace is read and written through the daemon, and reviewed there", function()
+  local files = require("dev.files")
+  local remote = "dev://home/srv/proj"
+  ok(files.is(remote .. "/notes.md") and not files.is("dev://activity" .. root) and not files.is(main))
+  vim.api.nvim_set_current_win(main_win)
+  require("dev.peers").open(remote)
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(remote .. "/notes.md")
+  local buf = vim.api.nvim_get_current_buf()
+  eq({ "# notes", "", "first" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  eq({ "markdown", false, "" }, { vim.bo.filetype, vim.bo.modified, vim.bo.buftype }, "a file as another")
+  eq(remote, dev_client.tree(buf), "its tree is the peer's")
+  eq(remote .. "/notes.md", dev_client.normal(vim.api.nvim_buf_get_name(buf)))
+  vim.cmd("silent! normal! u")
+  eq(3, vim.api.nvim_buf_line_count(buf), "what was read is not undone")
+  local function there()
+    return dev_client.get(remote)
+  end
+  local function sent(method)
+    return vim.tbl_filter(function(m)
+      return m.method == method
+    end, assert(there():request_sync("test/received", {}, 2000)).result)
+  end
+  eq({ root = remote, path = "notes.md" }, sent("dev/file/read")[1].params)
+  vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "second" })
+  local written = 0
+  local id = vim.api.nvim_create_autocmd("BufWritePost", {
+    callback = function()
+      written = written + 1
+    end,
+  })
+  vim.cmd.write()
+  vim.api.nvim_del_autocmd(id)
+  eq({ false, 1 }, { vim.bo.modified, written })
+  eq({ root = remote, path = "notes.md", text = "# notes\n\nsecond\n" }, sent("dev/file/write")[1].params)
+  -- Without a last end of line, none is added; a file that is not there is a new one.
+  vim.cmd.edit(remote .. "/src/main.rs")
+  eq({ { "fn main() {}" }, false, "rust" }, { vim.api.nvim_buf_get_lines(0, 0, -1, false), vim.bo.endofline, vim.bo.filetype })
+  notifications = {}
+  vim.cmd.edit(remote .. "/new.txt")
+  eq({ "" }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  eq({ "dev: " .. remote .. "/new.txt is a new file" }, messages())
+  -- Changed there by the agent: read again when nothing changed here.
+  assert(there():request_sync("dev/file/write", { root = remote, path = "notes.md", text = "theirs\n" }, 2000))
+  files.reload(buf)
+  wait(function()
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "theirs"
+  end, "the file read again")
+  eq(false, vim.bo[buf].modified)
+  -- :DevFiles lists the files there.
+  local select = vim.ui.select
+  local listed
+  vim.ui.select = function(items, _, cb)
+    listed = items
+    cb("notes.md")
+  end
+  vim.cmd("DevFiles")
+  wait(function()
+    return listed and vim.api.nvim_get_current_buf() == buf
+  end, "the file picked")
+  vim.ui.select = select
+  eq({ "notes.md", "src/main.rs" }, listed)
+  -- The review of the peer's tree walks its files, which are not on this host.
+  panel.open(remote)
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("DevReviewNext")
+  wait(function()
+    return vim.api.nvim_buf_get_name(0) == remote .. "/src/a.lua" and review_header() ~= nil
+  end, "the first file of the review: " .. vim.api.nvim_buf_get_name(0) .. " " .. vim.inspect(messages()))
+  eq("top1", vim.api.nvim_buf_get_lines(0, 0, 1, false)[1], "as the agent left it")
+  eq("lua", vim.bo.filetype)
+  eq({ root = remote }, sent("dev/review")[1].params)
+  vim.cmd("DevPeer!")
+end)
+
 test("no deprecated API was called", function()
   eq({}, deprecations, "vim.deprecate calls")
 end)

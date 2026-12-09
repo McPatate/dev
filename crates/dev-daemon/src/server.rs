@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::changes;
 use crate::contexts::{self, comments, poll, review as pr};
 use crate::conversation::Conversation;
+use crate::files;
 use crate::messages;
 use crate::mirror;
 use crate::peers;
@@ -544,6 +545,9 @@ async fn handle(
             changes::saved(&tree, &repo, running, &path, before.as_deref()).await?;
             json!({})
         }
+        "dev/file/read" => files::read(&pr_path(daemon, params)?, parse(params)?).await?,
+        "dev/file/write" => files::write(daemon, &pr_path(daemon, params)?, parse(params)?).await?,
+        "dev/file/list" => files::list(&pr_path(daemon, params)?).await?,
         "dev/workspaces" => workspaces::list(daemon).await?,
         "dev/workspace/create" => workspaces::create(daemon, outbox, parse(params)?).await?,
         "dev/workspace/rename" => workspaces::rename(daemon, parse(params)?).await?,

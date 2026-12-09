@@ -157,7 +157,7 @@ local function write_buffers(root)
     if
       conn.is_file_buf(buf)
       and vim.bo[buf].modified
-      and require("dev.workspace").holds(root, vim.fs.normalize(api.nvim_buf_get_name(buf)))
+      and require("dev.workspace").holds(root, conn.normal(api.nvim_buf_get_name(buf)))
     then
       local ok, err = pcall(api.nvim_buf_call, buf, function()
         vim.cmd("silent update")
@@ -179,7 +179,7 @@ local function collect_diagnostics(root)
   end
   local items = {}
   for _, d in ipairs(vim.diagnostic.get(nil, { severity = { min = vim.diagnostic.severity.WARN } })) do
-    local path = api.nvim_buf_is_valid(d.bufnr) and vim.fs.normalize(api.nvim_buf_get_name(d.bufnr))
+    local path = api.nvim_buf_is_valid(d.bufnr) and conn.normal(api.nvim_buf_get_name(d.bufnr))
     if path and not own[d.namespace] and require("dev.workspace").holds(root, path) then
       items[#items + 1] = { path = require("dev.workspace").agent_path(root, path), d = d }
     end
@@ -635,7 +635,7 @@ local function selection(root)
   local lines = vim.fn.getregion(from, to, { type = mode })
   vim.cmd("normal! \27")
   local buf = api.nvim_get_current_buf()
-  local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
+  local path = conn.normal(api.nvim_buf_get_name(buf))
   if not (conn.is_file_buf(buf) and require("dev.workspace").holds(root, path)) then
     return vim.tbl_map(function(l)
       return l == "" and ">" or "> " .. l
@@ -1245,6 +1245,9 @@ local function commands()
       require("dev.peers").pick()
     end
   end, { bang = true, desc = "dev: go to a workspace of another host's daemon; with !, back to the local one" })
+  cmd("DevFiles", function()
+    require("dev.files").pick()
+  end, { desc = "dev: open a file of the peer's workspace the editor is in" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
   cmd("DevPlugins", function()
     require("dev.plugins").open()
@@ -1590,6 +1593,7 @@ function M.setup(opts)
   highlights()
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+  require("dev.files").setup()
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   -- At UIEnter, as other start screens: by then stdin is read and a session restored.
   if M.opts.landing and vim.v.vim_did_enter == 0 and vim.fn.argc(-1) == 0 then

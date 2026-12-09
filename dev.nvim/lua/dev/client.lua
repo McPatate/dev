@@ -107,6 +107,9 @@ function M.tree(buf)
     return require("dev.workspace").focus(fixed)
   end
   local name = api.nvim_buf_get_name(buf)
+  if vim.bo[buf].buftype == "" and require("dev.files").is(name) then
+    return require("dev.files").root_of(name)
+  end
   local cached = root_cache[buf]
   if cached and cached.name == name then
     return cached.root
@@ -140,6 +143,12 @@ function M.root(buf)
     return M.pinned
   end
   return M.home(M.tree(buf))
+end
+
+--- `name`, a buffer's or a file's, as the paths under a root are spelled: normalized, the
+--- file of a peer (`dev://NAME/path`, see `dev.files`) as it is.
+function M.normal(name)
+  return name:find("^dev://") and name or vim.fs.normalize(name)
 end
 
 --- Whether `path` lies under `root`.
@@ -217,6 +226,7 @@ local function on_update(_, params)
   require("dev.activity").apply(key, u, true)
   if kind == "turn_ended" or ((kind == "tool_call" or kind == "tool_call_update") and u.status == "completed") then
     pcall(vim.cmd.checktime)
+    require("dev.files").refresh()
   end
   if not STREAMED[kind] then
     require("dev.input").refresh()
