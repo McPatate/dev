@@ -2,6 +2,7 @@
 
 mod mcp;
 mod plugins;
+mod remote;
 mod render;
 
 use std::ffi::OsString;
@@ -9,9 +10,11 @@ use std::io::{self, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
+use dev_socket::ws::{RemoteUrl, SyncWsClient};
 use lsp_server::{Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
 
@@ -33,6 +36,14 @@ usage: dev ps
        dev plugins remove NAME
        dev plugins connect NAME HARNESS [--force]
        dev plugins forget NAME HARNESS
+       dev remote [status] [--no-qr]
+       dev remote enable [HOST:PORT] [--url URL] [--prevent-sleep|--allow-sleep] [--no-qr]
+       dev remote disable
+       dev remote rotate-token [--no-qr]
+       dev remote notify [--discord URL|--clear-discord] [--telegram TOKEN CHAT_ID|--clear-telegram]
+                         [--webhook URL|--clear-webhook] [--min-turn-secs SECS] [--test]
+       dev remote service <install|uninstall|print>
+       dev --remote URL <ps|top|logs|review|...>
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -89,7 +100,10 @@ dev's config file is $DEV_CONFIG, else $XDG_CONFIG_HOME/dev/config.toml
 (default ~/.config/dev/config.toml).
 
 dev never starts the daemon (plugins add and remove need none). It talks to the one on $DEV_SOCKET, else on
-$XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock).";
+$XDG_STATE_HOME/dev/daemon.sock (default ~/.local/state/dev/daemon.sock), or over WebSocket when
+--remote URL or $DEV_REMOTE (with #t=TOKEN or $DEV_REMOTE_TOKEN) is set.";
+
+static REMOTE_FLAG: OnceLock<String> = OnceLock::new();
 
 enum Command {
     Help,
@@ -105,6 +119,7 @@ enum Command {
     },
     Mcp,
     Plugins(plugins::Plugins),
+    Remote(remote::RemoteCmd),
 }
 
 fn main() -> ExitCode {
@@ -127,6 +142,7 @@ fn main() -> ExitCode {
         Command::Review { project } => review(project),
         Command::Mcp => mcp::serve(),
         Command::Plugins(command) => plugins::run(command),
+        Command::Remote(command) => remote::run(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -147,7 +163,28 @@ fn broken_pipe(error: &anyhow::Error) -> bool {
         .any(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut filtered = Vec::new();
+    let mut iter = raw_args.peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--remote" {
+            let url = iter
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(|| "--remote needs a URL".to_owned())?;
+            let _ = REMOTE_FLAG.set(url);
+        } else if let Some(s) = arg.to_str()
+            && let Some(url) = s.strip_prefix("--remote=")
+        {
+            if url.is_empty() {
+                return Err("--remote= needs a URL".into());
+            }
+            let _ = REMOTE_FLAG.set(url.to_owned());
+        } else {
+            filtered.push(arg);
+        }
+    }
+    let mut args = filtered.into_iter();
     let Some(command) = args.next() else {
         return Err("missing command".into());
     };
@@ -191,6 +228,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
             })
         }
         Some("plugins") => plugins::parse(rest).map(Command::Plugins),
+        Some("remote") => remote::parse(rest).map(Command::Remote),
         Some("review") => {
             let mut project = None;
             let mut rest = rest.into_iter();
@@ -532,8 +570,16 @@ fn bytes(bytes: u64) -> String {
 /// of the current directory.
 fn workspace(project: Option<PathBuf>) -> Result<PathBuf> {
     match project {
-        Some(path) => workspace_root(&path)
-            .map_err(|error| anyhow!("cannot open the directory {}: {error}", path.display())),
+        Some(path) => match workspace_root(&path) {
+            Ok(resolved) => Ok(resolved),
+            Err(_) if Daemon::is_remote() || !path.as_os_str().to_string_lossy().contains('/') => {
+                Ok(path)
+            }
+            Err(error) => Err(anyhow!(
+                "cannot open the directory {}: {error}",
+                path.display()
+            )),
+        },
         None => Ok(workspace_root(Path::new("."))?),
     }
 }
@@ -677,61 +723,163 @@ fn workspace_root(dir: &Path) -> io::Result<PathBuf> {
     Ok(root.to_path_buf())
 }
 
+enum Transport {
+    Unix {
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+    },
+    Remote(SyncWsClient),
+}
+
 struct Daemon {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    transport: Transport,
     next_id: i32,
 }
 
 impl Daemon {
-    /// Connects to a running daemon; never spawns one.
-    fn connect() -> Result<Self> {
+    fn remote_target() -> Option<String> {
+        if let Some(flag) = REMOTE_FLAG.get() {
+            return Some(flag.clone());
+        }
+        std::env::var("DEV_REMOTE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn is_remote() -> bool {
+        Self::remote_target().is_some()
+    }
+
+    /// Connects to a running daemon (over WebSocket if `--remote` / `$DEV_REMOTE` is set, else local Unix socket).
+    pub fn connect() -> Result<Self> {
+        if let Some(raw_url) = Self::remote_target() {
+            let parsed =
+                RemoteUrl::parse(&raw_url).map_err(|e| anyhow!("invalid remote URL: {e}"))?;
+            let env_token = std::env::var("DEV_REMOTE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let ws = SyncWsClient::connect(&parsed, env_token.as_deref()).map_err(|e| {
+                anyhow!(
+                    "cannot reach remote dev-daemon at {}: {e}",
+                    parsed.host_port
+                )
+            })?;
+            return Ok(Self {
+                transport: Transport::Remote(ws),
+                next_id: 0,
+            });
+        }
+        Self::connect_local()
+    }
+
+    /// Connects strictly to the local host's Unix socket (`dev remote` management commands).
+    pub fn connect_local() -> Result<Self> {
         let socket = dev_socket::socket_path()?;
         let stream = UnixStream::connect(&socket).map_err(|e| not_running(&socket, &e))?;
         let reader = BufReader::new(stream.try_clone().map_err(lost)?);
         Ok(Self {
-            reader,
-            writer: stream,
+            transport: Transport::Unix {
+                reader,
+                writer: stream,
+            },
             next_id: 0,
         })
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
-        let id = RequestId::from(self.next_id);
-        Message::from(Request::new(id.clone(), method.into(), params))
-            .write(&mut self.writer)
-            .map_err(lost)?;
-        loop {
-            match Message::read(&mut self.reader).map_err(lost)? {
-                None => bail!("dev-daemon closed the connection"),
-                Some(Message::Response(response)) if response.id == id => {
-                    return response
-                        .response_result
-                        .map_err(|error| anyhow!("{method} failed: {}", error.message));
+        let num_id = self.next_id;
+        match &mut self.transport {
+            Transport::Unix { reader, writer } => {
+                let id = RequestId::from(num_id);
+                Message::from(Request::new(id.clone(), method.into(), params))
+                    .write(writer)
+                    .map_err(lost)?;
+                loop {
+                    match Message::read(reader).map_err(lost)? {
+                        None => bail!("dev-daemon closed the connection"),
+                        Some(Message::Response(response)) if response.id == id => {
+                            return response
+                                .response_result
+                                .map_err(|error| anyhow!("{method} failed: {}", error.message));
+                        }
+                        Some(_) => {}
+                    }
                 }
-                Some(_) => {}
+            }
+            Transport::Remote(ws) => {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": num_id,
+                    "method": method,
+                    "params": params,
+                });
+                ws.send_text(&payload.to_string()).map_err(lost)?;
+                loop {
+                    let Some(text) = ws.read_text().map_err(lost)? else {
+                        bail!("dev-daemon closed the connection");
+                    };
+                    let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    if msg.get("id").and_then(Value::as_i64) == Some(i64::from(num_id)) {
+                        if let Some(err) = msg.get("error") {
+                            let m = err["message"].as_str().unwrap_or("RPC error");
+                            bail!("{method} failed: {m}");
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
             }
         }
     }
 
     /// The next notification; `None` once the daemon has gone away.
     fn notification(&mut self) -> Result<Option<Notification>> {
-        loop {
-            match Message::read(&mut self.reader) {
-                Ok(Some(Message::Notification(notification))) => return Ok(Some(notification)),
-                Ok(Some(_)) => {}
-                Ok(None) => return Ok(None),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    return Ok(None);
+        match &mut self.transport {
+            Transport::Unix { reader, .. } => loop {
+                match Message::read(reader) {
+                    Ok(Some(Message::Notification(notification))) => {
+                        return Ok(Some(notification));
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(None),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(lost(e)),
                 }
-                Err(e) => return Err(lost(e)),
-            }
+            },
+            Transport::Remote(ws) => loop {
+                match ws.read_text() {
+                    Ok(Some(text)) => {
+                        if let Ok(msg) = serde_json::from_str::<Value>(&text)
+                            && msg.get("id").is_none()
+                            && let Some(method) = msg.get("method").and_then(Value::as_str)
+                        {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            return Ok(Some(Notification::new(method.to_owned(), params)));
+                        }
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(lost(e)),
+                }
+            },
         }
     }
 }
