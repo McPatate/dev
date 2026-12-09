@@ -346,6 +346,26 @@ fn raw_sends_steer_a_running_turn() {
 }
 
 #[test]
+fn nothing_is_steered_into_a_slash_command() {
+    let fixture = Fixture::with_agent("steercommand", " --slow-compact");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "/compact" }),
+    );
+    client.update(|u| u["kind"] == "turn_started");
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "after it" }),
+    );
+    let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "after it");
+    assert_eq!(queued["mode"], "raw");
+    assert!(updates(&client.seen).iter().all(|u| u["kind"] != "steered"));
+}
+
+#[test]
 fn raw_sends_queue_when_the_agent_cannot_steer() {
     let fixture = Fixture::without_steering("nosteer");
     let root = fixture.root();

@@ -120,6 +120,8 @@ pub struct ConversationState {
     /// The agent-to-agent hops of the running or last turn: 0 for a turn of
     /// the user's, one more than its sender's for one a message started.
     pub hops: u32,
+    /// The running or last turn runs a slash command of the agent's.
+    pub command: bool,
     /// Set while the running turn's prompt is out and it may take another
     /// (see [`Steering::Prompt`]); taken once the turn's prompts are answered.
     pub steers: Option<Steers>,
@@ -642,9 +644,13 @@ impl Conversation {
     /// The agent connection when a send may steer the running turn instead of
     /// queueing: a turn runs and the agent supports steering. Sends waiting in
     /// the queue do not stop it: they keep their order among themselves, while a
-    /// steered one reaches the running turn at once.
+    /// steered one reaches the running turn at once. Nothing is steered into a
+    /// slash command or a compaction, which a steer would cut short.
     pub fn steerable(&self) -> Option<(ConnectionTo<Agent>, SessionId, Steering)> {
         let state = self.state();
+        if state.command || state.compacting() {
+            return None;
+        }
         let session = state.session.as_ref()?;
         let how = match session.steers {
             Steering::Extension if session.steering => Steering::Extension,

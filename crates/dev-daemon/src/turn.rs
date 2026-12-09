@@ -157,7 +157,7 @@ pub async fn send(
     // A slash command waits for its own turn: steered, it would cut the running one.
     if params.raw
         && let Some(note) = &note
-        && !note.trim_start().starts_with('/')
+        && !is_command(note)
         && let Some((cx, session_id, how)) = root.steerable()
     {
         let update = with_client_id(
@@ -271,6 +271,11 @@ pub async fn deliver(
     delivery
 }
 
+/// Whether the prompt `note` runs a slash command of the agent's.
+fn is_command(note: &str) -> bool {
+    note.trim_start().starts_with('/')
+}
+
 /// The rest of [`send`], once the send entered the session's queue.
 #[expect(clippy::too_many_arguments)]
 async fn run(
@@ -285,6 +290,7 @@ async fn run(
 ) -> Result<Value, RpcError> {
     let client_id = params.client_id.clone();
     let hops = params.message.as_ref().map_or(0, |message| message.hops);
+    let command = params.raw && note.as_deref().is_some_and(is_command);
     let (held, queue_id) = match entry {
         Entry::Started(turn) => (turn, None),
         Entry::Queued { id, start } => {
@@ -320,6 +326,7 @@ async fn run(
     let (turn, session) = {
         let mut state = root.state();
         state.hops = hops;
+        state.command = command;
         let main = state.name == dev_socket::MAIN_SESSION;
         (state.saved.turns + 1, (!main).then(|| state.name.clone()))
     };
