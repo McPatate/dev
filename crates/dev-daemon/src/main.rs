@@ -8,6 +8,7 @@ mod mcp;
 mod messages;
 mod mirror;
 mod notify;
+mod options;
 mod peers;
 mod plugins;
 mod pwa;

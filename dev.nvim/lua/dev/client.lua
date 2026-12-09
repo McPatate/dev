@@ -280,7 +280,8 @@ function M.subscribe(key, done)
     st.session = session and val(session.agent) and session or nil
     st.turn_started = nil
     st.usage = st.session and val(st.session.usage)
-    st.config = st.session and val(st.session.config)
+    -- Before its agent ran, the options are those that agent last listed elsewhere.
+    st.config = st.session and val(st.session.config) or val(result.config)
     st.subagents = st.session and val(st.session.subagents) or {}
     st.commands = st.session and val(st.session.commands)
     st.compacting = st.session and val(st.session.compacting) == true

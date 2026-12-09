@@ -80,6 +80,7 @@ impl Daemon {
         let config = dev_socket::config_path()
             .inspect_err(|error| tracing::warn!("dev's config file: {error}"))
             .ok();
+        crate::options::init(state);
         let spend = Arc::new(Spend::load(state, config.as_deref()));
         let remote = Remote::load(config.clone(), state);
         let peers = Arc::new(Peers::new(config.clone(), state));

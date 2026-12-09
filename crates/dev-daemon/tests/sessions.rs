@@ -182,6 +182,51 @@ fn sessions_run_at_once_with_their_own_queues_permissions_and_cancels() {
 }
 
 #[test]
+fn a_session_not_started_has_the_options_its_agent_listed_elsewhere() {
+    let fixture = Fixture::with_agent("s-options", " --config");
+    let root = fixture.root();
+    turn(&fixture, "main", "first");
+
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank", "name": "oak" }));
+    let params = json!({ "root": root, "session": "oak" });
+    let subscribed = client.call("dev/subscribe", params.clone());
+    let config = match &subscribed["session"]["config"] {
+        Value::Null => subscribed["config"].clone(),
+        config => config.clone(),
+    };
+    let ids: Vec<&str> = config
+        .as_array()
+        .unwrap_or_else(|| panic!("{subscribed}"))
+        .iter()
+        .filter_map(|option| option["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["model", "effort", "mode"]);
+
+    // A value is taken among those listed, before any agent runs there.
+    let set = |client: &mut Client, value: &str| {
+        let id = client.send(
+            "dev/setConfig",
+            json!({ "root": root, "session": "oak", "id": "model", "value": value }),
+        );
+        client.response(id)
+    };
+    assert!(
+        set(&mut client, "nope")["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown value")
+    );
+    assert_eq!(set(&mut client, "opus")["result"], json!({}));
+    let subscribed = client.call("dev/subscribe", params);
+    let config = match &subscribed["session"]["config"] {
+        Value::Null => subscribed["config"].clone(),
+        config => config.clone(),
+    };
+    assert_eq!(config[0]["value"], "opus", "{subscribed}");
+}
+
+#[test]
 fn a_large_context_is_not_forked_whole() {
     let mut fixture = Fixture::with_agent("s-large", " --fork --resume");
     let config = "[compaction]\nfork_threshold = 500\n";

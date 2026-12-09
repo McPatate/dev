@@ -403,6 +403,9 @@ async fn handle(
                 counted |= tree.review().is_some();
             }
             let review = counted.then(|| daemon.review_of(&layout));
+            conversation
+                .state()
+                .seed_config(&conversation.path, daemon.registry.default_id());
             root.subscribe(&conversation, conn, outbox, id, review);
             daemon.github.subscribed();
             return Ok(None);
@@ -430,6 +433,8 @@ async fn handle(
         "dev/setConfig" => {
             let (_, root) = conversation(daemon, params)?;
             let SetConfig { id, value } = parse(params)?;
+            root.state()
+                .seed_config(&root.path, daemon.registry.default_id());
             session::set_config(daemon, &root, id, value).await?;
             json!({})
         }

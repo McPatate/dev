@@ -803,12 +803,18 @@ impl Conversation {
             session["review"] = review.hunks.into();
             session["review_files"] = review.files.into();
         }
-        let result = json!({
+        let mut result = json!({
             "session": session,
             "events": state.log,
             "permissions": state.permissions.values().map(|p| &p.params).collect::<Vec<_>>(),
             "sessions": sessions,
         });
+        // A session without an agent yet has no `session.config` to carry them.
+        if state.agent().is_none()
+            && let Some(config) = &state.config
+        {
+            result["config"] = config.clone().into();
+        }
         let _ = outbox.send(Outgoing::Message(wire::response(id, result)));
     }
 
@@ -1720,6 +1726,9 @@ impl ConversationState {
     /// [`ConversationState::config`] with `options` as the agent lists them, to which
     /// the `approvals` option is added for a live agent that has it.
     pub fn agent_config(&mut self, root: &Path, mut options: Vec<Value>) -> bool {
+        if let Some(agent) = self.agent() {
+            crate::options::learn(agent, &options);
+        }
         if self.session.as_ref().is_some_and(|s| s.approvals) {
             options.push(approvals_option(self.approval().unwrap_or("ask")));
         }
@@ -1842,6 +1851,35 @@ impl ConversationState {
             self.usage = Some(usage);
             self.save();
         }
+    }
+
+    /// Without options of its own (its agent has not run yet), takes those
+    /// its agent, else `default`, last listed in any session, with the values
+    /// the user picked for this one.
+    pub fn seed_config(&mut self, root: &Path, default: Option<&str>) {
+        if self.config.is_some() {
+            return;
+        }
+        let Some(agent) = self.agent().or(default).map(str::to_owned) else {
+            return;
+        };
+        let Some(mut options) = crate::options::of(&agent) else {
+            return;
+        };
+        if let Some(picked) = self.saved.preferences.get(&agent) {
+            for option in &mut options {
+                let Some(value) = option["id"].as_str().and_then(|id| picked.get(id)) else {
+                    continue;
+                };
+                let listed = option["options"]
+                    .as_array()
+                    .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == **value));
+                if listed {
+                    option["value"] = value.as_str().into();
+                }
+            }
+        }
+        self.config(root, options);
     }
 
     /// Broadcasts a `config` update and keeps its options as the latest, unless
