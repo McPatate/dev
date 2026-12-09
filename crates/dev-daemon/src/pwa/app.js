@@ -737,14 +737,11 @@
       return div;
     }
     if (ev.kind === 'thought') {
-      const det = document.createElement('details');
-      det.className = 'ev-thought';
-      const sum = document.createElement('summary');
-      const body = document.createElement('div');
-      body.className = 'ev-thought-body';
-      det.append(sum, body);
-      patchThoughtNode(det, ev);
-      return det;
+      // Spelled out in the conversation, apart from the replies by its look.
+      const div = document.createElement('div');
+      div.className = 'ev-thought';
+      patchThoughtNode(div, ev);
+      return div;
     }
     if (ev.kind === 'tool_call') {
       const det = document.createElement('details');
@@ -799,19 +796,19 @@
     return null;
   }
 
-  function patchThoughtNode(det, ev) {
-    const preview = (ev.text || '').trim().split('\n')[0].slice(0, 72);
-    det.firstChild.textContent = `💭 thought · ${preview || '…'}`;
-    det.lastChild.textContent = ev.text || '';
+  function patchThoughtNode(div, ev) {
+    div.textContent = (ev.text || '').trim() || '…';
   }
 
+  // One line per action, cut to the width: the whole of it shows once opened.
   function patchToolNode(det, ev) {
     const icon = ev.status === 'completed' ? '✓' : ev.status === 'failed' ? '✗' : '⋯';
     const sub = ev.subagent ? `[${ev.subagent}] ` : '';
-    det.firstChild.textContent = `${icon} ${sub}${ev.title || ev.tool_name || 'tool'}`;
+    const title = `${sub}${ev.title || ev.tool_name || 'tool'}`;
+    det.firstChild.textContent = `${icon} ${title.replace(/\s+/g, ' ')}`;
+    det.classList.toggle('failed', ev.status === 'failed');
     const locs = (ev.locations || []).map((l) => l.path + (l.line ? `:${l.line}` : '')).join('\n');
-    det.lastChild.textContent = locs;
-    det.lastChild.classList.toggle('hidden', !locs);
+    det.lastChild.textContent = locs ? `${title}\n\n${locs}` : title;
   }
 
   function flushTranscript() {
@@ -1119,6 +1116,12 @@
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.onclick = () => switchTab(btn.dataset.tab);
   });
+
+  // A run of actions shows its last ones; the chip shows them all.
+  $('btn-actions').onclick = () => {
+    const all = $('transcript').classList.toggle('all-actions');
+    $('btn-actions').textContent = all ? '⚙ all' : '⚙ last';
+  };
 
   $('transcript').addEventListener('scroll', () => {
     const el = $('transcript');
