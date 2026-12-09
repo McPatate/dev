@@ -6,6 +6,7 @@ mod handover;
 mod isolation;
 mod mcp;
 mod messages;
+mod mirror;
 mod notify;
 mod peers;
 mod plugins;

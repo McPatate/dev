@@ -28,6 +28,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
+use crate::mirror;
 use crate::remote::IDLE_TIMEOUT;
 use crate::state::{Daemon, Outbox, Outgoing, lock};
 use crate::wire::{self, RpcError};
@@ -91,6 +92,8 @@ struct State {
 pub struct Peers {
     config: Option<PathBuf>,
     tokens: PathBuf,
+    /// Where each peer's conversations are mirrored, see [`crate::mirror`].
+    mirrors: PathBuf,
     state: Mutex<State>,
 }
 
@@ -99,6 +102,7 @@ impl Peers {
         Self {
             config,
             tokens: state_dir.join("peers"),
+            mirrors: state_dir.join("mirrors"),
             state: Mutex::default(),
         }
     }
@@ -356,7 +360,7 @@ async fn watch(daemon: Arc<Daemon>, name: String, target: Target) {
             Ok(mut socket) => {
                 daemon.peers.set_link(&daemon, &name, Link::Connected);
                 retry = RETRY_MIN;
-                while socket.incoming.recv().await.is_some() {}
+                mirror::follow(&daemon.peers.mirrors.join(&name), &mut socket).await;
                 "the connection closed".to_owned()
             }
             Err(error) => error.to_string(),
@@ -435,9 +439,9 @@ async fn run_relay(
 }
 
 /// A WebSocket connection to a peer. It closes when dropped.
-struct Socket {
+pub struct Socket {
     /// The text messages of the peer; closed with the connection.
-    incoming: mpsc::UnboundedReceiver<String>,
+    pub incoming: mpsc::UnboundedReceiver<String>,
     frames: mpsc::UnboundedSender<Vec<u8>>,
     mask: Mask,
     tasks: [AbortHandle; 2],
@@ -556,7 +560,7 @@ impl Socket {
         })
     }
 
-    fn send(&mut self, text: &str) {
+    pub fn send(&mut self, text: &str) {
         let frame = encode_frame(OP_TEXT, text.as_bytes(), Some(self.mask.next()));
         let _ = self.frames.send(frame);
     }

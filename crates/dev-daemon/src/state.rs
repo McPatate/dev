@@ -234,6 +234,11 @@ impl Daemon {
         store::dir(&self.sessions, &store::spelling(&self.sessions, path))
     }
 
+    /// The path the conversation of the root at `path` is stored for.
+    pub fn spelled(&self, path: &Path) -> PathBuf {
+        store::spelling(&self.sessions, path)
+    }
+
     /// The roots with a stored conversation.
     pub fn stored_roots(&self) -> Vec<store::StoredRoot> {
         store::roots(&self.sessions)

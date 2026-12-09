@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -883,9 +883,142 @@ fn escape(root: &Path) -> OsString {
     OsString::from_vec(name)
 }
 
+/// What [`tail`] read of a stored conversation.
+#[derive(Default)]
+pub struct Tail {
+    /// The stored updates after the `seq` asked, oldest first.
+    pub updates: Vec<Value>,
+    /// The `seq` of the last one, else the one asked.
+    pub seq: u64,
+    /// Where the line of [`Tail::seq`] starts in the transcript, for the next call.
+    pub at: u64,
+}
+
+/// The whole lines of `bytes`, each with where it starts.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let length = bytes[start..].iter().position(|&byte| byte == b'\n')?;
+        let line = (start as u64, &bytes[start..start + length]);
+        start += length + 1;
+        Some(line)
+    })
+}
+
+fn seq_of(update: &Value) -> Option<u64> {
+    update["seq"].as_u64()
+}
+
+/// The updates stored after `seq` for the conversation in `dir` of `root`,
+/// for another daemon that mirrors it. Nothing is written, so it may be read
+/// while the conversation goes on: a line being appended is left for the next
+/// call, as is a message still being streamed, which is stored once whole.
+///
+/// `at` is where the line of `seq` started when a call last told it. While
+/// it still does, only what follows is read; the transcript was rotated or
+/// rewritten otherwise, and is read whole, with its latest archives if it
+/// starts after `seq`.
+pub fn tail(dir: &Path, root: &Path, seq: u64, at: u64) -> io::Result<Tail> {
+    let unchanged = Tail {
+        updates: Vec::new(),
+        seq,
+        at,
+    };
+    let mut file = match File::open(dir.join(TRANSCRIPT)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(unchanged),
+        Err(error) => return Err(error),
+    };
+    if seq > 0 && file.seek(SeekFrom::Start(at)).is_ok() {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut read = lines(&bytes).map(|(start, line)| (start, serde_json::from_slice(line)));
+        if let Some((_, Ok(known))) = read.next()
+            && seq_of(&known) == Some(seq)
+        {
+            let mut tail = unchanged;
+            for (start, update) in read {
+                let Ok(update) = update else { continue };
+                tail.seq = seq_of(&update).unwrap_or(tail.seq);
+                tail.at = at + start;
+                tail.updates.push(update);
+            }
+            return Ok(tail);
+        }
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let live: Vec<(u64, Value)> = lines(&bytes)
+        .filter_map(|(start, line)| Some((start, serde_json::from_slice(line).ok()?)))
+        .collect();
+    let first = live.first().and_then(|(_, update)| seq_of(update));
+    let mut tail = unchanged;
+    tail.at = live.last().map_or(0, |(start, _)| *start);
+    if first.is_none_or(|first| first > seq + 1) {
+        let archives = fs::read(dir.join(META))
+            .ok()
+            .and_then(|meta| serde_json::from_slice::<Meta>(&meta).ok())
+            .map(|meta| meta.saved.archives)
+            .unwrap_or_default();
+        tail.updates = Store::at(dir.to_path_buf(), root).archived(&archives, first);
+    }
+    tail.updates
+        .extend(live.into_iter().map(|(_, update)| update));
+    tail.updates
+        .retain(|update| seq_of(update).is_some_and(|stored| stored > seq));
+    tail.seq = tail.updates.last().and_then(seq_of).unwrap_or(seq);
+    Ok(tail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tail_reads_what_follows_and_survives_a_rewrite() {
+        let state = std::env::temp_dir().join(format!("dev-store-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        let root = Path::new("/r");
+        let dir = dir(&state.join(SESSIONS), root);
+        let mut store = Store::at(dir.clone(), root);
+        let mut saved = Saved::default();
+        let update = |seq: u64| serde_json::json!({ "kind": "note", "text": "n", "seq": seq });
+        let seqs = |tail: &Tail| tail.updates.iter().filter_map(seq_of).collect::<Vec<_>>();
+
+        assert!(tail(&dir, root, 0, 0).unwrap().updates.is_empty());
+        for seq in 1..=3 {
+            store.append(seq, &saved, &update(seq));
+        }
+        let first = tail(&dir, root, 0, 0).unwrap();
+        assert_eq!((seqs(&first), first.seq), (vec![1, 2, 3], 3));
+        let none = tail(&dir, root, first.seq, first.at).unwrap();
+        assert_eq!((seqs(&none), none.seq, none.at), (vec![], 3, first.at));
+
+        // A line being appended is left for the next call.
+        store.append(4, &saved, &update(4));
+        let mut torn = OpenOptions::new()
+            .append(true)
+            .open(dir.join(TRANSCRIPT))
+            .unwrap();
+        torn.write_all(br#"{"kind":"note","se"#).unwrap();
+        let next = tail(&dir, root, first.seq, first.at).unwrap();
+        assert_eq!((seqs(&next), next.seq), (vec![4], 4));
+        torn.write_all(b"q\":5}\n").unwrap();
+        let next = tail(&dir, root, next.seq, next.at).unwrap();
+        assert_eq!((seqs(&next), next.seq), (vec![5], 5));
+
+        // Rotated: the transcript starts again from the entries retained, and
+        // what a mirror that was behind missed is in the archive.
+        let log = [update(5), update(6)];
+        store.rotate(6, &mut saved, log.iter());
+        store.append(7, &saved, &update(7));
+        let rotated = tail(&dir, root, next.seq, next.at).unwrap();
+        assert_eq!((seqs(&rotated), rotated.seq), (vec![6, 7], 7));
+        let behind = tail(&dir, root, 2, first.at).unwrap();
+        assert_eq!(seqs(&behind), vec![3, 4, 5, 6, 7]);
+        let _ = fs::remove_dir_all(&state);
+    }
 
     #[test]
     fn unreadable_preferences_are_none() {

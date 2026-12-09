@@ -178,6 +178,77 @@ fn a_peer_that_goes_away_fails_its_requests_and_is_reached_again() {
     );
 }
 
+/// The updates mirrored on `mac` for the main session of `home`'s repo, once
+/// `done` holds of them.
+fn mirrored(pair: &Pair, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let sessions = pair.mac.dir.join("mirrors/home/sessions");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let updates: Vec<Value> = std::fs::read_dir(&sessions)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|root| std::fs::read_to_string(root.path().join("transcript.jsonl")).ok())
+            .flat_map(|transcript| {
+                transcript
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect::<Vec<Value>>()
+            })
+            .collect();
+        if done(&updates) {
+            return updates;
+        }
+        assert!(Instant::now() < deadline, "not mirrored: {updates:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn ended(updates: &[Value]) -> usize {
+    updates.iter().filter(|u| u["kind"] == "turn_ended").count()
+}
+
+#[test]
+fn a_peer_s_conversation_is_mirrored_and_outlives_it() {
+    let mut pair = Pair::new("peer-mirror");
+    pair.linked("connected");
+    let home_root = std::fs::canonicalize(&pair.home.repo).unwrap();
+    let home_root = home_root.to_str().unwrap();
+
+    // A turn nobody on mac asked for or follows is mirrored all the same.
+    let mut at_home = pair.home.client();
+    at_home.call("dev/subscribe", json!({ "root": home_root }));
+    at_home.turn(json!({ "root": home_root, "raw": true, "note": "first, at home" }));
+    let first = mirrored(&pair, |updates| ended(updates) == 1);
+    assert_eq!(first[0]["kind"], "turn_started");
+    assert_eq!(first[0]["note"], "first, at home");
+    assert!(first.iter().any(|u| {
+        u["kind"] == "message"
+            && u["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("ECHO:first, at home"))
+    }));
+    let seqs: Vec<u64> = first.iter().map(|u| u["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+
+    // Home dies: what was mirrored stays. Back, it is followed from there on.
+    drop(at_home);
+    pair.home.daemon.0.kill().unwrap();
+    pair.home.daemon.0.wait().unwrap();
+    pair.linked("unreachable");
+    assert_eq!(mirrored(&pair, |_| true), first);
+
+    pair.home.daemon = spawn_daemon(&pair.home.socket, "", None, &pair.home.env);
+    let mut at_home = pair.home.client();
+    at_home.call("dev/subscribe", json!({ "root": home_root }));
+    at_home.turn(json!({ "root": home_root, "raw": true, "note": "second, after the outage" }));
+    let both = mirrored(&pair, |updates| ended(updates) == 2);
+    assert_eq!(both[..first.len()], first[..]);
+    assert!(both.iter().any(|u| u["note"] == "second, after the outage"));
+    let seqs: Vec<u64> = both.iter().map(|u| u["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+}
+
 #[test]
 fn a_peer_that_refuses_the_token_is_unreachable() {
     let pair = Pair::new("peer-token");

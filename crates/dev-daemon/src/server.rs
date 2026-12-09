@@ -14,6 +14,7 @@ use crate::changes;
 use crate::contexts::{self, comments, poll, review as pr};
 use crate::conversation::Conversation;
 use crate::messages;
+use crate::mirror;
 use crate::peers;
 use crate::session;
 use crate::sessions;
@@ -649,6 +650,8 @@ async fn handle(
             } = parse(params)?;
             daemon.plugins.forget(&plugin, &harness)?
         }
+        "dev/mirror/sessions" => mirror::sessions(daemon),
+        "dev/mirror/tail" => mirror::tail(daemon, parse(params)?).await?,
         "dev/peers" => daemon.peers.list(),
         "dev/peers/reload" => daemon.peers.reload(daemon),
         "dev/remote/status" => {
