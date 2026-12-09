@@ -86,6 +86,23 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub compacts: BTreeMap<String, bool>,
+    /// The context's size and the cost as the agent last told them, for a
+    /// session whose agent is not running.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub usage: Option<Value>,
+    /// The session's options (model, effort…) as its agent last listed them:
+    /// what is shown, and what a value is checked against, while the agent is
+    /// not running.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub config: Option<Vec<Value>>,
     /// The session's name; the main session has none: it is `main`.
     #[serde(
         default,

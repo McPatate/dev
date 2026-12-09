@@ -470,6 +470,8 @@ impl Conversation {
             name,
             id,
             seq: loaded.seq,
+            usage: loaded.saved.usage.clone(),
+            config: loaded.saved.config.clone(),
             saved: loaded.saved,
             ..ConversationState::default()
         };
@@ -1738,6 +1740,8 @@ impl ConversationState {
     }
 
     pub fn save(&mut self) {
+        self.saved.usage.clone_from(&self.usage);
+        self.saved.config.clone_from(&self.config);
         if let Some(store) = &mut self.store {
             store.save(self.seq, &self.saved);
         }
@@ -1836,6 +1840,7 @@ impl ConversationState {
         if self.usage.as_ref() != Some(&usage) {
             self.broadcast_update(root, update);
             self.usage = Some(usage);
+            self.save();
         }
     }
 
@@ -1850,6 +1855,7 @@ impl ConversationState {
             json!({ "kind": "config", "options": options.clone() }),
         );
         self.config = Some(options);
+        self.save();
         true
     }
 

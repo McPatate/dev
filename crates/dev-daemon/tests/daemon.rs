@@ -646,7 +646,10 @@ fn conversation_survives_a_restart() {
     let after = subscribe(&fixture);
     assert_eq!(
         after["session"],
-        json!({ "agent": "custom", "state": "idle", "turns": 1, "subagents": [], "review": 1, "review_files": 1 })
+        json!({
+            "agent": "custom", "state": "idle", "turns": 1, "subagents": [],
+            "usage": before["session"]["usage"], "review": 1, "review_files": 1
+        })
     );
     assert_eq!(after["events"], before["events"]);
     assert_eq!(
@@ -1582,7 +1585,7 @@ fn review_needs_a_git_work_tree() {
 }
 
 #[test]
-fn usage_is_kept_live_but_not_logged() {
+fn usage_is_kept_but_not_logged() {
     let mut fixture = Fixture::new("usage");
     let root = fixture.root().to_owned();
     let mut client = fixture.client();
@@ -1604,7 +1607,10 @@ fn usage_is_kept_live_but_not_logged() {
 
     fixture.restart(false);
     let restarted = subscribe(&fixture);
-    assert!(restarted["session"].get("usage").is_none(), "{restarted}");
+    assert_eq!(
+        restarted["session"]["usage"], usage,
+        "kept for a session not running"
+    );
     let sessions = fixture.dir.join("sessions");
     for entry in std::fs::read_dir(&sessions).unwrap() {
         let transcript = std::fs::read_to_string(entry.unwrap().path().join("transcript.jsonl"));
@@ -2209,8 +2215,33 @@ fn preferences_apply_to_new_and_resumed_sessions() {
         [options("opus", Some("max"))]
     );
 
+    // Before its agent runs again, the session tells its options and its
+    // context as they were last known, and takes a value among those listed.
     fixture.restart(false);
     let mut client = fixture.client();
+    let session = subscribe(&fixture)["session"].clone();
+    assert_eq!(session["config"], options("opus", Some("max")), "{session}");
+    assert!(
+        session["usage"]["used"]
+            .as_u64()
+            .is_some_and(|used| used > 0),
+        "{session}"
+    );
+    let response = set_config(&mut client, &root, "effort", "nope");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown value"),
+        "{response}"
+    );
+    let response = set_config(&mut client, &root, "effort", "high");
+    assert_eq!(response["result"], json!({}), "{response}");
+    assert_eq!(
+        subscribe(&fixture)["session"]["config"],
+        options("opus", Some("high"))
+    );
+    set_config(&mut client, &root, "effort", "max");
     let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "second" }));
     let live = updates(&notifications);
     assert!(thought(&live).ends_with(" (resumed)"), "{live:?}");
@@ -2338,7 +2369,7 @@ fn top_shows_what_runs_now() {
     client.call("dev/subscribe", json!({ "root": root }));
     let top = self::top(&mut client);
     assert_eq!(top["turns"], 1);
-    lacks(&top, &["pid", "cpu", "rss", "usage", "cost"]);
+    lacks(&top, &["pid", "cpu", "rss"]);
 
     let send = client.send(
         "dev/send",
