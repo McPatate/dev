@@ -1,6 +1,7 @@
 //! `dev`: watch what dev-daemon's agents are doing from a terminal.
 
 mod mcp;
+mod peer;
 mod plugins;
 mod remote;
 mod render;
@@ -44,6 +45,9 @@ usage: dev ps
                          [--webhook URL|--clear-webhook] [--min-turn-secs SECS] [--test]
        dev remote service <install|uninstall|print>
        dev --remote URL <ps|top|logs|review|...>
+       dev peer [list]
+       dev peer add NAME URL [--prefer]
+       dev peer remove NAME
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -85,6 +89,17 @@ commands:
           prompt, unless it is connected already (--force runs it anyway, to
           refresh what it installed); forget makes a declined offer, or the line saying the
           plugin is unsupported, come again
+  remote  what dev-daemon serves to other devices: its requests over a
+          WebSocket and a web app for a phone, behind a token. enable makes
+          it listen on HOST:PORT (127.0.0.1:7420 by default; --url is the
+          address other devices reach it at) and prints the URL that pairs a
+          device, as a QR code too; notify sets where a turn that waits for
+          a permission, or ends with nobody there, is announced; service
+          installs the daemon as a service of the user's that is always up
+  peer    the daemons of other hosts this one reaches, with whether each is
+          reachable. add declares one, from the pair URL its `dev remote`
+          prints (--prefer: new work goes there while it is reachable), and
+          remove forgets it. A workspace of a peer is named dev://NAME/PATH
 
 A workspace has a main session, named main, and may have others, each named
 with one word (oak, cedar) or as the user renamed it. Each subagent gets a
@@ -120,6 +135,7 @@ enum Command {
     Mcp,
     Plugins(plugins::Plugins),
     Remote(remote::RemoteCmd),
+    Peer(peer::Peer),
 }
 
 fn main() -> ExitCode {
@@ -143,6 +159,7 @@ fn main() -> ExitCode {
         Command::Mcp => mcp::serve(),
         Command::Plugins(command) => plugins::run(command),
         Command::Remote(command) => remote::run(command),
+        Command::Peer(command) => peer::run(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -229,6 +246,7 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
         Some("plugins") => plugins::parse(rest).map(Command::Plugins),
         Some("remote") => remote::parse(rest).map(Command::Remote),
+        Some("peer") => peer::parse(rest).map(Command::Peer),
         Some("review") => {
             let mut project = None;
             let mut rest = rest.into_iter();

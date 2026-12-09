@@ -1,0 +1,235 @@
+//! Two daemons, one a peer of the other: the requests relayed to the peer,
+//! what it sends back, and the peer going away.
+
+mod common;
+
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::{Value, json};
+
+/// Runs the `dev` CLI against the daemon of `fixture`: whether it succeeded,
+/// and what it printed.
+fn dev(fixture: &Fixture, args: &[&str]) -> (bool, String) {
+    let out = Command::new(dev_cli())
+        .args(args)
+        .env("DEV_SOCKET", &fixture.socket)
+        .env("DEV_CONFIG", fixture.dir.join("config.toml"))
+        .env_remove("DEV_REMOTE")
+        .env_remove("DEV_REMOTE_TOKEN")
+        .output()
+        .unwrap();
+    let printed = if out.status.success() {
+        out.stdout
+    } else {
+        out.stderr
+    };
+    (out.status.success(), String::from_utf8(printed).unwrap())
+}
+
+const TOKEN: &str = "peer-token-0123456789abcdef";
+
+/// `home`, whose remote control listens, and `mac`, which has it as a peer.
+struct Pair {
+    home: Fixture,
+    mac: Fixture,
+    /// The repo of `home` as `mac`'s clients name it.
+    root: String,
+}
+
+impl Pair {
+    fn new(tag: &str) -> Self {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let bind = format!("127.0.0.1:{port}");
+        let home = Fixture::with_env(
+            &format!("{tag}-home"),
+            "",
+            &[("DEV_REMOTE_BIND", &bind), ("DEV_REMOTE_TOKEN", TOKEN)],
+        );
+        let mac = Fixture::new(&format!("{tag}-mac"));
+        let (added, out) = dev(
+            &mac,
+            &[
+                "peer",
+                "add",
+                "home",
+                &format!("http://{bind}/#t={TOKEN}"),
+                "--prefer",
+            ],
+        );
+        assert!(added, "{out}");
+        assert_eq!(out, format!("home: ws://{bind}\n"));
+        let repo = std::fs::canonicalize(&home.repo).unwrap();
+        let root = format!("dev://home{}", repo.display());
+        Self { home, mac, root }
+    }
+
+    /// Waits for `mac` to see `home` in the state `wanted`.
+    fn linked(&self, wanted: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let peer = self.mac.client().call("dev/peers", json!({}))["peers"][0].clone();
+            if peer["state"] == wanted {
+                return peer;
+            }
+            assert!(Instant::now() < deadline, "home never got {wanted}: {peer}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn a_turn_runs_on_a_peer_as_on_this_daemon() {
+    let pair = Pair::new("peer-turn");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+
+    let subscribed = client.call("dev/subscribe", json!({ "root": pair.root }));
+    assert_eq!(subscribed["events"], json!([]));
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": pair.root, "raw": true, "note": "over to home" }),
+    );
+    let permission = client.permission();
+    assert_eq!(permission["root"], pair.root.as_str());
+    assert_eq!(permission["host"], "home");
+    client.allow(&permission);
+    let sent = client.response(send);
+    assert!(sent.get("error").is_none(), "{sent}");
+
+    let started = client.find(|m| m["params"]["update"]["kind"] == "turn_started");
+    assert_eq!(started["params"]["root"], pair.root.as_str());
+    assert_eq!(started["params"]["host"], "home");
+    let echoed = client.update(|u| {
+        u["kind"] == "message" && u["text"].as_str().is_some_and(|t| t.contains("ECHO:"))
+    });
+    assert!(echoed["text"].as_str().unwrap().contains("over to home"));
+    client.update(|u| u["kind"] == "turn_ended");
+
+    // The turn ran on home, in its repo, and nowhere on mac.
+    assert!(pair.home.repo.join("agent_output.txt").exists());
+    assert!(!pair.mac.repo.join("agent_output.txt").exists());
+    let at_home = pair.home.client().call("dev/roots", json!({}));
+    assert_eq!(at_home["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        pair.mac.client().call("dev/roots", json!({}))["roots"],
+        json!([])
+    );
+
+    // A request without a root names its host; the roots come back qualified.
+    let roots = client.call("dev/roots", json!({ "host": "home" }));
+    assert_eq!(roots["roots"][0]["root"], pair.root.as_str());
+
+    let unknown = client.call_raw("dev/roots", json!({ "host": "nowhere" }));
+    assert_eq!(
+        unknown["error"]["message"],
+        "there is no peer named nowhere"
+    );
+}
+
+#[test]
+fn a_peer_that_goes_away_fails_its_requests_and_is_reached_again() {
+    let mut pair = Pair::new("peer-lost");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+    client.call("dev/subscribe", json!({ "root": pair.root }));
+
+    // A turn that waits on its permission, then home dies under it.
+    let send = client.send(
+        "dev/send",
+        json!({ "root": pair.root, "raw": true, "note": "never answered" }),
+    );
+    client.permission();
+    pair.home.daemon.0.kill().unwrap();
+    pair.home.daemon.0.wait().unwrap();
+
+    let failed = client.response(send);
+    let why = failed["error"]["message"].as_str().unwrap();
+    assert!(why.starts_with("home is unreachable"), "{why}");
+    let lost = client.find(|m| m["method"] == "dev/peer/lost");
+    assert_eq!(lost["params"]["host"], "home");
+    assert_eq!(pair.linked("unreachable")["name"], "home");
+
+    // Asked while home is down: refused at once, mac itself unaffected.
+    let down = client.call_raw("dev/roots", json!({ "host": "home" }));
+    assert!(
+        down["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("home is unreachable")
+    );
+    assert_eq!(client.call("dev/roots", json!({}))["roots"], json!([]));
+
+    pair.home.daemon = spawn_daemon(&pair.home.socket, "", None, &pair.home.env);
+    pair.linked("connected");
+    let again = client.call("dev/subscribe", json!({ "root": pair.root }));
+    let events = again["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["note"] == "never answered"),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_peer_that_refuses_the_token_is_unreachable() {
+    let pair = Pair::new("peer-token");
+    pair.linked("connected");
+    std::fs::write(pair.mac.dir.join("peers/home.token"), "not-the-token\n").unwrap();
+    pair.mac.client().call("dev/peers/reload", json!({}));
+    let peer = pair.linked("unreachable");
+    assert!(
+        peer["error"]
+            .as_str()
+            .unwrap()
+            .contains("refused the token"),
+        "{peer}"
+    );
+}
+
+#[test]
+fn peers_are_declared_listed_and_removed_from_the_command_line() {
+    let pair = Pair::new("peer-cli");
+    pair.linked("connected");
+    let token = pair.mac.dir.join("peers/home.token");
+    assert_eq!(
+        std::fs::read_to_string(&token).unwrap(),
+        format!("{TOKEN}\n")
+    );
+    assert_eq!(
+        token.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let config = std::fs::read_to_string(pair.mac.dir.join("config.toml")).unwrap();
+    assert!(!config.contains(TOKEN), "{config}");
+
+    let (listed, out) = dev(&pair.mac, &["peer"]);
+    assert!(listed, "{out}");
+    assert!(out.starts_with("home  ws://127.0.0.1:"), "{out}");
+    assert!(out.ends_with("  connected, preferred\n"), "{out}");
+
+    let (added, out) = dev(&pair.mac, &["peer", "add", "work", "ws://127.0.0.1:1"]);
+    assert!(!added);
+    assert!(out.contains("has no token"), "{out}");
+    let (added, out) = dev(&pair.mac, &["peer", "add", "a/b", "ws://127.0.0.1:1/#t=x"]);
+    assert!(!added);
+    assert!(out.contains("a peer's name is"), "{out}");
+
+    let (removed, out) = dev(&pair.mac, &["peer", "remove", "home"]);
+    assert!(removed, "{out}");
+    assert!(!token.exists());
+    assert_eq!(
+        pair.mac.client().call("dev/peers", json!({}))["peers"],
+        json!([])
+    );
+    let (removed, out) = dev(&pair.mac, &["peer", "remove", "home"]);
+    assert!(!removed);
+    assert!(out.contains("there is no peer named home"), "{out}");
+}

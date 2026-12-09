@@ -211,7 +211,7 @@ pub fn run(cmd: RemoteCmd) -> Result<()> {
             prevent_sleep,
             no_qr,
         } => {
-            edit_config(|remote| {
+            edit_config("remote", |remote| {
                 remote["bind"] = value(bind);
                 if let Some(url) = url {
                     remote["url"] = value(url);
@@ -224,7 +224,7 @@ pub fn run(cmd: RemoteCmd) -> Result<()> {
             status(no_qr)
         }
         RemoteCmd::Disable => {
-            edit_config(|remote| {
+            edit_config("remote", |remote| {
                 remote.remove("bind");
             })?;
             reload_if_running()?;
@@ -379,7 +379,7 @@ fn run_notify(args: NotifyArgs) -> Result<()> {
         || args.always_notify.is_some();
 
     if changed_cfg {
-        edit_config(|remote| {
+        edit_config("remote", |remote| {
             let notify = remote
                 .entry("notify")
                 .or_insert(Item::Table(Table::new()))
@@ -613,7 +613,8 @@ fn deactivate_service(unit_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn edit_config(mutate: impl FnOnce(&mut Table)) -> Result<()> {
+/// Rewrites the table `name` of dev's config file, which is made if need be.
+pub fn edit_config(name: &str, mutate: impl FnOnce(&mut Table)) -> Result<()> {
     let path = dev_socket::config_path()?;
     let existing = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -623,12 +624,12 @@ fn edit_config(mutate: impl FnOnce(&mut Table)) -> Result<()> {
     let mut doc: DocumentMut = existing
         .parse()
         .with_context(|| format!("cannot parse {}", path.display()))?;
-    let remote = doc
-        .entry("remote")
+    let table = doc
+        .entry(name)
         .or_insert(Item::Table(Table::new()))
         .as_table_mut()
-        .ok_or_else(|| anyhow!("[remote] in {} is not a table", path.display()))?;
-    mutate(remote);
+        .ok_or_else(|| anyhow!("[{name}] in {} is not a table", path.display()))?;
+    mutate(table);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -647,7 +648,8 @@ fn reload_if_running() -> Result<()> {
     Ok(())
 }
 
-fn token_file_path() -> Result<PathBuf> {
+/// The daemon's state directory, made if need be.
+pub fn state_dir() -> Result<PathBuf> {
     let sock = dev_socket::socket_path()?;
     let parent = sock
         .parent()
@@ -656,7 +658,11 @@ fn token_file_path() -> Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(parent)?;
-    Ok(parent.join("remote.token"))
+    Ok(parent.to_path_buf())
+}
+
+fn token_file_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("remote.token"))
 }
 
 fn write_fresh_token(path: &Path) -> Result<String> {
