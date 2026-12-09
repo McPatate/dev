@@ -121,8 +121,13 @@ function M.tree(buf)
   return root
 end
 
+--- The workspace of a peer the editor is in (see `dev.peers`): the conversation root of every
+--- buffer but dev's own, whose files are here.
+---@type string?
+M.pinned = nil
+
 --- The conversation root of `buf` (default: current buffer): the home of the workspace of its
---- tree.
+--- tree, unless the editor is in a workspace of a peer.
 function M.root(buf)
   if buf == nil or buf == 0 then
     buf = api.nvim_get_current_buf()
@@ -130,6 +135,9 @@ function M.root(buf)
   local fixed = vim.b[buf].dev_root
   if fixed then
     return fixed
+  end
+  if M.pinned then
+    return M.pinned
   end
   return M.home(M.tree(buf))
 end
@@ -369,7 +377,8 @@ function M.config()
     cmd = { "dev-ls" },
     root_dir = function(buf, on_dir)
       if M.is_file_buf(buf) and runnable(vim.lsp.config.dev.cmd) then
-        on_dir(M.root(buf))
+        -- Its files are here whatever workspace the editor is in.
+        on_dir(M.home(M.tree(buf)))
       end
     end,
     handlers = {

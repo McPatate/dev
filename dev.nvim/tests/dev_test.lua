@@ -77,7 +77,7 @@ end
 local selects = { agent = 0, permission = {} }
 local open_selects, overlapped = 0, false
 vim.ui.select = function(items, opts, cb)
-  if opts.kind and (opts.kind:match("^dev%.session") or opts.kind == "dev.rules") then
+  if opts.kind and (opts.kind:match("^dev%.session") or opts.kind == "dev.rules" or opts.kind == "dev.peers") then
     -- Answers what `selects.session(items, opts)` returns, the items shown in `selects.session_shown`.
     selects.session_shown = { prompt = opts.prompt, items = vim.tbl_map(opts.format_item or tostring, items) }
     cb(selects.session and selects.session(items, opts))
@@ -5246,6 +5246,31 @@ test("the landing page: centred, what fits, out of the buffer and jump lists, go
   eq(false, vim.api.nvim_buf_is_valid(buf), "wiped")
   ok(not vim.api.nvim_win_is_valid(win), "its window is closed: the file has its own")
   vim.cmd("tabclose")
+end)
+
+test("a workspace of a peer: picked, its conversation shows and the editor's commands act on it", function()
+  local peers = require("dev.peers")
+  eq({ "home", "/srv/proj" }, { peers.parse("dev://home/srv/proj") })
+  eq(nil, (peers.parse(root)), "a local one is none")
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(vim.fn.fnameescape(main))
+  local remote = "dev://home/srv/proj"
+  selects.session = function(items)
+    return items[1]
+  end
+  vim.cmd("DevPeer")
+  wait(function()
+    return dev_client.pinned == remote and panel.is_open(remote)
+  end, "its panel: " .. vim.inspect(selects.session_shown))
+  eq({ "home  proj  /srv/proj  idle", "home  a directory there…" }, selects.session_shown.items, "the peer's workspaces")
+  vim.api.nvim_set_current_win(main_win)
+  eq(remote, dev_client.root(), "the commands of a file buffer act there")
+  eq(root, dev_client.home(dev_client.tree()), "its files are here")
+  vim.cmd("DevPeer!")
+  eq(nil, dev_client.pinned)
+  eq(root, dev_client.root(), "back")
+  ok(panel.is_open(root), "the panel shows the local workspace again")
+  selects.session = nil
 end)
 
 test("no deprecated API was called", function()

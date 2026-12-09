@@ -450,6 +450,16 @@ local function pr_of()
 end
 
 local requests = {
+  -- One peer, `home`, with one workspace.
+  ["dev/peers"] = function()
+    return { peers = { { name = "home", url = "ws://home:7420", prefer = true, state = "connected" } } }
+  end,
+  ["dev/roots"] = function(params)
+    if params.host == "home" then
+      return { roots = { { root = "dev://home/srv/proj", name = "proj", state = "idle" } } }
+    end
+    return { roots = {} }
+  end,
   ["dev/review"] = function()
     return list(reviewed)
   end,

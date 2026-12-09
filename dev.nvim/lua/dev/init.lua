@@ -1238,6 +1238,13 @@ local function commands()
   cmd("DevRestart", function(o)
     M.restart(o.bang)
   end, { bang = true, desc = "dev: restart the daemon and the client, asking first while agents are busy" })
+  cmd("DevPeer", function(o)
+    if o.bang then
+      require("dev.peers").leave()
+    else
+      require("dev.peers").pick()
+    end
+  end, { bang = true, desc = "dev: go to a workspace of another host's daemon; with !, back to the local one" })
   cmd("DevTop", top.toggle, { desc = "dev: what every agent is doing" })
   cmd("DevPlugins", function()
     require("dev.plugins").open()

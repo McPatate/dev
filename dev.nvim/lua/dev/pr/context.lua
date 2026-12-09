@@ -567,6 +567,7 @@ function M.switch(target, from)
   if refuse_unsaved("not switching to " .. describe(target)) then
     return false
   end
+  conn.pinned = nil
   local panel = require("dev.panel")
   local had_panel = panel.is_open()
   -- Within a workspace the conversation stays as it is: its view comes back where it was.
