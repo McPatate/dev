@@ -77,7 +77,7 @@ impl Handover {
     }
 }
 
-fn tokens(chars: usize) -> usize {
+pub fn tokens(chars: usize) -> usize {
     chars.div_ceil(CHARS_PER_TOKEN)
 }
 
@@ -127,6 +127,8 @@ pub struct Rendered {
     fork: Option<String>,
     /// The handover is to a session that takes over this one, of the peer named.
     taken: Option<String>,
+    /// The handover is to a session of another host this one is moved to.
+    moved: bool,
 }
 
 /// Renders the main agent's `log` entries after `seq`, for an agent that saw
@@ -238,6 +240,7 @@ pub fn render<'a>(
         delta: seq > 0,
         fork: None,
         taken: None,
+        moved: false,
     })
 }
 
@@ -257,6 +260,14 @@ impl Rendered {
     pub fn taken_over(mut self, peer: &str, from: &str) -> Self {
         self.fork = Some(from.to_owned());
         self.taken = Some(peer.to_owned());
+        self
+    }
+
+    /// It goes to a new session on another host, the session `from` being
+    /// moved there.
+    pub fn moved(mut self, from: &str) -> Self {
+        self.fork = Some(from.to_owned());
+        self.moved = true;
         self
     }
 
@@ -341,6 +352,17 @@ impl Rendered {
                  that session changed in its files on {peer} is not on this host unless it \
                  was pushed: check the state of the files here before building on it. It is \
                  not a request by itself: the user's prompt follows it."
+            );
+            forked.as_str()
+        } else if let (Some(from), true) = (&self.fork, self.moved) {
+            forked = format!(
+                "This conversation was moved to this host from the session \"{from}\" of this \
+                 user on another host, where it stopped. Here is that conversation, for context: \
+                 the user's prompts, the agents' replies and their tool calls, one line each and \
+                 without their output. What that session changed in its files there is not on \
+                 this host unless it was pushed and fetched here: check the state of the files \
+                 here before building on it. It is not a request by itself: the user's prompt \
+                 follows it."
             );
             forked.as_str()
         } else if let Some(from) = &self.fork {

@@ -50,8 +50,8 @@ function M.leave()
 end
 
 --- Makes a workspace on peer `host`, asking its name then the directory the work happens in
---- (made there when it does not exist), and goes to it.
-local function create(host)
+--- (made there when it does not exist), then `cb(root)`.
+local function create(host, cb)
   vim.ui.input({ prompt = ("dev: name of the new workspace on %s: "):format(host) }, function(name)
     name = name and vim.trim(name) or ""
     if name == "" then
@@ -70,7 +70,7 @@ local function create(host)
         if err then
           return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
         end
-        M.open(("dev://%s%s"):format(host, val(made.home)))
+        cb(("dev://%s%s"):format(host, val(made.home)))
       end, true)
     end)
   end)
@@ -116,8 +116,8 @@ function M.local_root()
   return conn.home(conn.tree())
 end
 
---- Picks a workspace of a peer to go to, or makes one there.
-function M.pick()
+--- Asks for a workspace of a peer, one to make there included, then `cb(root)`.
+local function choose(prompt, cb)
   conn.request(M.local_root(), "dev/peers", {}, function(err, res)
     if err then
       local message = err.message or vim.inspect(err)
@@ -135,7 +135,7 @@ function M.pick()
     end
     list(up, function(items)
       require("dev.sessions").choose(items, {
-        prompt = "dev peer workspaces> ",
+        prompt = prompt,
         kind = "dev.peers",
         format_item = function(item)
           if not item.root then
@@ -149,9 +149,86 @@ function M.pick()
         if not item then
           return
         elseif item.root then
-          return M.open(item.root)
+          return cb(item.root)
         end
-        create(item.host)
+        create(item.host, cb)
+      end)
+    end)
+  end, true)
+end
+
+--- Picks a workspace of a peer to go to, or makes one there.
+function M.pick()
+  choose("dev peer workspaces> ", M.open)
+end
+
+--- What of the git tree at `tree` is on this host alone, in words; nil when nothing is, or
+--- when it is no git tree.
+local function unpushed(tree)
+  local function git(...)
+    local out = vim.system({ "git", ... }, { cwd = tree, text = true }):wait()
+    return out.code == 0 and vim.trim(out.stdout) or nil
+  end
+  local status = git("status", "--porcelain")
+  if not status then
+    return nil
+  end
+  local parts = {}
+  local files = status == "" and 0 or #vim.split(status, "\n")
+  if files > 0 then
+    parts[#parts + 1] = ("%d uncommitted file%s"):format(files, files == 1 and "" or "s")
+  end
+  local ahead = git("rev-list", "--count", "@{upstream}..HEAD")
+  if not ahead then
+    parts[#parts + 1] = "a branch that was never pushed"
+  elseif ahead ~= "0" then
+    parts[#parts + 1] = ("%s unpushed commit%s"):format(ahead, ahead == "1" and "" or "s")
+  end
+  return #parts > 0 and table.concat(parts, " and ") or nil
+end
+
+--- Moves the session shown of the local workspace to a workspace of a peer: its conversation
+--- goes ahead of the first prompt of a session there, and the one here says where it went.
+--- The files are git's to move: what is not pushed stays here, which is said first.
+function M.move()
+  if conn.pinned then
+    return notify("in a workspace of a peer: :DevPeer! first, a session of this host is what moves")
+  end
+  local root = M.local_root()
+  local session = require("dev.sessions").current_name(root)
+  local function failed(err)
+    notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+  end
+  conn.request(root, "dev/session/handover", { root = root, session = session }, function(err, handed)
+    if err then
+      return failed(err)
+    end
+    choose(("dev: move %s to> "):format(session), function(dest)
+      local function go()
+        local params = { root = dest, seed = handed.seed, from = handed.from, agent = val(handed.agent) }
+        conn.request(dest, "dev/session/receive", params, function(refused, made)
+          if refused then
+            return failed(refused)
+          end
+          local to = ("%s of %s"):format(val(made.name), M.label(dest))
+          conn.request(root, "dev/session/moved", { root = root, session = session, to = to }, function()
+            M.open(dest)
+            notify(("%s moved: it goes on as %s"):format(session, to))
+          end, true)
+        end, true)
+      end
+      local left = unpushed(conn.tree())
+      if not left then
+        return go()
+      end
+      local prompt = ("dev: %s stay%s on this host. Move the conversation anyway?"):format(
+        left,
+        left:find(" and ", 1, true) and "" or "s"
+      )
+      vim.ui.select({ "move", "cancel" }, { prompt = prompt, kind = "dev.confirm" }, function(choice)
+        if choice == "move" then
+          go()
+        end
       end)
     end)
   end, true)

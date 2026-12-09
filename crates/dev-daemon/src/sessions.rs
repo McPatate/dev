@@ -359,6 +359,118 @@ async fn takeover(
     Ok(conversation)
 }
 
+#[derive(Deserialize)]
+pub struct Receive {
+    /// The conversation of the session moved, as its host handed it over.
+    seed: String,
+    /// What the session was there: `main of /srv/proj`.
+    from: String,
+    agent: Option<String>,
+    name: Option<String>,
+}
+
+/// `dev/session/handover`: the conversation of a session at rest as a session
+/// of another host is to get it ahead of its first prompt, for a move there
+/// (see [`receive`]).
+pub fn handover(
+    daemon: &Daemon,
+    root: &Root,
+    conversation: &Conversation,
+) -> Result<Value, RpcError> {
+    // Before its state is held: the name is read from it.
+    let name = conversation.name();
+    let state = conversation.state();
+    if let Some(busy) = state.at_work() {
+        return Err(RpcError::new(format!("{busy}: it is moved once at rest")));
+    }
+    let rendered = state
+        .render(0, |id| turn::name(daemon, id))
+        .ok_or_else(|| RpcError::new(format!("{name} has no conversation yet: nothing to move")))?;
+    let handover = rendered.moved(&name).bounded(handover::budget());
+    let mut told = handover.estimate();
+    told["session"] = name.as_str().into();
+    told["from"] = format!("{name} of {}", root.path.display()).into();
+    told["agent"] = json!(state.agent());
+    told["seed"] = handover.text.into();
+    Ok(told)
+}
+
+/// `dev/session/receive`: a session of another host goes on here, with its
+/// conversation as that host handed it over (see [`handover`]) ahead of its
+/// first prompt. It is the main session where that one holds nothing and no
+/// name is asked, else a new one.
+pub fn receive(daemon: &Daemon, root: &Arc<Root>, receive: Receive) -> Result<Value, RpcError> {
+    let agent = receive.agent.filter(|agent| {
+        let spec = daemon.registry.get(agent);
+        spec.is_some_and(|spec| registry::is_available(&spec.command[0]))
+    });
+    let main = root.main().clone();
+    let fresh = {
+        let state = main.state();
+        state.render(0, |id| id.to_owned()).is_none() && state.saved.seed.is_none()
+    };
+    let conversation = if fresh && receive.name.is_none() {
+        if let Some(agent) = agent {
+            let mut state = main.state();
+            state.saved.agent = Some(agent);
+            state.save();
+        }
+        main
+    } else {
+        let saved = Saved {
+            agent,
+            preferences: main.state().saved.preferences.clone(),
+            ..Saved::default()
+        };
+        root.create(receive.name.as_deref(), saved)?
+    };
+    let origin = json!({ "how": "moved", "from": receive.from });
+    let text = format!(
+        "moved here from {} on another host: its conversation goes ahead of the first prompt, \
+         ~{} tokens. What it changed in its files there is not here unless it was pushed",
+        receive.from,
+        handover::tokens(receive.seed.chars().count())
+    );
+    seed(&conversation, origin, text, Some(receive.seed));
+    if conversation.name() != MAIN_SESSION {
+        let event =
+            json!({ "kind": "created", "session": conversation.name(), "id": conversation.id() });
+        root.tell_sessions(Some(event));
+    }
+    poll::contexts_changed(daemon);
+    Ok(conversation.entry(false))
+}
+
+#[derive(Deserialize)]
+pub struct Moved {
+    /// Where it goes on: `main of home:/srv/proj`.
+    to: String,
+}
+
+/// `dev/session/moved`: `conversation` goes on on another host. Its transcript
+/// says so, and it is closed, unless it is the main session.
+pub fn moved(
+    root: &Root,
+    conversation: &Arc<Conversation>,
+    moved: Moved,
+) -> Result<Value, RpcError> {
+    if let Some(busy) = conversation.state().at_work() {
+        return Err(RpcError::new(format!("{busy}: it is moved once at rest")));
+    }
+    conversation.push(json!({
+        "kind": "note",
+        "text": format!("moved to {}: the conversation goes on there", moved.to),
+        "moved": { "to": moved.to },
+    }));
+    let closed = conversation.name() != MAIN_SESSION && conversation.stop(false, false).is_ok();
+    if closed {
+        let event =
+            json!({ "kind": "closed", "session": conversation.name(), "id": conversation.id() });
+        root.tell_sessions(Some(event));
+    }
+    Ok(json!({ "closed": closed }))
+}
+
 /// `dev/mirror/supersede`, from a daemon one of whose sessions took over
 /// `conversation`: its transcript says so, and it is closed, what it is at
 /// cancelled. False for the main session, which cannot be closed.

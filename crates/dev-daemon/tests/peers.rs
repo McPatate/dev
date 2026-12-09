@@ -428,6 +428,92 @@ fn the_files_of_a_peer_s_root_are_read_written_and_listed() {
 }
 
 #[test]
+fn a_session_is_moved_to_a_peer_with_its_conversation() {
+    let pair = Pair::new("peer-move");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+    let here = pair.mac.root().to_owned();
+
+    // Nothing to move yet.
+    let empty = client.call_raw("dev/session/handover", json!({ "root": here }));
+    assert_eq!(
+        empty["error"]["message"],
+        "main has no conversation yet: nothing to move"
+    );
+
+    client.call("dev/subscribe", json!({ "root": here }));
+    client.turn(json!({ "root": here, "raw": true, "note": "work on the mac" }));
+    let handed = client.call("dev/session/handover", json!({ "root": here }));
+    assert_eq!(handed["session"], "main");
+    assert_eq!(handed["from"], format!("main of {here}"));
+    let seed = handed["seed"].as_str().unwrap();
+    assert!(seed.contains("User: work on the mac"), "{seed}");
+
+    // Home's main session holds nothing: the conversation goes on in it.
+    let received = client.call(
+        "dev/session/receive",
+        json!({ "root": pair.root, "seed": seed, "from": handed["from"], "agent": handed["agent"] }),
+    );
+    assert_eq!(received["name"], "main");
+    assert_eq!(received["origin"]["how"], "moved");
+    let subscribed = client.call("dev/subscribe", json!({ "root": pair.root }));
+    let events = subscribed["events"].to_string();
+    let note = subscribed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|event| {
+            [&event["update"]["text"], &event["text"]]
+                .into_iter()
+                .find_map(Value::as_str)
+        })
+        .unwrap_or_else(|| panic!("{events}"));
+    assert!(
+        note.starts_with(&format!("moved here from main of {here} on another host")),
+        "{note}"
+    );
+    let send = client.send(
+        "dev/send",
+        json!({ "root": pair.root, "raw": true, "note": "carry on at home" }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    client.response(send);
+    let echoed = client.update(|u| {
+        u["kind"] == "message" && u["text"].as_str().is_some_and(|t| t.contains("ECHO:"))
+    });
+    let prompt = echoed["text"].as_str().unwrap();
+    assert!(
+        prompt.contains("moved to this host from the session \"main\""),
+        "{prompt}"
+    );
+    assert!(prompt.contains("User: work on the mac"), "{prompt}");
+    assert!(prompt.trim_end().ends_with("carry on at home"), "{prompt}");
+    client.update(|u| u["kind"] == "turn_ended");
+
+    // The session moved says where it went; a second one arrives beside main.
+    let moved = client.call(
+        "dev/session/moved",
+        json!({ "root": here, "to": "main of home" }),
+    );
+    assert_eq!(moved["closed"], false);
+    let transcript = pair
+        .mac
+        .client()
+        .call("dev/subscribe", json!({ "root": here }))["events"]
+        .to_string();
+    assert!(
+        transcript.contains("moved to main of home: the conversation goes on there"),
+        "{transcript}"
+    );
+    let again = client.call(
+        "dev/session/receive",
+        json!({ "root": pair.root, "seed": seed, "from": handed["from"] }),
+    );
+    assert_ne!(again["name"], "main");
+}
+
+#[test]
 fn a_peer_that_refuses_the_token_is_unreachable() {
     let pair = Pair::new("peer-token");
     pair.linked("connected");

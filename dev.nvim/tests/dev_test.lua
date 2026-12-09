@@ -5369,6 +5369,36 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   vim.cmd("DevPeer!")
 end)
 
+test(":DevMove moves the session shown to a workspace of a peer, which the editor then is in", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(vim.fn.fnameescape(main))
+  panel.open(root)
+  vim.api.nvim_set_current_win(main_win)
+  local remote = "dev://home/srv/proj"
+  selects.session = function(items)
+    return items[1]
+  end
+  selects.confirm = "move"
+  notifications = {}
+  vim.cmd("DevMove")
+  wait(function()
+    return dev_client.pinned == remote and #messages() >= 2
+  end, "moved: " .. vim.inspect(messages()))
+  eq("dev: move main to> ", selects.session_shown.prompt)
+  eq("dev: main moved: it goes on as main of home:/srv/proj", messages()[#messages()])
+  local handed = received("dev/session/handover")
+  eq({ root = root, session = "main" }, handed[#handed].params)
+  local told = received("dev/session/moved")
+  eq({ root = root, session = "main", to = "main of home:/srv/proj" }, told[#told].params)
+  local there = assert(dev_client.get(remote):request_sync("test/received", {}, 2000)).result
+  local got = vim.tbl_filter(function(m)
+    return m.method == "dev/session/receive"
+  end, there)
+  eq({ root = remote, seed = "SEED", from = "main of " .. root, agent = "opencode" }, got[#got].params)
+  vim.cmd("DevPeer!")
+  selects.session, selects.confirm = nil, nil
+end)
+
 test("no deprecated API was called", function()
   eq({}, deprecations, "vim.deprecate calls")
 end)

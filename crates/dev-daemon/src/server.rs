@@ -470,6 +470,17 @@ async fn handle(
             let root = workspace(daemon, params)?;
             sessions::create(daemon, &root, parse(params)?).await?
         }
+        "dev/session/handover" => {
+            let (root, conversation) = conversation(daemon, params)?;
+            sessions::handover(daemon, &root, &conversation)?
+        }
+        "dev/session/receive" => {
+            sessions::receive(daemon, &workspace(daemon, params)?, parse(params)?)?
+        }
+        "dev/session/moved" => {
+            let (root, conversation) = conversation(daemon, params)?;
+            sessions::moved(&root, &conversation, parse(params)?)?
+        }
         "dev/session/rename" => sessions::rename(&*workspace(daemon, params)?, parse(params)?)?,
         "dev/session/close" => sessions::close(&*workspace(daemon, params)?, parse(params)?)?,
         "dev/session/open" => sessions::open(&*workspace(daemon, params)?, parse(params)?)?,

@@ -462,6 +462,16 @@ local requests = {
     end
     return { roots = {} }
   end,
+  -- A session moved to a peer: handed over here, received there, told here.
+  ["dev/session/handover"] = function(params)
+    return { session = params.session, from = params.session .. " of " .. params.root, agent = "opencode", seed = "SEED" }
+  end,
+  ["dev/session/receive"] = function()
+    return { name = "main", origin = { how = "moved" } }
+  end,
+  ["dev/session/moved"] = function()
+    return { closed = false }
+  end,
   -- The files of the root, as a peer's are read and written; those of the review are there.
   ["dev/file/read"] = function(params)
     local text = remote_files[params.path]
