@@ -315,10 +315,21 @@ local function recent_workspaces(list)
       if files > 0 then
         parts[#parts + 1] = plural(files, "file") .. " to review"
       end
-      out[#out + 1] = { workspace = w, label = table.concat(parts, " · "), at = at }
+      -- The one the editor started in comes first, and says so.
+      local here = context.here()
+      local inside = w.home == here or vim.iter(w.trees):any(function(t)
+        return t.path == here
+      end)
+      if inside then
+        parts[#parts + 1] = "you are here"
+      end
+      out[#out + 1] = { workspace = w, label = table.concat(parts, " · "), at = at, here = inside }
     end
   end
   table.sort(out, function(a, b)
+    if a.here ~= b.here then
+      return a.here
+    end
     return a.at > b.at
   end)
   return vim.list_slice(out, 1, 5)

@@ -420,6 +420,10 @@ end
 return function(requests, notify)
   for method, fn in pairs(handlers) do
     requests[method] = function(params)
+      -- A workspace made on a peer: its own path comes back.
+      if method == "dev/workspace/create" and params.host then
+        return { name = params.name, kind = "adopted", home = "/home/me" .. params.adopt:sub(2) }
+      end
       local s = load()
       if not s then
         if method == "dev/contexts" then

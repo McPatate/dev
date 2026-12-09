@@ -558,9 +558,16 @@ function M.switch(target, from)
   from = from or M.here()
   if target == from then
     here = target
-    -- The editor started there: what it left comes back when the workspace is picked.
+    -- The editor started there: what it left comes back when the workspace is picked; with
+    -- nothing left, its conversation shows.
     if not M.resume() then
-      util.notify("already in " .. describe(target))
+      if require("dev.landing").is_open() then
+        local home = conn.home(target)
+        conn.ensure(home)
+        require("dev.panel").open(home)
+      else
+        util.notify("already in " .. describe(target))
+      end
     end
     return true
   end

@@ -597,8 +597,12 @@ pub fn review(daemon: &Daemon, layout: &Layout) -> Review {
 #[derive(Deserialize)]
 pub struct Create {
     name: String,
-    /// A folder to adopt as its home and first tree.
+    /// A folder to adopt as its home and first tree; `~/` is the home
+    /// directory of the daemon's user.
     adopt: Option<String>,
+    /// With `adopt`: the folder is made when it does not exist.
+    #[serde(default)]
+    make: bool,
     /// With `adopt`, a folder that is no repository but holds clones: its
     /// direct children that are git working trees are its trees.
     #[serde(default)]
@@ -648,7 +652,15 @@ pub async fn create(
                     "adopt a folder, or give a first tree: not both",
                 ));
             }
+            let folder = match (folder.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => Path::new(&home).join(rest).display().to_string(),
+                _ => folder,
+            };
             let path = Path::new(&folder);
+            if create.make && path.is_absolute() && !path.exists() {
+                std::fs::create_dir_all(path)
+                    .map_err(|error| RpcError::new(format!("cannot make {folder}: {error}")))?;
+            }
             if !path.is_absolute() || !path.is_dir() {
                 return Err(RpcError::invalid_params(format!(
                     "{folder} is not an absolute path to a folder"

@@ -5262,7 +5262,7 @@ test("a workspace of a peer: picked, its conversation shows and the editor's com
   wait(function()
     return dev_client.pinned == remote and panel.is_open(remote)
   end, "its panel: " .. vim.inspect(selects.session_shown))
-  eq({ "home  proj  /srv/proj  idle", "home  a directory there…" }, selects.session_shown.items, "the peer's workspaces")
+  eq({ "home  proj  /srv/proj  idle", "home  new workspace…" }, selects.session_shown.items, "the peer's workspaces")
   vim.api.nvim_set_current_win(main_win)
   eq(remote, dev_client.root(), "the commands of a file buffer act there")
   eq(root, dev_client.home(dev_client.tree()), "its files are here")
@@ -5270,6 +5270,27 @@ test("a workspace of a peer: picked, its conversation shows and the editor's com
   eq(nil, dev_client.pinned)
   eq(root, dev_client.root(), "back")
   ok(panel.is_open(root), "the panel shows the local workspace again")
+  -- A new workspace there: its name, then its directory, made there if need be.
+  selects.session = function(items)
+    return items[2]
+  end
+  local ui_input, asked = vim.ui.input, {}
+  vim.ui.input = function(opts, cb)
+    asked[#asked + 1] = { opts.prompt, opts.default }
+    cb(opts.default or "tools")
+  end
+  vim.cmd("DevPeer")
+  wait(function()
+    return dev_client.pinned == "dev://home/home/me/Documents/work/tools"
+  end, "in the workspace made: " .. tostring(dev_client.pinned))
+  vim.ui.input = ui_input
+  eq({
+    { "dev: name of the new workspace on home: " },
+    { "dev: its directory on home: ", "~/Documents/work/tools" },
+  }, asked)
+  local made = received("dev/workspace/create")
+  eq({ host = "home", name = "tools", adopt = "~/Documents/work/tools", make = true }, made[#made].params)
+  vim.cmd("DevPeer!")
   selects.session = nil
 end)
 

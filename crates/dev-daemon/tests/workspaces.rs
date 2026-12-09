@@ -337,6 +337,29 @@ fn trees_and_workspaces_are_removed_without_losing_work() {
 }
 
 #[test]
+fn a_workspace_adopts_a_folder_made_for_it() {
+    let fixture = Fixture::new("ws-make");
+    let mut client = fixture.client();
+    let folder = fixture.dir.join("new/place");
+    let folder = folder.to_str().unwrap();
+    let refused = client.call_raw(
+        "dev/workspace/create",
+        json!({ "name": "place", "adopt": folder }),
+    );
+    let error = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        error.contains("not an absolute path to a folder"),
+        "{error}"
+    );
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "place", "adopt": folder, "make": true }),
+    );
+    assert_eq!(made["kind"], "adopted", "{made}");
+    assert!(std::path::Path::new(made["home"].as_str().unwrap()).is_dir());
+}
+
+#[test]
 fn an_adopted_folder_keeps_its_conversation_and_the_old_wire() {
     let mut fixture = Fixture::new("ws-adopt");
     let root = fixture.root().to_owned();

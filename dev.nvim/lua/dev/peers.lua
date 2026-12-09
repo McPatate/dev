@@ -49,8 +49,35 @@ function M.leave()
   notify("back in the local workspace")
 end
 
+--- Makes a workspace on peer `host`, asking its name then the directory the work happens in
+--- (made there when it does not exist), and goes to it.
+local function create(host)
+  vim.ui.input({ prompt = ("dev: name of the new workspace on %s: "):format(host) }, function(name)
+    name = name and vim.trim(name) or ""
+    if name == "" then
+      return
+    end
+    local opts = { prompt = ("dev: its directory on %s: "):format(host), default = "~/Documents/work/" .. name }
+    vim.ui.input(opts, function(dir)
+      dir = dir and vim.trim(dir) or ""
+      if dir == "" then
+        return
+      elseif not (dir:sub(1, 1) == "/" or dir:sub(1, 2) == "~/") then
+        return notify("an absolute path there is needed, or one under ~/", vim.log.levels.WARN)
+      end
+      local params = { host = host, name = name, adopt = dir, make = true }
+      conn.request(M.local_root(), "dev/workspace/create", params, function(err, made)
+        if err then
+          return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+        end
+        M.open(("dev://%s%s"):format(host, val(made.home)))
+      end, true)
+    end)
+  end)
+end
+
 --- Asks each reachable peer for its workspaces, then `cb(items)`: `{ host, root?, name?, state? }`,
---- one without a root for each peer, to name a directory there.
+--- one without a root for each peer, to make a workspace there.
 local function list(peers, cb)
   local items, waiting = {}, #peers
   local function done()
@@ -60,23 +87,38 @@ local function list(peers, cb)
     end
   end
   for _, p in ipairs(peers) do
-    conn.request(conn.root(), "dev/roots", { host = p.name }, function(err, res)
-      for _, r in ipairs(not err and res and val(res.roots) or {}) do
-        items[#items + 1] = { host = p.name, root = r.root, name = val(r.name), state = val(r.state) }
+    local seen = {}
+    local function add(root, name, state)
+      if not seen[root] then
+        seen[root] = true
+        items[#items + 1] = { host = p.name, root = root, name = name, state = state }
       end
-      items[#items + 1] = { host = p.name }
-      done()
+    end
+    -- The workspaces it has, then the directories with a conversation going on.
+    conn.request(M.local_root(), "dev/workspaces", { host = p.name }, function(_, listed)
+      for _, w in ipairs(listed and val(listed.workspaces) or {}) do
+        add(("dev://%s%s"):format(p.name, w.home), val(w.name))
+      end
+      conn.request(M.local_root(), "dev/roots", { host = p.name }, function(err, res)
+        for _, r in ipairs(not err and res and val(res.roots) or {}) do
+          add(r.root, val(r.name), val(r.state))
+        end
+        items[#items + 1] = { host = p.name }
+        done()
+      end, true)
     end, true)
   end
 end
 
---- Picks a workspace of a peer to go to, or a directory of a peer to start one in.
+--- The local workspace of the current buffer, whatever workspace of a peer the editor is in:
+--- what is asked of the local daemon about its peers goes through its client.
+function M.local_root()
+  return conn.home(conn.tree())
+end
+
+--- Picks a workspace of a peer to go to, or makes one there.
 function M.pick()
-  local here = conn.pinned and conn.root() or nil
-  conn.pinned = nil
-  local root = conn.root()
-  conn.pinned = here
-  conn.request(root, "dev/peers", {}, function(err, res)
+  conn.request(M.local_root(), "dev/peers", {}, function(err, res)
     if err then
       local message = err.message or vim.inspect(err)
       if message:find("unknown method", 1, true) then
@@ -97,7 +139,7 @@ function M.pick()
         kind = "dev.peers",
         format_item = function(item)
           if not item.root then
-            return ("%s  a directory there…"):format(item.host)
+            return ("%s  new workspace…"):format(item.host)
           end
           local _, path = M.parse(item.root)
           local name = item.name and item.name .. "  " or ""
@@ -109,15 +151,7 @@ function M.pick()
         elseif item.root then
           return M.open(item.root)
         end
-        vim.ui.input({ prompt = ("dev: directory on %s: "):format(item.host) }, function(path)
-          path = path and vim.trim(path) or ""
-          if path == "" then
-            return
-          elseif path:sub(1, 1) ~= "/" then
-            return notify("an absolute path there is needed", vim.log.levels.WARN)
-          end
-          M.open(("dev://%s%s"):format(item.host, path))
-        end)
+        create(item.host)
       end)
     end)
   end, true)
