@@ -2631,11 +2631,15 @@ fn compactions_are_logged_with_their_summary() {
         .unwrap()
         .unwrap()
         .path();
+    let archived = fixture
+        .dir
+        .join("archives")
+        .join(stored.file_name().unwrap())
+        .join("main");
     let archives = || {
-        let mut names: Vec<String> = std::fs::read_dir(&stored)
+        let mut names: Vec<String> = std::fs::read_dir(&archived)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.starts_with("transcript-"))
             .collect();
         names.sort();
         names
@@ -2658,8 +2662,12 @@ fn compactions_are_logged_with_their_summary() {
     fixture.restart(true);
     assert_eq!(subscribe(&fixture)["events"], events);
 
+    // A reset archives the transcript too, and replays none of it.
     fixture.client().call("dev/reset", json!({ "root": root }));
-    assert_eq!(archives(), Vec::<String>::new());
+    assert_eq!(archives().len(), 3, "{:?}", archives());
+    assert!(!stored.join("transcript.jsonl").exists());
+    fixture.restart(false);
+    assert_eq!(subscribe(&fixture)["events"], json!([]));
 }
 
 #[test]

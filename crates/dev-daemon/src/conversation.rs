@@ -1206,7 +1206,7 @@ impl Conversation {
             state.log.clear();
             state.unstored = false;
             if let Some(store) = &mut state.store {
-                store.clear(state.seq, &state.saved);
+                store.clear(state.seq, &mut state.saved);
             }
             state.session.take()
         };
@@ -1254,7 +1254,8 @@ impl Conversation {
         self.cancel_handover.notify_waiters();
         self.cancel_permissions();
         if let Some(store) = store {
-            store.remove();
+            let seq = self.state().seq;
+            store.remove(seq);
         }
         self.changed.notify_one();
         Ok(())
@@ -1611,7 +1612,7 @@ impl ConversationState {
             }
             if store.bloated(self.log.len()) {
                 let stored = self.log.len() - usize::from(self.unstored);
-                store.rotate(self.seq, &self.saved, self.log.iter().take(stored));
+                store.rotate(self.seq, &mut self.saved, self.log.iter().take(stored));
             }
         }
         self.log.trim();
@@ -1789,7 +1790,7 @@ impl ConversationState {
         let stored = self.log.len() - usize::from(self.unstored);
         store.rotate(
             self.seq,
-            &self.saved,
+            &mut self.saved,
             self.log.iter().take(stored).skip(from),
         );
     }

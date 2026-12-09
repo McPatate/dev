@@ -5,9 +5,12 @@
 //! no later session takes again.
 //!
 //! A transcript is rotated ([`Store::rotate`]) each time its agent compacts
-//! its context: what was stored becomes the archive
-//! `transcript-<UTC date>-<seq>.jsonl.gz` next to it, and `transcript.jsonl`
-//! starts again at the compaction.
+//! its context: what was stored becomes an archive,
+//! `transcript-<UTC date>-<seq>.jsonl.gz`, and `transcript.jsonl` starts
+//! again at the compaction. Archives go to
+//! `<state dir>/archives/<escaped root>/<main or id>/`, a tree nothing here
+//! ever deletes from: a transcript that is reset or deleted is archived there
+//! too.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -32,6 +35,7 @@ const ARCHIVE: &str = "transcript-";
 /// archives at a time: about what the replay log keeps.
 const ARCHIVED_LINES: usize = 4000;
 const SESSIONS: &str = "sessions";
+const ARCHIVES: &str = "archives";
 /// In `sessions/`: the id last given to a session.
 const LAST: &str = "last";
 
@@ -162,6 +166,13 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub drafts: Vec<Message>,
+    /// The archives of its transcript, oldest first, by file name short of `.gz`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub archives: Vec<String>,
     /// The id last given to a message to it.
     #[serde(
         default,
@@ -415,9 +426,66 @@ pub fn roots(sessions: &Path) -> Vec<StoredRoot> {
     roots.into_values().collect()
 }
 
-/// Deletes what is stored for the root `root` alone, however it was spelled.
+/// Archives the transcripts of the root whose main session is stored in
+/// `main`, before it is deleted.
+fn set_aside(main: &Path) {
+    let others = fs::read_dir(main.join(SESSIONS))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    for dir in std::iter::once(main.to_path_buf()).chain(others) {
+        let seq = fs::read(dir.join(META))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+            .map_or(0, |meta| meta.seq);
+        if let Err(error) = archive(&dir, seq) {
+            tracing::warn!(dir = %dir.display(), "cannot archive the transcript: {error}");
+        }
+    }
+}
+
+/// Where the archives of the conversation stored in `dir` go.
+fn archive_dir(dir: &Path) -> Option<PathBuf> {
+    let named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n == name);
+    let parent = dir.parent()?;
+    // `<state dir>/sessions/<root>/sessions/<id>`, else `<state dir>/sessions/<root>`.
+    let (main, session) = match parent.parent() {
+        Some(main)
+            if named(parent, SESSIONS) && main.parent().is_some_and(|p| named(p, SESSIONS)) =>
+        {
+            (main, dir.file_name()?.to_owned())
+        }
+        _ => (dir, OsString::from(dev_socket::MAIN_SESSION)),
+    };
+    let state = main.parent()?.parent()?;
+    Some(state.join(ARCHIVES).join(main.file_name()?).join(session))
+}
+
+/// Moves the transcript stored in `dir` to its archives, where it is
+/// compressed apart; returns the archive's name, `None` without a transcript.
+fn archive(dir: &Path, seq: u64) -> io::Result<Option<String>> {
+    let transcript = dir.join(TRANSCRIPT);
+    if !transcript.exists() {
+        return Ok(None);
+    }
+    let archives = archive_dir(dir).ok_or_else(|| io::Error::other("no place for archives"))?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&archives)?;
+    let name = format!("{ARCHIVE}{}-{seq}.jsonl", stamp(crate::state::now()));
+    let archive = archives.join(&name);
+    fs::rename(&transcript, &archive)?;
+    compress(archive);
+    Ok(Some(name))
+}
+
+/// Deletes what is stored for the root `root` alone, however it was spelled;
+/// its transcripts are archived.
 pub fn remove_root(sessions: &Path, root: &Path) {
     let stored = dir(sessions, &spelling(sessions, root));
+    set_aside(&stored);
     if let Err(error) = fs::remove_dir_all(&stored)
         && error.kind() != io::ErrorKind::NotFound
     {
@@ -430,9 +498,11 @@ pub fn has_conversation(sessions: &Path, root: &Path) -> bool {
     dir(sessions, &spelling(sessions, root)).join(META).exists()
 }
 
-/// Deletes what is stored for `dir` and the roots under it.
+/// Deletes what is stored for `dir` and the roots under it; their transcripts
+/// are archived.
 pub fn remove_under(sessions: &Path, dir: &Path) {
     for stored in dirs_under(sessions, dir) {
+        set_aside(&stored);
         if let Err(error) = fs::remove_dir_all(&stored) {
             tracing::warn!(dir = %stored.display(), "cannot delete the stored conversation: {error}");
         }
@@ -465,8 +535,12 @@ impl Store {
         }
     }
 
-    /// Deletes what it stored, for a session that is deleted.
-    pub fn remove(self) {
+    /// Deletes what it stored, for a session that is deleted; its transcript
+    /// is archived, at `seq`.
+    pub fn remove(mut self, seq: u64) {
+        self.transcript = None;
+        let archived = archive(&self.dir, seq).map(drop);
+        self.check("archive", archived);
         if let Err(error) = fs::remove_dir_all(&self.dir)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -494,7 +568,7 @@ impl Store {
         };
         self.lines = live.len();
         let first = live.first().and_then(|update| update["seq"].as_u64());
-        let mut transcript = self.archived(first);
+        let mut transcript = self.archived(&meta.saved.archives, first);
         let archived = !transcript.is_empty();
         transcript.extend(live);
         Loaded {
@@ -523,37 +597,26 @@ impl Store {
         Ok(parse(&bytes[..whole]))
     }
 
-    /// The archives of the transcript, oldest first, each with the `seq` in its name.
-    fn archives(&self) -> Vec<(u64, PathBuf)> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut archives: Vec<(u64, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let stem = name
-                    .strip_suffix(".jsonl.gz")
-                    .or_else(|| name.strip_suffix(".jsonl"))?;
-                let (_, seq) = stem.strip_prefix(ARCHIVE)?.rsplit_once('-')?;
-                Some((seq.parse().ok()?, entry.path()))
-            })
-            .collect();
-        archives.sort();
-        archives
-    }
-
     /// The updates of the latest archives that came before the update `before`.
     /// An archive starts with the end of the one before it, which is left
     /// out. One that a kill left uncompressed is compressed.
-    fn archived(&self, mut before: Option<u64>) -> Vec<Value> {
-        let mut archives = self.archives();
+    fn archived(&self, archives: &[String], mut before: Option<u64>) -> Vec<Value> {
+        let Some(dir) = archive_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut archives = archives.iter().rev();
         let mut read: Vec<Vec<Value>> = Vec::new();
         let mut lines = 0;
         while lines < ARCHIVED_LINES
-            && let Some((_, path)) = archives.pop()
+            && let Some(name) = archives.next()
         {
-            let compressed = path.extension().is_some_and(|extension| extension == "gz");
+            let plain = dir.join(name);
+            let compressed = !plain.exists();
+            let path = if compressed {
+                dir.join(format!("{name}.gz"))
+            } else {
+                plain
+            };
             let bytes = File::open(&path).and_then(|file| {
                 let mut bytes = Vec::new();
                 if compressed {
@@ -635,28 +698,29 @@ impl Store {
 
     /// Sets what is stored of the transcript aside as an archive, compressed
     /// apart, and starts the transcript again with the `log` entries.
-    pub fn rotate<'a>(&mut self, seq: u64, saved: &Saved, log: impl Iterator<Item = &'a Value>) {
+    pub fn rotate<'a>(
+        &mut self,
+        seq: u64,
+        saved: &mut Saved,
+        log: impl Iterator<Item = &'a Value>,
+    ) {
         self.transcript = None;
-        let name = format!("{ARCHIVE}{}-{seq}.jsonl", stamp(crate::state::now()));
-        let archive = self.dir.join(name);
-        match fs::rename(self.dir.join(TRANSCRIPT), &archive) {
-            Ok(()) => compress(archive),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        match archive(&self.dir, seq) {
+            Ok(name) => saved.archives.extend(name),
             // Rewritten, it would be lost: it keeps growing instead.
             Err(error) => return self.warn("archive", &error),
         }
         self.rewrite(seq, saved, log);
     }
 
-    /// Forgets the transcript and its archives, leaving `seq` and `saved`.
-    pub fn clear(&mut self, seq: u64, saved: &Saved) {
+    /// Starts the conversation anew, leaving `seq` and `saved`: its transcript
+    /// joins the archives, which the new one leaves behind.
+    pub fn clear(&mut self, seq: u64, saved: &mut Saved) {
         self.transcript = None;
         self.lines = 0;
-        for (_, archive) in self.archives() {
-            let _ = fs::remove_file(archive);
-        }
-        let result = match fs::remove_file(self.dir.join(TRANSCRIPT)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        saved.archives.clear();
+        let result = match archive(&self.dir, seq) {
+            Err(error) => Err(error),
             _ if self.dir.exists() => self.write_meta(seq, saved),
             _ => Ok(()),
         };
