@@ -14,6 +14,7 @@ use crate::changes;
 use crate::contexts::{self, comments, poll, review as pr};
 use crate::conversation::Conversation;
 use crate::messages;
+use crate::peers;
 use crate::session;
 use crate::sessions;
 use crate::snapshot::Repo;
@@ -331,6 +332,13 @@ async fn request(
     params: Value,
 ) {
     tracing::debug!(conn, method, "request");
+    let mut params = params;
+    if let Some(host) = peers::route(&mut params) {
+        daemon
+            .peers
+            .forward(conn, &outbox, host, id, &method, params);
+        return;
+    }
     let result = handle(&daemon, &outbox, conn, &id, &method, &params).await;
     let message = match result {
         Ok(None) => return,
@@ -641,6 +649,8 @@ async fn handle(
             } = parse(params)?;
             daemon.plugins.forget(&plugin, &harness)?
         }
+        "dev/peers" => daemon.peers.list(),
+        "dev/peers/reload" => daemon.peers.reload(daemon),
         "dev/remote/status" => {
             let include_secret = !daemon.remote.is_remote_conn(conn);
             daemon.remote.status(include_secret)

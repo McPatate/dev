@@ -7,6 +7,7 @@ mod isolation;
 mod mcp;
 mod messages;
 mod notify;
+mod peers;
 mod plugins;
 mod pwa;
 mod registry;
@@ -25,6 +26,7 @@ mod tree;
 mod turn;
 mod wire;
 mod workspaces;
+mod ws;
 
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::DirBuilderExt;
@@ -141,6 +143,7 @@ async fn run(socket: &Path) -> Result<()> {
     ));
     std::thread::spawn(store::back_up);
     daemon.remote.start_configured().await;
+    daemon.peers.reload(&daemon);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {

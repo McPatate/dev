@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use dev_socket::qr::QrCode;
 use dev_socket::ws::{
-    MAX_MESSAGE, OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING, OP_PONG, OP_TEXT, accept_key,
-    apply_mask, constant_time_eq, encode_frame, new_token, write_new_token,
+    OP_CLOSE, OP_PING, OP_TEXT, accept_key, constant_time_eq, encode_frame, new_token,
+    write_new_token,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,15 +27,15 @@ use crate::pwa;
 use crate::server;
 use crate::state::{Daemon, Outgoing, lock};
 use crate::wire::{self, RpcError};
+use crate::ws::{self, End};
 
 const TOKEN_FILE: &str = "remote.token";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// A client that sent nothing for this long, not even the pong its browser
-/// owes each ping, is gone: a phone that left the network closes nothing.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(95);
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// See [`ws::read_text`]: three pings went unanswered.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(95);
 
 #[derive(Deserialize, Default)]
 struct FileRoot {
@@ -1028,7 +1028,9 @@ async fn run_ws_connection(
 
     loop {
         tokio::select! {
-            msg = read_ws_client_message(&mut reader, &ws_tx) => match msg {
+            msg = ws::read_text(&mut reader, End::Server, IDLE_TIMEOUT, |opcode, payload| {
+                let _ = ws_tx.send(WsOut::RawFrame(encode_frame(opcode, payload, None)));
+            }) => match msg {
                 Ok(Some(text)) => {
                     if let Ok(value) = serde_json::from_str::<Value>(&text) {
                         server::spawn_request(daemon.clone(), outbox.clone(), conn, value);
@@ -1059,96 +1061,4 @@ async fn run_ws_connection(
     daemon.remote.unregister_conn(conn);
     daemon.disconnect(conn);
     Ok(())
-}
-
-/// Reads a single masked client-to-server WebSocket text message (with fragmentation and Ping->Pong).
-async fn read_ws_client_message(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    ws_tx: &mpsc::UnboundedSender<WsOut>,
-) -> io::Result<Option<String>> {
-    let mut assembled = Vec::new();
-    let mut fragmenting = false;
-
-    loop {
-        let mut hdr = [0u8; 2];
-        match tokio::time::timeout(IDLE_TIMEOUT, reader.read_exact(&mut hdr)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof && !fragmenting => {
-                return Ok(None);
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "client went silent",
-                ));
-            }
-        }
-        let fin = (hdr[0] & 0x80) != 0;
-        let opcode = hdr[0] & 0x0F;
-        let masked = (hdr[1] & 0x80) != 0;
-        if !masked {
-            // RFC 6455 §5.1: client-to-server frames MUST be masked.
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unmasked client WebSocket frame",
-            ));
-        }
-        let len_code = (hdr[1] & 0x7F) as usize;
-        let len = match len_code {
-            0..=125 => len_code,
-            126 => {
-                let mut b = [0u8; 2];
-                reader.read_exact(&mut b).await?;
-                u16::from_be_bytes(b) as usize
-            }
-            _ => {
-                let mut b = [0u8; 8];
-                reader.read_exact(&mut b).await?;
-                usize::try_from(u64::from_be_bytes(b))
-                    .map_err(|_| io::Error::other("WebSocket frame too large"))?
-            }
-        };
-        if len > MAX_MESSAGE || assembled.len().saturating_add(len) > MAX_MESSAGE {
-            return Err(io::Error::other("WebSocket message exceeds 64 MiB limit"));
-        }
-        let mut mask = [0u8; 4];
-        reader.read_exact(&mut mask).await?;
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await?;
-        apply_mask(&mut payload, mask);
-
-        match opcode {
-            OP_PING => {
-                let _ = ws_tx.send(WsOut::RawFrame(encode_frame(OP_PONG, &payload, None)));
-            }
-            OP_PONG => {}
-            OP_CLOSE => {
-                let _ = ws_tx.send(WsOut::RawFrame(encode_frame(OP_CLOSE, b"", None)));
-                return Ok(None);
-            }
-            OP_TEXT | OP_BINARY if !fragmenting => {
-                if fin {
-                    return String::from_utf8(payload)
-                        .map(Some)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
-                }
-                fragmenting = true;
-                assembled.extend_from_slice(&payload);
-            }
-            OP_CONTINUATION if fragmenting => {
-                assembled.extend_from_slice(&payload);
-                if fin {
-                    return String::from_utf8(assembled)
-                        .map(Some)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
-                }
-            }
-            _ => {
-                return Err(io::Error::other(format!(
-                    "unexpected WebSocket opcode {opcode}"
-                )));
-            }
-        }
-    }
 }

@@ -12,6 +12,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::changes::{self, Review, Running};
 use crate::compaction::Policy;
 use crate::contexts::poll::GitHub;
+use crate::peers::Peers;
 use crate::plugins::Plugins;
 use crate::registry::Registry;
 use crate::remote::Remote;
@@ -51,6 +52,7 @@ pub struct Daemon {
     spend: Arc<Spend>,
     pub plugins: Arc<Plugins>,
     pub remote: Arc<Remote>,
+    pub peers: Arc<Peers>,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
@@ -80,6 +82,7 @@ impl Daemon {
             .ok();
         let spend = Arc::new(Spend::load(state, config.as_deref()));
         let remote = Remote::load(config.clone(), state);
+        let peers = Arc::new(Peers::new(config.clone(), state));
         let plugins = Arc::new(Plugins::load(config, state, registry.ids()));
         Self {
             registry,
@@ -92,6 +95,7 @@ impl Daemon {
             spend,
             plugins,
             remote,
+            peers,
             roots: Mutex::default(),
             trees: Mutex::default(),
             shutdown: Notify::new(),
@@ -431,6 +435,7 @@ impl Daemon {
         lock(&self.watchers).remove(&conn);
         self.github.disconnect(conn);
         self.plugins.disconnect(conn);
+        self.peers.disconnect(conn);
         for root in self.roots() {
             root.disconnect(conn);
         }
