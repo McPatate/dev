@@ -1500,8 +1500,8 @@ end
 local HELD_HINT = "· <CR> to release or drop it"
 
 --- A message sent to (`message_sent`) or received from (`message_received`) another session:
---- one line saying who and how it went, with its first line; the rest under it, folded when
---- long. The text of one that runs here is in the prompt of its turn: its first line alone.
+--- one line saying who and how it went, its text under it, folded when long. One that runs
+--- here has no text under it: the prompt of its turn shows it.
 local function message(v, u)
   local sent = u.kind == "message_sent"
   local who = val(sent and u.to or u.from) or "?"
@@ -1519,15 +1519,15 @@ local function message(v, u)
   block_end(v)
   local row = append(v, { head })
   api.nvim_buf_set_extmark(v.buf, hl_ns, row, 0, { end_col = #head, hl_group = "DevMessage" })
-  -- Prose under it, wrapped by the window; one that runs here is in its turn's prompt: its
-  -- first line alone.
+  -- Prose under it, wrapped by the window; none for one that runs here: its turn's prompt
+  -- shows it.
   if not sent and (delivery == "started" or delivery == "queued") then
-    text = { text[1] .. (#text > 1 and " …" or "") }
+    text = {}
   end
   local lines = vim.tbl_map(function(l)
     return l == "" and "" or "  " .. l
   end, text)
-  local first = append(v, lines)
+  local first = #lines > 0 and append(v, lines) or row
   local keep = require("dev.attach").MAX_LINES
   if #lines > keep + 1 then
     v.attachments[#v.attachments + 1] = {
