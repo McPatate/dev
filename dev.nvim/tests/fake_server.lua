@@ -871,7 +871,7 @@ local function session_requests()
     end,
     ["dev/session/delete"] = function(params)
       if not params.confirm then
-        return nil, "deleting the session loses its conversation: ask the user, then send confirm: true"
+        return nil, "retiring the session removes it, its conversation archived: ask the user, then send confirm: true"
       end
       local refused = refuse_main(params.session, "deleted: reset it instead")
       if refused then

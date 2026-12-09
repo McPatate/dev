@@ -377,8 +377,8 @@ local function forget(key)
     require("dev.permission").retry()
   end
   if shown or draft then
-    local text = shown and ("dev: session %s was deleted, back to main"):format(name)
-      or ("dev: session %s was deleted"):format(name)
+    local text = shown and ("dev: session %s was retired, back to main"):format(name)
+      or ("dev: session %s was retired"):format(name)
     vim.notify(draft and text .. "; its unsent text is in main's input" or text)
   end
   redraw(root)
@@ -682,7 +682,7 @@ end
 function M.delete(root, name)
   local key = M.key(root, name)
   local working = busy(M.state(key))
-  local question = ("dev: delete session %s? its conversation is removed%s"):format(
+  local question = ("dev: retire session %s? it leaves dev, its conversation archived%s"):format(
     name,
     working and ", its running turn cut" or ""
   )
@@ -691,7 +691,7 @@ function M.delete(root, name)
       local kept = err and (err.message or ""):match("is kept: (.*)$")
       if kept then
         -- What would be lost, as the daemon says it, before losing it.
-        confirm(("dev: %s; delete it anyway and lose that?"):format(kept), function()
+        confirm(("dev: %s; retire it anyway and lose that?"):format(kept), function()
           delete(true)
         end)
         return true
@@ -944,7 +944,7 @@ function M.pick_session(root, prompt, cb, filter)
   end)
 end
 
---- Asks what to do with session `name` of `root`: rename, close or reopen, delete.
+--- Asks what to do with session `name` of `root`: rename, close or reopen, retire.
 local function manage(root, name)
   local key = M.key(root, name)
   local e = M.entry(key)
@@ -963,7 +963,7 @@ local function manage(root, name)
     else
       actions[#actions + 1] = { "move into its own worktree:", M.isolate }
     end
-    actions[#actions + 1] = { "delete", M.delete }
+    actions[#actions + 1] = { "retire", M.delete }
   end
   M.choose(actions, {
     prompt = ("dev session %s> "):format(name),
@@ -979,7 +979,7 @@ local function manage(root, name)
 end
 
 --- The session picker of `root`: a session to show (a closed one opens again), a new one, or
---- one to rename, close, reopen or delete.
+--- one to rename, close, reopen or retire.
 function M.pick(root)
   if not can(root) then
     return
@@ -996,7 +996,7 @@ function M.pick(root)
     { new = "agent", text = "+ new session with another agent…" },
   })
   if M.several(root) then
-    items[#items + 1] = { manage = true, text = "  rename, close, isolate, land or delete a session…" }
+    items[#items + 1] = { manage = true, text = "  rename, close, isolate, land or retire a session…" }
   end
   M.choose(items, {
     prompt = "dev session> ",

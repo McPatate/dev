@@ -393,6 +393,18 @@ fn sessions_are_renamed_closed_opened_and_deleted_by_the_rules() {
         .filter(|path| path.is_dir())
         .collect();
     assert_eq!(stored.len(), 1, "only scratch is left: {stored:?}");
+    // Its transcript is archived, under the id it had.
+    let archived: Vec<String> = std::fs::read_dir(fixture.dir.join("archives"))
+        .unwrap()
+        .flatten()
+        .flat_map(|root| std::fs::read_dir(root.path()).unwrap())
+        .flatten()
+        .flat_map(|session| std::fs::read_dir(session.path()).unwrap())
+        .flatten()
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(archived.len(), 1, "{archived:?}");
+    assert!(archived[0].starts_with("transcript-"), "{archived:?}");
     assert_eq!(local(&mut client)["sessions"], 2);
     let refused = client.call_raw("dev/send", raw(root, "fir", "x"));
     assert!(error(&refused).contains("no session fir"));

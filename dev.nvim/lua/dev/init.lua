@@ -1251,7 +1251,7 @@ local function commands()
         return e.name
       end, sessions.list(conn.root()))
     end,
-    desc = "dev: show session {name}, or pick a session to show, make, rename, close, reopen or delete",
+    desc = "dev: show session {name}, or pick a session to show, make, rename, close, reopen or retire",
   })
   cmd("DevSessionNew", function(o)
     local isolated = vim.tbl_contains(o.fargs, "++worktree")

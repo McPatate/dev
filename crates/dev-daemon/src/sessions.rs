@@ -326,14 +326,14 @@ pub fn reopen(root: &Root, conversation: &Conversation) {
     }
 }
 
-/// `dev/session/delete`: deletes the session and its stored conversation, and
+/// `dev/session/delete`: retires the session, its conversation archived, with
 /// the worktree and branch of an isolated one: refused, unless `force`, while
 /// that would lose uncommitted changes there or commits of its branch that
 /// are neither in the branch it was made from nor pushed.
 pub async fn delete(daemon: &Daemon, root: &Root, delete: Delete) -> Result<Value, RpcError> {
     if !delete.confirm {
         return Err(RpcError::new(format!(
-            "deleting the session {} loses its conversation: ask the user, then send confirm: true",
+            "retiring the session {} removes it, its conversation archived: ask the user, then send confirm: true",
             delete.session
         )));
     }

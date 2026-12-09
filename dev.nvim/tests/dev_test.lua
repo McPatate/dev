@@ -5771,7 +5771,7 @@ test("sessions: renamed elsewhere while shown it is followed; deleted, back to m
   end, "back to main")
   eq(before + 1, #notifications, "one line")
   eq(
-    "dev: session elm was deleted, back to main; its unsent text is in main's input",
+    "dev: session elm was retired, back to main; its unsent text is in main's input",
     messages()[#messages()],
     "saying so"
   )
@@ -5843,9 +5843,9 @@ test("sessions: the picker makes, closes, reopens and deletes; delete confirms",
   end, "open")
 
   selects.confirm = "yes"
-  choose(item("manage", true), named("cedar"), item(1, "delete"))
+  choose(item("manage", true), named("cedar"), item(1, "retire"))
   vim.api.nvim_feedkeys(vim.keycode("\\ab"), "x", false)
-  eq("dev: delete session cedar? its conversation is removed", selects.confirm_shown[1], "confirmed first")
+  eq("dev: retire session cedar? it leaves dev, its conversation archived", selects.confirm_shown[1], "confirmed first")
   wait(function()
     return panel.key() == sroot
   end, "back to main")
@@ -5880,7 +5880,7 @@ test("sessions: a restart subscribes again to the sessions looked at; one gone f
   end, sreceived("dev/subscribe"))
   table.sort(subs)
   eq({ "birch", "main" }, subs, "both subscribed to again, birch by its id")
-  eq("dev: session birch was deleted, back to main", messages()[#messages()], "the new daemon has no birch")
+  eq("dev: session birch was retired, back to main", messages()[#messages()], "the new daemon has no birch")
 end)
 
 test(
