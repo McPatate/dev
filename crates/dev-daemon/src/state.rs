@@ -53,6 +53,7 @@ pub struct Daemon {
     pub plugins: Arc<Plugins>,
     pub remote: Arc<Remote>,
     pub peers: Arc<Peers>,
+    pub lsp: crate::lsp::Servers,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
@@ -97,6 +98,7 @@ impl Daemon {
             plugins,
             remote,
             peers,
+            lsp: crate::lsp::Servers::default(),
             roots: Mutex::default(),
             trees: Mutex::default(),
             shutdown: Notify::new(),
@@ -442,6 +444,7 @@ impl Daemon {
         self.github.disconnect(conn);
         self.plugins.disconnect(conn);
         self.peers.disconnect(conn);
+        self.lsp.disconnect(conn);
         for root in self.roots() {
             root.disconnect(conn);
         }

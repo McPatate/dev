@@ -367,7 +367,7 @@ end
 local function loaded_bufs()
   local out = {}
   for _, b in ipairs(api.nvim_list_bufs()) do
-    if api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
+    if api.nvim_buf_is_loaded(b) and conn.is_file_buf(b) then
       local name = api.nvim_buf_get_name(b)
       if name ~= "" then
         out[conn.normal(name)] = b

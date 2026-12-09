@@ -5313,10 +5313,45 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   vim.api.nvim_set_current_win(main_win)
   require("dev.peers").open(remote)
   vim.api.nvim_set_current_win(main_win)
+  local servers = require("dev.lsp").servers
+  eq({ { name = "rust-analyzer", cmd = { "rust-analyzer" } } }, servers.rust, "for what is not enabled here")
+  require("dev.lsp").servers = { markdown = { { name = "fakels", cmd = { "fake-ls", "--stdio" } } } }
   vim.cmd.edit(remote .. "/notes.md")
   local buf = vim.api.nvim_get_current_buf()
   eq({ "# notes", "", "first" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
-  eq({ "markdown", false, "" }, { vim.bo.filetype, vim.bo.modified, vim.bo.buftype }, "a file as another")
+  eq({ "markdown", false, "acwrite" }, { vim.bo.filetype, vim.bo.modified, vim.bo.buftype }, "written by dev")
+  ok(dev_client.is_file_buf(buf), "a file as another for dev")
+  -- Its language server runs on the peer: the addresses are the peer's there, the editor's here.
+  wait(function()
+    return #vim.diagnostic.get(buf) == 1
+  end, "the server's diagnostic on the file")
+  eq("from file:///srv/proj/notes.md", vim.diagnostic.get(buf)[1].message)
+  local ls = vim.lsp.get_clients({ bufnr = buf, name = "fakels" })[1]
+  eq({ remote, true }, { ls.root_dir, ls.server_capabilities.hoverProvider })
+  local function carried()
+    local out = {}
+    for _, m in ipairs(assert(dev_client.get(remote):request_sync("test/received", {}, 2000)).result) do
+      if m.method == "dev/lsp/send" then
+        eq({ remote, 7, #out }, { m.params.root, m.params.id, m.params.n }, "numbered in order")
+        out[#out + 1] = vim.json.decode(m.params.message)
+      end
+    end
+    return out
+  end
+  local init = carried()[1]
+  eq(
+    { "initialize", vim.NIL, "/srv/proj", "file:///srv/proj", "file:///srv/proj" },
+    { init.method, init.params.processId, init.params.rootPath, init.params.rootUri, init.params.workspaceFolders[1].uri }
+  )
+  local started = vim.tbl_filter(function(m)
+    return m.method == "dev/lsp/start"
+  end, assert(dev_client.get(remote):request_sync("test/received", {}, 2000)).result)
+  eq({ root = remote, command = { "fake-ls", "--stdio" } }, started[1].params)
+  ls:stop()
+  wait(function()
+    return ls:is_stopped()
+  end, "the server stopped")
+  require("dev.lsp").servers = {}
   eq(remote, dev_client.tree(buf), "its tree is the peer's")
   eq(remote .. "/notes.md", dev_client.normal(vim.api.nvim_buf_get_name(buf)))
   vim.cmd("silent! normal! u")
@@ -5378,6 +5413,7 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   eq("top1", vim.api.nvim_buf_get_lines(0, 0, 1, false)[1], "as the agent left it")
   eq("lua", vim.bo.filetype)
   eq({ root = remote }, sent("dev/review")[1].params)
+  require("dev.lsp").servers = servers
   vim.cmd("DevPeer!")
 end)
 

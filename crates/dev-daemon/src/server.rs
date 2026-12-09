@@ -559,6 +559,13 @@ async fn handle(
         "dev/file/read" => files::read(&pr_path(daemon, params)?, parse(params)?).await?,
         "dev/file/write" => files::write(daemon, &pr_path(daemon, params)?, parse(params)?).await?,
         "dev/file/list" => files::list(&pr_path(daemon, params)?).await?,
+        "dev/lsp/start" => {
+            daemon
+                .lsp
+                .start(conn, outbox, &pr_path(daemon, params)?, parse(params)?)?
+        }
+        "dev/lsp/send" => daemon.lsp.send(conn, parse(params)?)?,
+        "dev/lsp/stop" => daemon.lsp.stop(conn, &parse(params)?),
         "dev/workspaces" => workspaces::list(daemon).await?,
         "dev/workspace/create" => workspaces::create(daemon, outbox, parse(params)?).await?,
         "dev/workspace/rename" => workspaces::rename(daemon, parse(params)?).await?,

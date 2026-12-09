@@ -65,7 +65,12 @@ end
 
 --- Whether `buf` is a normal file buffer the client should attach to.
 function M.is_file_buf(buf)
-  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "" and api.nvim_buf_get_name(buf) ~= ""
+  if not api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local name, kind = api.nvim_buf_get_name(buf), vim.bo[buf].buftype
+  -- A file of a peer is written by dev (see `dev.files`).
+  return name ~= "" and (kind == "" or (kind == "acwrite" and require("dev.files").is(name)))
 end
 
 local root_cache = {}
@@ -107,7 +112,7 @@ function M.tree(buf)
     return require("dev.workspace").focus(fixed)
   end
   local name = api.nvim_buf_get_name(buf)
-  if vim.bo[buf].buftype == "" and require("dev.files").is(name) then
+  if vim.bo[buf].buftype == "acwrite" and require("dev.files").is(name) then
     return require("dev.files").root_of(name)
   end
   local cached = root_cache[buf]
@@ -415,6 +420,15 @@ function M.config()
       end,
       ["dev/clone/progress"] = function(_, params)
         require("dev.pr.context").clone_progress(params)
+      end,
+      ["dev/lsp/message"] = function(_, params)
+        require("dev.lsp").message(params)
+      end,
+      ["dev/lsp/exit"] = function(_, params)
+        require("dev.lsp").exit(params)
+      end,
+      ["dev/peer/lost"] = function(_, params)
+        require("dev.lsp").lost(params)
       end,
       ["dev/plugins/changed"] = function(_, params)
         require("dev.plugins").changed(params)

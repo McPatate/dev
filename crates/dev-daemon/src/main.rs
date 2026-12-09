@@ -5,6 +5,7 @@ mod conversation;
 mod files;
 mod handover;
 mod isolation;
+mod lsp;
 mod mcp;
 mod messages;
 mod mirror;

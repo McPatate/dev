@@ -514,6 +514,70 @@ fn a_session_is_moved_to_a_peer_with_its_conversation() {
 }
 
 #[test]
+fn a_language_server_runs_on_a_peer_its_messages_carried_in_order() {
+    let pair = Pair::new("peer-lsp");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+
+    // `cat` answers every message with itself.
+    let started = client.call(
+        "dev/lsp/start",
+        json!({ "root": pair.root, "command": ["cat"] }),
+    );
+    let id = started["id"].clone();
+    let message = |n: u64| json!({ "jsonrpc": "2.0", "method": "said", "params": { "n": n } });
+    // Not waited for: what the server answers may come ahead of the response.
+    for n in [1, 0, 2] {
+        client.send(
+            "dev/lsp/send",
+            json!({ "root": pair.root, "id": id, "n": n, "message": message(n).to_string() }),
+        );
+    }
+    for n in 0..3 {
+        let wanted = message(n).to_string();
+        let told = client.find(|m| {
+            m["method"] == "dev/lsp/message" && m["params"]["message"] == wanted.as_str()
+        });
+        assert_eq!(told["params"]["id"], id);
+        assert_eq!(told["params"]["root"], pair.root.as_str());
+        assert_eq!(told["params"]["host"], "home");
+        let carried: Value =
+            serde_json::from_str(told["params"]["message"].as_str().unwrap()).unwrap();
+        assert_eq!(carried, message(n));
+    }
+
+    // In the order of their numbers, whatever the order they were sent in.
+    let at = |n: u64| {
+        let wanted = message(n).to_string();
+        client.position(|m| m["params"]["message"] == wanted.as_str())
+    };
+    assert!(at(0) < at(1) && at(1) < at(2));
+
+    client.send("dev/lsp/stop", json!({ "root": pair.root, "id": id }));
+    let gone = client.find(|m| m["method"] == "dev/lsp/exit");
+    assert_eq!(gone["params"]["id"], id);
+    let after = client.call_raw(
+        "dev/lsp/send",
+        json!({ "root": pair.root, "id": id, "n": 3, "message": "{}" }),
+    );
+    assert_eq!(
+        after["error"]["message"],
+        "this language server is not running"
+    );
+    let unknown = client.call_raw(
+        "dev/lsp/start",
+        json!({ "root": pair.root, "command": ["no-such-language-server"] }),
+    );
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot run no-such-language-server here"),
+        "{unknown}"
+    );
+}
+
+#[test]
 fn a_peer_that_refuses_the_token_is_unreachable() {
     let pair = Pair::new("peer-token");
     pair.linked("connected");

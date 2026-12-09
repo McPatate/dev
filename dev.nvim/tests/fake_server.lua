@@ -462,6 +462,38 @@ local requests = {
     end
     return { roots = {} }
   end,
+  -- A language server run on the peer: it answers `initialize`, and reports one diagnostic
+  -- on each file opened, at the address it was opened with.
+  ["dev/lsp/start"] = function(params)
+    if params.command[1] ~= "fake-ls" then
+      return nil, ("cannot run %s here: No such file or directory"):format(params.command[1])
+    end
+    return { id = 7 }
+  end,
+  ["dev/lsp/send"] = function(params)
+    local m = vim.json.decode(params.message)
+    local function say(message)
+      message.jsonrpc = "2.0"
+      notify("dev/lsp/message", { id = params.id, root = params.root, host = "home", message = vim.json.encode(message) })
+    end
+    if m.method == "initialize" then
+      say({ id = m.id, result = { capabilities = { textDocumentSync = 1, hoverProvider = true } } })
+    elseif m.method == "textDocument/didOpen" then
+      local range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 1 } }
+      local diagnostic = { range = range, message = "from " .. m.params.textDocument.uri, severity = 1 }
+      say({
+        method = "textDocument/publishDiagnostics",
+        params = { uri = m.params.textDocument.uri, diagnostics = { diagnostic } },
+      })
+    elseif m.method == "shutdown" then
+      say({ id = m.id, result = vim.NIL })
+    end
+    return vim.empty_dict()
+  end,
+  ["dev/lsp/stop"] = function(params)
+    notify("dev/lsp/exit", { id = params.id, root = params.root, host = "home" })
+    return vim.empty_dict()
+  end,
   -- A session moved to a peer: handed over here, received there, told here.
   ["dev/session/handover"] = function(params)
     return { session = params.session, from = params.session .. " of " .. params.root, agent = "opencode", seed = "SEED" }

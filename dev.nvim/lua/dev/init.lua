@@ -1597,6 +1597,7 @@ function M.setup(opts)
   local group = api.nvim_create_augroup("dev", { clear = true })
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
   require("dev.files").setup()
+  require("dev.lsp").setup()
   api.nvim_create_autocmd("VimLeavePre", { group = group, callback = input.save_drafts })
   -- At UIEnter, as other start screens: by then stdin is read and a session restored.
   if M.opts.landing and vim.v.vim_did_enter == 0 and vim.fn.argc(-1) == 0 then

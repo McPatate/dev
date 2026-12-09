@@ -505,7 +505,8 @@ local function anchor()
     if panel.owns(win) then
       return nil
     end
-    if vim.bo[api.nvim_win_get_buf(win)].buftype == "" then
+    local shown = api.nvim_win_get_buf(win)
+    if vim.bo[shown].buftype == "" or require("dev.client").is_file_buf(shown) then
       return win
     end
   end

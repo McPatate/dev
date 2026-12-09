@@ -20,7 +20,8 @@ end
 
 --- Whether `name` is a file of a peer.
 function M.is(name)
-  local host = name:match("^dev://([^/]+)/")
+  -- A peer's name, as the daemon takes them.
+  local host = name:match("^dev://([%w_-]+)/")
   return host ~= nil and not OWN[host]
 end
 
@@ -90,7 +91,8 @@ local function read(ev)
   if not M.is(name) then
     return
   end
-  vim.bo[buf].swapfile = false
+  -- Written by dev, and no file of this host: what looks for one leaves it alone.
+  vim.bo[buf].buftype, vim.bo[buf].swapfile = "acwrite", false
   local root, path = place(name)
   local res, err = call(root, "dev/file/read", { root = root, path = path })
   -- Not written back over the file as long as it was not read.
@@ -165,7 +167,7 @@ function M.refresh()
   local seen = {}
   for _, win in ipairs(api.nvim_list_wins()) do
     local buf = api.nvim_win_get_buf(win)
-    if not seen[buf] and vim.bo[buf].buftype == "" then
+    if not seen[buf] then
       seen[buf] = true
       M.reload(buf)
     end
