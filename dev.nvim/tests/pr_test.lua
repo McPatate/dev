@@ -623,6 +623,16 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     [20] = { "DevThread", true },
   }, dots(abuf))
   eq(fetches, #received(ctx12, "dev/pr/threads"), "no fetch for a buffer")
+  -- The review tree counts them: on the PR's line, and on each file's once listed.
+  eq({ open = 3, pending = 1, by_path = { ["src/a.lua"] = { open = 3, pending = 1 } } }, threads.counts(ctx12))
+  local tree = require("dev.tree")
+  tree.open()
+  local tbuf = vim.fn.bufnr("dev://review-tree")
+  wait(function()
+    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1"
+  end, "the threads on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
+  tree.close()
+  to_editor()
 end)
 
 test("the dots follow edits, and are mapped through uncommitted changes", function()

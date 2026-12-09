@@ -194,6 +194,40 @@ local function items(s, path)
   return out
 end
 
+--- The unresolved threads and the user's pending comments of the PR of `root`, and those of
+--- each file by path: `{ open, pending, by_path = { [path] = { open, pending } } }`; nil
+--- before any fetch.
+function M.counts(root)
+  local s = prs[root]
+  if not (s and s.threads) then
+    return nil
+  end
+  local out = { open = 0, pending = 0, by_path = {} }
+  local function at(path)
+    local f = out.by_path[path]
+    if not f then
+      f = { open = 0, pending = 0 }
+      out.by_path[path] = f
+    end
+    return f
+  end
+  for _, t in ipairs(s.threads) do
+    if not t.resolved then
+      out.open = out.open + 1
+      if val(t.path) then
+        at(t.path).open = at(t.path).open + 1
+      end
+    end
+  end
+  for _, c in ipairs(s.pending or {}) do
+    out.pending = out.pending + 1
+    if val(c.path) then
+      at(c.path).pending = at(c.path).pending + 1
+    end
+  end
+  return out
+end
+
 local function clear(buf)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   groups[buf] = nil
@@ -304,6 +338,8 @@ local function changed(root)
   local s = state(root)
   s.gen = s.gen + 1
   redraw(root)
+  -- The review tree counts them on the PR's line and on each file's.
+  vim.schedule(require("dev.tree").refresh)
   if view and view.root == root then
     render()
   end

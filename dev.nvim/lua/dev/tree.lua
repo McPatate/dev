@@ -133,6 +133,15 @@ local function node_text(node)
   return node.root and name or name .. " · not checked out", false
 end
 
+--- What the threads of a PR leave to do, for the line of the PR or of one of its files:
+--- ` ● 2` unresolved threads, ` ●+ 1` comments of the user's not submitted; `""` when none.
+local function thread_marks(c)
+  if not c then
+    return "", ""
+  end
+  return c.open > 0 and (" ● %d"):format(c.open) or "", c.pending > 0 and (" ●+ %d"):format(c.pending) or ""
+end
+
 --- The lines of the tree, what each one is, and their highlights.
 local function layout(h)
   local review = require("dev.review")
@@ -166,12 +175,16 @@ local function layout(h)
     local mark = active and "● " or ""
     local line = (" %s %s%s"):format(arrow, mark, text)
     local at = 2 + #arrow
+    local threads = node.source == "pr" and node.root and require("dev.pr.threads").counts(node.root) or nil
+    local unresolved, pending = thread_marks(threads)
     add(
-      line,
+      line .. unresolved .. pending,
       { node = node },
       { 1, at - 1, "DevTreeDir" },
       active and { at, at + #mark - 1, "DevTreeActive" } or nil,
-      { at + #mark, #line, done and "DevTreeGone" or "DevTreeReview" }
+      { at + #mark, #line, done and "DevTreeGone" or "DevTreeReview" },
+      { #line, #line + #unresolved, "DevThread" },
+      { #line + #unresolved, nil, "DevThreadPending" }
     )
     local walk = open and review.node_walk(node)
     -- Its count changed since its files were fetched: they are asked for again.
@@ -210,12 +223,15 @@ local function layout(h)
           local l = ("%s %s %s %s"):format(indent, state[1], number, f.name)
           local icon = #indent + 1
           local name_hl = slot.n == walk.n and "DevTreeCurrent" or slot.done and "DevTreeGone" or nil
+          local on_file, mine = thread_marks(threads and threads.by_path[slot.path])
           add(
-            l,
+            l .. on_file .. mine,
             { node = node, slot = slot },
             { icon, icon + #state[1], state[2] },
             { icon + #state[1] + 1, icon + #state[1] + 1 + #number, "DevTreeNumber" },
-            name_hl and { icon + #state[1] + 2 + #number, nil, name_hl } or nil
+            name_hl and { icon + #state[1] + 2 + #number, #l, name_hl } or nil,
+            { #l, #l + #on_file, "DevThread" },
+            { #l + #on_file, nil, "DevThreadPending" }
           )
         end
       end
