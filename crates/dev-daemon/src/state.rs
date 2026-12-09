@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::changes::{self, Review, Running};
+use crate::compaction::Policy;
 use crate::contexts::poll::GitHub;
 use crate::plugins::Plugins;
 use crate::registry::Registry;
@@ -37,6 +38,7 @@ const COALESCE: Duration = Duration::from_millis(150);
 
 pub struct Daemon {
     pub registry: Registry,
+    pub compaction: Policy,
     /// Where each root's conversations are stored.
     sessions: PathBuf,
     /// Where the clones and the contexts are.
@@ -59,6 +61,7 @@ pub struct Daemon {
 impl Daemon {
     pub fn new(
         registry: Registry,
+        compaction: Policy,
         sessions: PathBuf,
         data: PathBuf,
         idle_stop: Option<Duration>,
@@ -72,6 +75,7 @@ impl Daemon {
         let plugins = Arc::new(Plugins::load(config, state, registry.ids()));
         Self {
             registry,
+            compaction,
             sessions,
             data,
             github: GitHub::from_env(),

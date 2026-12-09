@@ -122,6 +122,9 @@ pub struct ConversationState {
     pub hops: u32,
     /// The running or last turn runs a slash command of the agent's.
     pub command: bool,
+    /// The task that has the agent compact a context left idle; see
+    /// [`crate::compaction`].
+    pub compact_timer: Option<AbortHandle>,
     /// Set while the running turn's prompt is out and it may take another
     /// (see [`Steering::Prompt`]); taken once the turn's prompts are answered.
     pub steers: Option<Steers>,
@@ -1389,6 +1392,19 @@ impl ConversationState {
     /// agents named by `name`.
     pub fn render(&self, seq: u64, name: impl Fn(&str) -> String) -> Option<Rendered> {
         handover::render(self.log.iter(), seq, name)
+    }
+
+    /// The context's `(used, size)` in tokens as the agent last told them,
+    /// when the daemon may have it compacted: the agent is up, offers
+    /// `/compact`, and sits idle after a turn that ran no slash command.
+    pub fn compactable(&self) -> Option<(u64, u64)> {
+        let offers = self.saved.compacts.get(self.agent()?) == Some(&true);
+        if self.busy || self.command || self.session.is_none() || !offers {
+            return None;
+        }
+        let usage = self.usage.as_ref()?;
+        let size = usage["size"].as_u64().filter(|&size| size > 0)?;
+        Some((usage["used"].as_u64()?, size))
     }
 
     /// The agent whose compaction would summarize the conversation for `to`,

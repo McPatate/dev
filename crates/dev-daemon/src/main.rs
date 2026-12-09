@@ -1,4 +1,5 @@
 mod changes;
+mod compaction;
 mod contexts;
 mod conversation;
 mod handover;
@@ -129,6 +130,7 @@ async fn run(socket: &Path) -> Result<()> {
     let config = dev_socket::config_path().ok();
     let daemon = Arc::new(Daemon::new(
         Registry::load(config.as_deref()),
+        compaction::Policy::load(config.as_deref()),
         sessions,
         data,
         idle_stop(),

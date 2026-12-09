@@ -2675,6 +2675,57 @@ fn compactions_are_logged_with_their_summary() {
 }
 
 #[test]
+fn a_context_past_the_threshold_is_compacted_once_the_turn_ends() {
+    let mut fixture = Fixture::with_agent("autocompact", " --commands");
+    let config = "[compaction]\nthreshold = 1500\n";
+    std::fs::write(fixture.dir.join("config.toml"), config).unwrap();
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+
+    client.turn(json!({ "root": root, "raw": true, "note": "first" }));
+    client.turn(json!({ "root": root, "raw": true, "note": "second" }));
+    // The compaction runs in a turn of its own, told why.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let events = subscribe(&fixture)["events"].clone();
+        let kinds: Vec<&str> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        if kinds.last() == Some(&"turn_ended") && kinds.contains(&"compaction") {
+            break events;
+        }
+        assert!(Instant::now() < deadline, "{events}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let events = events.as_array().unwrap();
+    let notes: Vec<&Value> = events.iter().filter(|e| e["kind"] == "note").collect();
+    assert_eq!(notes.len(), 1, "{events:?}");
+    assert_eq!(
+        notes[0]["text"],
+        "context at 1% (2k of 200k): compacting it"
+    );
+    let started: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "turn_started")
+        .map(|e| &e["note"])
+        .collect();
+    assert_eq!(started, ["first", "second", "/compact"]);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "compaction" && e["status"] == "completed")
+    );
+
+    // Nothing compacts a compaction, and the context is under the threshold again.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(subscribe(&fixture)["events"].as_array().unwrap(), events);
+}
+
+#[test]
 fn a_compaction_reported_as_a_tool_call() {
     let fixture = Fixture::with_agent("compact-tool", " --legacy-compaction");
     let root = fixture.root().to_owned();

@@ -133,7 +133,7 @@ async fn open_trees(
 /// that session's `dev/update`s and `dev/permission`s from then on (each
 /// names its `session`), and keeps its agent from being stopped while idle.
 pub async fn send(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     context: &Arc<Root>,
     root: &Arc<Conversation>,
     params: SendParams,
@@ -181,7 +181,45 @@ pub async fn send(
         with_client_id(queued, client_id.as_deref())
     });
     drop(gate);
-    run(daemon, context, root, params, note, &repos, epoch, entry).await
+    let result = run(daemon, context, root, params, note, &repos, epoch, entry).await;
+    crate::compaction::after_turn(daemon, context, root).await;
+    result
+}
+
+/// Has the agent of `root`, a session of `context`, compact its context in
+/// a turn of its own, unless one runs; `why` goes before it as a `note`.
+pub async fn compact(
+    daemon: &Arc<Daemon>,
+    context: &Arc<Root>,
+    root: &Arc<Conversation>,
+    why: String,
+) {
+    const COMPACT: &str = "/compact";
+    let gate = root.gate.lock().await;
+    if root.state().busy() {
+        return;
+    }
+    let (epoch, entry) = root.enter_announced(
+        None,
+        |_| Some(json!({ "kind": "note", "text": why })),
+        |id| json!({ "kind": "queued", "id": id, "mode": "raw", "note": COMPACT }),
+    );
+    drop(gate);
+    let (daemon, context, root) = (daemon.clone(), context.clone(), root.clone());
+    tokio::spawn(async move {
+        let note = Some(COMPACT.to_owned());
+        let params = SendParams {
+            note: note.clone(),
+            diagnostics: None,
+            agent: None,
+            raw: true,
+            client_id: None,
+            message: None,
+        };
+        if let Err(error) = run(&daemon, &context, &root, params, note, &[], epoch, entry).await {
+            tracing::warn!("the compaction did not run: {}", error.message);
+        }
+    });
 }
 
 /// Runs `message` in `root`, a session of `context`, as [`send`] runs a raw
@@ -260,6 +298,7 @@ pub async fn deliver(
             message: Some(message),
         };
         let ran = run(&daemon, &context, &root, params, note, &repos, epoch, entry).await;
+        crate::compaction::after_turn(&daemon, &context, &root).await;
         // A queued one that does not run says so with its `unqueued` update.
         if let Err(error) = ran
             && started
