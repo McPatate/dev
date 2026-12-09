@@ -5459,6 +5459,37 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   vim.cmd("DevPeer!")
 end)
 
+test(":DevPeerDelete deletes a workspace of a peer, asking again for what holds work", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(vim.fn.fnameescape(main))
+  selects.session = function(items)
+    return items[1]
+  end
+  selects.session_shown, selects.confirm_shown = nil, nil
+  local asked = {}
+  local select = require("dev.permission").select
+  require("dev.permission").select = function(items, opts, cb)
+    if opts.kind ~= "dev.confirm" then
+      return select(items, opts, cb)
+    end
+    asked[#asked + 1] = opts.prompt
+    cb(items[1])
+  end
+  vim.cmd("DevPeerDelete")
+  wait(function()
+    return #asked == 2 and #received("dev/workspace/delete") == 2
+  end, "asked twice")
+  require("dev.permission").select = select
+  eq({ "home  proj  /srv/proj  idle" }, selects.session_shown.items, "none to make")
+  eq({
+    "dev: delete the workspace home:/srv/proj? Its sessions and the trees dev made for it go",
+    "dev: the workspace proj is kept: it has a stored conversation. Lose that? It cannot be undone",
+  }, asked)
+  local sent = received("dev/workspace/delete")
+  eq({ host = "home", workspace = "/srv/proj", confirm = true }, sent[1].params)
+  eq({ host = "home", workspace = "/srv/proj", confirm = true, force = true }, sent[2].params)
+end)
+
 test(":DevMove moves the session shown to a workspace of a peer, which the editor then is in", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(vim.fn.fnameescape(main))

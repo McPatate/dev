@@ -141,9 +141,9 @@ function M.local_root()
   return conn.home(conn.tree())
 end
 
---- Asks for a workspace of a peer, one to make there included (`like` what `create` takes),
---- then `cb(root)`.
-local function choose(prompt, cb, like)
+--- Asks for a workspace of a peer, one to make there included (`like` what `create` takes)
+--- unless `existing`, then `cb(root)`.
+local function choose(prompt, cb, like, existing)
   conn.request(M.local_root(), "dev/peers", {}, function(err, res)
     if err then
       local message = err.message or vim.inspect(err)
@@ -160,6 +160,14 @@ local function choose(prompt, cb, like)
       return notify(#all == 0 and "no peer declared: see `dev peer add`" or "no peer is reachable: see `dev peer list`")
     end
     list(up, function(items)
+      if existing then
+        items = vim.tbl_filter(function(item)
+          return item.root ~= nil
+        end, items)
+        if #items == 0 then
+          return notify("the peers have no workspace")
+        end
+      end
       require("dev.sessions").choose(items, {
         prompt = prompt,
         kind = "dev.peers",
@@ -186,6 +194,38 @@ end
 --- Picks a workspace of a peer to go to, or makes one there.
 function M.pick()
   choose("dev peer workspaces> ", M.open)
+end
+
+--- Deletes a workspace of a peer, picked and confirmed: its sessions and the trees dev made
+--- for it there go. What holds work a deletion would lose is said, and asked about again.
+function M.delete()
+  local util = require("dev.pr.util")
+  choose("dev: delete which workspace of a peer> ", function(root)
+    local host, path = M.parse(root)
+    local label = M.label(root)
+    local params = { host = host, workspace = path, confirm = true }
+    local function ask()
+      conn.request(M.local_root(), "dev/workspace/delete", params, function(err)
+        if not err then
+          if conn.pinned == root then
+            M.leave()
+          end
+          return notify("deleted the workspace " .. label)
+        end
+        local message = err.message or vim.inspect(err)
+        if params.force or not message:find("force", 1, true) then
+          return notify(message, vim.log.levels.ERROR)
+        end
+        local why = message:gsub("; [%w ]*with force.*$", "")
+        util.confirm(("dev: %s. Lose that? It cannot be undone"):format(why), "yes, lose it", function()
+          params.force = true
+          ask()
+        end)
+      end, true)
+    end
+    local question = ("dev: delete the workspace %s? Its sessions and the trees dev made for it go"):format(label)
+    util.confirm(question, "delete", ask)
+  end, nil, true)
 end
 
 --- What of the git tree at `tree` is on this host alone, in words; nil when nothing is, or

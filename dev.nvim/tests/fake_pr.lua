@@ -476,6 +476,13 @@ return function(requests, notify)
         end
         return { name = params.name, kind = "adopted", home = "/home/me" .. params.adopt:sub(2) }
       end
+      -- A workspace of a peer deleted: one is kept until forced.
+      if method == "dev/workspace/delete" and params.host then
+        if params.workspace == "/srv/proj" and not params.force then
+          return nil, "the workspace proj is kept: it has a stored conversation; delete it with force to lose that"
+        end
+        return vim.empty_dict()
+      end
       local s = load()
       if not s then
         if method == "dev/contexts" then
