@@ -642,6 +642,33 @@ function M.switch(target, from)
   return true
 end
 
+--- Marks the PR of context `c` (default: the current one) ready for review, or a draft again
+--- when it is ready, once confirmed.
+function M.ready(c)
+  c = c or M.current()
+  if not (c and c.number) then
+    return util.notify(c and "this branch has no PR yet" or "not in a PR context: pick one with :DevPR")
+  end
+  local ready = c.draft ~= false
+  local question = ready and ("dev: mark PR #%d ready for review? Its reviewers are told"):format(c.number)
+    or ("dev: turn PR #%d back into a draft?"):format(c.number)
+  util.confirm(question, ready and "mark ready" or "back to draft", function()
+    conn.request(c.path, "dev/pr/ready", { root = c.path, ready = ready, confirm = true }, function(err)
+      if err then
+        local message = err.message or vim.inspect(err)
+        if message:find("unknown method", 1, true) then
+          message = "this daemon cannot mark a PR ready: update it and :DevRestart"
+        end
+        return util.notify(message, vim.log.levels.ERROR)
+      end
+      c.draft = not ready
+      util.notify(("PR #%d is %s"):format(c.number, ready and "ready for review" or "a draft again"))
+      require("dev.tree").refresh()
+      redraw()
+    end, true)
+  end)
+end
+
 --- As the editor exits in a workspace or a context: saves the session of its directory, with
 --- whether the panel was open and which review was in use, for `M.resume` at the next start.
 function M.keep()

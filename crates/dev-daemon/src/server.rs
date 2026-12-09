@@ -199,6 +199,13 @@ struct Submit {
 }
 
 #[derive(Deserialize)]
+struct Ready {
+    ready: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
 struct Resolve {
     thread: String,
     resolved: bool,
@@ -627,6 +634,11 @@ async fn handle(
             let root = github_pr_path(daemon, params).await?;
             let Submit { event, confirm } = parse(params)?;
             comments::submit(&root, &daemon.stored(&root), event, confirm).await?
+        }
+        "dev/pr/ready" => {
+            let Ready { ready, confirm } = parse(params)?;
+            let root = github_pr_path(daemon, params).await?;
+            contexts::ready(daemon, &root, ready, confirm).await?
         }
         "dev/pr/resolve" => {
             let Resolve {

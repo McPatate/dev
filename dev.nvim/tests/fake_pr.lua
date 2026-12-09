@@ -400,6 +400,13 @@ handlers["dev/pr/submit"] = function(s, p)
   return { url = s.url .. "#pullrequestreview-1" }
 end
 
+handlers["dev/pr/ready"] = function(_, p)
+  if p.confirm ~= true then
+    return nil, "marking a PR ready for review, or a draft again, changes it on GitHub: ask the user, then send confirm: true"
+  end
+  return { draft = not p.ready }
+end
+
 handlers["dev/pr/resolve"] = function(s, p)
   if p.confirm ~= true then
     return nil, "resolving a thread changes it on GitHub: ask the user, then send confirm: true"

@@ -1033,6 +1033,36 @@ struct Created {
 /// `dev/context/createPr`: pushes the branch of the branch context at `root` to
 /// `origin` and opens a draft PR of it against its base; the context, its path
 /// and its conversation become the PR's. Without `confirm`, nothing.
+/// `dev/pr/ready`: marks the PR of the context at `root` ready for review, or a
+/// draft again.
+pub async fn ready(
+    daemon: &Daemon,
+    root: &Path,
+    ready: bool,
+    confirm: bool,
+) -> Result<Value, RpcError> {
+    if !confirm {
+        return Err(RpcError::new(
+            "marking a PR ready for review, or a draft again, changes it on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    let context =
+        of(root).ok_or_else(|| RpcError::new(format!("{} is not a context", root.display())))?;
+    let number = context
+        .number
+        .ok_or_else(|| RpcError::new("this branch has no PR yet"))?
+        .to_string();
+    let mut args = vec!["pr", "ready", number.as_str()];
+    if !ready {
+        args.push("--undo");
+    }
+    Gh::new(root, Some(&context.repo)).text(&args).await?;
+    if context.saw(None, Some(!ready)) {
+        poll::contexts_changed(daemon);
+    }
+    Ok(json!({ "draft": !ready }))
+}
+
 pub async fn create_pr(daemon: &Daemon, root: &Path, create: CreatePr) -> Result<Value, RpcError> {
     if !create.confirm {
         return Err(RpcError::new(

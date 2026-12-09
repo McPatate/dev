@@ -352,6 +352,7 @@ impl Hub {
              *'-f threads=t1'*) k=threads-2 ;;\n\
              *reviewThreads*) k=threads ;;\n\
              *'node(id:'*) k=comments-2 ;;\n\
+             'pr ready '*) k=ready ;;\n\
              *'ReviewThread(input'*) k=resolve ;;\n\
              'api graphql --input -') k=replies ;;\n\
              'api --method POST '*'/events --input -') k=submitted ;;\n\
@@ -1746,6 +1747,36 @@ fn threads_are_resolved_on_confirmation() {
     );
     let threads = client.call("dev/pr/threads", json!({ "root": root }));
     assert_eq!(threads["threads"][1]["resolved"], false);
+}
+
+#[test]
+fn a_pr_is_marked_ready_for_review_or_a_draft_again_once_confirmed() {
+    let hub = Hub::new("ctx-ready");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let asked = hub.asked().len();
+    let error = client.error("dev/pr/ready", json!({ "root": root, "ready": true }));
+    assert!(error.contains("send confirm: true"), "{error}");
+    assert_eq!(hub.asked().len(), asked);
+
+    std::fs::write(hub.answers.join("ready.json"), "").unwrap();
+    let done = client.call(
+        "dev/pr/ready",
+        json!({ "root": root, "ready": true, "confirm": true }),
+    );
+    assert_eq!(done, json!({ "draft": false }));
+    let done = client.call(
+        "dev/pr/ready",
+        json!({ "root": root, "ready": false, "confirm": true }),
+    );
+    assert_eq!(done, json!({ "draft": true }));
+    let said: Vec<String> = hub.asked()[asked..]
+        .iter()
+        .filter(|line| line.starts_with("pr ready"))
+        .cloned()
+        .collect();
+    assert_eq!(said, ["pr ready 1", "pr ready 1 --undo"]);
 }
 
 #[test]

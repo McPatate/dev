@@ -705,6 +705,35 @@ test("resolving asks first, then sends confirm", function()
   close_floats()
 end)
 
+test("a PR is marked ready for review, then a draft again, each once confirmed", function()
+  to_editor()
+  local c = context.current()
+  eq(12, c and c.number, "in the PR's context")
+  local was = c.draft
+  c.draft = true
+  answers["dev.confirm"] = { "cancel" }
+  vim.cmd("DevPRReady")
+  wait(function()
+    return last_asked("dev.confirm").prompt == "dev: mark PR #12 ready for review? Its reviewers are told"
+  end, "asked first")
+  vim.wait(50)
+  eq(0, #received(ctx12, "dev/pr/ready"), "nothing sent when cancelled")
+  answers["dev.confirm"] = { "mark ready" }
+  vim.cmd("DevPRReady")
+  wait(function()
+    return notified("PR #12 is ready for review")
+  end, "said")
+  eq({ root = ctx12, ready = true, confirm = true }, received(ctx12, "dev/pr/ready")[1])
+  answers["dev.confirm"] = { "back to draft" }
+  vim.cmd("DevPRReady")
+  wait(function()
+    return notified("PR #12 is a draft again")
+  end, "and back")
+  eq("dev: turn PR #12 back into a draft?", last_asked("dev.confirm").prompt)
+  eq({ root = ctx12, ready = false, confirm = true }, received(ctx12, "dev/pr/ready")[2])
+  c.draft = was
+end)
+
 test("a pending reply is edited and discarded from the conversation", function()
   to_editor()
   api.nvim_set_current_buf(abuf)

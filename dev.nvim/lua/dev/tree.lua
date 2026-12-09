@@ -436,6 +436,16 @@ local function buffer()
     local first, last = lines_of_selection()
     mark(first, last, false)
   end, "take back the approval of the selected files")
+  map("n", "r", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local node = row and row.node
+    local context = require("dev.pr.context")
+    local c = node and node.source == "pr" and node.root and context.github(node.root)
+    if not c then
+      return require("dev.pr.util").notify("r marks a PR ready for review: put the cursor on one that is checked out")
+    end
+    context.ready(c)
+  end, "mark the PR on the line ready for review, or a draft again")
   map("n", "q", M.close, "close the review tree")
   -- Its window has a jump list of its own, that leads nowhere else.
   map("n", "<C-o>", function()
