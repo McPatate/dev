@@ -294,6 +294,7 @@ end
 -- The answers to sends of a client that exited never come.
 conn.on_exit = function(root)
   reclaim(root)
+  permission.gone(root)
 end
 
 conn.on_update = function(key, u)

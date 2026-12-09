@@ -557,6 +557,35 @@ function M.drop(key)
   end, queue)
 end
 
+--- Forgets the requests of the sessions of `root`, whose client exited (the daemon restarted or
+--- dropped): no answer can reach them. The prompt of the one being asked is closed, as it would
+--- take the keys typed next; their lines say they were not answered.
+function M.gone(root)
+  local root_of = require("dev.sessions").root_of
+  local function lost(p)
+    if root_of(p.key) ~= root then
+      return false
+    end
+    require("dev.activity").permission_done(p.key, p.id, { name = "not answered", kind = "reject" })
+    return true
+  end
+  queue = vim.tbl_filter(function(p)
+    return not lost(p)
+  end, queue)
+  if active and lost(active) then
+    local open = shown
+    -- Its picker answers nil once closed: that is not the user dismissing it.
+    active.asked = (active.asked or 0) + 1
+    active, shown = nil, false
+    local ok, utils = pcall(require, "fzf-lua.utils")
+    local win = open and ok and utils.fzf_winobj and utils.fzf_winobj()
+    if win then
+      pcall(win.close, win)
+    end
+  end
+  sync()
+end
+
 --- Number of requests of conversation `key` waiting for an answer.
 function M.pending(key)
   local n = (active and active.key == key) and 1 or 0

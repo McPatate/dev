@@ -5456,6 +5456,28 @@ test("a dismissed permission prompt waits until :DevPermission asks it again, or
   permission.drop(root)
   eq(0, permission.pending(root), "the end of the turn drops a dismissed request")
   ok(has_line("✗ permission: not answered")() and not has_line("? permission: Third")(), "its line says so")
+  -- The daemon went away: a request being asked has its prompt closed, and none waits.
+  local closed = 0
+  package.loaded["fzf-lua.utils"] = {
+    fzf_winobj = function()
+      return {
+        close = function()
+          closed = closed + 1
+        end,
+      }
+    end,
+  }
+  permission.push({ root = root, id = "pd", title = "Fourth", options = options })
+  permission.push({ root = root, id = "pe", title = "Fifth", options = options })
+  wait(function()
+    return #asked == 7
+  end, "the fourth")
+  permission.gone(root)
+  package.loaded["fzf-lua.utils"] = nil
+  eq({ 0, 1 }, { permission.pending(root), closed }, "no request waits, the prompt was closed")
+  asked[7].cb(nil)
+  eq(0, permission.pending(root), "the closed prompt's answer is no dismissal")
+  ok(not has_line("? permission: Fourth")() and not has_line("? permission: Fifth")(), "their lines say so")
   st.session, st.streamed = session, streamed
   vim.ui.select = real
 end)
