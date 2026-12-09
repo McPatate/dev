@@ -1534,6 +1534,13 @@ impl ConversationState {
         handover::render(self.log.iter(), seq, name)
     }
 
+    /// The context's `(used, size)` in tokens as the agent last told them.
+    pub fn context(&self) -> Option<(u64, u64)> {
+        let usage = self.usage.as_ref()?;
+        let size = usage["size"].as_u64().filter(|&size| size > 0)?;
+        Some((usage["used"].as_u64()?, size))
+    }
+
     /// The context's `(used, size)` in tokens as the agent last told them,
     /// when the daemon may have it compacted: the agent is up, offers
     /// `/compact`, and sits idle after a turn that ran no slash command.
@@ -1542,9 +1549,7 @@ impl ConversationState {
         if self.busy || self.command || self.session.is_none() || !offers {
             return None;
         }
-        let usage = self.usage.as_ref()?;
-        let size = usage["size"].as_u64().filter(|&size| size > 0)?;
-        Some((usage["used"].as_u64()?, size))
+        self.context()
     }
 
     /// What the agent spent since its cost was last taken in, its cumulative

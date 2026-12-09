@@ -7,9 +7,13 @@
 //!   so that the compaction reads it cheaply and the next prompt, which reads
 //!   it at full price, reads a small one.
 //!
-//! Both are set in the `[compaction]` table of dev's config file. A threshold
-//! is a share of the context window, or tokens when above 1; `0` turns its
-//! compaction off.
+//! A session forked from one whose context is past `fork_threshold` does not
+//! get that whole context by the agent's own fork, which every turn of the
+//! fork would pay for again: it gets the bounded handover (see
+//! [`crate::handover`]).
+//!
+//! All are set in the `[compaction]` table of dev's config file. A threshold
+//! is a share of the context window, or tokens when above 1; `0` turns it off.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +38,7 @@ pub struct Policy {
     threshold: f64,
     idle_minutes: u64,
     idle_threshold: f64,
+    fork_threshold: f64,
 }
 
 impl Default for Policy {
@@ -42,6 +47,7 @@ impl Default for Policy {
             threshold: 0.8,
             idle_minutes: 50,
             idle_threshold: 0.3,
+            fork_threshold: 0.3,
         }
     }
 }
@@ -62,6 +68,14 @@ impl Policy {
                 Self::default()
             }
         }
+    }
+}
+
+impl Policy {
+    /// Whether a context of `used` tokens in a window of `size` is too large
+    /// to be forked whole.
+    pub fn forks_summarised(&self, used: u64, size: u64) -> bool {
+        past(self.fork_threshold, used, size)
     }
 }
 

@@ -203,13 +203,17 @@ async fn fork(
         let current = state.agent().map(str::to_owned);
         let agent = create.agent.clone().or_else(|| current.clone());
         // Natively only from a native session that holds the whole conversation
-        // and is at rest: a turn in flight is no point to fork at.
+        // and is at rest: a turn in flight is no point to fork at. A large
+        // context is not copied either: the fork would pay for it at each turn.
+        let large = state
+            .context()
+            .is_some_and(|(used, size)| daemon.compaction.forks_summarised(used, size));
         let native = state
             .saved
             .session_id
             .clone()
             .filter(|_| agent.is_some() && agent == current)
-            .filter(|_| state.at_work().is_none())
+            .filter(|_| state.at_work().is_none() && !large)
             .filter(|_| state.saved.handover.is_none() && state.saved.seed.is_none());
         (agent, native, state.saved.preferences.clone())
     };

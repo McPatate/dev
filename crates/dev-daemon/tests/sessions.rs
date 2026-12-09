@@ -182,6 +182,23 @@ fn sessions_run_at_once_with_their_own_queues_permissions_and_cancels() {
 }
 
 #[test]
+fn a_large_context_is_not_forked_whole() {
+    let mut fixture = Fixture::with_agent("s-large", " --fork --resume");
+    let config = "[compaction]\nfork_threshold = 500\n";
+    std::fs::write(fixture.dir.join("config.toml"), config).unwrap();
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    turn(&fixture, "main", "first");
+
+    let mut client = fixture.client();
+    let oak = create(&mut client, &root, json!({}));
+    assert_eq!(oak["origin"]["from"], "main");
+    assert_eq!(oak["origin"]["how"], "as_is", "{oak}");
+    let side = turn(&fixture, "oak", "side question");
+    assert!(thought(&side).ends_with("(new)"), "{side:?}");
+}
+
+#[test]
 fn a_fork_is_native_when_the_agent_forks() {
     let fixture = Fixture::with_agent("s-native", " --fork --resume");
     let root = fixture.root();
