@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Calls};
 use crate::conversation::{APPROVALS, Conversation, Probe};
-use crate::registry::AgentSpec;
+use crate::registry::{AgentSpec, Steering};
 use crate::state::Daemon;
 use crate::wire::RpcError;
 
@@ -42,6 +42,8 @@ pub struct Session {
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
     /// The agent accepts `_session/steering` into a running turn.
     pub steering: bool,
+    /// See [`AgentSpec::steering`].
+    pub steers: Steering,
     /// See [`AgentSpec::approvals`].
     pub approvals: bool,
     /// The additional directories it was given, if it takes them.
@@ -225,6 +227,7 @@ pub fn spawn(
         generation,
         conn: None,
         steering: false,
+        steers: spec.steering,
         approvals: spec.approvals,
         additional: None,
         cwd,

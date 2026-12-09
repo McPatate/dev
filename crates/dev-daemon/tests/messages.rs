@@ -793,3 +793,42 @@ fn messages_to_oneself_or_nobody_or_too_long_are_refused() {
     );
     assert_eq!(held_nothing, json!({ "held": [], "drafts": [] }));
 }
+
+#[test]
+fn a_message_steers_an_agent_that_takes_a_second_prompt() {
+    let fixture = Fixture::with_env(
+        "m-psteer",
+        " --prompt-steering",
+        &[("DEV_AGENT_STEERING", "prompt")],
+    );
+    let root = fixture.root();
+    let mut client = fixture.client();
+    create(&mut client, root, json!({ "mode": "blank" }));
+    let mut oak = fixture.client();
+    let busy = oak.send("dev/send", raw(root, "oak", "busy\n[linger]"));
+    oak.update(|u| {
+        u["kind"] == "message" && u["text"].as_str().is_some_and(|t| t.starts_with("ECHO:"))
+    });
+
+    let (_, notifications) = client.turn(raw(root, "main", "[tell oak] look at the parser"));
+    let sent = updates(&notifications)
+        .into_iter()
+        .find(|u| u["kind"] == "message_sent")
+        .unwrap();
+    assert_eq!(sent["delivery"], "steered");
+    let received = oak.update(|u| u["kind"] == "message_received");
+    assert_eq!(received["delivery"], "steered");
+    assert_eq!(received["hops"], 1);
+    let steered = oak.update(|u| u["kind"] == "steered");
+    assert_eq!(steered["from"], "main");
+    oak.update(|u| u["kind"] == "message" && u["text"].as_str().unwrap().contains("STEERED:"));
+    let permission = oak.permission();
+    oak.allow(&permission);
+    assert_eq!(oak.response(busy)["result"]["stop_reason"], "end_turn");
+    assert_eq!(
+        oak.started_notes(),
+        [json!("busy\n[linger]")],
+        "no turn of its own"
+    );
+    assert_eq!(entry(&mut client, root, "oak")["turns"], 1);
+}

@@ -3445,3 +3445,141 @@ fn review_counts_follow_each_edit_while_the_turn_runs() {
     assert!(agy.lines().any(|l| l == "custom\t1\tagy-1-3"), "{agy}");
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
 }
+
+/// A fixture whose agent steers as agy does: by another `session/prompt`.
+fn prompt_steering(tag: &str) -> Fixture {
+    Fixture::with_env(
+        tag,
+        " --prompt-steering",
+        &[("DEV_AGENT_STEERING", "prompt")],
+    )
+}
+
+fn turns_ended(client: &Client) -> usize {
+    updates(&client.seen)
+        .iter()
+        .filter(|u| u["kind"] == "turn_ended")
+        .count()
+}
+
+/// Starts a raw turn the fake agent holds, without a permission waiting,
+/// until a prompt steers it.
+fn lingering(client: &mut Client, root: &str, note: &str) -> u64 {
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": format!("{note}\n[linger]") }),
+    );
+    client.update(|u| {
+        u["kind"] == "message" && u["text"].as_str().is_some_and(|t| t.starts_with("ECHO:"))
+    });
+    send
+}
+
+#[test]
+fn a_second_prompt_steers_an_agent_that_takes_it_so() {
+    let fixture = prompt_steering("psteer");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = lingering(&mut client, root, "first");
+    let steer = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "also this" }),
+    );
+    assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
+    let steered = client.update(|u| u["kind"] == "steered");
+    assert_eq!(steered["note"], "also this");
+    client.update(|u| u["kind"] == "message" && u["text"] == "\nSTEERED:also this");
+    let steered_at = client.position(|m| m["params"]["update"]["kind"] == "steered");
+    let echoed_at = client.position(|m| m["params"]["update"]["text"] == "\nSTEERED:also this");
+    assert!(steered_at < echoed_at);
+
+    // The prompt it replaced was answered at once: the turn goes on until the
+    // steer's answer ends it, once.
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    assert_eq!(turns_ended(&client), 1);
+    assert_eq!(client.started_notes(), [json!("first\n[linger]")]);
+    assert_eq!(listed(&mut fixture.client())["state"], "idle");
+    assert_eq!(listed(&mut fixture.client())["turns"], 1);
+}
+
+#[test]
+fn a_second_prompt_refused_while_a_permission_waits_is_queued() {
+    let fixture = prompt_steering("psteer-refused");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "first" }),
+    );
+    let permission = client.permission();
+    let second = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "second" }),
+    );
+    client.update(|u| u["kind"] == "queued" && u["note"] == "second");
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.started_notes(), [json!("first"), json!("second")]);
+    assert_eq!(turns_ended(&client), 2);
+    assert!(updates(&client.seen).iter().all(|u| u["kind"] != "steered"));
+}
+
+#[test]
+fn a_steer_answered_before_the_prompt_it_steered_ends_the_turn_once() {
+    let fixture = prompt_steering("psteer-early");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = lingering(&mut client, root, "first");
+    let steer = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "[early] now" }),
+    );
+    assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
+    client.update(|u| u["kind"] == "steered" && u["note"] == "[early] now");
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    assert_eq!(turns_ended(&client), 1);
+    assert_eq!(listed(&mut fixture.client())["turns"], 1);
+}
+
+#[test]
+fn cancel_ends_a_turn_steered_by_a_second_prompt() {
+    let fixture = prompt_steering("psteer-cancel");
+    let root = fixture.root();
+    let mut client = fixture.client();
+
+    let first = lingering(&mut client, root, "first");
+    let steer = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "more" }),
+    );
+    assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
+    client.permission();
+    let cancel = client.send("dev/cancel", json!({ "root": root }));
+    assert_eq!(client.response(cancel)["result"], json!({}));
+    assert!(client.response(first)["result"]["stop_reason"].is_string());
+    assert_eq!(turns_ended(&client), 1);
+    assert_eq!(listed(&mut fixture.client())["state"], "idle");
+
+    // Steering closed with the turn: the next prompt starts one of its own.
+    let next = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "after" }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(next)["result"]["stop_reason"], "end_turn");
+    assert_eq!(
+        client.started_notes(),
+        [json!("first\n[linger]"), json!("after")]
+    );
+}

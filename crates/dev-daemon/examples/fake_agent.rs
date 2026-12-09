@@ -7,6 +7,15 @@
 //! then its `[tell …]` lines make their MCP calls as a prompt's do (see below);
 //! other steers (and those containing `[idle]`) are answered `promptRequired`.
 //!
+//! `--prompt-steering` steers as agy does instead (it then does not advertise
+//! `_session/steering`): a `session/prompt` while a prompt runs is refused at
+//! once with agy's `-32603` error while the turn's permission waits; else it is
+//! echoed as a `STEERED:` chunk and takes the turn over, the prompt it replaces
+//! being answered `end_turn` at once and the turn's end answering it. One
+//! containing `[early]` is answered `end_turn` at once instead, the turn going
+//! on under the prompt it steered. A prompt containing `[linger]` waits up to
+//! ten seconds for such a steer before it asks for its permission.
+//!
 //! `--resume` advertises `session/resume`, `--load` advertises `session/load`
 //! (which replays a `REPLAYED:` chunk), and `--fail-restore` refuses both. With
 //! either, its thought chunk names its session and how it got it (`new`,
@@ -80,7 +89,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
     CancelNotification, CompactionStatus, CompactionSummaryChunk, CompactionUpdate,
@@ -97,6 +105,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
     UsageUpdate,
 };
+use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     Agent, Client, ErrorCode, JsonRpcRequest, JsonRpcResponse, Result, Stdio,
 };
@@ -127,6 +136,14 @@ struct State {
     slow_compact: bool,
     /// The MCP servers the last session request gave.
     mcp: Vec<McpServer>,
+    /// It steers by `session/prompt` (`--prompt-steering`).
+    prompt_steering: bool,
+    /// The turn's permission waits for its answer.
+    asking: bool,
+    /// The prompt the running turn answers once it ends, with `--prompt-steering`.
+    responder: Option<Responder<PromptResponse>>,
+    /// Wakes a `[linger]`ing turn once a prompt steered it.
+    steered: Arc<tokio::sync::Notify>,
 }
 
 const EFFORTS: [(&str, &str); 4] = [
@@ -613,6 +630,11 @@ async fn run_turn(
         )
         .map_err(agent_client_protocol::Error::into_internal_error)?;
     }
+    if prompt.contains("[linger]") {
+        let steered = state.lock().unwrap().steered.clone();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), steered.notified()).await;
+    }
+    state.lock().unwrap().asking = true;
     let permission = cx
         .send_request(RequestPermissionRequest::new(
             session.clone(),
@@ -626,7 +648,9 @@ async fn run_turn(
             ],
         ))
         .block_task()
-        .await?;
+        .await;
+    state.lock().unwrap().asking = false;
+    let permission = permission?;
     let outcome = match permission.outcome {
         RequestPermissionOutcome::Selected(selected) => selected.option_id.0.to_string(),
         _ => "cancelled".to_owned(),
@@ -1012,6 +1036,44 @@ async fn ask(cx: &ConnectionTo<Client>, session: &SessionId, spec: &str) -> Resu
     Ok(format!("{id}:{outcome}"))
 }
 
+/// A `session/prompt` while one runs, with `--prompt-steering` (see the
+/// module docs); `asking` when the turn's permission waits.
+fn prompt_steer(
+    cx: &ConnectionTo<Client>,
+    state: &Arc<Mutex<State>>,
+    request: PromptRequest,
+    responder: Responder<PromptResponse>,
+    asking: bool,
+) -> Result<()> {
+    if asking {
+        let message = format!(
+            "Can't add this prompt to session {}: the running prompt is waiting for a \
+             permission or question answer; answer it or send session/cancel, then send \
+             this prompt again",
+            request.session_id
+        );
+        return responder.respond_with_error(agent_client_protocol::Error::new(-32603, message));
+    }
+    let steered = text(&request.prompt);
+    // Answered before the steered output, as agy answers the prompt it replaces.
+    let answered_now = {
+        let mut state = state.lock().unwrap();
+        state.steered.notify_one();
+        if steered.contains("[early]") {
+            Some(responder)
+        } else {
+            state.responder.replace(responder)
+        }
+    };
+    if let Some(answered) = answered_now {
+        answered.respond(PromptResponse::new(StopReason::EndTurn))?;
+    }
+    cx.send_notification(SessionNotification::new(
+        request.session_id,
+        chunk(format!("\nSTEERED:{steered}")),
+    ))
+}
+
 /// Makes the `[write …]` and `[remove …]` edits of `prompt` in `cwd`.
 fn edit(cwd: &Path, prompt: &str) -> std::io::Result<()> {
     for line in prompt.lines() {
@@ -1051,9 +1113,10 @@ async fn main() {
         model: "sonnet".into(),
         effort: "medium".into(),
         mode: "default".into(),
+        prompt_steering: flag("--prompt-steering"),
         ..State::default()
     }));
-    let steering = !flag("--no-steering");
+    let steering = !flag("--no-steering") && !flag("--prompt-steering");
     let (resume, load, fail_restore) = (flag("--resume"), flag("--load"), flag("--fail-restore"));
     let fork = flag("--fork");
     let dirs = flag("--dirs");
@@ -1218,11 +1281,33 @@ async fn main() {
                 let state = state.clone();
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let state = state.clone();
-                    state.lock().unwrap().prompting += 1;
+                    let takes_over = {
+                        let mut state = state.lock().unwrap();
+                        if state.prompt_steering && state.prompting > 0 {
+                            Some(state.asking)
+                        } else {
+                            state.prompting += 1;
+                            None
+                        }
+                    };
+                    if let Some(asking) = takes_over {
+                        return prompt_steer(&cx, &state, request, responder, asking);
+                    }
+                    let mut responder = Some(responder);
+                    if state.lock().unwrap().prompt_steering {
+                        state.lock().unwrap().responder = responder.take();
+                    }
                     cx.clone().spawn(async move {
                         let stop = run_turn(cx, state.clone(), request).await;
-                        state.lock().unwrap().prompting -= 1;
-                        responder.respond(PromptResponse::new(stop?))
+                        let responder = {
+                            let mut state = state.lock().unwrap();
+                            state.prompting -= 1;
+                            responder.or_else(|| state.responder.take())
+                        };
+                        match responder {
+                            Some(responder) => responder.respond(PromptResponse::new(stop?)),
+                            None => Ok(()),
+                        }
                     })
                 }
             },

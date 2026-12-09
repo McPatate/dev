@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
-    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionId,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use tokio::task::AbortHandle;
 
 use crate::changes::{Review, Running};
 use crate::handover::{self, Handover, How, Rendered};
-use crate::registry::{self, Registry};
+use crate::registry::{self, Registry, Steering};
 use crate::replay::{Kept, Log};
 use crate::root::Layout;
 use crate::rules::{self, Rules, Subject};
@@ -119,6 +120,76 @@ pub struct ConversationState {
     /// The agent-to-agent hops of the running or last turn: 0 for a turn of
     /// the user's, one more than its sender's for one a message started.
     pub hops: u32,
+    /// Set while the running turn's prompt is out and it may take another
+    /// (see [`Steering::Prompt`]); taken once the turn's prompts are answered.
+    pub steers: Option<Steers>,
+}
+
+/// The prompts steered into the running turn as more `session/prompt`s.
+#[derive(Default)]
+pub struct Steers {
+    /// Of the steers not known to be taken or refused yet: each one's id, the
+    /// updates telling it was steered and the hops it brings, and where to tell
+    /// whether it was taken.
+    pub waiting: Vec<Waiting>,
+    /// Each steer's answer, once it came: the turn waits for them all.
+    pub answers: Vec<oneshot::Receiver<()>>,
+    /// The last successful answer to one of the turn's prompts, its own
+    /// included: the one that ended the turn.
+    pub last: Option<PromptResponse>,
+    /// The turn's prompts not answered yet, its own included: none left, the
+    /// agent is idle and a steer would start a turn of its own.
+    pub open: usize,
+    pub next: u64,
+}
+
+pub struct Waiting {
+    pub id: u64,
+    pub updates: Vec<Value>,
+    pub hops: Option<u32>,
+    pub taken: oneshot::Sender<bool>,
+}
+
+impl ConversationState {
+    /// Settles the steer `id` if it still waits: taken (its updates pushed and
+    /// its hops counted) or refused.
+    pub fn settle_steer(&mut self, root: &Path, id: u64, taken: bool) {
+        let Some(steers) = self.steers.as_mut() else {
+            return;
+        };
+        let Some(at) = steers.waiting.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let waiting = steers.waiting.remove(at);
+        self.settle(root, waiting, taken);
+    }
+
+    /// Takes every waiting steer but `except`: a prompt of the turn was
+    /// answered while they were out, so the agent moved the turn on to them.
+    pub fn take_steers(&mut self, root: &Path, except: Option<u64>) {
+        let Some(steers) = self.steers.as_mut() else {
+            return;
+        };
+        let (others, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut steers.waiting)
+            .into_iter()
+            .partition(|w| Some(w.id) != except);
+        steers.waiting = kept;
+        for waiting in others {
+            self.settle(root, waiting, true);
+        }
+    }
+
+    fn settle(&mut self, root: &Path, waiting: Waiting, taken: bool) {
+        if taken {
+            if let Some(hops) = waiting.hops {
+                self.hops = self.hops.max(hops);
+            }
+            for update in waiting.updates {
+                self.push(root, update);
+            }
+        }
+        let _ = waiting.taken.send(taken);
+    }
 }
 
 struct Waiter {
@@ -572,13 +643,21 @@ impl Conversation {
     /// queueing: a turn runs and the agent supports steering. Sends waiting in
     /// the queue do not stop it: they keep their order among themselves, while a
     /// steered one reaches the running turn at once.
-    pub fn steerable(&self) -> Option<(ConnectionTo<Agent>, SessionId)> {
+    pub fn steerable(&self) -> Option<(ConnectionTo<Agent>, SessionId, Steering)> {
         let state = self.state();
         let session = state.session.as_ref()?;
-        if !state.busy || !session.steering {
+        let how = match session.steers {
+            Steering::Extension if session.steering => Steering::Extension,
+            Steering::Prompt if state.steers.as_ref().is_some_and(|s| s.open > 0) => {
+                Steering::Prompt
+            }
+            _ => return None,
+        };
+        if !state.busy {
             return None;
         }
-        session.conn.clone()
+        let (cx, id) = session.conn.clone()?;
+        Some((cx, id, how))
     }
 
     /// Passes the turn on under the lock, so a waiter is either started here or

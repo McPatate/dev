@@ -2,17 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, SessionId};
+use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, PromptResponse, SessionId};
 use agent_client_protocol::{Agent, UntypedMessage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Running};
-use crate::conversation::{Conversation, ConversationState, Entry, Plan, UNQUEUED, with_client_id};
+use crate::conversation::{
+    Conversation, ConversationState, Entry, Plan, Steers, UNQUEUED, Waiting, with_client_id,
+};
 use crate::handover::{self, How};
 use crate::plugins::Plugins;
-use crate::registry::{self, AgentSpec};
+use crate::registry::{self, AgentSpec, Steering};
 use crate::root::Layout;
 use crate::session::{self, Place, Setup};
 use crate::snapshot::Repo;
@@ -156,13 +158,13 @@ pub async fn send(
     if params.raw
         && let Some(note) = &note
         && !note.trim_start().starts_with('/')
-        && let Some((cx, session_id)) = root.steerable()
+        && let Some((cx, session_id, how)) = root.steerable()
     {
         let update = with_client_id(
             json!({ "kind": "steered", "note": note }),
             params.client_id.as_deref(),
         );
-        if steer(root, &cx, session_id, note.clone(), vec![update], None).await {
+        if steer(root, &cx, session_id, how, note.clone(), vec![update], None).await {
             return Ok(json!({ "steered": true }));
         }
     }
@@ -198,7 +200,7 @@ pub async fn deliver(
     steering: bool,
 ) -> &'static str {
     let gate = root.gate.lock().await;
-    if steering && let Some((cx, session_id)) = root.steerable() {
+    if steering && let Some((cx, session_id, how)) = root.steerable() {
         let mut updates = Vec::new();
         if let Some(received) = &received {
             let mut received = received.clone();
@@ -209,7 +211,17 @@ pub async fn deliver(
         message.fields(&mut steered);
         updates.push(steered);
         let prompt = message.prompt();
-        if steer(root, &cx, session_id, prompt, updates, Some(message.hops)).await {
+        if steer(
+            root,
+            &cx,
+            session_id,
+            how,
+            prompt,
+            updates,
+            Some(message.hops),
+        )
+        .await
+        {
             return "steered";
         }
     }
@@ -332,13 +344,43 @@ async fn run(
         root.push(note.clone());
     }
     root.push(started);
-    let result = cx
-        .send_request(PromptRequest::new(
-            session_id,
-            vec![ContentBlock::from(prompt)],
-        ))
-        .block_task()
-        .await;
+    let (answer, answered) = oneshot::channel();
+    {
+        // Under the lock, so no steer reaches the agent before the prompt.
+        let mut state = root.state();
+        state.steers = Some(Steers {
+            open: 1,
+            ..Steers::default()
+        });
+        let root = root.clone();
+        let sent = cx
+            .prepare_request(PromptRequest::new(
+                session_id,
+                vec![ContentBlock::from(prompt)],
+            ))
+            .on_receiving_result(move |result| async move {
+                let mut state = root.state();
+                if let Some(steers) = state.steers.as_mut() {
+                    steers.open -= 1;
+                    if let Ok(response) = &result {
+                        steers.last = Some(response.clone());
+                    }
+                }
+                if result.is_ok() {
+                    state.take_steers(&root.path, None);
+                }
+                drop(state);
+                let _ = answer.send(result);
+                Ok(())
+            });
+        if let Err(error) = sent {
+            tracing::warn!("cannot send the prompt: {error}");
+        }
+    }
+    let result = answered
+        .await
+        .unwrap_or_else(|_| Err(agent_client_protocol::Error::internal_error()));
+    let result = steers_answered(root, result).await;
 
     let alive = {
         let state = root.state();
@@ -418,10 +460,128 @@ async fn run(
     result
 }
 
-/// Asks the agent to take `prompt` into its running turn; true if it did, in
-/// which case `updates` are pushed before any output the prompt causes, and the
-/// running turn's hops become at least `hops`.
+/// The answer of the turn whose own prompt was answered `result`, once
+/// the prompts steered into it are answered too: an error stays, else the
+/// last successful answer to come, whichever prompt it was for (the one
+/// that ended the turn). Steering closes then; the turn ends once, with that
+/// stop reason.
+async fn steers_answered(
+    root: &Arc<Conversation>,
+    result: Result<PromptResponse, agent_client_protocol::Error>,
+) -> Result<PromptResponse, agent_client_protocol::Error> {
+    loop {
+        let answers = {
+            let mut state = root.state();
+            match state.steers.as_mut() {
+                Some(steers) if !steers.answers.is_empty() => std::mem::take(&mut steers.answers),
+                _ => {
+                    let last = state.steers.take().and_then(|steers| steers.last);
+                    return match (result, last) {
+                        (Ok(_), Some(last)) => Ok(last),
+                        (result, _) => result,
+                    };
+                }
+            }
+        };
+        for answer in answers {
+            let _ = answer.await;
+        }
+    }
+}
+
+/// Asks the agent to take `prompt` into its running turn, `how` it does;
+/// true if it did, in which case `updates` are pushed before any output the
+/// prompt causes, and the running turn's hops become at least `hops`.
 async fn steer(
+    root: &Arc<Conversation>,
+    cx: &ConnectionTo<Agent>,
+    session_id: SessionId,
+    how: Steering,
+    prompt: String,
+    updates: Vec<Value>,
+    hops: Option<u32>,
+) -> bool {
+    match how {
+        Steering::Extension => steer_extension(root, cx, session_id, prompt, updates, hops).await,
+        Steering::Prompt => steer_prompt(root, cx, session_id, prompt, updates, hops).await,
+        Steering::None => false,
+    }
+}
+
+/// [`Steering::Prompt`]: sends `prompt` as another `session/prompt`. The
+/// agent refuses it at once (while a permission or question waits, say), or
+/// takes it, answering the prompt it replaces at once; the steer's own answer
+/// then ends the turn (see [`steers_answered`]). It counts as taken once
+/// another prompt of the turn is answered while it is out, or once it is
+/// answered itself.
+async fn steer_prompt(
+    root: &Arc<Conversation>,
+    cx: &ConnectionTo<Agent>,
+    session_id: SessionId,
+    prompt: String,
+    updates: Vec<Value>,
+    hops: Option<u32>,
+) -> bool {
+    let (taken, verdict) = oneshot::channel();
+    let (answer, answered) = oneshot::channel();
+    {
+        // Under the lock, as the turn's own prompt is sent.
+        let mut state = root.state();
+        let Some(steers) = state.steers.as_mut().filter(|steers| steers.open > 0) else {
+            return false;
+        };
+        let id = steers.next;
+        steers.next += 1;
+        steers.open += 1;
+        steers.waiting.push(Waiting {
+            id,
+            updates,
+            hops,
+            taken,
+        });
+        steers.answers.push(answered);
+        let inner = root.clone();
+        let sent = cx
+            .prepare_request(PromptRequest::new(
+                session_id,
+                vec![ContentBlock::from(prompt)],
+            ))
+            .on_receiving_result(move |result| async move {
+                let root = inner;
+                let mut state = root.state();
+                if let Some(steers) = state.steers.as_mut() {
+                    steers.open -= 1;
+                    if let Ok(response) = &result {
+                        steers.last = Some(response.clone());
+                    }
+                }
+                match result {
+                    Ok(_) => {
+                        state.settle_steer(&root.path, id, true);
+                        state.take_steers(&root.path, None);
+                    }
+                    Err(error) => {
+                        tracing::info!("not steered: {error}");
+                        state.settle_steer(&root.path, id, false);
+                    }
+                }
+                drop(state);
+                let _ = answer.send(());
+                Ok(())
+            });
+        if let Err(error) = sent {
+            tracing::warn!("cannot steer: {error}");
+            if let Some(steers) = state.steers.as_mut() {
+                steers.open -= 1;
+            }
+            state.settle_steer(&root.path, id, false);
+        }
+    }
+    verdict.await.unwrap_or(false)
+}
+
+/// [`Steering::Extension`]: `_session/steering`.
+async fn steer_extension(
     root: &Arc<Conversation>,
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,

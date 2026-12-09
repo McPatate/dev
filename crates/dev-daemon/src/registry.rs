@@ -12,6 +12,35 @@ pub struct AgentSpec {
     /// The agent has no permission mode of its own besides asking, so the
     /// daemon offers its `approvals` option to accept every request.
     pub approvals: bool,
+    /// How a prompt sent while its turn runs reaches that turn.
+    pub steering: Steering,
+}
+
+/// How an agent takes a prompt into its running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steering {
+    /// The `_session/steering` extension, when the agent advertises it in
+    /// `initialize` (`_meta.steering.supported`), as Claude Code's adapter does.
+    Extension,
+    /// Another `session/prompt` while the turn runs, as agy takes it: the
+    /// running prompt is answered at once (`end_turn`) and the turn goes on
+    /// under the new one, whose answer ends it; refused at once (an error)
+    /// while a permission or question waits.
+    Prompt,
+    /// None: a prompt waits for the running turn to end.
+    None,
+}
+
+impl Steering {
+    /// `extension`, `prompt` or `none`.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "extension" => Some(Self::Extension),
+            "prompt" => Some(Self::Prompt),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 pub struct Registry {
@@ -51,7 +80,9 @@ const OPENCODE_ASK: &str = r#"{"permissions":[
 
 impl Registry {
     /// The built-in agents, and `custom` when `$DEV_AGENT_CMD` gives its
-    /// command; `$DEV_AGENT_APPROVALS=1` gives it the `approvals` option.
+    /// command; `$DEV_AGENT_APPROVALS=1` gives it the `approvals` option, and
+    /// `$DEV_AGENT_STEERING` (`extension`, the default, `prompt` or `none`) its
+    /// [`Steering`].
     pub fn from_env() -> Self {
         let mut agents: Vec<AgentSpec> = BUILTIN
             .iter()
@@ -61,6 +92,11 @@ impl Registry {
                 command: command.iter().map(|s| (*s).into()).collect(),
                 env: builtin_env(id),
                 approvals: *id == "opencode",
+                steering: if *id == "agy" {
+                    Steering::Prompt
+                } else {
+                    Steering::Extension
+                },
             })
             .collect();
         let custom = std::env::var("DEV_AGENT_CMD")
@@ -75,6 +111,10 @@ impl Registry {
                 command,
                 env: Vec::new(),
                 approvals: std::env::var_os("DEV_AGENT_APPROVALS").is_some_and(|v| v == "1"),
+                steering: std::env::var("DEV_AGENT_STEERING")
+                    .ok()
+                    .and_then(|value| Steering::parse(&value))
+                    .unwrap_or(Steering::Extension),
             });
         }
         Self {
