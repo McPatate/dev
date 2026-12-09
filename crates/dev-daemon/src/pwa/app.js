@@ -33,6 +33,48 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // Workspaces of the daemon's peers: a root of host NAME is spelled dev://NAME/path, and the
+  // daemon relays what is asked of it. Only `root` comes back spelled so: other paths are
+  // the peer's own.
+  const peer = { roots: {}, workspaces: {} };
+  let localRoots = [];
+  let localWorkspaces = [];
+
+  function hostOf(root) {
+    const m = /^dev:\/\/([^/]+)\//.exec(root || '');
+    return m ? m[1] : null;
+  }
+
+  function qualify(host, path) {
+    return host && path && !path.startsWith('dev://') ? `dev://${host}${path}` : path;
+  }
+
+  function mergeLists() {
+    state.roots = localRoots.concat(...Object.values(peer.roots));
+    state.workspaces = localWorkspaces.concat(...Object.values(peer.workspaces));
+  }
+
+  async function loadPeers() {
+    const res = await rpc('dev/peers').catch(() => ({ peers: [] }));
+    const hosts = (res.peers || []).filter((p) => p.state === 'connected').map((p) => p.name);
+    peer.roots = {};
+    peer.workspaces = {};
+    await Promise.all(hosts.map(async (host) => {
+      const [watch, ws] = await Promise.all([
+        rpc('dev/watch', { host }).catch(() => ({ roots: [] })),
+        rpc('dev/workspaces', { host }).catch(() => ({ workspaces: [] })),
+      ]);
+      peer.roots[host] = watch.roots || [];
+      peer.workspaces[host] = (ws.workspaces || []).map((w) => ({ ...w, home: qualify(host, w.home) }));
+    }));
+    mergeLists();
+  }
+
+  function labelOf(root, label) {
+    const host = hostOf(root);
+    return host ? `${host} · ${label}` : label;
+  }
+
   function draftKey(root, session) {
     return `dev:draft:${root || ''}:${session || 'main'}`;
   }
@@ -177,8 +219,10 @@
           rpc('dev/workspaces').catch(() => ({ workspaces: [] })),
         ]);
         state.agents = agentsRes.agents || [];
-        state.roots = watchRes.roots || [];
-        state.workspaces = wsRes.workspaces || [];
+        localRoots = watchRes.roots || [];
+        localWorkspaces = wsRes.workspaces || [];
+        mergeLists();
+        await loadPeers();
         renderAgentSelect();
         renderWorkspaces();
 
@@ -229,8 +273,14 @@
   }
 
   function handleNotification(method, params) {
+    if (method === 'dev/peers/changed' || method === 'dev/peer/lost') {
+      loadPeers().then(renderWorkspaces);
+      return;
+    }
     if (method === 'dev/roots') {
-      state.roots = params.roots || [];
+      if (params.host) peer.roots[params.host] = params.roots || [];
+      else localRoots = params.roots || [];
+      mergeLists();
       renderWorkspaces();
       renderAttention();
       updateReviewBadge();
@@ -322,16 +372,16 @@
     list.innerHTML = '';
     const seen = new Map();
     for (const w of state.workspaces) {
-      seen.set(w.home, { root: w.home, label: w.name || basename(w.home), working: w.sessions?.working || 0 });
+      seen.set(w.home, { root: w.home, label: labelOf(w.home, w.name || basename(w.home)), working: w.sessions?.working || 0 });
     }
     for (const r of state.roots) {
-      const prev = seen.get(r.root) || { root: r.root, label: r.workspace || basename(r.root), working: 0 };
+      const prev = seen.get(r.root) || { root: r.root, label: labelOf(r.root, r.workspace || basename(r.root)), working: 0 };
       if (r.state === 'working') prev.working = Math.max(prev.working, 1);
       prev.reviewFiles = r.review_files || 0;
       seen.set(r.root, prev);
     }
     if (state.activeRoot && !seen.has(state.activeRoot)) {
-      seen.set(state.activeRoot, { root: state.activeRoot, label: basename(state.activeRoot), working: 0 });
+      seen.set(state.activeRoot, { root: state.activeRoot, label: labelOf(state.activeRoot, basename(state.activeRoot)), working: 0 });
     }
 
     for (const item of seen.values()) {
@@ -866,7 +916,8 @@
     if (!state.activeRoot) return;
     try {
       const curSession = state.sessions.find((s) => s.name === state.activeSession);
-      const treeRoot = (curSession && curSession.isolated && curSession.isolated.tree) || state.activeRoot;
+      const tree = curSession && curSession.isolated && curSession.isolated.tree;
+      const treeRoot = qualify(hostOf(state.activeRoot), tree) || state.activeRoot;
       state.selectedReviewTree = treeRoot;
       const rev = await rpc('dev/review', { root: treeRoot });
       state.reviewFiles = rev.files || [];
@@ -998,9 +1049,11 @@
   async function refreshTop() {
     try {
       const res = await rpc('dev/top');
+      const others = await Promise.all(Object.keys(peer.roots).map((host) =>
+        rpc('dev/top', { host }).catch(() => ({ roots: [] }))));
       const list = $('top-list');
       list.innerHTML = '';
-      const roots = res.roots || [];
+      const roots = (res.roots || []).concat(...others.map((o) => o.roots || []));
       if (!roots.length) {
         list.innerHTML = '<div class="empty-state">No active sessions right now.</div>';
         return;
@@ -1014,7 +1067,7 @@
           const rssMb = s.rss ? ` · ${Math.round(s.rss / 1048576)} MB` : '';
           const cpu = s.cpu !== undefined ? ` · CPU ${s.cpu}%` : '';
           card.innerHTML = `
-            <div style="font-weight:600">${escapeHtml(basename(r.root))} / ${escapeHtml(s.session || 'main')} <span class="muted">(${escapeHtml(s.agent || '')})</span></div>
+            <div style="font-weight:600">${escapeHtml(labelOf(r.root, basename(r.root)))} / ${escapeHtml(s.session || 'main')} <span class="muted">(${escapeHtml(s.agent || '')})</span></div>
             <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(s.state || 'idle')}${cpu}${rssMb}</div>
           `;
           list.appendChild(card);
@@ -1215,8 +1268,10 @@
       rpc('dev/roots'),
       rpc('dev/workspaces').catch(() => ({ workspaces: [] })),
     ]);
-    state.roots = watchRes.roots || [];
-    state.workspaces = wsRes.workspaces || [];
+    localRoots = watchRes.roots || [];
+    localWorkspaces = wsRes.workspaces || [];
+    mergeLists();
+    await loadPeers();
     renderWorkspaces();
   };
 
