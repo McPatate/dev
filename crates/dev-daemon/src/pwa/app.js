@@ -1,0 +1,1232 @@
+(() => {
+  'use strict';
+
+  const state = {
+    ws: null,
+    nextId: 1,
+    pending: new Map(),
+    reconnectTimer: null,
+    agents: [],
+    roots: [],
+    workspaces: [],
+    activeRoot: null,
+    activeSession: 'main',
+    sessions: [],
+    sessionInfo: null,
+    events: [],
+    toolMap: new Map(),
+    eventNodes: [],
+    toolNodes: new Map(),
+    dirtyFull: false,
+    dirtyLast: false,
+    dirtyTools: new Set(),
+    permissions: new Map(), // key `${root}::${session}::${id}` -> perm
+    heldMessages: [],
+    reviewFiles: [],
+    selectedReviewTree: null,
+    selectedReviewFile: null,
+    selectedReviewContent: null,
+    atBottom: true,
+    unseenOutput: false,
+    rafScheduled: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function draftKey(root, session) {
+    return `dev:draft:${root || ''}:${session || 'main'}`;
+  }
+
+  function saveDraft(text) {
+    if (!state.activeRoot) return;
+    try {
+      const key = draftKey(state.activeRoot, state.activeSession);
+      if (text) localStorage.setItem(key, text);
+      else localStorage.removeItem(key);
+    } catch (_) {}
+  }
+
+  function loadDraft() {
+    if (!state.activeRoot) return '';
+    try {
+      return localStorage.getItem(draftKey(state.activeRoot, state.activeSession)) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function parseHashParams() {
+    const raw = (location.hash || '').replace(/^#/, '');
+    const out = {};
+    for (const part of raw.split('&')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      const k = decodeURIComponent(part.slice(0, eq));
+      const v = decodeURIComponent(part.slice(eq + 1));
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function scrubTokenFromHash(params) {
+    delete params.t;
+    delete params.token;
+    const pairs = Object.entries(params).map(
+      ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`
+    );
+    const clean = pairs.length ? `#${pairs.join('&')}` : location.pathname + location.search;
+    history.replaceState(null, '', clean);
+  }
+
+  function showToast(msg, ms = 4500) {
+    const bar = $('toast-bar');
+    bar.textContent = msg;
+    bar.classList.remove('hidden');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => bar.classList.add('hidden'), ms);
+  }
+
+  async function postJson(path, body) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function rpc(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        return reject(new Error('not connected to dev-daemon'));
+      }
+      const id = state.nextId++;
+      state.pending.set(id, { resolve, reject });
+      state.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  function setConnStatus(kind, label) {
+    const el = $('conn-badge');
+    el.className = `badge conn-${kind}`;
+    el.textContent = label;
+  }
+
+  async function boot() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    const hash = parseHashParams();
+    if (hash.root) state.activeRoot = hash.root;
+    if (hash.session) state.activeSession = hash.session;
+
+    const urlToken = hash.t || hash.token;
+    if (urlToken) {
+      const r = await postJson('/api/auth', { token: urlToken });
+      if (r.ok) {
+        scrubTokenFromHash(hash);
+        enterApp();
+        return;
+      }
+    }
+
+    const check = await fetch('/api/session').catch(() => null);
+    if (check && check.ok) {
+      enterApp();
+    } else {
+      showAuthScreen();
+    }
+  }
+
+  function showAuthScreen(errText) {
+    $('app').classList.add('hidden');
+    $('auth-screen').classList.remove('hidden');
+    const err = $('auth-error');
+    if (errText) {
+      err.textContent = errText;
+      err.classList.remove('hidden');
+    } else {
+      err.classList.add('hidden');
+    }
+  }
+
+  function enterApp() {
+    $('auth-screen').classList.add('hidden');
+    $('app').classList.remove('hidden');
+    connectWs();
+  }
+
+  function connectWs() {
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) {}
+    }
+    setConnStatus('connecting', 'connecting');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    state.ws = ws;
+
+    ws.onopen = async () => {
+      setConnStatus('ok', 'live');
+      try {
+        const [agentsRes, watchRes, wsRes] = await Promise.all([
+          rpc('dev/agents'),
+          rpc('dev/watch'),
+          rpc('dev/workspaces').catch(() => ({ workspaces: [] })),
+        ]);
+        state.agents = agentsRes.agents || [];
+        state.roots = watchRes.roots || [];
+        state.workspaces = wsRes.workspaces || [];
+        renderAgentSelect();
+        renderWorkspaces();
+
+        if (!state.activeRoot) {
+          const first =
+            (state.roots[0] && state.roots[0].root) ||
+            (state.workspaces[0] && state.workspaces[0].home);
+          if (first) state.activeRoot = first;
+        }
+        if (state.activeRoot) {
+          await subscribeCurrent();
+        }
+      } catch (e) {
+        showToast(`init error: ${e.message}`);
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
+        const waiter = state.pending.get(msg.id);
+        if (waiter) {
+          state.pending.delete(msg.id);
+          if (msg.error) waiter.reject(new Error(msg.error.message || 'RPC error'));
+          else waiter.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method) {
+        handleNotification(msg.method, msg.params || {});
+      }
+    };
+
+    ws.onclose = async () => {
+      setConnStatus('off', 'offline');
+      for (const [, waiter] of state.pending) {
+        waiter.reject(new Error('connection lost'));
+      }
+      state.pending.clear();
+      const check = await fetch('/api/session').catch(() => null);
+      if (check && check.status === 401) {
+        showAuthScreen('Session expired or token rotated.');
+        return;
+      }
+      state.reconnectTimer = setTimeout(connectWs, 2000);
+    };
+  }
+
+  function handleNotification(method, params) {
+    if (method === 'dev/roots') {
+      state.roots = params.roots || [];
+      renderWorkspaces();
+      renderAttention();
+      updateReviewBadge();
+      return;
+    }
+    if (method === 'dev/sessions/changed') {
+      if (params.root === state.activeRoot) {
+        state.sessions = params.sessions || [];
+        renderSessions();
+        refreshHeldMessages();
+      }
+      return;
+    }
+    if (method === 'dev/permission') {
+      const key = `${params.root}::${params.session || 'main'}::${params.id}`;
+      state.permissions.set(key, params);
+      renderAttention();
+      return;
+    }
+    if (method === 'dev/update') {
+      if (params.root === state.activeRoot && (params.session || 'main') === state.activeSession) {
+        applyLiveUpdate(params.update);
+      }
+    }
+  }
+
+  async function subscribeCurrent() {
+    if (!state.activeRoot) return;
+    $('prompt-input').value = loadDraft();
+    try {
+      const res = await rpc('dev/subscribe', {
+        root: state.activeRoot,
+        session: state.activeSession,
+      });
+      state.sessionInfo = res.session || null;
+      state.sessions = (res.sessions && res.sessions.sessions) || res.sessions || [];
+      if (!Array.isArray(state.sessions)) {
+        const listed = await rpc('dev/session/list', { root: state.activeRoot }).catch(() => ({ sessions: [] }));
+        state.sessions = listed.sessions || [];
+      }
+      // Sync permissions for this session
+      for (const [k, p] of state.permissions) {
+        if (p.root === state.activeRoot && (p.session || 'main') === state.activeSession) {
+          state.permissions.delete(k);
+        }
+      }
+      for (const p of res.permissions || []) {
+        const key = `${p.root || state.activeRoot}::${p.session || state.activeSession}::${p.id}`;
+        state.permissions.set(key, p);
+      }
+
+      ingestReplay(res.events || []);
+      renderSessions();
+      renderHeader();
+      renderConfigSelectors();
+      renderAttention();
+      updateReviewBadge();
+      refreshHeldMessages();
+      history.replaceState(
+        null,
+        '',
+        `#root=${encodeURIComponent(state.activeRoot)}&session=${encodeURIComponent(state.activeSession)}`
+      );
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function refreshHeldMessages() {
+    if (!state.activeRoot) return;
+    try {
+      const res = await rpc('dev/session/messages', {
+        root: state.activeRoot,
+        session: state.activeSession,
+      });
+      state.heldMessages = res.held || [];
+      renderAttention();
+    } catch (_) {}
+  }
+
+  function basename(p) {
+    if (!p) return '';
+    const parts = p.replace(/\/+$/, '').split('/');
+    return parts[parts.length - 1] || p;
+  }
+
+  function renderWorkspaces() {
+    const list = $('workspace-list');
+    list.innerHTML = '';
+    const seen = new Map();
+    for (const w of state.workspaces) {
+      seen.set(w.home, { root: w.home, label: w.name || basename(w.home), working: w.sessions?.working || 0 });
+    }
+    for (const r of state.roots) {
+      const prev = seen.get(r.root) || { root: r.root, label: r.workspace || basename(r.root), working: 0 };
+      if (r.state === 'working') prev.working = Math.max(prev.working, 1);
+      prev.reviewFiles = r.review_files || 0;
+      seen.set(r.root, prev);
+    }
+    if (state.activeRoot && !seen.has(state.activeRoot)) {
+      seen.set(state.activeRoot, { root: state.activeRoot, label: basename(state.activeRoot), working: 0 });
+    }
+
+    for (const item of seen.values()) {
+      const btn = document.createElement('button');
+      btn.className = `nav-item${item.root === state.activeRoot ? ' active' : ''}`;
+      const status = item.working > 0 ? '<span class="dot-working">●</span>' : '';
+      const rev = item.reviewFiles ? ` · ${item.reviewFiles}f` : '';
+      btn.innerHTML = `
+        <span class="nav-item-title">${status} ${escapeHtml(item.label)}</span>
+        <span class="nav-item-meta">${escapeHtml(rev)}</span>
+      `;
+      btn.onclick = () => {
+        state.activeRoot = item.root;
+        state.activeSession = 'main';
+        closeMobileSidebar();
+        renderWorkspaces();
+        subscribeCurrent();
+      };
+      list.appendChild(btn);
+    }
+  }
+
+  function renderSessions() {
+    const list = $('session-list');
+    list.innerHTML = '';
+    for (const s of state.sessions) {
+      const btn = document.createElement('button');
+      const active = s.name === state.activeSession;
+      btn.className = `nav-item${active ? ' active' : ''}`;
+      const dot =
+        s.attention ? '<span class="dot-attn">!</span>' :
+        s.state === 'working' ? '<span class="dot-working">●</span>' :
+        '<span class="dot-idle">·</span>';
+      const branch = s.isolated && s.isolated.branch ? ` ⎇ ${s.isolated.branch}` : '';
+      btn.innerHTML = `
+        <span class="nav-item-title">${dot} ${escapeHtml(s.name + branch)}</span>
+        <span class="nav-item-meta">${escapeHtml(s.agent || '')}</span>
+      `;
+      btn.onclick = () => {
+        state.activeSession = s.name;
+        closeMobileSidebar();
+        subscribeCurrent();
+      };
+      list.appendChild(btn);
+    }
+  }
+
+  function renderHeader() {
+    const ws = state.workspaces.find((w) => w.home === state.activeRoot);
+    const wsLabel = (ws && ws.name) || basename(state.activeRoot) || 'dev';
+    $('active-title').textContent = `${wsLabel} / ${state.activeSession}`;
+
+    const info = state.sessionInfo;
+    const busy = info && info.state === 'working';
+    const parts = [];
+    if (info && info.agent) parts.push(info.agent);
+    parts.push(busy ? 'working…' : 'idle');
+    if (info && info.usage && info.usage.size) {
+      const pct = Math.round(((info.usage.used || 0) / info.usage.size) * 100);
+      parts.push(`ctx ${pct}%`);
+    }
+    $('active-subtitle').textContent = parts.join(' · ');
+    $('btn-cancel').classList.toggle('hidden', !busy);
+    $('btn-send').textContent = busy ? 'Steer / Queue' : 'Send';
+  }
+
+  function renderAgentSelect() {
+    const sel = $('sel-agent');
+    sel.innerHTML = '';
+    for (const a of state.agents) {
+      if (!a.available) continue;
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      opt.textContent = a.name || a.id;
+      sel.appendChild(opt);
+    }
+  }
+
+  function renderConfigSelectors() {
+    const info = state.sessionInfo;
+    if (info && info.agent) {
+      $('sel-agent').value = info.agent;
+    }
+    const options = (info && info.config) || [];
+    bindConfigSelect('sel-model', options.find((o) => o.category === 'model' || o.id === 'model'));
+    bindConfigSelect('sel-effort', options.find((o) => o.category === 'thought_level' || o.id === 'effort' || o.id === 'reasoning_effort'));
+    bindConfigSelect('sel-mode', options.find((o) => o.category === 'mode' || o.id === 'mode' || o.id === 'approvals'));
+  }
+
+  function bindConfigSelect(elId, opt) {
+    const el = $(elId);
+    if (!opt || !Array.isArray(opt.options) || !opt.options.length) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.remove('hidden');
+    el.innerHTML = '';
+    for (const choice of opt.options) {
+      const o = document.createElement('option');
+      o.value = choice.value;
+      o.textContent = choice.name || choice.value;
+      if (choice.value === opt.value) o.selected = true;
+      el.appendChild(o);
+    }
+    el.onchange = async () => {
+      try {
+        await rpc('dev/setConfig', {
+          root: state.activeRoot,
+          session: state.activeSession,
+          id: opt.id,
+          value: el.value,
+        });
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+  }
+
+  function renderAttention() {
+    const bar = $('attention-bar');
+    bar.innerHTML = '';
+    const perms = Array.from(state.permissions.values());
+    const bgAlerts = [];
+    for (const r of state.roots) {
+      const allSessions = [
+        { name: 'main', attention: r.attention, root: r.root },
+        ...((r.sessions || []).map((s) => ({ name: s.name, attention: s.attention, root: r.root }))),
+      ];
+      for (const s of allSessions) {
+        if (!s.attention) continue;
+        if (s.root === state.activeRoot && s.name === state.activeSession) continue;
+        const hasPermCard = perms.some((p) => p.root === s.root && (p.session || 'main') === s.name);
+        if (!hasPermCard) bgAlerts.push(s);
+      }
+    }
+    if (!perms.length && !state.heldMessages.length && !bgAlerts.length) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+
+    for (const bg of bgAlerts) {
+      const card = document.createElement('div');
+      card.className = 'attn-card';
+      const label = `${basename(bg.root)} / ${bg.name}`;
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <div class="attn-head" style="margin:0">⚡ ${escapeHtml(label)} needs attention (${escapeHtml(bg.attention)})</div>
+          <button class="btn compact primary">Open</button>
+        </div>
+      `;
+      card.querySelector('button').onclick = () => {
+        state.activeRoot = bg.root;
+        state.activeSession = bg.name;
+        renderWorkspaces();
+        subscribeCurrent();
+      };
+      bar.appendChild(card);
+    }
+
+    for (const p of perms) {
+      const card = document.createElement('div');
+      card.className = 'attn-card';
+      const where = `${basename(p.root)} / ${p.session || 'main'}`;
+      const detail = p.command || p.description || (p.locations && p.locations.map((l) => l.path).join(', ')) || '';
+      card.innerHTML = `
+        <div class="attn-head">🔒 [${escapeHtml(where)}] ${escapeHtml(p.title || 'Permission requested')}</div>
+        ${detail ? `<div class="attn-detail">${escapeHtml(detail)}</div>` : ''}
+        <div class="attn-buttons"></div>
+      `;
+      const btnRow = card.querySelector('.attn-buttons');
+      for (const opt of p.options || []) {
+        const b = document.createElement('button');
+        const isAllow = (opt.kind || '').startsWith('allow') || opt.id === 'always';
+        b.className = `btn compact ${isAllow ? 'success' : ''}`;
+        b.textContent = opt.name || opt.id;
+        b.onclick = async () => {
+          try {
+            await rpc('dev/permissionReply', {
+              root: p.root,
+              session: p.session || 'main',
+              id: p.id,
+              option_id: opt.id,
+            });
+            state.permissions.delete(`${p.root}::${p.session || 'main'}::${p.id}`);
+            renderAttention();
+          } catch (e) {
+            showToast(e.message);
+          }
+        };
+        btnRow.appendChild(b);
+      }
+      bar.appendChild(card);
+    }
+
+    for (const m of state.heldMessages) {
+      const card = document.createElement('div');
+      card.className = 'attn-card';
+      card.innerHTML = `
+        <div class="attn-head">⏸ Held message from ${escapeHtml(m.from || 'session')}</div>
+        <div class="attn-detail">${escapeHtml(m.text || '')}</div>
+        <div class="attn-buttons">
+          <button class="btn compact success" data-act="release">Release &amp; Run</button>
+          <button class="btn compact danger" data-act="drop">Drop</button>
+        </div>
+      `;
+      card.querySelector('[data-act="release"]').onclick = async () => {
+        await rpc('dev/session/release', { root: state.activeRoot, session: state.activeSession, id: m.id }).catch((e) => showToast(e.message));
+        refreshHeldMessages();
+      };
+      card.querySelector('[data-act="drop"]').onclick = async () => {
+        await rpc('dev/session/drop', { root: state.activeRoot, session: state.activeSession, id: m.id }).catch((e) => showToast(e.message));
+        refreshHeldMessages();
+      };
+      bar.appendChild(card);
+    }
+  }
+
+  // Transcript rendering with rAF-coalesced incremental DOM patching
+  function ingestReplay(events) {
+    state.events = [];
+    state.toolMap.clear();
+    state.eventNodes = [];
+    state.toolNodes.clear();
+    state.dirtyFull = true;
+    state.dirtyLast = false;
+    state.dirtyTools.clear();
+    for (const ev of events) {
+      appendOrMergeEvent(ev, false);
+    }
+    flushTranscript();
+    scrollToBottom(true);
+  }
+
+  function applyLiveUpdate(ev) {
+    if (!ev || !ev.kind) return;
+    if (ev.kind === 'usage') {
+      if (!state.sessionInfo) state.sessionInfo = {};
+      state.sessionInfo.usage = ev;
+      renderHeader();
+      return;
+    }
+    if (ev.kind === 'config') {
+      if (!state.sessionInfo) state.sessionInfo = {};
+      state.sessionInfo.config = ev.options || [];
+      renderConfigSelectors();
+      return;
+    }
+    if (ev.kind === 'turn_started') {
+      if (!state.sessionInfo) state.sessionInfo = {};
+      state.sessionInfo.state = 'working';
+      renderHeader();
+    } else if (ev.kind === 'turn_ended') {
+      if (!state.sessionInfo) state.sessionInfo = {};
+      state.sessionInfo.state = 'idle';
+      renderHeader();
+      updateReviewBadge();
+    }
+
+    appendOrMergeEvent(ev, true);
+    if (!state.rafScheduled) {
+      state.rafScheduled = true;
+      requestAnimationFrame(() => {
+        state.rafScheduled = false;
+        flushTranscript();
+        if (state.atBottom) {
+          scrollToBottom(false);
+        } else {
+          state.unseenOutput = true;
+          updateFollowPill();
+        }
+      });
+    }
+  }
+
+  function appendOrMergeEvent(ev, live) {
+    if (ev.parent) return; // Subagent internal tool calls stay summarized under parent Agent call
+    const k = ev.kind;
+    if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
+
+    if (k === 'unqueued') {
+      state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.id));
+      state.dirtyFull = true;
+      return;
+    }
+    if (k === 'turn_started') {
+      if (ev.queued_id !== undefined) {
+        const before = state.events.length;
+        state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.queued_id));
+        if (state.events.length !== before) state.dirtyFull = true;
+      }
+      state.events.push({ kind: 'prompt', text: ev.note || '(sketch)', from: ev.from });
+      return;
+    }
+    if (k === 'steered') {
+      state.events.push({ kind: 'prompt', text: ev.note || '', from: ev.from, steered: true });
+      return;
+    }
+    if ((k === 'message' || k === 'thought') && state.events.length) {
+      const last = state.events[state.events.length - 1];
+      if (last.kind === k) {
+        last.text = (last.text || '') + (ev.text || '');
+        state.dirtyLast = true;
+        return;
+      }
+    }
+    if (k === 'tool_call') {
+      const copy = Object.assign({}, ev);
+      state.toolMap.set(ev.id, copy);
+      state.events.push(copy);
+      return;
+    }
+    if (k === 'tool_call_update') {
+      const existing = state.toolMap.get(ev.id);
+      if (existing) {
+        if (ev.title) existing.title = ev.title;
+        if (ev.status) existing.status = ev.status;
+        if (ev.locations) existing.locations = ev.locations;
+        if (ev.content) existing.content = ev.content;
+        state.dirtyTools.add(ev.id);
+      } else if (!live) {
+        state.events.push(Object.assign({ kind: 'tool_call' }, ev));
+      }
+      return;
+    }
+    if (k === 'compaction') {
+      const existing = state.events.find((x) => x.kind === 'compaction' && x.id === ev.id);
+      if (existing) {
+        Object.assign(existing, ev);
+        state.dirtyFull = true;
+        return;
+      }
+    }
+    state.events.push(Object.assign({}, ev));
+  }
+
+  function buildEventNode(ev) {
+    if (ev.kind === 'prompt') {
+      const div = document.createElement('div');
+      div.className = 'ev-prompt';
+      const tag = ev.from
+        ? `<div class="ev-from-tag">◆ from ${escapeHtml(ev.from)}${ev.steered ? ' · steered' : ''}</div>`
+        : ev.steered
+        ? `<div class="ev-from-tag">steered</div>`
+        : '';
+      div.innerHTML = `${tag}${escapeHtml(ev.text || '')}`;
+      return div;
+    }
+    if (ev.kind === 'message') {
+      const div = document.createElement('div');
+      div.className = 'ev-message';
+      div.innerHTML = renderMarkdownLite(ev.text || '');
+      return div;
+    }
+    if (ev.kind === 'thought') {
+      const det = document.createElement('details');
+      det.className = 'ev-thought';
+      const sum = document.createElement('summary');
+      const body = document.createElement('div');
+      body.className = 'ev-thought-body';
+      det.append(sum, body);
+      patchThoughtNode(det, ev);
+      return det;
+    }
+    if (ev.kind === 'tool_call') {
+      const det = document.createElement('details');
+      det.className = 'ev-tool';
+      const sum = document.createElement('summary');
+      const body = document.createElement('div');
+      body.className = 'ev-tool-body';
+      det.append(sum, body);
+      patchToolNode(det, ev);
+      if (ev.id) state.toolNodes.set(ev.id, det);
+      return det;
+    }
+    if (ev.kind === 'compaction') {
+      const div = document.createElement('div');
+      div.className = 'ev-note mono';
+      const range = ev.before && ev.after ? ` · ${fmtTokens(ev.before)} → ${fmtTokens(ev.after)}` : '';
+      div.textContent = `◆ context compacted${range}`;
+      return div;
+    }
+    if (ev.kind === 'note') {
+      const div = document.createElement('div');
+      div.className = 'ev-note';
+      div.textContent = `◆ ${ev.text || ''}`;
+      return div;
+    }
+    if (ev.kind === 'error') {
+      const div = document.createElement('div');
+      div.className = 'ev-error';
+      div.textContent = ev.message || 'error';
+      return div;
+    }
+    if (ev.kind === 'queued') {
+      const div = document.createElement('div');
+      div.className = 'ev-queued';
+      div.innerHTML = `
+        <span>⏳ queued: ${escapeHtml((ev.note || '').slice(0, 120))}</span>
+        <button class="chip-btn">Unqueue</button>
+      `;
+      div.querySelector('button').onclick = async () => {
+        const restored = ev.note || '';
+        try {
+          await rpc('dev/unqueue', { root: state.activeRoot, session: state.activeSession, id: ev.id });
+          const box = $('prompt-input');
+          box.value = box.value ? `${box.value}\n${restored}` : restored;
+          saveDraft(box.value);
+        } catch (e) {
+          showToast(e.message);
+        }
+      };
+      return div;
+    }
+    return null;
+  }
+
+  function patchThoughtNode(det, ev) {
+    const preview = (ev.text || '').trim().split('\n')[0].slice(0, 72);
+    det.firstChild.textContent = `💭 thought · ${preview || '…'}`;
+    det.lastChild.textContent = ev.text || '';
+  }
+
+  function patchToolNode(det, ev) {
+    const icon = ev.status === 'completed' ? '✓' : ev.status === 'failed' ? '✗' : '⋯';
+    const sub = ev.subagent ? `[${ev.subagent}] ` : '';
+    det.firstChild.textContent = `${icon} ${sub}${ev.title || ev.tool_name || 'tool'}`;
+    const locs = (ev.locations || []).map((l) => l.path + (l.line ? `:${l.line}` : '')).join('\n');
+    det.lastChild.textContent = locs;
+    det.lastChild.classList.toggle('hidden', !locs);
+  }
+
+  function flushTranscript() {
+    const container = $('transcript');
+    if (state.dirtyFull) {
+      state.dirtyFull = false;
+      state.dirtyLast = false;
+      state.dirtyTools.clear();
+      state.eventNodes = [];
+      state.toolNodes.clear();
+      const frag = document.createDocumentFragment();
+      for (const ev of state.events) {
+        const node = buildEventNode(ev);
+        state.eventNodes.push(node);
+        if (node) frag.appendChild(node);
+      }
+      container.replaceChildren(frag);
+      return;
+    }
+
+    if (state.dirtyLast && state.eventNodes.length > 0) {
+      state.dirtyLast = false;
+      const idx = state.eventNodes.length - 1;
+      const ev = state.events[idx];
+      const node = state.eventNodes[idx];
+      if (ev && node) {
+        if (ev.kind === 'message') node.innerHTML = renderMarkdownLite(ev.text || '');
+        else if (ev.kind === 'thought') patchThoughtNode(node, ev);
+      }
+    }
+
+    if (state.dirtyTools.size > 0) {
+      for (const id of state.dirtyTools) {
+        const ev = state.toolMap.get(id);
+        const node = state.toolNodes.get(id);
+        if (ev && node) patchToolNode(node, ev);
+      }
+      state.dirtyTools.clear();
+    }
+
+    if (state.eventNodes.length < state.events.length) {
+      const frag = document.createDocumentFragment();
+      for (let i = state.eventNodes.length; i < state.events.length; i++) {
+        const node = buildEventNode(state.events[i]);
+        state.eventNodes.push(node);
+        if (node) frag.appendChild(node);
+      }
+      container.appendChild(frag);
+    }
+  }
+
+  function fmtTokens(n) {
+    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderMarkdownLite(text) {
+    const parts = String(text).split(/```([\s\S]*?)```/g);
+    let html = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        const raw = parts[i].replace(/^[a-zA-Z0-9_+-]+\n/, '');
+        html += `<pre>${escapeHtml(raw)}</pre>`;
+      } else {
+        html += escapeHtml(parts[i]).replace(/`([^`\n]+)`/g, '<code>$1</code>');
+      }
+    }
+    return html;
+  }
+
+  function scrollToBottom(instant) {
+    const el = $('transcript');
+    el.scrollTo({ top: el.scrollHeight, behavior: instant ? 'auto' : 'smooth' });
+    state.atBottom = true;
+    state.unseenOutput = false;
+    updateFollowPill();
+  }
+
+  function updateFollowPill() {
+    const pill = $('follow-pill');
+    if (state.atBottom) {
+      pill.textContent = '-';
+      pill.classList.remove('unseen');
+    } else if (state.unseenOutput) {
+      pill.textContent = '↓ new output';
+      pill.classList.add('unseen');
+    } else {
+      pill.textContent = '↓';
+      pill.classList.remove('unseen');
+    }
+  }
+
+  // Review & Diff Tab
+  async function updateReviewBadge() {
+    if (!state.activeRoot) return;
+    try {
+      const curSession = state.sessions.find((s) => s.name === state.activeSession);
+      const treeRoot = (curSession && curSession.isolated && curSession.isolated.tree) || state.activeRoot;
+      state.selectedReviewTree = treeRoot;
+      const rev = await rpc('dev/review', { root: treeRoot });
+      state.reviewFiles = rev.files || [];
+      const pill = $('review-count');
+      if (state.reviewFiles.length > 0) {
+        pill.textContent = String(state.reviewFiles.length);
+        pill.classList.remove('hidden');
+      } else {
+        pill.classList.add('hidden');
+      }
+      if (!document.querySelector('#tab-review').classList.contains('hidden')) {
+        renderReviewList();
+      }
+    } catch (_) {}
+  }
+
+  function renderReviewList() {
+    const list = $('review-files');
+    list.innerHTML = '';
+    if (!state.reviewFiles.length) {
+      list.innerHTML = '<div class="muted" style="padding:8px">No unreviewed agent changes.</div>';
+      $('review-file-bar').classList.add('hidden');
+      $('review-diff').innerHTML = '<div class="empty-state">All clean — nothing waiting for review.</div>';
+      return;
+    }
+    for (const f of state.reviewFiles) {
+      const btn = document.createElement('button');
+      btn.className = `nav-item${state.selectedReviewFile === f.path ? ' active' : ''}`;
+      btn.innerHTML = `
+        <span class="nav-item-title mono">${escapeHtml(f.path)}</span>
+        <span class="nav-item-meta">${f.hunks || 1}h</span>
+      `;
+      btn.onclick = () => openReviewFile(f.path);
+      list.appendChild(btn);
+    }
+  }
+
+  async function openReviewFile(path) {
+    state.selectedReviewFile = path;
+    renderReviewList();
+    try {
+      const res = await rpc('dev/reviewFile', {
+        root: state.selectedReviewTree || state.activeRoot,
+        path,
+        fresh: false,
+      });
+      state.selectedReviewContent = res.after;
+      $('review-file-bar').classList.remove('hidden');
+      $('review-file-name').textContent = path;
+      renderUnifiedDiff(path, res.before, res.after);
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderUnifiedDiff(path, before, after) {
+    const pane = $('review-diff');
+    if (before === null && after === null) {
+      pane.innerHTML = '<div class="empty-state">Binary or large file skipped.</div>';
+      return;
+    }
+    const oldLines = before ? before.split('\n') : [];
+    const newLines = after ? after.split('\n') : [];
+    const rows = computeSimpleDiff(oldLines, newLines);
+    const frag = document.createDocumentFragment();
+
+    for (const r of rows) {
+      const div = document.createElement('div');
+      div.className = `diff-row ${r.type === 'add' ? 'diff-add' : r.type === 'del' ? 'diff-del' : ''}`;
+      const ln = r.newLine !== null ? r.newLine : r.oldLine;
+      const prefix = r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' ';
+      div.innerHTML = `<span class="diff-ln">${ln || ''}</span><span>${prefix} ${escapeHtml(r.text)}</span>`;
+      div.onclick = () => {
+        if (ln) quoteIntoPrompt(`[${path} L${ln}]\n\`\`\`\n${r.text}\n\`\`\``);
+      };
+      frag.appendChild(div);
+    }
+    pane.replaceChildren(frag);
+  }
+
+  function computeSimpleDiff(a, b) {
+    // Fast bounded LCS diff for mobile files; falls back to line-by-line window on huge files.
+    if (a.length * b.length > 400000) {
+      const out = [];
+      for (let i = 0; i < a.length; i++) out.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i] });
+      for (let j = 0; j < b.length; j++) out.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j] });
+      return out;
+    }
+    const n = a.length, m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const all = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) {
+        all.push({ type: 'ctx', oldLine: i + 1, newLine: j + 1, text: a[i] });
+        i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        all.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i++] });
+      } else {
+        all.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j++] });
+      }
+    }
+    while (i < n) all.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i++] });
+    while (j < m) all.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j++] });
+
+    // Keep +/- 3 lines of context around changes
+    const keep = new Uint8Array(all.length);
+    for (let k = 0; k < all.length; k++) {
+      if (all[k].type !== 'ctx') {
+        for (let c = Math.max(0, k - 3); c <= Math.min(all.length - 1, k + 3); c++) keep[c] = 1;
+      }
+    }
+    return all.filter((_, idx) => keep[idx]);
+  }
+
+  function quoteIntoPrompt(snippet) {
+    switchTab('chat');
+    const box = $('prompt-input');
+    box.value = box.value ? `${box.value}\n\n${snippet}\n` : `${snippet}\n`;
+    saveDraft(box.value);
+    box.focus();
+  }
+
+  async function refreshTop() {
+    try {
+      const res = await rpc('dev/top');
+      const list = $('top-list');
+      list.innerHTML = '';
+      const roots = res.roots || [];
+      if (!roots.length) {
+        list.innerHTML = '<div class="empty-state">No active sessions right now.</div>';
+        return;
+      }
+      for (const r of roots) {
+        const entries = [r, ...(r.sessions || [])];
+        for (const s of entries) {
+          if (!s.agent && s.state !== 'working') continue;
+          const card = document.createElement('div');
+          card.className = 'top-card';
+          const rssMb = s.rss ? ` · ${Math.round(s.rss / 1048576)} MB` : '';
+          const cpu = s.cpu !== undefined ? ` · CPU ${s.cpu}%` : '';
+          card.innerHTML = `
+            <div style="font-weight:600">${escapeHtml(basename(r.root))} / ${escapeHtml(s.session || 'main')} <span class="muted">(${escapeHtml(s.agent || '')})</span></div>
+            <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(s.state || 'idle')}${cpu}${rssMb}</div>
+          `;
+          list.appendChild(card);
+        }
+      }
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+    $('tab-chat').classList.toggle('hidden', tabName !== 'chat');
+    $('tab-review').classList.toggle('hidden', tabName !== 'review');
+    $('tab-top').classList.toggle('hidden', tabName !== 'top');
+    if (tabName === 'review') {
+      updateReviewBadge().then(renderReviewList);
+    } else if (tabName === 'top') {
+      refreshTop();
+    }
+  }
+
+  function closeMobileSidebar() {
+    $('sidebar').classList.remove('open');
+    $('backdrop').classList.add('hidden');
+  }
+
+  // Event bindings
+  $('auth-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const token = $('auth-token').value.trim();
+    if (!token) return;
+    const r = await postJson('/api/auth', { token });
+    if (r.ok) {
+      $('auth-token').value = '';
+      enterApp();
+    } else {
+      showAuthScreen((r.data && r.data.error) || 'Invalid token');
+    }
+  };
+
+  $('menu-btn').onclick = () => {
+    $('sidebar').classList.add('open');
+    $('backdrop').classList.remove('hidden');
+  };
+  $('sidebar-close').onclick = closeMobileSidebar;
+  $('backdrop').onclick = closeMobileSidebar;
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.onclick = () => switchTab(btn.dataset.tab);
+  });
+
+  $('transcript').addEventListener('scroll', () => {
+    const el = $('transcript');
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    state.atBottom = dist < 36;
+    if (state.atBottom) state.unseenOutput = false;
+    updateFollowPill();
+  });
+
+  $('follow-pill').onclick = () => scrollToBottom(false);
+
+  $('prompt-input').addEventListener('input', (e) => {
+    saveDraft(e.target.value);
+  });
+
+  $('prompt-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      $('composer').requestSubmit();
+    }
+  });
+
+  // Never lose user input: persist draft first, restore on any RPC error!
+  $('composer').onsubmit = async (e) => {
+    e.preventDefault();
+    if (!state.activeRoot) return showToast('Pick a workspace first');
+    const box = $('prompt-input');
+    const text = box.value.trim();
+    if (!text) return;
+
+    saveDraft(box.value);
+    const backup = box.value;
+    box.value = '';
+    saveDraft('');
+
+    const chosenAgent = $('sel-agent').value || undefined;
+    // dev/send resolves when the turn finishes, so handle errors asynchronously
+    // and restore text if rejected before entering/steering!
+    rpc('dev/send', {
+      root: state.activeRoot,
+      session: state.activeSession,
+      raw: true,
+      note: text,
+      agent: chosenAgent,
+    }).catch((err) => {
+      // Restore text only if the send was rejected (not user-cancelled mid-turn)
+      if (!String(err.message).includes('cancelled') && !String(err.message).includes('removed from the queue')) {
+        box.value = box.value ? `${backup}\n${box.value}` : backup;
+        saveDraft(box.value);
+      }
+      showToast(err.message);
+    });
+  };
+
+  $('btn-cancel').onclick = () => {
+    if (!state.activeRoot) return;
+    rpc('dev/cancel', { root: state.activeRoot, session: state.activeSession }).catch((e) => showToast(e.message));
+  };
+
+  $('sel-agent').onchange = async () => {
+    if (!state.activeRoot) return;
+    const next = $('sel-agent').value;
+    try {
+      await rpc('dev/switch', { root: state.activeRoot, session: state.activeSession, agent: next });
+      await subscribeCurrent();
+    } catch (e) {
+      showToast(e.message);
+      if (state.sessionInfo && state.sessionInfo.agent) $('sel-agent').value = state.sessionInfo.agent;
+    }
+  };
+
+  async function createNewSession(mode, isolated) {
+    if (!state.activeRoot) return;
+    try {
+      const entry = await rpc('dev/session/create', {
+        root: state.activeRoot,
+        mode,
+        source: state.activeSession,
+        isolated: !!isolated,
+      });
+      state.activeSession = entry.name;
+      closeMobileSidebar();
+      await subscribeCurrent();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  $('btn-fork').onclick = () => createNewSession('fork', false);
+  $('btn-fork-wt').onclick = () => createNewSession('fork', true);
+  $('btn-blank').onclick = () => createNewSession('blank', false);
+
+  $('btn-isolate').onclick = async () => {
+    if (!state.activeRoot) return;
+    try {
+      await rpc('dev/session/isolate', { root: state.activeRoot, session: state.activeSession });
+      closeMobileSidebar();
+      await subscribeCurrent();
+    } catch (e) {
+      showToast(e.message);
+    }
+  };
+
+  $('btn-tell').onclick = async () => {
+    if (!state.activeRoot) return;
+    const others = state.sessions.map((s) => s.name).filter((n) => n !== state.activeSession);
+    const target = prompt(`Send message to session (${others.join(', ') || 'main'}):`, others[0] || 'main');
+    if (!target) return;
+    const text = prompt(`Message from ${state.activeSession} to ${target}:`);
+    if (!text) return;
+    try {
+      await rpc('dev/session/tell', {
+        root: state.activeRoot,
+        session: target,
+        from: state.activeSession,
+        message: text,
+      });
+      showToast(`Sent to ${target}`);
+    } catch (e) {
+      showToast(e.message);
+    }
+  };
+
+  $('btn-approve-file').onclick = async () => {
+    if (!state.selectedReviewFile) return;
+    try {
+      await rpc('dev/approve', {
+        root: state.selectedReviewTree || state.activeRoot,
+        files: [{ path: state.selectedReviewFile, content: state.selectedReviewContent }],
+      });
+      state.selectedReviewFile = null;
+      await updateReviewBadge();
+      renderReviewList();
+    } catch (e) {
+      showToast(e.message);
+    }
+  };
+
+  $('btn-quote-file').onclick = () => {
+    if (state.selectedReviewFile) {
+      quoteIntoPrompt(`@${state.selectedReviewFile}`);
+    }
+  };
+
+  $('refresh-ws').onclick = async () => {
+    const [watchRes, wsRes] = await Promise.all([
+      rpc('dev/roots'),
+      rpc('dev/workspaces').catch(() => ({ workspaces: [] })),
+    ]);
+    state.roots = watchRes.roots || [];
+    state.workspaces = wsRes.workspaces || [];
+    renderWorkspaces();
+  };
+
+  $('btn-refresh-top').onclick = refreshTop;
+
+  $('btn-logout').onclick = async () => {
+    await postJson('/api/logout', {}).catch(() => {});
+    if (state.ws) state.ws.close();
+    showAuthScreen();
+  };
+
+  boot();
+})();

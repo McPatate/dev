@@ -19,7 +19,9 @@ use tokio::task::AbortHandle;
 
 use crate::changes::{Review, Running};
 use crate::handover::{self, Handover, How, Rendered};
+use crate::notify::{self, Alert};
 use crate::registry::{self, Registry, Steering};
+use crate::remote::Remote;
 use crate::replay::{Kept, Log};
 use crate::root::Layout;
 use crate::rules::{self, Rules, Subject};
@@ -71,6 +73,7 @@ pub struct Conversation {
     idle_stop: Option<Duration>,
     rules: Arc<Rules>,
     spend: Arc<Spend>,
+    remote: Arc<Remote>,
 }
 
 #[derive(Default)]
@@ -262,8 +265,28 @@ impl Turn {
     /// is idle or on the next turn.
     pub fn end(mut self, state: &mut ConversationState, ended: Value) {
         if let Some(root) = self.root.take() {
+            let elapsed = state.since.map_or(0, |s| now().saturating_sub(s));
+            let stop_reason = ended["stop_reason"]
+                .as_str()
+                .unwrap_or("end_turn")
+                .to_owned();
+            let err_msg = ended["error"].as_str().map(str::to_owned);
+            let session_name = state.name.clone();
+            let agent = state.agent().map(str::to_owned);
+            let has_local = state
+                .subscribers
+                .keys()
+                .any(|c| !root.remote.is_remote_conn(*c));
             state.push(&root.path, ended);
             root.hand_off(state);
+            root.notify_turn_ended(
+                &session_name,
+                agent,
+                &stop_reason,
+                err_msg,
+                elapsed,
+                has_local,
+            );
         }
     }
 }
@@ -440,6 +463,7 @@ impl Conversation {
         idle_stop: Option<Duration>,
         rules: Arc<Rules>,
         spend: Arc<Spend>,
+        remote: Arc<Remote>,
     ) -> Self {
         let loaded = store.load();
         let mut state = ConversationState {
@@ -471,6 +495,7 @@ impl Conversation {
             idle_stop,
             rules,
             spend,
+            remote,
         }
     }
 
@@ -1099,6 +1124,17 @@ impl Conversation {
             params["agent"] = agent.into();
         }
         probe.describe(subject.as_ref(), &mut params);
+        let alert_session = state.name.clone();
+        let alert_agent = state.agent().map(str::to_owned);
+        let alert_title = params["title"]
+            .as_str()
+            .unwrap_or("permission requested")
+            .to_owned();
+        let alert_desc = params["description"].as_str().map(str::to_owned);
+        let has_local = state
+            .subscribers
+            .keys()
+            .any(|c| !self.remote.is_remote_conn(*c));
         state.broadcast(&wire::notification("dev/permission", params.clone()));
         state.permissions.insert(
             id,
@@ -1110,7 +1146,97 @@ impl Conversation {
             },
         );
         self.settle(&mut state);
+        drop(state);
         self.changed.notify_one();
+        self.notify_permission(
+            id,
+            alert_session,
+            alert_agent,
+            alert_title,
+            alert_desc,
+            has_local,
+        );
+    }
+
+    fn workspace_name(&self) -> Option<String> {
+        lock(&self.layout).name.clone()
+    }
+
+    fn notify_permission(
+        self: &Arc<Self>,
+        id: u64,
+        session: String,
+        agent: Option<String>,
+        title: String,
+        detail: Option<String>,
+        has_local: bool,
+    ) {
+        let (cfg, base) = self.remote.notify_config();
+        if !cfg.is_enabled() {
+            return;
+        }
+        let alert = Alert {
+            event: "permission",
+            workspace: notify::workspace_label(&self.path, self.workspace_name().as_deref()),
+            root: self.path.to_string_lossy().into_owned(),
+            deep_link: notify::deep_link(base.as_deref(), &self.path, &session),
+            session,
+            agent,
+            headline: format!("needs permission: {title}"),
+            detail,
+        };
+        if !has_local || cfg.permission_grace_secs == 0 {
+            self.remote.emit_alert(alert);
+            return;
+        }
+        let grace = Duration::from_secs(cfg.permission_grace_secs);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let conv = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(grace).await;
+            if conv.state().permissions.contains_key(&id) {
+                conv.remote.emit_alert(alert);
+            }
+        });
+    }
+
+    fn notify_turn_ended(
+        &self,
+        session: &str,
+        agent: Option<String>,
+        stop_reason: &str,
+        err_msg: Option<String>,
+        elapsed: u64,
+        has_local: bool,
+    ) {
+        if stop_reason == "cancelled" {
+            return;
+        }
+        let (cfg, base) = self.remote.notify_config();
+        if !cfg.is_enabled() {
+            return;
+        }
+        let is_error = stop_reason == "error";
+        if !is_error && ((has_local && !cfg.always_notify) || elapsed < cfg.min_turn_secs) {
+            return;
+        }
+        let alert = Alert {
+            event: if is_error { "turn_error" } else { "turn_ended" },
+            workspace: notify::workspace_label(&self.path, self.workspace_name().as_deref()),
+            root: self.path.to_string_lossy().into_owned(),
+            deep_link: notify::deep_link(base.as_deref(), &self.path, session),
+            session: session.to_owned(),
+            agent,
+            headline: if is_error {
+                "turn ended with an error".into()
+            } else {
+                format!("finished ({elapsed}s)")
+            },
+            detail: err_msg,
+        };
+        self.remote.emit_alert(alert);
     }
 
     /// Answers a pending permission; `None` means cancelled.

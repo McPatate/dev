@@ -313,6 +313,9 @@ pub fn spawn_daemon(
         .env_remove("DEV_MESSAGE_MODE")
         .env_remove("DEV_IDLE_STOP_SECS")
         .env_remove("DEV_AGENT_APPROVALS")
+        .env_remove("DEV_REMOTE_BIND")
+        .env_remove("DEV_REMOTE_TOKEN")
+        .env("DEV_PREVENT_SLEEP", "0")
         .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null());
     if let Some(seconds) = idle_stop {

@@ -208,6 +208,18 @@ pub async fn tell(daemon: &Arc<Daemon>, tell: Tell) -> Result<Value, RpcError> {
             };
             received["reason"] = "hop_cap".into();
             keep(&target_root, &target, held, received, "held");
+            let (_, base) = daemon.remote.notify_config();
+            let ws_name = target_root.layout().name;
+            daemon.remote.emit_alert(crate::notify::Alert {
+                event: "held",
+                workspace: crate::notify::workspace_label(&target_root.path, ws_name.as_deref()),
+                root: target_root.path.to_string_lossy().into_owned(),
+                deep_link: crate::notify::deep_link(base.as_deref(), &target_root.path, &to),
+                session: to.clone(),
+                agent: None,
+                headline: format!("message from {} held (agent hop cap reached)", message.from),
+                detail: Some(message.text.chars().take(160).collect()),
+            });
             "held"
         }
         Mode::Now | Mode::Queue => {

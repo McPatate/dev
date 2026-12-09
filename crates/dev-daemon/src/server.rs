@@ -24,14 +24,19 @@ use crate::turn;
 use crate::wire::{self, RpcError};
 use crate::workspaces::{self, trees};
 
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
+pub fn next_conn_id() -> u64 {
+    CONNECTIONS.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Accepts connections until `dev/shutdown`.
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
-    static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    let conn = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                    let conn = next_conn_id();
                     tokio::spawn(connection(daemon.clone(), stream, conn));
                 }
                 Err(error) => tracing::warn!("accept failed: {error}"),
@@ -74,22 +79,19 @@ async fn connection(daemon: Arc<Daemon>, stream: UnixStream, conn: u64) {
                 break;
             }
         };
-        let (Some(id), Some(method)) = (message.get("id"), message.get("method")) else {
-            continue;
-        };
-        let id = id.clone();
-        let method = method.as_str().unwrap_or_default().to_owned();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        tokio::spawn(request(
-            daemon.clone(),
-            outbox.clone(),
-            conn,
-            id,
-            method,
-            params,
-        ));
+        spawn_request(daemon.clone(), outbox.clone(), conn, message);
     }
     daemon.disconnect(conn);
+}
+
+pub fn spawn_request(daemon: Arc<Daemon>, outbox: Outbox, conn: u64, message: Value) {
+    let (Some(id), Some(method)) = (message.get("id"), message.get("method")) else {
+        return;
+    };
+    let id = id.clone();
+    let method = method.as_str().unwrap_or_default().to_owned();
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    tokio::spawn(request(daemon, outbox, conn, id, method, params));
 }
 
 #[derive(Deserialize)]
@@ -639,6 +641,20 @@ async fn handle(
             } = parse(params)?;
             daemon.plugins.forget(&plugin, &harness)?
         }
+        "dev/remote/status" => {
+            let include_secret = !daemon.remote.is_remote_conn(conn);
+            daemon.remote.status(include_secret)
+        }
+        "dev/remote/reload" => daemon.remote.reload(daemon).await?,
+        "dev/remote/rotateToken" => {
+            if daemon.remote.is_remote_conn(conn) {
+                return Err(RpcError::new(
+                    "token rotation is only permitted from the local host",
+                ));
+            }
+            daemon.remote.rotate_token()?
+        }
+        "dev/remote/testNotify" => daemon.remote.test_notify().await?,
         "dev/shutdown" => json!({}),
         _ => return Err(RpcError::method_not_found(method)),
     };

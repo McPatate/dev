@@ -6,8 +6,11 @@ mod handover;
 mod isolation;
 mod mcp;
 mod messages;
+mod notify;
 mod plugins;
+mod pwa;
 mod registry;
+mod remote;
 mod replay;
 mod root;
 mod rules;
@@ -137,10 +140,13 @@ async fn run(socket: &Path) -> Result<()> {
         idle_stop(),
     ));
     std::thread::spawn(store::back_up);
+    daemon.remote.start_configured().await;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         () = server::serve(daemon.clone(), listener) => {}
+        () = remote::serve(daemon.clone()) => {}
+        () = remote::keepalive(daemon.clone()) => {}
         () = daemon.broadcast_summary() => {}
         () = daemon.recount_stale() => {}
         () = contexts::poll::run(daemon.clone()) => {}

@@ -61,6 +61,15 @@ pub fn frame(message: &Value) -> Arc<[u8]> {
     frame.into()
 }
 
+/// Returns the JSON body slice of a [`frame`] without its `Content-Length` header,
+/// so WebSocket subscribers can send broadcast frames without re-serializing.
+pub fn frame_body(frame: &[u8]) -> &[u8] {
+    frame
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(frame, |idx| &frame[idx + 4..])
+}
+
 pub fn response(id: &Value, result: Value) -> Value {
     let mut response = json!({ "jsonrpc": "2.0", "id": id });
     response["result"] = result;

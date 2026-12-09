@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 
 use crate::changes::{Review, Running};
 use crate::conversation::{Conversation, describe_saved};
+use crate::remote::Remote;
 use crate::rules::Rules;
 use crate::spend::Spend;
 use crate::state::{Outbox, Outgoing, lock, now};
@@ -101,6 +102,7 @@ pub struct Root {
     idle_stop: Option<Duration>,
     rules: Arc<Rules>,
     spend: Arc<Spend>,
+    remote: Arc<Remote>,
     main: Arc<Conversation>,
     state: Mutex<RootState>,
     /// The sessions as `dev/sessions/changed` last told them; `None` while
@@ -165,6 +167,7 @@ impl Root {
         idle_stop: Option<Duration>,
         rules: Arc<Rules>,
         spend: Arc<Spend>,
+        remote: Arc<Remote>,
     ) -> Self {
         let path = layout.home.clone();
         let layout = Arc::new(Mutex::new(layout));
@@ -180,6 +183,7 @@ impl Root {
             idle_stop,
             rules.clone(),
             spend.clone(),
+            remote.clone(),
         );
         let others = store::sessions(&stored, &spelling)
             .into_iter()
@@ -198,6 +202,7 @@ impl Root {
             idle_stop,
             rules,
             spend,
+            remote,
             main: Arc::new(main),
             state: Mutex::new(RootState { others }),
             told: Mutex::default(),
@@ -256,6 +261,7 @@ impl Root {
                 self.idle_stop,
                 self.rules.clone(),
                 self.spend.clone(),
+                self.remote.clone(),
             ));
             *slot = Slot::Loaded {
                 id: *id,
@@ -527,6 +533,7 @@ impl Root {
             self.idle_stop,
             self.rules.clone(),
             self.spend.clone(),
+            self.remote.clone(),
         ));
         state.others.push(Slot::Loaded {
             id,

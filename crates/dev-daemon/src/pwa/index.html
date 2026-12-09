@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d1117">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="dev">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+  <title>dev · Remote Control</title>
+</head>
+<body>
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-logo">&gt;_ dev</div>
+      <h1>Remote Control</h1>
+      <p class="muted">Scan the QR code from <code>dev remote</code> or paste your access token.</p>
+      <form id="auth-form">
+        <input id="auth-token" type="password" placeholder="Access token" autocomplete="off" spellcheck="false" required>
+        <button type="submit" class="btn primary full">Connect</button>
+      </form>
+      <div id="auth-error" class="error-banner hidden"></div>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <span class="brand">&gt;_ dev</span>
+        <span id="conn-badge" class="badge conn-connecting">connecting</span>
+        <button id="sidebar-close" class="icon-btn mobile-only" aria-label="Close menu">✕</button>
+      </div>
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Workspaces</span>
+          <button id="refresh-ws" class="icon-btn" title="Refresh">↻</button>
+        </div>
+        <div id="workspace-list" class="nav-list"></div>
+      </div>
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Sessions</span>
+          <div class="inline-actions">
+            <button id="btn-fork" class="chip-btn" title="Fork current session">+ fork</button>
+            <button id="btn-fork-wt" class="chip-btn" title="Fork into isolated worktree">+ ⎇</button>
+            <button id="btn-blank" class="chip-btn" title="New blank session">+ blank</button>
+          </div>
+        </div>
+        <div id="session-list" class="nav-list"></div>
+      </div>
+      <div class="sidebar-footer">
+        <button id="btn-isolate" class="chip-btn">⎇ Isolate session</button>
+        <button id="btn-logout" class="chip-btn danger-text">Disconnect</button>
+      </div>
+    </aside>
+
+    <div id="backdrop" class="backdrop hidden"></div>
+
+    <main class="main-pane">
+      <header class="topbar">
+        <button id="menu-btn" class="icon-btn mobile-only" aria-label="Open menu">☰</button>
+        <div class="topbar-title">
+          <div id="active-title" class="title-main">Select a workspace</div>
+          <div id="active-subtitle" class="title-sub muted">idle</div>
+        </div>
+        <nav class="tabs">
+          <button class="tab active" data-tab="chat">Chat</button>
+          <button class="tab" data-tab="review">Review <span id="review-count" class="pill hidden">0</span></button>
+          <button class="tab" data-tab="top">Top</button>
+        </nav>
+      </header>
+
+      <div id="attention-bar" class="attention-bar hidden"></div>
+      <div id="toast-bar" class="toast-bar hidden"></div>
+
+      <section id="tab-chat" class="tab-view active">
+        <div class="config-strip" id="config-strip">
+          <select id="sel-agent" class="compact-select" title="Agent harness"></select>
+          <select id="sel-model" class="compact-select hidden" title="Model"></select>
+          <select id="sel-effort" class="compact-select hidden" title="Effort"></select>
+          <select id="sel-mode" class="compact-select hidden" title="Permission mode"></select>
+          <button id="btn-tell" class="chip-btn" title="Send message to sibling session">→ tell</button>
+        </div>
+
+        <div id="transcript" class="transcript"></div>
+
+        <button id="follow-pill" class="follow-pill" title="Jump to bottom">-</button>
+
+        <form id="composer" class="composer">
+          <textarea id="prompt-input" rows="2" placeholder="Ask or steer session…"></textarea>
+          <div class="composer-actions">
+            <button type="button" id="btn-cancel" class="btn danger hidden">Stop</button>
+            <button type="submit" id="btn-send" class="btn primary">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="tab-review" class="tab-view hidden">
+        <div class="review-layout">
+          <div class="review-files" id="review-files"></div>
+          <div class="review-diff-pane">
+            <div id="review-file-bar" class="review-file-bar hidden">
+              <span id="review-file-name" class="mono"></span>
+              <div class="inline-actions">
+                <button id="btn-quote-file" class="chip-btn">Quote file</button>
+                <button id="btn-approve-file" class="btn success compact">Approve file</button>
+              </div>
+            </div>
+            <div id="review-diff" class="review-diff mono">
+              <div class="empty-state">Pick a changed file to inspect its diff.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-top" class="tab-view hidden">
+        <div class="top-toolbar">
+          <span class="muted">Active agents &amp; resource usage</span>
+          <button id="btn-refresh-top" class="chip-btn">↻ Refresh</button>
+        </div>
+        <div id="top-list" class="top-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

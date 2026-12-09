@@ -14,6 +14,7 @@ use crate::compaction::Policy;
 use crate::contexts::poll::GitHub;
 use crate::plugins::Plugins;
 use crate::registry::Registry;
+use crate::remote::Remote;
 use crate::root::Layout;
 pub use crate::root::Root;
 use crate::rules::Rules;
@@ -49,12 +50,15 @@ pub struct Daemon {
     pub rules: Arc<Rules>,
     spend: Arc<Spend>,
     pub plugins: Arc<Plugins>,
+    pub remote: Arc<Remote>,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
     trees: Mutex<HashMap<PathBuf, Arc<Tree>>>,
     pub shutdown: Notify,
     /// Signalled by a [`Root`] when its [`Root::summary`] or its sessions may have changed.
     changed: Arc<Notify>,
+    /// Signalled by [`Daemon::broadcast_summary`] and [`Daemon::wake_changed`] for the keepalive task.
+    keepalive_wake: Notify,
     watchers: Mutex<HashMap<u64, Outbox>>,
     /// See [`crate::conversation::Conversation`]'s `idle_stop`.
     idle_stop: Option<Duration>,
@@ -75,6 +79,7 @@ impl Daemon {
             .inspect_err(|error| tracing::warn!("dev's config file: {error}"))
             .ok();
         let spend = Arc::new(Spend::load(state, config.as_deref()));
+        let remote = Remote::load(config.clone(), state);
         let plugins = Arc::new(Plugins::load(config, state, registry.ids()));
         Self {
             registry,
@@ -86,10 +91,12 @@ impl Daemon {
             rules,
             spend,
             plugins,
+            remote,
             roots: Mutex::default(),
             trees: Mutex::default(),
             shutdown: Notify::new(),
             changed: Arc::default(),
+            keepalive_wake: Notify::new(),
             watchers: Mutex::default(),
             idle_stop,
         }
@@ -113,6 +120,7 @@ impl Daemon {
                     self.idle_stop,
                     self.rules.clone(),
                     self.spend.clone(),
+                    self.remote.clone(),
                 ))
             })
             .clone()
@@ -288,6 +296,14 @@ impl Daemon {
             .is_some_and(|held| Arc::ptr_eq(held, root))
     }
 
+    pub fn wake_changed(&self) {
+        self.keepalive_wake.notify_one();
+    }
+
+    pub async fn wait_changed(&self) {
+        self.keepalive_wake.notified().await;
+    }
+
     pub fn roots(&self) -> Vec<Arc<Root>> {
         lock(&self.roots).values().cloned().collect()
     }
@@ -332,6 +348,7 @@ impl Daemon {
         let mut last = self.summary_with(false);
         loop {
             self.changed.notified().await;
+            self.keepalive_wake.notify_one();
             for root in self.roots() {
                 root.tell_sessions(None);
             }
