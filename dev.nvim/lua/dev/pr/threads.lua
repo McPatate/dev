@@ -566,11 +566,6 @@ local function contents(v)
         lines[#lines + 1] = ""
         pending_lines(c, t, ("**%s** · pending · e edit · d discard"):format(s.viewer or "you"))
       end
-      local url = t.comments and t.comments[1] and val(t.comments[1].url)
-      if url then
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = url
-      end
       regions[#regions + 1] = { first = first, last = #lines, thread = t }
     end
   end
@@ -595,7 +590,7 @@ local function footer(v)
     resolved = resolved or (t and t.resolved) or false
   end
   local verb = open and resolved and "resolve or unresolve" or resolved and "unresolve" or "resolve"
-  return (" r reply · R %s · gx open · q close "):format(verb)
+  return (" r reply · R %s · i ask the agent · gx open · q close "):format(verb)
 end
 
 function render()
@@ -736,6 +731,23 @@ function M.show(root, threads, pending)
       resolve(root, t)
     end
   end, "resolve or unresolve the thread")
+  map("i", function()
+    local t = region().thread
+    if not t then
+      return util.notify("i adds a thread to the prompt: put the cursor on one")
+    end
+    local s = prs[root] or {}
+    local block = { ("Review thread on `%s` of PR #%s:"):format(where(t), tostring(s.number or "?")), "" }
+    for _, c in ipairs(t.comments or {}) do
+      for n, line in ipairs(util.lines(c.body)) do
+        block[#block + 1] = n == 1 and ("> **%s**: %s"):format(c.author, line) or "> " .. line
+      end
+      block[#block + 1] = ">"
+    end
+    block[#block] = ""
+    M.close()
+    require("dev").add_to_prompt(conn.home(root), block)
+  end, "add the thread to the prompt")
   map("gx", function()
     local url = api.nvim_get_current_line():match("https?://%S+")
     local t = region().thread
@@ -850,14 +862,17 @@ local function go_to(root, t)
   local panel = require("dev.panel")
   local win = panel.editor_win(api.nvim_get_current_win()) or panel.new_editor_win()
   api.nvim_set_current_win(win)
-  vim.cmd.edit(vim.fn.fnameescape(root .. "/" .. t.path))
-  local buf = api.nvim_get_current_buf()
+  -- Not `:edit`, which refuses the file when it is open with unsaved changes.
+  local buf = vim.fn.bufadd(root .. "/" .. t.path)
+  vim.bo[buf].buflisted = true
+  api.nvim_win_set_buf(win, buf)
   M.place(buf, function()
     for id, g in pairs(groups[buf] or {}) do
       if vim.tbl_contains(g.threads, t) then
         local m = api.nvim_buf_get_extmark_by_id(buf, ns, id, {})
         if m[1] and api.nvim_get_current_buf() == buf then
           api.nvim_win_set_cursor(0, { m[1] + 1, 0 })
+          M.show(root, g.threads, g.pending)
         end
         return
       end
