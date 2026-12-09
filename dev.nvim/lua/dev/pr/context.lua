@@ -77,6 +77,12 @@ function M.here()
   return here or vim.fs.normalize(vim.fn.getcwd(-1, -1))
 end
 
+--- The working directory is about to move within the workspace the editor is in (see
+--- `dev.workspace.set_focus`): where the editor is, for its session and its pickers, stays.
+function M.stay()
+  here = M.here()
+end
+
 --- The entry of `path`, if the daemon listed it.
 function M.get(path)
   return path and (known[path] or extra[path])

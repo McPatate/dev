@@ -273,8 +273,30 @@ function M.focused(home)
   return focus[home]
 end
 
+--- The editor looks at the tree at `path` in the workspace at `home`: picked there, it is its
+--- working directory too, so that what goes by it (file pickers, git tools, a new file) acts on
+--- the tree under review and not on another checkout of the workspace. No buffer is closed.
 function M.set_focus(home, path)
+  local was = focus[home]
   focus[home] = path
+  if
+    path == was
+    or type(path) ~= "string"
+    or require("dev.peers").parse(path)
+    or vim.fn.isdirectory(path) == 0
+    or conn.home(path) ~= home
+  then
+    return
+  end
+  local context = require("dev.pr.context")
+  local cwd = vim.fs.normalize(vim.uv.fs_realpath(vim.fn.getcwd(-1, -1)) or vim.fn.getcwd(-1, -1))
+  -- Only from a directory of that workspace: elsewhere the user is at something else.
+  if cwd == path or conn.home(cwd) ~= home then
+    return
+  end
+  context.stay()
+  vim.cmd.cd(vim.fn.fnameescape(path))
+  vim.notify(("dev: working directory → %s"):format(vim.fn.fnamemodify(path, ":~")))
 end
 
 --- What the editor calls the tree at `path`: its directory's name, `safetensors`.

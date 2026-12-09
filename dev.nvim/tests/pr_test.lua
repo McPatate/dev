@@ -1757,6 +1757,27 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
     return pr_reviews(checkout40) > 0
   end, "its files asked for, at the checkout")
   eq(home, conn.home(checkout40), "the checkout's conversation: the workspace's")
+  -- The tree under review is the working directory, for what goes by it (pickers, git tools):
+  -- where the editor is, for its session, stays.
+  local ws_mod = require("dev.workspace")
+  local was_cwd, was_here, was_focus = vim.fn.getcwd(), context.here(), ws_mod.focused(home)
+  local function real(p)
+    return vim.fs.normalize(vim.uv.fs_realpath(p) or p)
+  end
+  vim.fn.mkdir(checkout40, "p")
+  ws_mod.set_focus(home, was_cwd)
+  eq(real(was_cwd), real(vim.fn.getcwd()), "the tree the editor is in already")
+  ws_mod.set_focus(home, checkout40)
+  eq(real(checkout40), real(vim.fn.getcwd()), "in the PR's checkout")
+  eq(was_here, context.here(), "the editor is where it was")
+  ws_mod.set_focus(home, was_cwd)
+  eq(real(was_cwd), real(vim.fn.getcwd()), "and back")
+  -- From outside the workspace, the directory is the user's business.
+  vim.cmd.cd(vim.fn.fnameescape(vim.uv.os_tmpdir()))
+  ws_mod.set_focus(home, checkout40)
+  eq(real(vim.uv.os_tmpdir()), real(vim.fn.getcwd()), "left alone")
+  vim.cmd.cd(vim.fn.fnameescape(was_cwd))
+  ws_mod.set_focus(home, was_focus)
   tree.close()
 end)
 
