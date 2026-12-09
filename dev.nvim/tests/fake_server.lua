@@ -464,7 +464,7 @@ local requests = {
     if p.error then
       return nil, p.error
     end
-    return vim.tbl_extend("force", list(p.files), { base = "b45e", number = p.number })
+    return vim.tbl_extend("force", list(p.files), { base = "b45e", number = p.number, viewed = p.viewed })
   end,
   ["dev/pr/reviewFile"] = function(params)
     local p = pr_of(params.root)

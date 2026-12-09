@@ -1111,6 +1111,7 @@ fn the_pr_review_shows_what_was_not_viewed() {
     assert_eq!(left, json!({ "hunks": 2, "files": 1 }));
     let review = client.call("dev/pr/review", json!({ "root": root }));
     assert_eq!(files(&review), ["M lib.txt 2"]);
+    assert_eq!(review["viewed"], json!(["feature.txt"]));
     let lib = client.call(
         "dev/pr/reviewFile",
         json!({ "root": root, "path": "lib.txt" }),

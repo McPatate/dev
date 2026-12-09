@@ -186,7 +186,8 @@ async fn raw(repo: &Repo, from: &str, to: &str) -> Result<Vec<Edit>> {
 }
 
 /// `dev/pr/review`: the files that differ from the viewed state to a snapshot of
-/// the work tree, which `dev/pr/reviewFile` then reads.
+/// the work tree, which `dev/pr/reviewFile` then reads, and those of the PR
+/// viewed as they are (`viewed`).
 pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
     let (base, snapshot) = tokio::join!(merge_base(repo), repo.snapshot());
     let (base, snapshot) = (base?, snapshot?);
@@ -218,7 +219,18 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
             file
         })
         .collect();
-    let mut result = json!({ "base": base, "files": files, "hunks": changes::total(&changes) });
+    let seen: Vec<String> = changes::net(repo, &base, &viewed)
+        .await?
+        .into_iter()
+        .map(|change| change.path)
+        .filter(|path| changes.iter().all(|change| change.path != *path))
+        .collect();
+    let mut result = json!({
+        "base": base,
+        "files": files,
+        "hunks": changes::total(&changes),
+        "viewed": seen,
+    });
     if let Some(number) = of(root).and_then(|context| context.number) {
         result["number"] = number.into();
     }

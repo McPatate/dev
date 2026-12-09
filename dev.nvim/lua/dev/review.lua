@@ -504,6 +504,14 @@ local function start_walk(r)
     r.walk.total = slot.n
     r.walk.slots[slot.n], r.walk.by_path[f.path] = slot, slot
   end
+  -- The files viewed before the walk are part of it: counted, and there to take back.
+  for _, path in ipairs(r.viewed or {}) do
+    if not r.walk.by_path[path] then
+      local slot = { n = r.walk.total + 1, path = path, done = SOURCES[r.source].done }
+      r.walk.total = slot.n
+      r.walk.slots[slot.n], r.walk.by_path[path] = slot, slot
+    end
+  end
   for _, e in ipairs(r.entries) do
     if e.skipped then
       notify(("skipped %s (%s)"):format(e.file.path, e.skipped))
@@ -1189,6 +1197,7 @@ function fetch(r)
       return fetched(r, nil)
     end
     r.number = tonumber(conn.val(res.number)) or r.number
+    r.viewed = conn.val(res.viewed)
     local shown, files, wanted = in_view(r), {}, {}
     for i, item in ipairs(conn.val(res.files) or {}) do
       local f = { path = item.path, status = item.status, skipped = conn.val(item.skipped) }

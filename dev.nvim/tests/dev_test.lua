@@ -4920,13 +4920,29 @@ test("the review tree lists every review, marks the one in use and makes another
   tree.close()
   pick("pr")
   -- Everything viewed: the bar still names the walk.
-  assert(client():request_sync("test/pr", { number = 12, files = {} }, 2000))
+  assert(client():request_sync("test/pr", { number = 12, files = {}, viewed = { "src/p1.lua", "src/p2.lua" } }, 2000))
   vim.cmd("DevReviewRestart")
   require("dev.review").refresh(root)
   vim.cmd.edit(main)
   wait(function()
     return dev.status():find("PR #12: every file viewed", 1, true) ~= nil
   end, "the walk named with nothing left: " .. dev.status())
+  -- The files viewed before this walk are in it, checked: counted, and there to take back.
+  local rv = require("dev.review")
+  local node = vim.iter(rv.nodes(root)):find(function(n)
+    return n.source == "pr"
+  end)
+  rv.expand(node)
+  wait(function()
+    return vim.deep_equal({ 0, 2 }, { rv.node_counts(node) })
+  end, "none left of the two viewed: " .. vim.inspect({ rv.node_counts(node) }))
+  eq(
+    { "viewed", "viewed" },
+    vim.tbl_map(function(slot)
+      return slot.done
+    end, rv.node_walk(node).slots),
+    "listed as viewed"
+  )
   -- A branch context: its walk is the branch against its base.
   as_context({ path = root, repo = "acme/widget", branch = "feat", base = "main" })
   eq("feat → main", require("dev.pr.context").walk_name(root))
