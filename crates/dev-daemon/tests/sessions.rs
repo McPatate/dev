@@ -203,6 +203,19 @@ fn a_session_not_started_has_the_options_its_agent_listed_elsewhere() {
         .collect();
     assert_eq!(ids, ["model", "effort", "mode"]);
 
+    // A directory only looked at shows them too, and keeps no conversation for it.
+    let other = fixture.dir.join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    let stored = || {
+        std::fs::read_dir(fixture.dir.join("sessions"))
+            .unwrap()
+            .count()
+    };
+    let before = stored();
+    let looked = client.call("dev/subscribe", json!({ "root": other }));
+    assert_eq!(looked["config"][0]["id"], "model", "{looked}");
+    assert_eq!(stored(), before, "nothing stored for it");
+
     // A value is taken among those listed, before any agent runs there.
     let set = |client: &mut Client, value: &str| {
         let id = client.send(

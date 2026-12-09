@@ -1856,7 +1856,7 @@ impl ConversationState {
     /// Without options of its own (its agent has not run yet), takes those
     /// its agent, else `default`, last listed in any session, with the values
     /// the user picked for this one.
-    pub fn seed_config(&mut self, root: &Path, default: Option<&str>) {
+    pub fn seed_config(&mut self, default: Option<&str>) {
         if self.config.is_some() {
             return;
         }
@@ -1879,7 +1879,8 @@ impl ConversationState {
                 }
             }
         }
-        self.config(root, options);
+        // Not stored, nor told: a directory only looked at keeps no conversation.
+        self.config = Some(options);
     }
 
     /// Broadcasts a `config` update and keeps its options as the latest, unless
