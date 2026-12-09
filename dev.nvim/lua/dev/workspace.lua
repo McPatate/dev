@@ -30,8 +30,9 @@ local function norm(path)
   return path and vim.fs.normalize(path)
 end
 
---- The state of a work tree, which `dev/workspaces/changed` does not carry.
-local WORK_TREE = { "branch", "head", "dirty", "ahead", "behind", "error" }
+--- The state of a work tree, which `dev/workspaces/changed` does not carry; nor the review
+--- counts, which come with `dev/roots`.
+local WORK_TREE = { "branch", "head", "dirty", "ahead", "behind", "error", "review", "review_files" }
 
 local function normalize(e, old)
   local w = {}

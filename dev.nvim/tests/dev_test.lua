@@ -1110,7 +1110,7 @@ test("a prompt sent during a turn is queued, can be taken back, and runs after t
   type_and_send("hold")
   wait(has_line("❯ hold"), "first turn")
   local bar = input_bar()
-  ok(bar:match("^ [⠀-⣿]+ OpenCode is working · %d+s$"), "spinner bar: " .. bar)
+  ok(bar:match("^ [⠀-⣿]+ main · OpenCode is working · %d+s$"), "spinner bar: " .. bar)
   eq(height, vim.fn.winheight(panel.input_win()), "the bar does not take lines from the input")
   wait(function()
     return input_bar() ~= bar
@@ -1374,7 +1374,7 @@ test("the bar counts the tokens the agent streams and shows how full its context
   local busy = { root = "/w/other", agent = "claude", state = "working", turns = 1, queued = 0 }
   assert(client():request_sync("test/roots", { roots = { here, busy } }, 2000))
   wait(function()
-    return input_bar():match("^ ○ OpenCode is idle · ctx 41%%.*other $")
+    return input_bar():match("^ ○ main · OpenCode is idle · ctx 41%%.*other $")
   end, "context while idle, when the bar shows")
   assert(client():request_sync("test/roots", { roots = { here } }, 2000))
   wait(function()
@@ -1444,7 +1444,7 @@ test("subagents: their work is a count on their tool call line, named, their tas
     return input_bar():find("2 agents", 1, true)
   end, "agents in the bar")
   local bar = input_bar()
-  ok(bar:match("^ ○ OpenCode is idle · ctx 41%%  2 agents running$"), "a count, no names: " .. bar)
+  ok(bar:match("^ ○ main · OpenCode is idle · ctx 41%%  2 agents running$"), "a count, no names: " .. bar)
   ok(vim.api.nvim_strwidth(bar) <= vim.api.nvim_win_get_width(panel.input_win()), "one line: " .. bar)
   assert(
     client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 3, queued = 0 } } }, 2000)
@@ -3315,6 +3315,78 @@ test("the review tree opens with the walk without the cursor, stays closed once 
   ok(tree_win(), "opened by the list")
   eq(main_win, vim.api.nvim_get_current_win(), "the cursor in the file")
   require("dev.tree").close()
+end)
+
+test("the review tree is one window whatever opens it: toggles, q, the walk opening it too", function()
+  local tree = require("dev.tree")
+  local review = require("dev.review")
+  local function count()
+    local n = 0
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)) == "dev://review-tree" then
+        n = n + 1
+      end
+    end
+    return n
+  end
+  vim.api.nvim_set_current_win(main_win)
+  review.restart()
+  for i = 1, 10 do
+    vim.api.nvim_set_current_win(main_win)
+    tree.toggle()
+    eq(i % 2, count(), "after toggle " .. i)
+  end
+  tree.toggle()
+  eq(1, count(), "open again")
+  vim.cmd("normal q")
+  eq(0, count(), "q closes it")
+  vim.api.nvim_set_current_win(main_win)
+  tree.open()
+  eq(1, count(), "opened after q")
+  -- The walk opens the tree as its first step; a toggle racing it leaves one window.
+  tree.close()
+  review.restart()
+  vim.api.nvim_set_current_win(main_win)
+  tree.walked()
+  tree.open()
+  eq(1, count(), "walk then open")
+  vim.cmd.quit()
+  eq(0, count(), ":q closes it")
+  vim.api.nvim_set_current_win(main_win)
+  tree.toggle()
+  tree.walked()
+  tree.toggle()
+  eq(0, count(), "closed by the toggle")
+  tree.close()
+end)
+
+test("a tree's review count survives dev/workspaces/changed, and a count change refetches its files", function()
+  local ws = require("dev.workspace")
+  local home, oak = base .. "/wsc", base .. "/wsc-oak"
+  local entry = {
+    name = "wsc",
+    home = home,
+    kind = "adopted",
+    sessions = { count = 1 },
+    trees = {
+      { path = home, stack = {} },
+      { path = oak, session = { id = "1", name = "oak" }, stack = { { branch = "dev/oak", base = "main" } } },
+    },
+  }
+  ws.changed({ workspaces = { entry } })
+  ok(
+    ws.set_counts(
+      home,
+      { { path = home, review = 0, review_files = 0 }, { path = oak, review = 3, review_files = 3 } },
+      3,
+      3
+    ),
+    "counted"
+  )
+  eq({ 3, 3 }, { ws.tree_review(oak) }, "the worktree's count")
+  ws.changed({ workspaces = { entry } })
+  eq({ 3, 3 }, { ws.tree_review(oak) }, "kept across dev/workspaces/changed, which carries no count")
+  ws.changed({ workspaces = {} })
 end)
 
 test("the inline diff of a hunk, or of the whole file, toggles", function()
@@ -5470,7 +5542,7 @@ test("sessions: a context with only main looks as before, the strip listing main
   end, "strip")
   eq({ "○ main", "  idle" }, strip_lines(), "main alone")
   local bar = input_bar()
-  ok(bar:match("^ ○ welcome · OpenCode starts") ~= nil, "no session named in the bar: " .. bar)
+  ok(bar:match("^ ○ main · welcome · OpenCode starts") ~= nil, "main named in the bar: " .. bar)
   eq("dev://input" .. sroot, vim.api.nvim_buf_get_name(input.buf(sroot)), "the input named as before")
   eq("dev://activity" .. sroot, vim.api.nvim_buf_get_name(activity.buf(sroot)), "the conversation too")
 end)
@@ -5555,7 +5627,7 @@ test("sessions: two stream at once, only the one shown drawn live; each keeps it
   wait(function()
     return (strip_lines()[1] or ""):match("^● main") and (strip_lines()[3] or ""):match("^● oak +%d+s$")
   end, "both working in the strip, oak's time")
-  ok(input_bar():match("^ [^ ]+ OpenCode is working") ~= nil, "main's bar: " .. input_bar())
+  ok(input_bar():match("^ [^ ]+ main · OpenCode is working") ~= nil, "main's bar: " .. input_bar())
 
   vim.api.nvim_buf_set_lines(input.buf(sroot), 0, -1, false, { "draft of main" })
   input.save_draft(sroot)

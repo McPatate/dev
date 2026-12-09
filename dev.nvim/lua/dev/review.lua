@@ -280,6 +280,33 @@ local function tree_changed()
   end
 end
 
+--- How many files the diff of the branch checked out at `root` against its base has, nil until
+--- known: from its review when loaded, else asked for once (again once stale).
+local function branch_files(root)
+  local r = reviews[root] and reviews[root].pr
+  if r and r.files and not r.stale then
+    return #r.files
+  end
+  local c = pr_left[root] or { stale = true }
+  pr_left[root] = c
+  if c.stale and not c.asking then
+    c.stale, c.asking = false, true
+    -- Through the client there is: asking from `root` would start one for it.
+    require("dev.pr.context").request("dev/pr/review", { root = root }, function(err, res)
+      c.asking = false
+      if not err and res then
+        local files = #(conn.val(res.files) or {})
+        local was = c.total
+        c.files, c.total, c.number = c.files or files, files, tonumber(conn.val(res.number))
+        if was ~= files then
+          tree_changed()
+        end
+      end
+    end, true)
+  end
+  return c.total or c.files
+end
+
 local function redraw_indicator()
   require("dev.input").refresh()
   vim.cmd.redrawstatus()
@@ -1262,7 +1289,12 @@ end
 --- The editor looks at another tree of the workspace at `home`: its review is the one in use.
 function M.focus_changed(home)
   local root = require("dev.workspace").focus(home)
-  if active[home] ~= root then
+  local was = active[home]
+  -- An empty review is not made the one in use while the one in use still has files.
+  if was and was ~= root and waiting(root) == 0 and (branch_files(root) or 0) == 0 and waiting(was) > 0 then
+    return
+  end
+  if was ~= root then
     active[home] = root
     if review and conn.home(review.root) == home then
       clear_header()
@@ -2154,15 +2186,19 @@ function M.nodes(home)
     local repo = t.repo or c and c.repo
     for _, l in ipairs(stack) do
       local root = l == here and t.path or l.pr and repo and ws.checkout_of(repo, l.pr) or nil
-      out[#out + 1] = {
-        key = l.pr and repo and ("pr\0%s#%d"):format(repo:lower(), l.pr) or ("branch\0%s\0%s"):format(t.path, l.branch),
-        source = "pr",
-        home = home,
-        tree = t,
-        root = root,
-        link = l,
-        repo = repo,
-      }
+      -- A branch without a PR is listed once its diff against its base has something.
+      if l.pr or (root and (branch_files(root) or 0) > 0) then
+        out[#out + 1] = {
+          key = l.pr and repo and ("pr\0%s#%d"):format(repo:lower(), l.pr)
+            or ("branch\0%s\0%s"):format(t.path, l.branch),
+          source = "pr",
+          home = home,
+          tree = t,
+          root = root,
+          link = l,
+          repo = repo,
+        }
+      end
     end
   end
   return out

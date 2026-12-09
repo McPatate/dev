@@ -39,10 +39,24 @@ function M.highlights()
   end
 end
 
+--- The windows of the current tab showing the tree.
+local function windows()
+  return vim.tbl_filter(function(w)
+    return vim.w[w].dev_tree == true
+  end, api.nvim_tabpage_list_wins(0))
+end
+
 local function is_open()
-  return view.win ~= nil
+  if
+    view.win
     and api.nvim_win_is_valid(view.win)
     and api.nvim_win_get_tabpage(view.win) == api.nvim_get_current_tabpage()
+  then
+    return true
+  end
+  -- One opened while `view.win` named another (a nested open), or before a tab switch.
+  view.win = windows()[1]
+  return view.win ~= nil
 end
 M.is_open = is_open
 
@@ -105,6 +119,11 @@ local function node_text(node)
     return left and ("%s · %s left"):format(name, plural(left, "file")) or name, false
   end
   name = require("dev.workspace").link_label(node.link)
+  -- Under its session's name, as its agent changes' line is.
+  local session = node.tree.session
+  if type(session) == "table" and session.name then
+    name = ("%s ⎇ %s"):format(session.name, name)
+  end
   if total then
     return ("%s · %d of %d viewed"):format(name, total - left, total), left == 0
   end
@@ -155,6 +174,13 @@ local function layout(h)
       { at + #mark, #line, done and "DevTreeGone" or "DevTreeReview" }
     )
     local walk = open and review.node_walk(node)
+    -- Its count changed since its files were fetched: they are asked for again.
+    local r = open and review.of_node(node)
+    if r and r.stale and not r.loading then
+      vim.schedule(function()
+        review.expand(node)
+      end)
+    end
     if walk then
       local key = node.key .. "\0"
       local width = #tostring(#walk.slots)
@@ -433,6 +459,9 @@ local function close(quiet)
   if win and api.nvim_win_is_valid(win) then
     pcall(api.nvim_win_close, win, true)
   end
+  for _, w in ipairs(windows()) do
+    pcall(api.nvim_win_close, w, true)
+  end
   if not quiet then
     dismissed = true
   end
@@ -474,11 +503,23 @@ end
 
 --- Opens the tree on the left of the editor windows; with `focus`, moves the cursor there.
 function open(focus)
-  close(true)
   if focus then
-    -- The review in use, numbered before the cursor leaves the file it is about.
+    -- The review in use, numbered before the cursor leaves the file it is about. It may open the
+    -- tree itself (`M.walked`): that window is the one.
     require("dev.review").walk_start()
   end
+  if is_open() then
+    for _, w in ipairs(windows()) do
+      if w ~= view.win then
+        pcall(api.nvim_win_close, w, true)
+      end
+    end
+    if focus then
+      api.nvim_set_current_win(view.win)
+    end
+    return draw(focus)
+  end
+  close(true)
   local panel = require("dev.panel")
   local buf = buffer()
   local at = anchor()
@@ -498,6 +539,7 @@ function open(focus)
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
+  vim.w[win].dev_tree = true
   panel.own(win)
   view.win = win
   api.nvim_create_autocmd("WinClosed", {

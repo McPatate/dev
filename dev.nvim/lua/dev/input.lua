@@ -625,7 +625,7 @@ local function bar(key)
     left[3] = { "DevInputHint", usage and ("%s · %s"):format(idle, usage) or idle }
   end
   local name = sessions.name_of(key)
-  if name and name ~= sessions.MAIN then
+  if name then
     table.insert(left, 2, { "DevInputSession", name .. " · " })
   end
   local function add(group, text)

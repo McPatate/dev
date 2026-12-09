@@ -529,6 +529,8 @@ conn.on_roots = function(entry)
     vim.cmd.redrawstatus()
   end
   if require("dev.workspace").set_counts(entry.root, conn.val(entry.trees), count, files) then
+    -- A tree's count moved while the home's total did not: the file lists fetched before are old.
+    review.refresh(entry.root)
     require("dev.tree").refresh()
     input.refresh()
   end

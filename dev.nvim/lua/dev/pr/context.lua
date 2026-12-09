@@ -561,7 +561,8 @@ function M.switch(target, from)
   panel.close()
   require("dev.tree").hide()
   for _, w in ipairs(api.nvim_list_wins()) do
-    if api.nvim_win_get_config(w).relative ~= "" then
+    -- Closing one float can close others with it (a picker's preview).
+    if api.nvim_win_is_valid(w) and api.nvim_win_get_config(w).relative ~= "" then
       pcall(api.nvim_win_close, w, false)
     end
   end
