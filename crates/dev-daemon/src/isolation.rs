@@ -765,6 +765,12 @@ async fn merge(
     let tree = lines.next().unwrap_or_default().to_owned();
     match code {
         0 => Ok(Ok(tree)),
+        // A conflict still writes a tree. Without one git refused the merge:
+        // before 2.45 it takes commits alone, not trees.
+        1 if tree.is_empty() => Err(RpcError::new(format!(
+            "git merge-tree failed (landing needs git 2.45 or later): {}",
+            err.trim()
+        ))),
         1 => Ok(Err(lines
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
