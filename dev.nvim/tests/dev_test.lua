@@ -5343,6 +5343,7 @@ test("a file of a peer's workspace is read and written through the daemon, and r
     { "initialize", vim.NIL, "/srv/proj", "file:///srv/proj", "file:///srv/proj" },
     { init.method, init.params.processId, init.params.rootPath, init.params.rootUri, init.params.workspaceFolders[1].uri }
   )
+  eq(false, init.params.capabilities.workspace.didChangeWatchedFiles.dynamicRegistration, "the server watches")
   local started = vim.tbl_filter(function(m)
     return m.method == "dev/lsp/start"
   end, assert(dev_client.get(remote):request_sync("test/received", {}, 2000)).result)

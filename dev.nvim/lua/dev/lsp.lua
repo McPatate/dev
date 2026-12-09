@@ -229,6 +229,13 @@ function M.attach(buf)
     config.cmd = transport(root, config.cmd)
     config.root_dir, config.root_markers, config.cmd_cwd, config.cmd_env = root, nil, nil, nil
     config.workspace_folders = { { uri = root, name = vim.fs.basename(root) } }
+    -- The files are on the server's host: it watches them itself, the editor cannot.
+    config.capabilities = vim.tbl_deep_extend(
+      "force",
+      vim.lsp.protocol.make_client_capabilities(),
+      config.capabilities or {},
+      { workspace = { didChangeWatchedFiles = { dynamicRegistration = false } } }
+    )
     vim.lsp.start(config, { bufnr = buf })
   end
 end
