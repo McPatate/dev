@@ -670,8 +670,10 @@ async fn run_turn(
 /// `Edit` tool call as Claude Code's adapter reports one: the main agent's names
 /// its file from the start, the subagent's (stamped with the subagent of turn
 /// `turn`) once its input streamed in. Each call completes once the file is
-/// written and is followed by the update of the `PostToolUse` hook. A line `[ask]`
-/// between them waits for a permission to go on.
+/// written and is followed by the update of the `PostToolUse` hook. A line
+/// `[agyedit …]` makes its edit as agy reports one (see [`agy_edit`]), one
+/// `[shell …]` with a shell command naming no file. A line `[ask]` between
+/// them waits for a permission to go on.
 async fn edit_calls(
     cx: &ConnectionTo<Client>,
     session: &SessionId,
@@ -703,6 +705,29 @@ async fn edit_calls(
             ))
             .block_task()
             .await?;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[agyedit ")
+            && let Some((path, text)) = rest.split_once("] ")
+        {
+            n += 1;
+            agy_edit(cx, session, cwd, &format!("agy-{turn}-{n}"), path, text)?;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[shell ")
+            && let Some((path, text)) = rest.split_once("] ")
+        {
+            n += 1;
+            let id = format!("shell-{turn}-{n}");
+            let call = ToolCall::new(id.clone(), format!("echo > {path}"))
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress)
+                .meta(claude_code(Some("Bash"), None));
+            send(SessionUpdate::ToolCall(call))?;
+            std::fs::write(cwd.join(path), text.replace("\\n", "\n"))
+                .map_err(agent_client_protocol::Error::into_internal_error)?;
+            let done = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+            send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, done)))?;
             continue;
         }
         let (sub, rest) = match line.strip_prefix("[edit ") {
@@ -754,6 +779,56 @@ async fn edit_calls(
             ToolCallUpdate::new(id, hook).meta(meta),
         ))?;
     }
+    Ok(())
+}
+
+/// Writes `text` to `path` (under `cwd`) with a `write_file` tool call as agy
+/// reports one: no `_meta`, `kind: edit`, the path in `locations` (resolved in
+/// the `pending` update) and in `rawInput.Path`, each update repeating it all.
+fn agy_edit(
+    cx: &ConnectionTo<Client>,
+    session: &SessionId,
+    cwd: &Path,
+    id: &str,
+    path: &str,
+    text: &str,
+) -> Result<()> {
+    let send = |update| cx.send_notification(SessionNotification::new(session.clone(), update));
+    let file = cwd.join(path);
+    let resolved = file
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .map_or_else(|| file.clone(), |dir| dir.join(path));
+    let input = json!({ "Content": text, "Path": file });
+    let fields = |status, at: &Path| {
+        ToolCallUpdateFields::new()
+            .status(status)
+            .kind(ToolKind::Edit)
+            .title(format!("File {path}"))
+            .locations(vec![ToolCallLocation::new(at.to_path_buf())])
+            .raw_input(input.clone())
+    };
+    send(SessionUpdate::ToolCall(
+        ToolCall::new(id.to_owned(), format!("File {path}"))
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::InProgress)
+            .locations(vec![ToolCallLocation::new(file.clone())])
+            .raw_input(input.clone()),
+    ))?;
+    send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id.to_owned(),
+        fields(ToolCallStatus::Pending, &resolved),
+    )))?;
+    send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id.to_owned(),
+        fields(ToolCallStatus::InProgress, &file),
+    )))?;
+    std::fs::write(&file, text.replace("\\n", "\n"))
+        .map_err(agent_client_protocol::Error::into_internal_error)?;
+    send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id.to_owned(),
+        fields(ToolCallStatus::Completed, &file),
+    )))?;
     Ok(())
 }
 

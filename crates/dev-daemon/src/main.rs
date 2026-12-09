@@ -137,6 +137,7 @@ async fn run(socket: &Path) -> Result<()> {
     tokio::select! {
         () = server::serve(daemon.clone(), listener) => {}
         () = daemon.broadcast_summary() => {}
+        () = daemon.recount_stale() => {}
         () = contexts::poll::run(daemon.clone()) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}

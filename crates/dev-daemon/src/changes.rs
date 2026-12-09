@@ -158,6 +158,9 @@ struct Call {
     /// Its kind edits files (`edit`, `delete`, `move`): the files it names are taken
     /// as changed. Another kind's are when their size or time of change moved.
     edits: bool,
+    /// Its kind may change files it does not name: a shell command, a tool of
+    /// no known kind.
+    may_change: bool,
     parent: Option<String>,
     /// The files it names, absolute, with their state when first named (for a
     /// call that does not edit).
@@ -171,18 +174,26 @@ fn stamp(path: &Path) -> Stamp {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-/// A tool call that completed having changed files.
+/// A tool call that ended having changed files, or that may have.
 pub struct Completed {
     tool: String,
     parent: Option<String>,
-    /// Absolute, as the agent named them.
+    /// Absolute, as the agent named them; empty for a call that may have
+    /// changed files it does not name.
     paths: Vec<PathBuf>,
+}
+
+impl Completed {
+    /// It names no file it changed.
+    pub fn unnamed(&self) -> bool {
+        self.paths.is_empty()
+    }
 }
 
 impl Calls {
     /// Follows the tool calls through a `dev/update` payload of the agent, whose
-    /// relative paths are relative to `cwd`: returns the call it completes if
-    /// it changed files.
+    /// relative paths are relative to `cwd`: returns the call it ends if it
+    /// changed files, or if its kind may change files it does not name.
     pub fn follow(&mut self, update: &Value, cwd: &Path) -> Option<Completed> {
         let text = |key: &str| update[key].as_str();
         let (Some(kind @ ("tool_call" | "tool_call_update")), Some(id)) =
@@ -192,9 +203,14 @@ impl Calls {
         };
         if kind == "tool_call" {
             let edits = matches!(text("tool_kind"), Some("edit" | "delete" | "move"));
+            let may_change = !matches!(
+                text("tool_kind"),
+                Some("read" | "search" | "think" | "fetch" | "switch_mode")
+            );
             let parent = text("parent").map(str::to_owned);
             let call = Call {
                 edits,
+                may_change,
                 parent,
                 files: Vec::new(),
             };
@@ -225,15 +241,19 @@ impl Calls {
                     })
                     .map(|(path, _)| path)
                     .collect();
-                (!paths.is_empty()).then(|| Completed {
+                (!paths.is_empty() || call.may_change).then(|| Completed {
                     tool: id.to_owned(),
                     parent: call.parent,
                     paths,
                 })
             }
             Some("failed") => {
-                self.calls.remove(id);
-                None
+                let call = self.calls.remove(id)?;
+                call.may_change.then(|| Completed {
+                    tool: id.to_owned(),
+                    parent: call.parent,
+                    paths: Vec::new(),
+                })
             }
             _ => None,
         }
@@ -280,12 +300,49 @@ struct Edited {
     trailers: String,
 }
 
+/// The trees whose review a change may have moved since they were last
+/// counted, and what wakes their recount.
+static STALE: LazyLock<(Mutex<HashSet<PathBuf>>, tokio::sync::Notify)> =
+    LazyLock::new(Default::default);
+
+/// Has the review of the tree at `tree` counted again soon, with the other
+/// trees marked meanwhile; see [`Daemon::recount_stale`].
+pub fn stale(tree: &Path) {
+    let (trees, wake) = &*STALE;
+    let fresh = trees
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(tree.to_path_buf());
+    if fresh {
+        wake.notify_one();
+    }
+}
+
+/// Waits until a tree is marked [`stale`].
+pub async fn staled() {
+    STALE.1.notified().await;
+}
+
+/// Takes the trees marked [`stale`].
+pub fn take_stale() -> HashSet<PathBuf> {
+    std::mem::take(&mut *STALE.0.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Records in the background the files `completed` changed as a segment of its
 /// own, by `agent` of `conversation` in its running turn and by the subagent the
 /// call belongs to. Segments follow the order their calls completed in; the
-/// calls that complete while a batch is recorded make the next one.
+/// calls that complete while a batch is recorded make the next one. A call
+/// naming no file has the trees `conversation` records in counted again,
+/// for what a command changed: its turn's end records it.
 pub fn edited(conversation: &Conversation, agent: &str, completed: Completed) {
     let layout = conversation.layout();
+    if completed.unnamed() {
+        let id = conversation.id();
+        for tree in layout.trees.iter().filter(|tree| layout.records(tree, &id)) {
+            stale(tree);
+        }
+        return;
+    }
     let mut by_tree: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for path in &completed.paths {
         let Some((tree, relative)) = locate(&layout, path) else {
@@ -362,6 +419,7 @@ async fn record_queued(root: PathBuf) {
         if let Some(repo) = &repo {
             record_edits(repo, &root, edits).await;
         }
+        stale(&root);
     }
 }
 
@@ -498,6 +556,7 @@ pub async fn turn_started(
         anyhow::Ok(tree)
     }
     .await;
+    stale(tree);
     recorded
         .inspect_err(|error| tracing::warn!("cannot record the changes before a turn: {error:#}"))
         .ok()
@@ -515,6 +574,7 @@ pub async fn catch_up(tree: &Path, repo: &Repo, running: &[Running]) {
     if let Err(error) = recorded {
         tracing::warn!("cannot record the changes of {}: {error:#}", tree.display());
     }
+    stale(tree);
 }
 
 /// Records the changes to `tree` of the turn ending, `running[0]`, that its
@@ -924,9 +984,14 @@ pub async fn saved(
 
 /// Counts what waits for review on a tree not counted yet, if it has a chain.
 pub async fn count(tree: &Tree) {
-    if tree.review().is_some() {
-        return;
+    if tree.review().is_none() {
+        recount_now(tree).await;
     }
+}
+
+/// Counts what waits for review on a tree again, if it has a chain: the
+/// edits queued are recorded first, a snapshot taken and diffed once.
+pub async fn recount_now(tree: &Tree) {
     let Ok(repo) = Repo::open(&tree.path).await else {
         return;
     };
@@ -934,6 +999,7 @@ pub async fn count(tree: &Tree) {
     if !resolves(&repo, &repo.dev_ref(CHAIN)).await {
         return;
     }
+    flush(&tree.path, &repo).await;
     match repo.snapshot().await {
         Ok(snapshot) => recount(tree, &repo, &snapshot).await,
         Err(error) => tracing::warn!("cannot snapshot to count the review: {error:#}"),

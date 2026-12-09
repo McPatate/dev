@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::changes::{Review, Running};
+use crate::changes::{self, Review, Running};
 use crate::contexts::poll::GitHub;
 use crate::plugins::Plugins;
 use crate::registry::Registry;
@@ -31,6 +31,9 @@ pub enum Outgoing {
 }
 
 pub type Outbox = mpsc::UnboundedSender<Outgoing>;
+
+/// How long a change waits for others before the reviews are counted again.
+const COALESCE: Duration = Duration::from_millis(150);
 
 pub struct Daemon {
     pub registry: Registry,
@@ -331,6 +334,31 @@ impl Daemon {
             let frame = wire::frame(&wire::notification("dev/roots", self.summary()));
             watchers.retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
             last = summary;
+        }
+    }
+
+    /// Counts again the review of the trees marked [`changes::stale`], those
+    /// marked within [`COALESCE`] of each other at once, and tells the watchers
+    /// (through [`Daemon::broadcast_summary`], and `dev/workspaces/changed`)
+    /// what changed; never returns.
+    pub async fn recount_stale(&self) {
+        loop {
+            changes::staled().await;
+            tokio::time::sleep(COALESCE).await;
+            let stale = changes::take_stale();
+            let trees: Vec<Arc<Tree>> = {
+                let roots = self.roots();
+                let held: Vec<PathBuf> = roots.iter().flat_map(|r| r.layout().trees).collect();
+                stale
+                    .iter()
+                    .filter(|path| held.contains(path))
+                    .map(|path| self.tree(path))
+                    .collect()
+            };
+            for tree in trees {
+                changes::recount_now(&tree).await;
+            }
+            workspaces::changed(self);
         }
     }
 

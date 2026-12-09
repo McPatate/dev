@@ -992,3 +992,46 @@ fn a_landing_whose_commits_cannot_be_signed_is_refused() {
     assert!(raw.contains("\ngpgsig "), "{raw}");
     assert_linear(&repo, "HEAD");
 }
+
+#[test]
+fn an_isolated_sessions_edits_are_counted_while_its_turn_runs() {
+    let fixture = Fixture::with_agent("i-live", " --dirs --resume");
+    let root = fixture.root().to_owned();
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+    let oak = create(
+        &mut client,
+        &root,
+        json!({ "name": "oak", "mode": "blank", "isolated": true }),
+    );
+    let tree = isolated_tree(&oak);
+    let send = client.send("dev/send", raw(&root, "oak", "[edit w.txt] w\\n\n[ask]"));
+    let permission = client.permission();
+    client.allow(&permission);
+    let ask = client.permission();
+    let path = json!(tree);
+    let counted = |m: &Value| -> bool {
+        m["method"] == "dev/roots"
+            && m["params"]["roots"][0]["trees"]
+                .as_array()
+                .is_some_and(|trees| {
+                    trees
+                        .iter()
+                        .any(|t| t["path"] == path && t["review_files"] == 1)
+                })
+    };
+    watcher.find(counted);
+    let listed = client.call("dev/workspaces", json!({}));
+    let entry = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|w| w["trees"].as_array().unwrap())
+        .find(|t| t["path"] == path)
+        .cloned()
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(entry["review_files"], 1, "{entry}");
+    client.allow(&ask);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+}

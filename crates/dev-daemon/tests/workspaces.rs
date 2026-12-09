@@ -747,3 +747,43 @@ fn listed_named(client: &mut Client, name: &str) -> Value {
         .cloned()
         .unwrap()
 }
+
+#[test]
+fn a_background_subagents_edit_in_another_tree_is_counted_while_the_turn_runs() {
+    let fixture = Fixture::with_agent("ws-live", " --dirs --resume");
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let beta = clone_at(&home, "beta");
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    let note = format!(
+        "[background] look around\n[subedit {}] from the subagent\n[ask]",
+        beta.join("b.txt").display()
+    );
+    let root = home.to_str().unwrap();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    let ask = client.permission();
+    let (a, b) = (json!(alpha), json!(beta));
+    watcher.find(|m| {
+        let trees = &m["params"]["roots"][0]["trees"];
+        m["method"] == "dev/roots"
+            && trees.as_array().is_some_and(|trees| {
+                trees
+                    .iter()
+                    .any(|t| t["path"] == b && t["review_files"] == 1)
+                    && trees
+                        .iter()
+                        .any(|t| t["path"] == a && t["review_files"] == 0)
+            })
+    });
+    client.allow(&ask);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+}

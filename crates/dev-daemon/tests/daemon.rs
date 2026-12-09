@@ -3391,3 +3391,57 @@ fn cancelling_while_the_previous_agent_summarises_gives_the_prompt_back() {
     );
     assert!(client.started_notes().is_empty());
 }
+
+/// The review files of the root `root` in a `dev/roots` notification.
+fn roots_review(message: &Value, root: &str) -> Option<u64> {
+    if message["method"] != "dev/roots" {
+        return None;
+    }
+    let roots = message["params"]["roots"].as_array()?;
+    let entry = roots.iter().find(|r| r["root"] == root)?;
+    entry["review_files"].as_u64()
+}
+
+#[test]
+fn review_counts_follow_each_edit_while_the_turn_runs() {
+    let fixture = Fixture::new("live-counts");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    let mut watcher = fixture.client();
+    watcher.call("dev/watch", json!({}));
+    let mut client = fixture.client();
+
+    let note = [
+        "[subagent] edit things",
+        "[edit main.txt] main\\n",
+        "[ask]",
+        "[subedit sub.txt] sub\\n",
+        "[ask]",
+        "[agyedit agy.txt] agy\\n",
+        "[ask]",
+        "[shell shell.txt] shell\\n",
+        "[ask]",
+    ]
+    .join("\n");
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    // Each edit reaches the watchers while the turn waits, nobody asking for the review.
+    for files in 1..=4 {
+        let ask = client.permission();
+        assert_eq!(ask["title"], "Go on");
+        watcher.find(|m| roots_review(m, &root) == Some(files));
+        client.allow(&ask);
+    }
+    assert_eq!(
+        recorded_tools(&repo),
+        ["edit-1-1", "subedit-1-2", "agy-1-3"]
+    );
+    let format = "--format=%(trailers:key=Dev-Agent,valueonly,separator=)%x09%(trailers:key=Dev-Turn,valueonly,separator=)%x09%(trailers:key=Dev-Tool,valueonly,separator=)";
+    let agy = git_out(&repo, &["log", format, "refs/dev/changes"]);
+    assert!(agy.lines().any(|l| l == "custom\t1\tagy-1-3"), "{agy}");
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+}
