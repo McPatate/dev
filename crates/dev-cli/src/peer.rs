@@ -22,18 +22,29 @@ pub enum Peer {
         name: String,
         url: String,
         prefer: bool,
+        ssh: Option<String>,
     },
     Remove {
         name: String,
+    },
+    Open {
+        name: String,
+        workspace: Option<String>,
     },
 }
 
 pub fn parse(rest: Vec<OsString>) -> Result<Peer, String> {
     let mut words = Vec::new();
     let mut prefer = false;
-    for arg in rest {
+    let mut ssh = None;
+    let mut rest = rest.into_iter();
+    while let Some(arg) = rest.next() {
         match arg.to_str() {
             Some("--prefer") => prefer = true,
+            Some("--ssh") => {
+                let dest = rest.next().and_then(|dest| dest.into_string().ok());
+                ssh = Some(dest.ok_or("--ssh expects where ssh reaches the peer")?);
+            }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
@@ -48,16 +59,26 @@ pub fn parse(rest: Vec<OsString>) -> Result<Peer, String> {
             name: name.to_owned(),
             url: url.to_owned(),
             prefer,
+            ssh: ssh.take(),
         },
         ["remove", name] => Peer::Remove {
             name: name.to_owned(),
         },
+        ["open", name] => Peer::Open {
+            name: name.to_owned(),
+            workspace: None,
+        },
+        ["open", name, workspace] => Peer::Open {
+            name: name.to_owned(),
+            workspace: Some(workspace.to_owned()),
+        },
         ["add", ..] => return Err("peer add expects NAME URL".into()),
         ["remove", ..] => return Err("peer remove expects NAME".into()),
+        ["open", ..] => return Err("peer open expects NAME [WORKSPACE]".into()),
         [other, ..] => return Err(format!("unknown peer subcommand {other}")),
     };
-    if prefer && !matches!(peer, Peer::Add { .. }) {
-        return Err("--prefer goes with peer add".into());
+    if (prefer || ssh.is_some()) && !matches!(peer, Peer::Add { .. }) {
+        return Err("--prefer and --ssh go with peer add".into());
     }
     Ok(peer)
 }
@@ -65,8 +86,14 @@ pub fn parse(rest: Vec<OsString>) -> Result<Peer, String> {
 pub fn run(peer: Peer) -> Result<()> {
     match peer {
         Peer::List => list(),
-        Peer::Add { name, url, prefer } => add(&name, &url, prefer),
+        Peer::Add {
+            name,
+            url,
+            prefer,
+            ssh,
+        } => add(&name, &url, prefer, ssh.as_deref()),
         Peer::Remove { name } => remove(&name),
+        Peer::Open { name, workspace } => open(&name, workspace.as_deref()),
     }
 }
 
@@ -83,7 +110,7 @@ fn token_file(name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{name}.token")))
 }
 
-fn add(name: &str, url: &str, prefer: bool) -> Result<()> {
+fn add(name: &str, url: &str, prefer: bool, ssh: Option<&str>) -> Result<()> {
     if !valid_name(name) {
         bail!("a peer's name is letters, digits, - and _");
     }
@@ -116,6 +143,9 @@ fn add(name: &str, url: &str, prefer: bool) -> Result<()> {
         peer["url"] = value(&address);
         if prefer {
             peer["prefer"] = value(true);
+        }
+        if let Some(ssh) = ssh {
+            peer["ssh"] = value(ssh);
         }
         peers[name] = Item::Table(peer);
     })?;
@@ -181,4 +211,108 @@ fn list() -> Result<()> {
         writeln!(out, "{line}")?;
     }
     Ok(())
+}
+
+/// Where ssh reaches the peer `name`: the `ssh` of its declaration, else the
+/// host of its `url`.
+fn ssh_of(name: &str, url: &str) -> Result<String> {
+    let path = dev_socket::config_path()?;
+    let config = fs::read_to_string(&path).unwrap_or_default();
+    let declared = config
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| {
+            Some(
+                doc.get("peers")?
+                    .get(name)?
+                    .get("ssh")?
+                    .as_str()?
+                    .to_owned(),
+            )
+        });
+    if let Some(declared) = declared {
+        return Ok(declared);
+    }
+    let known = std::process::Command::new("ssh")
+        .args(["-G", name])
+        .output()
+        .is_ok_and(|told| {
+            String::from_utf8_lossy(&told.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix("hostname "))
+                .any(|host| host != name)
+        });
+    if known {
+        return Ok(name.to_owned());
+    }
+    let parsed = RemoteUrl::parse(url).map_err(|error| anyhow::anyhow!("{url}: {error}"))?;
+    let host = parsed
+        .host_port
+        .rsplit_once(':')
+        .map_or(parsed.host_port.as_str(), |(host, _)| host);
+    Ok(host.to_owned())
+}
+
+/// What ssh runs on the peer to open the editor in `dir`: through a login
+/// shell, as the editor is where the user's profile puts it.
+fn editor_in(dir: &str) -> String {
+    let dir = dir.replace('\'', r"'\''");
+    format!(r#"cd '{dir}' && exec "${{SHELL:-sh}}" -lc 'exec nvim'"#)
+}
+
+/// `dev peer open`: the editor of the peer, over ssh, in a workspace of its
+/// own: the files, git and the PRs under review are at hand there as they are
+/// here for a local one. Without a workspace, lists those of the peer.
+fn open(name: &str, workspace: Option<&str>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut daemon = Daemon::connect_local()?;
+    let peers = daemon.request("dev/peers", json!({}))?;
+    let peer = peers["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|peer| peer["name"] == name)
+        .with_context(|| format!("there is no peer named {name}"))?;
+    let listed = daemon.request("dev/workspaces", json!({ "host": name }))?;
+    let workspaces = listed["workspaces"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let Some(wanted) = workspace else {
+        let mut out = io::stdout().lock();
+        if workspaces.is_empty() {
+            writeln!(out, "{name} has no workspace")?;
+        }
+        for workspace in workspaces {
+            let text = |key: &str| workspace[key].as_str().unwrap_or_default();
+            writeln!(out, "{}  {}", text("name"), text("home"))?;
+        }
+        return Ok(());
+    };
+    let found = workspaces
+        .iter()
+        .find(|workspace| workspace["name"] == wanted || workspace["home"] == wanted)
+        .with_context(|| format!("{name} has no workspace {wanted}: see `dev peer open {name}`"))?;
+    let dir = found["cwd"]
+        .as_str()
+        .or(found["home"].as_str())
+        .context("the workspace has no directory")?;
+    let dest = ssh_of(name, peer["url"].as_str().unwrap_or_default())?;
+    let error = std::process::Command::new("ssh")
+        .args(["-t", &dest, &editor_in(dir)])
+        .exec();
+    Err(error).context("cannot run ssh")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_editor_opens_in_the_workspace_s_directory() {
+        assert_eq!(
+            editor_in("/srv/it's here"),
+            r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lc 'exec nvim'"#
+        );
+    }
 }

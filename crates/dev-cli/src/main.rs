@@ -46,8 +46,9 @@ usage: dev ps
        dev remote service <install|uninstall|print>
        dev --remote URL <ps|top|logs|review|...>
        dev peer [list]
-       dev peer add NAME URL [--prefer]
+       dev peer add NAME URL [--prefer] [--ssh DEST]
        dev peer remove NAME
+       dev peer open NAME [WORKSPACE]
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -99,7 +100,10 @@ commands:
   peer    the daemons of other hosts this one reaches, with whether each is
           reachable. add declares one, from the pair URL its `dev remote`
           prints (--prefer: new work goes there while it is reachable), and
-          remove forgets it. A workspace of a peer is named dev://NAME/PATH
+          remove forgets it. A workspace of a peer is named dev://NAME/PATH.
+          open runs the peer's editor in one of its workspaces, over ssh
+          (to DEST of --ssh, an ssh destination, else the host of URL);
+          without WORKSPACE it lists them
 
 A workspace has a main session, named main, and may have others, each named
 with one word (oak, cedar) or as the user renamed it. Each subagent gets a
