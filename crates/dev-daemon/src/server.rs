@@ -672,6 +672,12 @@ async fn handle(
         "dev/pr/checks" => {
             contexts::checks::checks(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }
+        "dev/pr/merge" => {
+            let root = github_pr_path(daemon, params).await?;
+            let merged = contexts::checks::merge(&root, parse(params)?).await?;
+            poll::contexts_changed(daemon);
+            merged
+        }
         "dev/pr/checkLog" => {
             contexts::checks::log(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }

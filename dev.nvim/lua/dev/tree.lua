@@ -205,6 +205,10 @@ local function layout(h)
       end, marks))
     )
     if open and ci then
+      local ready, ready_hl = checks.merge_line(ci)
+      if ready then
+        add("   " .. ready, { node = node, merge = true }, { 3, nil, ready_hl })
+      end
       local passed = {}
       local function check_line(c)
         local m = checks.MARKS[c.state] or checks.MARKS.skipped
@@ -461,6 +465,9 @@ local function enter()
   if r.check then
     return require("dev.pr.checks").open(r.node, r.check)
   end
+  if r.merge then
+    return require("dev.pr.checks").merge(r.node)
+  end
   if r.passed then
     local key = r.node.key .. "\0passed"
     view.collapsed[key] = not view.collapsed[key] or nil
@@ -524,6 +531,14 @@ local function buffer()
     end
     require("dev.pr.context").ready_node(node)
   end, "mark the PR on the line ready for review, or a draft again")
+  map("n", "m", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local node = row and row.node
+    if not (node and node.source == "pr" and node.link.pr) then
+      return require("dev.pr.util").notify("m merges a PR: put the cursor on one")
+    end
+    require("dev.pr.checks").merge(node)
+  end, "merge the PR on the line, once confirmed")
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url

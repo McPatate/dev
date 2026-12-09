@@ -341,7 +341,21 @@ handlers["dev/pr/checks"] = function(s, p)
   if p.number ~= 12 then
     return { number = p.number, draft = p.number == 40, checks = {} }
   end
-  return { number = 12, draft = s.draft12 or false, review = "REVIEW_REQUIRED", checks = s.checks or {} }
+  local merge = { ready = false, why = "a review is required, checks: 1 failed, 1 running" }
+  if s.mergeable12 then
+    merge = { ready = true, why = "" }
+  end
+  -- Only where the test gave it checks: the others assert the lines without them.
+  merge = s.checks and merge or nil
+  return { number = 12, draft = s.draft12 or false, review = "REVIEW_REQUIRED", checks = s.checks or {}, merge = merge }
+end
+
+handlers["dev/pr/merge"] = function(s, p)
+  if not p.confirm then
+    return nil, "send confirm: true"
+  end
+  s.mergeable12 = true
+  return { merged = true, method = "squash" }
 end
 
 handlers["dev/pr/checkLog"] = function(s, p)

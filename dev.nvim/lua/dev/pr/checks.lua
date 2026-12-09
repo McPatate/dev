@@ -57,7 +57,7 @@ function M.fetch(node)
       return
     end
     s.error, s.checks = nil, val(res.checks) or {}
-    s.draft, s.review = val(res.draft), val(res.review)
+    s.draft, s.review, s.merge = val(res.draft), val(res.review), val(res.merge)
     s.counts = { failed = 0, running = 0, passed = 0, skipped = 0 }
     for _, c in ipairs(s.checks) do
       s.counts[c.state] = (s.counts[c.state] or 0) + 1
@@ -106,7 +106,62 @@ function M.summary(s)
   if #parts == 0 and s.counts.passed > 0 then
     parts[1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
   end
+  -- As GitHub's merge button: lit when it would merge, dark until then.
+  if s.merge then
+    parts[#parts + 1] = val(s.merge.ready) and { " ⬤ merge", "DevCheckPassed" } or { " ○ merge", "DevTreeGone" }
+  end
   return parts
+end
+
+--- What stands between the PR and its merge, in a line: `ready to merge`, `not ready: a review
+--- is required`; nil before it is known.
+function M.merge_line(s)
+  local m = s and s.merge
+  if not m then
+    return nil
+  end
+  local why = val(m.why) or ""
+  if val(m.ready) then
+    return "⬤ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
+  end
+  return "○ not ready to merge: " .. why, "DevTreeGone"
+end
+
+--- Merges the PR of `node` once confirmed, the way its repository allows (squashed where it
+--- may be). Not ready, it says why and offers the merge an admin can still make.
+function M.merge(node)
+  if not (node.link and node.link.pr) then
+    return
+  end
+  local number = node.link.pr
+  local s = M.of(node)
+  if not (s and s.merge) then
+    M.fetch(node)
+    return notify(("asking GitHub whether PR #%d can merge: try again in a moment"):format(number))
+  end
+  local ready, why = val(s.merge.ready), val(s.merge.why) or ""
+  if not ready and (why == "merged" or why == "closed" or why == "a draft") then
+    return notify(
+      ("PR #%d is %s: %s"):format(number, why, why == "a draft" and "mark it ready first (r)" or "nothing to merge")
+    )
+  end
+  local question = ready and ("dev: merge PR #%d?%s"):format(number, why ~= "" and " (" .. why .. ")" or "")
+    or ("dev: PR #%d is not ready: %s. Merge it anyway, as an admin?"):format(number, why)
+  require("dev.pr.util").confirm(question, ready and "merge" or "merge as admin", function()
+    local root, params = target(node)
+    params.confirm, params.admin = true, not ready or nil
+    conn.request(root, "dev/pr/merge", params, function(err, res)
+      if err then
+        local message = err.message or vim.inspect(err)
+        if message:find("unknown method", 1, true) then
+          message = "this daemon cannot merge a PR: update it and :DevRestart"
+        end
+        return notify(message, vim.log.levels.ERROR)
+      end
+      notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
+      M.fetch(node)
+    end, true)
+  end)
 end
 
 --- The checks of the PR of the context at `root` for the status line: ` · ✗ 1 ◌ 2`, `""` when

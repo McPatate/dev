@@ -635,7 +635,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   tree.open()
   local tbuf = vim.fn.bufnr("dev://review-tree")
   wait(function()
-    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1"
+    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1 ○ merge"
   end, "the threads and the checks on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
   -- Open, the PR lists its checks: those that failed or run, the others behind one line.
   local twin = vim.fn.win_findbuf(tbuf)[1]
@@ -660,6 +660,20 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   api.nvim_win_set_cursor(twin, { line_of("   ▸ 2 passed or skipped"), 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   ok(line_of("   ✓ CI / lint") and line_of("   – docs"), "until asked: " .. vim.inspect(tree_lines()))
+  -- Not ready to merge, it says why; merged anyway, it is as an admin and once confirmed.
+  local why = "   ○ not ready to merge: a review is required, checks: 1 failed, 1 running"
+  ok(line_of(why), "why it does not merge: " .. vim.inspect(tree_lines()))
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  answers["dev.confirm"] = { "merge as admin" }
+  api.nvim_feedkeys("m", "x", false)
+  wait(function()
+    return vim.iter(received_any("dev/pr/merge")):any(function(p)
+      return p.number == 12 and p.confirm == true and p.admin == true and p.repo == "acme/widget"
+    end)
+  end, "merged as an admin")
+  wait(function()
+    return line_of("   ⬤ ready to merge") ~= nil
+  end, "the light, once GitHub would merge: " .. vim.inspect(tree_lines()))
   -- A job is followed: its steps while it runs, then the log of what failed.
   local checks = require("dev.pr.checks")
   checks.FOLLOW = 50
@@ -1723,7 +1737,7 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
     return #shown() >= 4
   end, "the reviews: " .. vim.inspect(shown()))
   ok(shown()[1]:match("^ ▸ widget · %d files? left$"), "tree A's changes: " .. shown()[1])
-  eq(" ▸ #12 ✗ 1 ◌ 1", shown()[2], "its PR, with its checks")
+  ok(shown()[2]:find("^ ▸ #12 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its checks: " .. shown()[2])
   eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
   ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
   local function pr_reviews(root)

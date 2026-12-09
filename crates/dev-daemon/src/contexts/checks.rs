@@ -70,7 +70,7 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
             "view",
             &number,
             "--json",
-            "statusCheckRollup,isDraft,reviewDecision,mergeable,state",
+            "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state",
         ])
         .await?;
     let mut checks: Vec<Value> = pr["statusCheckRollup"]
@@ -113,8 +113,101 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         "state": pr["state"],
         "review": pr["reviewDecision"],
         "mergeable": pr["mergeable"],
+        "merge": readiness(&pr, &checks),
         "checks": checks,
     }))
+}
+
+/// Whether GitHub would merge the PR now, as its merge button tells it, and
+/// in a few words what stands in the way, or what to know when nothing does.
+fn readiness(pr: &Value, checks: &[Value]) -> Value {
+    let count = |state: &str| {
+        checks
+            .iter()
+            .filter(|check| check["state"] == state)
+            .count()
+    };
+    let (failed, running) = (count("failed"), count("running"));
+    let waiting = match (failed, running) {
+        (0, 0) => None,
+        (0, running) => Some(format!("{running} running")),
+        (failed, 0) => Some(format!("{failed} failed")),
+        (failed, running) => Some(format!("{failed} failed, {running} running")),
+    };
+    let review = match pr["reviewDecision"].as_str() {
+        Some("REVIEW_REQUIRED") => Some("a review is required"),
+        Some("CHANGES_REQUESTED") => Some("changes are requested"),
+        _ => None,
+    };
+    let (ready, why) = match (pr["state"].as_str(), pr["mergeStateStatus"].as_str()) {
+        (Some("MERGED"), _) => (false, "merged".to_owned()),
+        (Some("CLOSED"), _) => (false, "closed".to_owned()),
+        _ if pr["isDraft"] == true => (false, "a draft".to_owned()),
+        (_, Some("CLEAN" | "HAS_HOOKS")) => (true, String::new()),
+        // GitHub merges it: the checks that fail are not required.
+        (_, Some("UNSTABLE")) => (
+            true,
+            waiting.map_or_else(String::new, |checks| {
+                format!("checks not required: {checks}")
+            }),
+        ),
+        (_, Some("DIRTY")) => (false, "conflicts with its base".to_owned()),
+        (_, Some("BEHIND")) => (false, "behind its base".to_owned()),
+        (_, Some("BLOCKED")) => {
+            let mut why: Vec<String> = Vec::new();
+            why.extend(review.map(str::to_owned));
+            why.extend(waiting.map(|checks| format!("checks: {checks}")));
+            if why.is_empty() {
+                why.push("a rule of the repository is not met".to_owned());
+            }
+            (false, why.join(", "))
+        }
+        _ => (false, "GitHub has not said yet".to_owned()),
+    };
+    json!({ "ready": ready, "why": why })
+}
+
+#[derive(Deserialize)]
+pub struct Merge {
+    number: Option<u64>,
+    repo: Option<String>,
+    #[serde(default)]
+    confirm: bool,
+    /// Merges though a rule of the repository is not met, as an admin of it can.
+    #[serde(default)]
+    admin: bool,
+}
+
+/// `dev/pr/merge`: merges the PR the way its repository allows: squashed
+/// where it may be, else rebased, else with a merge commit. Without
+/// `confirm`, nothing.
+pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
+    if !merge.confirm {
+        return Err(RpcError::new(
+            "merging a PR changes its repository on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    let number = match merge.number {
+        Some(number) => number,
+        None => super::comments::pr_number(root).await?,
+    };
+    let repo = merge.repo.or_else(|| super::comments::repo_of(root));
+    let gh = Gh::new(root, repo.as_deref());
+    let allowed: Value = gh.json(&["api", "repos/{owner}/{repo}"]).await?;
+    let (method, flag) = if allowed["allow_squash_merge"] == true {
+        ("squash", "--squash")
+    } else if allowed["allow_rebase_merge"] == true {
+        ("rebase", "--rebase")
+    } else {
+        ("merge", "--merge")
+    };
+    let number = number.to_string();
+    let mut args = vec!["pr", "merge", number.as_str(), flag];
+    if merge.admin {
+        args.push("--admin");
+    }
+    gh.text(&args).await?;
+    Ok(json!({ "merged": true, "method": method }))
 }
 
 /// `dev/pr/checkLog`: a job of GitHub Actions: its steps, and once it is done
@@ -190,6 +283,55 @@ mod tests {
         assert_eq!(state(&json!({ "state": "SUCCESS" })), "passed");
         assert_eq!(state(&json!({ "state": "PENDING" })), "running");
         assert_eq!(state(&json!({ "state": "ERROR" })), "failed");
+    }
+
+    #[test]
+    fn a_pr_is_ready_to_merge_as_github_s_button_says() {
+        let check = |state: &str| json!({ "state": state });
+        let pr =
+            |status: &str| json!({ "state": "OPEN", "isDraft": false, "mergeStateStatus": status });
+        let said = |pr: &Value, checks: &[Value]| {
+            let told = readiness(pr, checks);
+            (
+                told["ready"] == true,
+                told["why"].as_str().unwrap().to_owned(),
+            )
+        };
+        assert_eq!(
+            said(&pr("CLEAN"), &[check("passed")]),
+            (true, String::new())
+        );
+        assert_eq!(
+            said(&pr("UNSTABLE"), &[check("failed"), check("passed")]),
+            (true, "checks not required: 1 failed".to_owned())
+        );
+        let mut blocked = pr("BLOCKED");
+        blocked["reviewDecision"] = "REVIEW_REQUIRED".into();
+        assert_eq!(
+            said(
+                &blocked,
+                &[check("failed"), check("running"), check("running")]
+            ),
+            (
+                false,
+                "a review is required, checks: 1 failed, 2 running".to_owned()
+            )
+        );
+        assert_eq!(
+            said(&pr("DIRTY"), &[]),
+            (false, "conflicts with its base".to_owned())
+        );
+        assert_eq!(
+            said(&pr("BEHIND"), &[]),
+            (false, "behind its base".to_owned())
+        );
+        let mut draft = pr("CLEAN");
+        draft["isDraft"] = true.into();
+        assert_eq!(said(&draft, &[]), (false, "a draft".to_owned()));
+        assert_eq!(
+            said(&json!({ "state": "MERGED" }), &[]),
+            (false, "merged".to_owned())
+        );
     }
 
     #[test]
