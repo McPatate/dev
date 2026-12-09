@@ -1561,9 +1561,10 @@ local function files_left(root)
   local source = source_of(root)
   local r = reviews[root] and reviews[root][source]
   if source == "pr" then
-    if r then
-      return r.files and r.left or nil
+    if r and r.files then
+      return r.left
     end
+    -- A review made and not loaded yet says nothing: the count is asked for by itself.
     local c = pr_left[root] or { stale = true }
     pr_left[root] = c
     if c.stale and not c.asking then
@@ -2058,7 +2059,7 @@ function M.indicator(home)
   if source_of(root) == "pr" then
     -- The bar says which walk the keys drive, also when nothing is left in it.
     local what = n == nil and "…" or n == 0 and "every file viewed" or count_text(n)
-    return ("%s: %s"):format(pr_name(root), what)
+    return ("%s: %s%s"):format(pr_name(root), what, require("dev.pr.checks").brief(root))
   end
   if not (n and n > 0) then
     return nil

@@ -684,8 +684,10 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     "── log of the failed steps",
     "",
     "▸ cargo test",
+    "  ▾ Run cargo test",
+    "cargo test --workspace",
     "error[E0308]: mismatched types",
-    "exit 101",
+    "✗ Process completed with exit code 101.",
   }, api.nvim_buf_get_lines(jbuf, 0, -1, false))
   -- Hidden, the job's buffer is gone.
   api.nvim_win_set_buf(0, abuf)

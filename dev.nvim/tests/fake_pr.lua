@@ -360,7 +360,13 @@ handlers["dev/pr/checkLog"] = function(s, p)
     log = {
       failed_only = true,
       cut = false,
-      lines = { "cargo test\t2026-12-09T20:00:00Z error[E0308]: mismatched types", "cargo test\t2026-12-09T20:00:01Z exit 101" },
+      lines = {
+        "cargo test\t2026-12-09T20:00:00Z ##[group]Run cargo test",
+        "cargo test\t2026-12-09T20:00:00Z \27[36;1mcargo test --workspace\27[0m",
+        "cargo test\t2026-12-09T20:00:00Z ##[endgroup]",
+        "cargo test\t2026-12-09T20:00:00Z error[E0308]: mismatched types",
+        "cargo test\t2026-12-09T20:00:01Z ##[error]Process completed with exit code 101.",
+      },
     },
   }
 end

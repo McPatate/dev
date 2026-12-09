@@ -68,6 +68,7 @@ function M.fetch(node)
     end
     local tree = require("dev.tree")
     tree.refresh()
+    vim.cmd.redrawstatus()
     -- While some run, asked again as long as the tree shows them.
     if s.counts.running > 0 then
       vim.defer_fn(function()
@@ -108,6 +109,21 @@ function M.summary(s)
   return parts
 end
 
+--- The checks of the PR of the context at `root` for the status line: ` · ✗ 1 ◌ 2`, `""` when
+--- it has none or they are not known yet; asked for when they are not.
+function M.brief(root)
+  local c = require("dev.pr.context").github(root)
+  if not (c and c.number and c.repo) then
+    return ""
+  end
+  local key = ("pr\0%s#%d"):format(c.repo:lower(), c.number)
+  local s = M.want({ key = key, root = root, repo = c.repo, link = { pr = c.number }, tree = { path = root } })
+  local text = table.concat(vim.tbl_map(function(part)
+    return part[1]
+  end, M.summary(s)))
+  return text ~= "" and " ·" .. text or ""
+end
+
 local views = {}
 
 --- The lines of a job as the daemon told it, and their highlights `{ row, group }`.
@@ -139,8 +155,23 @@ local function render(job)
         hls[#hls + 1] = { #lines - 1, "DevTreeDir" }
       end
       -- Without its timestamp: the order says enough.
-      rest = (rest or l):gsub("^%d%d%d%d%-%d%d%-%d%dT[%d:.]+Z ?", "")
-      lines[#lines + 1] = (rest:gsub("[\r\n]", " "))
+      rest = (rest or l):gsub("^\239\187\191", ""):gsub("^%d%d%d%d%-%d%d%-%d%dT[%d:.]+Z ?", "")
+      -- As a terminal would show it: without its colours, GitHub's markers as marks.
+      rest = rest:gsub("\27%[[%d;?]*%a", ""):gsub("[\r\n]", " ")
+      local marker, text = rest:match("^##%[(%a+)%](.*)$")
+      if marker == "endgroup" then
+        rest = nil
+      elseif marker == "group" then
+        rest = "  ▾ " .. text
+      elseif marker == "error" or marker == "warning" then
+        rest = (marker == "error" and "✗ " or "! ") .. text
+        hls[#hls + 1] = { #lines, marker == "error" and "DevCheckFailed" or "DevCheckRunning" }
+      elseif marker then
+        rest = text
+      end
+      if rest then
+        lines[#lines + 1] = rest
+      end
     end
   elseif not val(job.done) then
     lines[#lines + 1] = ""

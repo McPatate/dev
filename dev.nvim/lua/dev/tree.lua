@@ -9,6 +9,8 @@ local api = vim.api
 local M = {}
 
 M.WIDTH = 32
+--- The most it widens to, for its longest line to show whole.
+M.MAX_WIDTH = 56
 
 local ns = api.nvim_create_namespace("dev.tree")
 
@@ -332,6 +334,20 @@ local function draw(focus)
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
+  end
+  -- Wide enough for the lines of the reviews, which carry their counts at the end; it does not
+  -- narrow again while it is open, for the windows beside it to stay where they are.
+  if is_open() then
+    local want = M.WIDTH
+    for i, line in ipairs(lines) do
+      if rows[i] and not rows[i].slot and not rows[i].dir then
+        want = math.max(want, api.nvim_strwidth(line) + 1)
+      end
+    end
+    want = math.min(want, M.MAX_WIDTH)
+    if want > api.nvim_win_get_width(view.win) then
+      api.nvim_win_set_width(view.win, want)
+    end
   end
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(hls) do
