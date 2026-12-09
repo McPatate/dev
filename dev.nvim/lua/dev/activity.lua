@@ -248,6 +248,8 @@ local function reset(v)
   -- The ids of the tool calls that run a live subagent.
   v.live = {}
   v.regions = {}
+  -- The prompts with a code fence, `{ first, last }` marks: left out of the markdown trees.
+  v.fenced = {}
   v.compactions = {}
   -- The attachments of the prompts that fold: `{ mark, last, label, prefix, fold?, folded? }`.
   v.attachments = {}
@@ -832,12 +834,40 @@ local function regions(v, all)
   for _, mark in ipairs(v.regions) do
     starts[#starts + 1] = math.max(mark_row(v, mark), starts[#starts])
   end
+  local count_lines = api.nvim_buf_line_count(buf)
+  -- The last region has no end, for the lines appended after it to be in it.
+  local function range(from, to)
+    local to_byte = to and api.nvim_buf_get_offset(buf, to) or OPEN
+    return { from, 0, api.nvim_buf_get_offset(buf, from), to or OPEN, to and 0 or OPEN, to_byte }
+  end
+  -- A prompt is not markdown of the agent's: a code fence in it, read behind its mark, would
+  -- open or close a block with the fences of the replies around it. Its lines are left out.
+  local fenced = {}
+  for _, f in ipairs(v.fenced) do
+    fenced[#fenced + 1] = { mark_row(v, f.first), mark_row(v, f.last) + 1 }
+  end
+  v.tail = nil
   local want = {}
   for i, row in ipairs(starts) do
     local stop = starts[i + 1]
-    -- The last region has no end, for the lines appended after it to be in it.
-    local stop_byte = stop and api.nvim_buf_get_offset(buf, stop) or OPEN
-    want[i] = { { row, 0, api.nvim_buf_get_offset(buf, row), stop or OPEN, stop and 0 or OPEN, stop_byte } }
+    local ranges, from = {}, row
+    for _, f in ipairs(fenced) do
+      if f[1] >= from and f[1] < (stop or OPEN) then
+        if f[1] > from then
+          ranges[#ranges + 1] = range(from, f[1])
+        end
+        from = f[2]
+      end
+    end
+    if from < (stop or count_lines) then
+      ranges[#ranges + 1] = range(from, stop)
+    elseif not stop then
+      -- Nothing after the prompt yet: a range starting where the buffer ends would not take
+      -- what is appended there. Asked again at the next change.
+      v.tail = true
+    end
+    -- No range at all would be the whole buffer.
+    want[i] = #ranges > 0 and ranges or { range(row, row) }
   end
   local changed = false
   for i = 1, math.max(#want, vim.tbl_count(have)) do
@@ -870,7 +900,7 @@ local function parse_regions(v)
   local start = vim.uv.hrtime()
   for i, region in pairs(parser._regions) do
     if not parser._trees[i] then
-      parser:parse({ region[1][1], 0, region[1][4], 0 })
+      parser:parse({ region[1][1], 0, region[#region][4], 0 })
       if vim.uv.hrtime() - start > 4e6 then
         vim.schedule(function()
           if api.nvim_buf_is_valid(v.buf) then
@@ -929,7 +959,7 @@ local function edit(v, fn)
   if not ok then
     error(err, 0)
   end
-  regions(v, v.split)
+  regions(v, v.split or v.tail)
   v.split = nil
   local lo, hi, new = refold(v)
   if lo then
@@ -1454,6 +1484,11 @@ local function prompt(v, u)
   local turn = tonumber(val(u.turn))
   if turn then
     v.turns[turn] = v.prompts[#v.prompts]
+  end
+  if text:find("\n%s*```") or text:find("^%s*```") or text:find("\n%s*~~~") or text:find("^%s*~~~") then
+    local last = api.nvim_buf_set_extmark(v.buf, ns, row + #lines - 1, 0, {})
+    v.fenced[#v.fenced + 1] = { first = v.prompts[#v.prompts], last = last }
+    v.split = true
   end
   local start = v.regions[1] and mark_row(v, v.regions[#v.regions]) or 0
   if row - start >= REGION_LINES then

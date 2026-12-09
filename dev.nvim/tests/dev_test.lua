@@ -352,6 +352,47 @@ test("a long conversation is parsed in parts that a change re-parses one at a ti
   ok(raw(vim.api.nvim_buf_line_count(buf) - 1, 6), "last turn highlighted")
 end)
 
+test("a code fence in a prompt leaves the replies after it markdown", function()
+  local r = base .. "/fenced"
+  -- As pasted: the fence that closes the paste would open a block for the parser.
+  local pasted = "```\nsample[1]: cannot examine process 3\n```\ndid not catch it"
+  activity.rebuild(r, {
+    { kind = "turn_started", mode = "raw", note = "before" },
+    { kind = "message", text = "a `first` reply" },
+    { kind = "turn_ended", stop_reason = "end_turn" },
+    { kind = "turn_started", mode = "raw", note = pasted },
+  })
+  local buf = activity.buf(r)
+  -- Streamed after the prompt, which was the end of the buffer.
+  activity.apply(r, { kind = "message", text = "Run this:\n\n```\nsample 15\n```\n\n## Next\n\nand `code`" }, false)
+  activity.apply(r, { kind = "turn_ended", stop_reason = "end_turn" }, false)
+  local parser = vim.treesitter.get_parser(buf, "markdown")
+  parser:parse(true)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local function row_of(text)
+    for i, l in ipairs(lines) do
+      if l == text then
+        return i - 1
+      end
+    end
+    fail("no line " .. text .. " in " .. vim.inspect(lines))
+  end
+  local function captures(row, col)
+    return vim.tbl_map(function(c)
+      return c.capture
+    end, vim.treesitter.get_captures_at_pos(buf, row, col))
+  end
+  ok(vim.tbl_contains(captures(row_of("sample 15"), 2), "markup.raw.block"), "the reply's block")
+  local heading = captures(row_of("## Next"), 4)
+  ok(not vim.tbl_contains(heading, "markup.raw.block"), "the heading after it is no code: " .. vim.inspect(heading))
+  ok(vim.iter(heading):any(function(c)
+    return c:find("^markup.heading") ~= nil
+  end), "but a heading: " .. vim.inspect(heading))
+  ok(vim.tbl_contains(captures(row_of("and `code`"), 6), "markup.raw"), "inline code after it")
+  ok(vim.tbl_contains(captures(row_of("a `first` reply"), 4), "markup.raw"), "and before the prompt")
+  eq({}, captures(row_of("  sample[1]: cannot examine process 3"), 4), "the prompt is left as typed")
+end)
+
 test("the end of a streamed message is highlighted once the stream stops", function()
   local r = base .. "/streamend"
   local events = {}
