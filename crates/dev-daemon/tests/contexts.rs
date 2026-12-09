@@ -1029,6 +1029,27 @@ fn attributed(file: &Value) -> Vec<(u64, u64, Value)> {
 }
 
 #[test]
+fn the_pr_review_follows_a_branch_that_landed() {
+    let hub = Hub::new("ctx-review-landed");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert_eq!(files(&review), ["A feature.txt 1", "M lib.txt 1"]);
+
+    // The branch lands: the merge base is its head, and nothing is left to view.
+    hub.git(
+        &one,
+        &["push", "-q", hub.base.to_str().unwrap(), "HEAD:main"],
+    );
+    hub.git(&one, &["fetch", "-q"]);
+    let head = hub.git(&one, &["rev-parse", "HEAD"]).trim().to_owned();
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert_eq!(review["base"], head);
+    assert_eq!(files(&review), Vec::<String>::new());
+}
+
+#[test]
 fn the_pr_review_shows_what_was_not_viewed() {
     let hub = Hub::new("ctx-review");
     let mut client = hub.client();

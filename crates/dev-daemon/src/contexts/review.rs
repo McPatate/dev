@@ -110,11 +110,11 @@ async fn viewed(repo: &Repo, base: &str) -> Result<(String, String)> {
             return Ok((commit.to_owned(), tree.to_owned()));
         }
         [commit, tree, _] => (commit.to_owned(), rebuilt(repo, tree, base).await?),
-        [] => (String::new(), format!("{base}^{{tree}}")),
+        [] => (String::new(), base.to_owned()),
         _ => bail!("unexpected {name}: {found}"),
     };
     let tree = repo
-        .git(&["rev-parse", &tree], &[])
+        .git(&["rev-parse", &format!("{tree}^{{tree}}")], &[])
         .await?
         .trim()
         .to_owned();
