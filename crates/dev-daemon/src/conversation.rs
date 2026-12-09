@@ -24,6 +24,7 @@ use crate::replay::{Kept, Log};
 use crate::root::Layout;
 use crate::rules::{self, Rules, Subject};
 use crate::session::Session;
+use crate::spend::Spend;
 use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
@@ -69,6 +70,7 @@ pub struct Conversation {
     /// stopped; `None` keeps it running.
     idle_stop: Option<Duration>,
     rules: Arc<Rules>,
+    spend: Arc<Spend>,
 }
 
 #[derive(Default)]
@@ -437,6 +439,7 @@ impl Conversation {
         changed: Arc<Notify>,
         idle_stop: Option<Duration>,
         rules: Arc<Rules>,
+        spend: Arc<Spend>,
     ) -> Self {
         let loaded = store.load();
         let mut state = ConversationState {
@@ -467,6 +470,7 @@ impl Conversation {
             changed,
             idle_stop,
             rules,
+            spend,
         }
     }
 
@@ -562,7 +566,17 @@ impl Conversation {
     pub fn agent_update(self: &Arc<Self>, mut update: Value, background: bool) {
         let mut state = self.state();
         match update["kind"].as_str() {
-            Some("usage") => return state.usage(&self.path, update),
+            Some("usage") => {
+                let cost = &update["cost"];
+                if let (Some(amount), Some(currency)) =
+                    (cost["amount"].as_f64(), cost["currency"].as_str())
+                    && let Some(spent) = state.spent(amount)
+                    && let Some(text) = self.spend.add(spent, currency)
+                {
+                    state.push(&self.path, json!({ "kind": "note", "text": text }));
+                }
+                return state.usage(&self.path, update);
+            }
             Some("config") => {
                 if let Value::Array(options) = update["options"].take()
                     && state.agent_config(&self.path, options)
@@ -1405,6 +1419,28 @@ impl ConversationState {
         let usage = self.usage.as_ref()?;
         let size = usage["size"].as_u64().filter(|&size| size > 0)?;
         Some((usage["used"].as_u64()?, size))
+    }
+
+    /// What the agent spent since its cost was last taken in, its cumulative
+    /// cost now being `amount`; a cost under the last one is a new native
+    /// session's. `None` when nothing was spent, and for the first cost of a
+    /// conversation that had turns before its costs were kept: when it was
+    /// spent is not known.
+    fn spent(&mut self, amount: f64) -> Option<f64> {
+        let agent = self.agent()?.to_owned();
+        let last = match self.saved.costs.insert(agent, amount) {
+            Some(last) => last,
+            None if self.saved.turns > 0 && self.saved.costs.len() == 1 => {
+                self.save();
+                return None;
+            }
+            None => 0.0,
+        };
+        let spent = if amount < last { amount } else { amount - last };
+        (spent > 0.0).then(|| {
+            self.save();
+            spent
+        })
     }
 
     /// The agent whose compaction would summarize the conversation for `to`,

@@ -66,6 +66,10 @@ local function bytes(n)
   return (n < 10 and unit ~= "B") and ("%.1f%s"):format(n, unit) or ("%.0f%s"):format(n, unit)
 end
 
+local function money(amount, currency)
+  return currency == "USD" and ("$%.2f"):format(amount) or ("%.2f %s"):format(amount, field(currency))
+end
+
 --- `text` on one line, cut to `width` (DOING_WIDTH) characters.
 local function doing(text, width)
   width = width or DOING_WIDTH
@@ -106,9 +110,7 @@ local function rows(roots, current)
         elapsed(r.since, now),
         field(r.tools),
         (used and size and size > 0) and ("%d%%"):format(math.floor(used * 100 / size)) or "-",
-        amount
-            and (cost.currency == "USD" and ("$%.2f"):format(amount) or ("%.2f %s"):format(amount, field(cost.currency)))
-          or "-",
+        amount and money(amount, cost.currency) or "-",
         cpu and ("%.1f%%"):format(cpu) or "-",
         bytes(r.rss),
         permission and "waiting for permission" or compacting and "compacting…" or doing(r.activity),
@@ -246,6 +248,17 @@ local function via(v)
   return v.root
 end
 
+--- `today $12.34`, `of $50.00` after it with a daily budget: the day's spend of all sessions.
+local function spent(today)
+  local amount = today and tonumber(conn.val(today.amount))
+  if not amount then
+    return nil
+  end
+  local budget = tonumber(conn.val(today.budget))
+  local text = ("today %s"):format(money(amount, today.currency))
+  return budget and ("%s of %s"):format(text, money(budget, today.currency)) or text
+end
+
 local poll
 
 --- Asks `dev/top` and shows the answer, then asks again INTERVAL after this request started;
@@ -271,6 +284,8 @@ function poll(v)
       title = (" dev top · %s "):format(err.message or "no answer")
     else
       put(v, layout(rows(conn.val(result.roots) or {}, v.root)))
+      local today = spent(conn.val(result.today))
+      title = today and (" dev top · %s "):format(today) or title
     end
     if api.nvim_win_get_config(v.win).title then
       pcall(api.nvim_win_set_config, v.win, { title = title })

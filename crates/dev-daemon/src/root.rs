@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use crate::changes::{Review, Running};
 use crate::conversation::{Conversation, describe_saved};
 use crate::rules::Rules;
+use crate::spend::Spend;
 use crate::state::{Outbox, Outgoing, lock, now};
 use crate::store::{self, Saved, Store};
 use crate::wire::{self, RpcError};
@@ -99,6 +100,7 @@ pub struct Root {
     changed: Arc<Notify>,
     idle_stop: Option<Duration>,
     rules: Arc<Rules>,
+    spend: Arc<Spend>,
     main: Arc<Conversation>,
     state: Mutex<RootState>,
     /// The sessions as `dev/sessions/changed` last told them; `None` while
@@ -162,6 +164,7 @@ impl Root {
         sessions: &Path,
         idle_stop: Option<Duration>,
         rules: Arc<Rules>,
+        spend: Arc<Spend>,
     ) -> Self {
         let path = layout.home.clone();
         let layout = Arc::new(Mutex::new(layout));
@@ -176,6 +179,7 @@ impl Root {
             changed.clone(),
             idle_stop,
             rules.clone(),
+            spend.clone(),
         );
         let others = store::sessions(&stored, &spelling)
             .into_iter()
@@ -193,6 +197,7 @@ impl Root {
             changed,
             idle_stop,
             rules,
+            spend,
             main: Arc::new(main),
             state: Mutex::new(RootState { others }),
             told: Mutex::default(),
@@ -250,6 +255,7 @@ impl Root {
                 self.changed.clone(),
                 self.idle_stop,
                 self.rules.clone(),
+                self.spend.clone(),
             ));
             *slot = Slot::Loaded {
                 id: *id,
@@ -520,6 +526,7 @@ impl Root {
             self.changed.clone(),
             self.idle_stop,
             self.rules.clone(),
+            self.spend.clone(),
         ));
         state.others.push(Slot::Loaded {
             id,

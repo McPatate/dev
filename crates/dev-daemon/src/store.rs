@@ -173,6 +173,14 @@ pub struct Saved {
         deserialize_with = "or_default"
     )]
     pub archives: Vec<String>,
+    /// The cumulative cost each agent last told of its native session, by
+    /// agent id: what the day's spend has counted of it.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub costs: BTreeMap<String, f64>,
     /// The id last given to a message to it.
     #[serde(
         default,

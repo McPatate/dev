@@ -18,6 +18,7 @@ use crate::root::Layout;
 pub use crate::root::Root;
 use crate::rules::Rules;
 use crate::session;
+use crate::spend::Spend;
 use crate::store;
 use crate::tree::Tree;
 use crate::wire;
@@ -46,6 +47,7 @@ pub struct Daemon {
     pub github: GitHub,
     pub workspaces: Workspaces,
     pub rules: Arc<Rules>,
+    spend: Arc<Spend>,
     pub plugins: Arc<Plugins>,
     /// By home.
     roots: Mutex<HashMap<PathBuf, Arc<Root>>>,
@@ -72,6 +74,7 @@ impl Daemon {
         let config = dev_socket::config_path()
             .inspect_err(|error| tracing::warn!("dev's config file: {error}"))
             .ok();
+        let spend = Arc::new(Spend::load(state, config.as_deref()));
         let plugins = Arc::new(Plugins::load(config, state, registry.ids()));
         Self {
             registry,
@@ -81,6 +84,7 @@ impl Daemon {
             github: GitHub::from_env(),
             workspaces,
             rules,
+            spend,
             plugins,
             roots: Mutex::default(),
             trees: Mutex::default(),
@@ -108,6 +112,7 @@ impl Daemon {
                     &self.sessions,
                     self.idle_stop,
                     self.rules.clone(),
+                    self.spend.clone(),
                 ))
             })
             .clone()
@@ -398,7 +403,11 @@ impl Daemon {
                 }
             }
         }
-        json!({ "roots": roots })
+        let mut top = json!({ "roots": roots });
+        if let Some(today) = self.spend.today() {
+            top["today"] = today;
+        }
+        top
     }
 
     pub fn disconnect(&self, conn: u64) {

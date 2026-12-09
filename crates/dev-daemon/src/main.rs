@@ -15,6 +15,7 @@ mod server;
 mod session;
 mod sessions;
 mod snapshot;
+mod spend;
 mod state;
 mod store;
 mod tree;

@@ -2843,8 +2843,8 @@ local function messages()
   end, notifications)
 end
 
-local function set_top(roots)
-  assert(client():request_sync("test/top", { roots = roots }, 2000))
+local function set_top(roots, today)
+  assert(client():request_sync("test/top", { roots = roots, today = today }, 2000))
 end
 
 test(":DevTop lists what every agent does, refreshed in place while open, and only then", function()
@@ -2938,6 +2938,20 @@ test(":DevTop lists what every agent does, refreshed in place while open, and on
     return #shown() == 1
   end, "rows gone")
   eq({ "ROOT  NAME  AGENT  MODEL  STATE  TIME  TOOLS  CTX  COST  CPU  MEM  DOING" }, shown(), "no agent")
+
+  local function title()
+    local t = vim.api.nvim_win_get_config(win).title
+    return t and t[1] and t[1][1]
+  end
+  eq(" dev top ", title(), "no spend told")
+  set_top({}, { amount = 12.345, currency = "USD", budget = 50 })
+  wait(function()
+    return title() == " dev top · today $12.35 of $50.00 "
+  end, "the day's spend and its budget in the title")
+  set_top({}, { amount = 3, currency = "EUR" })
+  wait(function()
+    return title() == " dev top · today 3.00 EUR "
+  end, "no budget")
 
   local function asked()
     return #received("dev/top")

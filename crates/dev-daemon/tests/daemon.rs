@@ -2726,6 +2726,39 @@ fn a_context_past_the_threshold_is_compacted_once_the_turn_ends() {
 }
 
 #[test]
+fn the_day_spend_adds_up_and_tells_once_past_the_budget() {
+    let mut fixture = Fixture::new("spend");
+    std::fs::write(fixture.dir.join("config.toml"), "[budget]\ndaily = 0.4\n").unwrap();
+    fixture.restart(false);
+    let root = fixture.root().to_owned();
+    let mut client = fixture.client();
+    let notes = |updates: &[Value]| -> Vec<Value> {
+        let notes = updates.iter().filter(|u| u["kind"] == "note");
+        notes.map(|u| u["text"].clone()).collect()
+    };
+
+    let (_, first) = client.turn(json!({ "root": root, "raw": true, "note": "first" }));
+    assert_eq!(notes(&updates(&first)), Vec::<Value>::new());
+    let today = client.call("dev/top", json!({}))["today"].clone();
+    assert_eq!(
+        today,
+        json!({ "amount": 0.25, "currency": "USD", "budget": 0.4 })
+    );
+    let (_, second) = client.turn(json!({ "root": root, "raw": true, "note": "second" }));
+    assert_eq!(
+        notes(&updates(&second)),
+        ["today's spend passed the daily budget of $0.40: $0.50 across all sessions"]
+    );
+    let (_, third) = client.turn(json!({ "root": root, "raw": true, "note": "third" }));
+    assert_eq!(notes(&updates(&third)), Vec::<Value>::new());
+
+    // Kept across a restart, as is what was counted of the session's cost.
+    fixture.restart(false);
+    let today = fixture.client().call("dev/top", json!({}))["today"].clone();
+    assert_eq!(today["amount"], 0.75);
+}
+
+#[test]
 fn a_compaction_reported_as_a_tool_call() {
     let fixture = Fixture::with_agent("compact-tool", " --legacy-compaction");
     let root = fixture.root().to_owned();
