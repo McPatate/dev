@@ -812,7 +812,9 @@ fn compress(path: PathBuf) {
 /// Runs `dev-archive sync`, the program next to this one that backs the
 /// archives up where the config file says, if it is there; waits for it.
 pub fn back_up() {
-    let Ok(program) = std::env::current_exe().map(|exe| exe.with_file_name("dev-archive")) else {
+    // The daemon is often started through a symlink: its sibling is beside the real file.
+    let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    let Ok(program) = exe.map(|exe| exe.with_file_name("dev-archive")) else {
         return;
     };
     if !program.exists() {
