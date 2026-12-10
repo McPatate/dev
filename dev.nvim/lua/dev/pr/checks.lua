@@ -109,7 +109,7 @@ function M.summary(s)
   end
   -- As GitHub's merge button: lit when it would merge, dark until then.
   if s.merge then
-    parts[#parts + 1] = val(s.merge.ready) and { " ⬤ merge", "DevCheckPassed" } or { " ○ merge", "DevTreeGone" }
+    parts[#parts + 1] = val(s.merge.ready) and { " ◆ merge", "DevCheckPassed" } or { " ◇ merge", "DevTreeGone" }
   end
   return parts
 end
@@ -123,9 +123,9 @@ function M.merge_line(s)
   end
   local why = val(m.why) or ""
   if val(m.ready) then
-    return "⬤ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
+    return "◆ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
   end
-  return "○ not ready to merge: " .. why, "DevTreeGone"
+  return "◇ not ready to merge: " .. why, "DevTreeGone"
 end
 
 --- Merges the PR of `node` once confirmed, the way its repository allows (squashed where it
