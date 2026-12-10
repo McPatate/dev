@@ -357,6 +357,8 @@ impl Hub {
              *'node(id:'*) k=comments-2 ;;\n\
              'pr ready '*) k=ready ;;\n\
              'pr merge '*) k=ready ;;\n\
+             'api --method PUT '*'/merge-async '*) k=merge-async ;;\n\
+             'api repos/'*'/merge-async/'*) k=merge-result ;;\n\
              'run rerun '*) k=ready ;;\n\
              'api repos/{{owner}}/{{repo}}') k=settings ;;\n\
              *'ReviewThread(input'*) k=resolve ;;\n\
@@ -1917,6 +1919,41 @@ fn a_pr_merges_the_way_its_repository_allows_and_its_failed_jobs_run_again() {
     );
     assert_eq!(merged["method"], "rebase");
 
+    // A PR of a stack: GitHub merges it in the background, which is waited for.
+    std::fs::write(
+        hub.answers.join("fail-ready"),
+        "X Pull request acme/widget#1 is part of a stack and must be merged using the asynchronous merge REST API.",
+    )
+    .unwrap();
+    let pending = json!({ "status": "pending", "details": { "message": "", "uuid": "u-1" } });
+    hub.answer("merge-async", &pending);
+    let done = json!({ "status": "merged", "details": { "message": "", "sha": "abc" } });
+    hub.answer("merge-result", &done);
+    let merged = client.call(
+        "dev/pr/merge",
+        json!({ "root": root, "confirm": true, "admin": true }),
+    );
+    assert_eq!(merged, json!({ "merged": true, "method": "rebase" }));
+    let failed = json!({ "status": "failed", "details": { "message": "a check is required" } });
+    hub.answer("merge-async", &failed);
+    let error = client.error("dev/pr/merge", json!({ "root": root, "confirm": true }));
+    assert!(error.contains("a check is required"), "{error}");
+    std::fs::remove_file(hub.answers.join("fail-ready")).unwrap();
+    let stacked: Vec<String> = hub
+        .asked()
+        .iter()
+        .filter(|line| line.contains("merge-async"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        stacked,
+        [
+            "api --method PUT repos/{owner}/{repo}/pulls/1/merge-async -f merge_method=rebase -F bypass_rules=true",
+            "api repos/{owner}/{repo}/pulls/1/merge-async/u-1",
+            "api --method PUT repos/{owner}/{repo}/pulls/1/merge-async -f merge_method=rebase",
+        ]
+    );
+
     let run = |conclusion: &str, run: u64, job: u64| {
         json!({
             "__typename": "CheckRun", "name": "job", "status": "COMPLETED", "conclusion": conclusion,
@@ -1939,6 +1976,8 @@ fn a_pr_merges_the_way_its_repository_allows_and_its_failed_jobs_run_again() {
         [
             "pr merge 1 --squash",
             "pr merge 1 --rebase --admin",
+            "pr merge 1 --rebase --admin",
+            "pr merge 1 --rebase",
             "run rerun 7 --failed",
             "run rerun 9 --failed",
         ]

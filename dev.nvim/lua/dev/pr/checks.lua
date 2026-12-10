@@ -159,7 +159,14 @@ function M.merge(node)
         end
         return notify(message, vim.log.levels.ERROR)
       end
-      notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
+      local status = val(res.status)
+      if val(res.merged) then
+        notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
+      elseif status == "queued" then
+        notify(("PR #%d is in the merge queue"):format(number))
+      else
+        notify(("PR #%d: GitHub is still merging it, the tree will tell"):format(number))
+      end
       M.fetch(node)
     end, true)
   end)

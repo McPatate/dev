@@ -3,6 +3,7 @@
 //! serves no log of a job that runs: its steps are what can be followed.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -183,9 +184,46 @@ pub struct Merge {
     admin: bool,
 }
 
+/// How long a merge GitHub makes in the background is waited for, and how
+/// often it is asked about.
+const MERGING: Duration = Duration::from_secs(60);
+const ASKED: Duration = Duration::from_secs(2);
+
+/// Merges a PR of a stack, which GitHub only does in the background: asked,
+/// then waited for. Still pending after [`MERGING`], it is told as such.
+async fn merge_stacked(
+    gh: Gh<'_>,
+    number: &str,
+    method: &str,
+    admin: bool,
+) -> Result<Value, RpcError> {
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/merge-async");
+    let method_field = format!("merge_method={method}");
+    let mut args = vec!["api", "--method", "PUT", &endpoint, "-f", &method_field];
+    if admin {
+        args.extend(["-F", "bypass_rules=true"]);
+    }
+    let mut asked: Value = gh.json(&args).await?;
+    let started = Instant::now();
+    while asked["status"] == "pending" && started.elapsed() < MERGING {
+        let Some(uuid) = asked["details"]["uuid"].as_str() else {
+            break;
+        };
+        tokio::time::sleep(ASKED).await;
+        asked = gh.json(&["api", &format!("{endpoint}/{uuid}")]).await?;
+    }
+    let message = asked["details"]["message"].as_str().unwrap_or_default();
+    match asked["status"].as_str() {
+        Some("merged") => Ok(json!({ "merged": true, "method": method })),
+        Some("enqueued") => Ok(json!({ "merged": false, "method": method, "status": "queued" })),
+        Some("pending") => Ok(json!({ "merged": false, "method": method, "status": "pending" })),
+        _ => Err(RpcError::new(format!("GitHub did not merge it: {message}"))),
+    }
+}
+
 /// `dev/pr/merge`: merges the PR the way its repository allows: squashed
-/// where it may be, else rebased, else with a merge commit. Without
-/// `confirm`, nothing.
+/// where it may be, else rebased, else with a merge commit; a PR of a stack
+/// with those under it, as GitHub does. Without `confirm`, nothing.
 pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
     if !merge.confirm {
         return Err(RpcError::new(
@@ -211,8 +249,13 @@ pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
     if merge.admin {
         args.push("--admin");
     }
-    gh.text(&args).await?;
-    Ok(json!({ "merged": true, "method": method }))
+    match gh.text(&args).await {
+        Ok(_) => Ok(json!({ "merged": true, "method": method })),
+        Err(error) if error.message.contains("asynchronous merge") => {
+            merge_stacked(gh, &number, method, merge.admin).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The run of GitHub Actions a check's link leads to.
