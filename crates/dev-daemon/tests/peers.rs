@@ -324,6 +324,14 @@ fn a_session_here_takes_over_a_peer_s_which_is_told_and_stops() {
     let why = unknown["error"]["message"].as_str().unwrap();
     assert!(why.contains("on work is mirrored here"), "{why}");
 
+    // What can be taken over is listed.
+    let kept = client.call("dev/mirror/kept", json!({}));
+    let oak = json!({ "peer": "home", "reached": true, "root": home_root, "name": "oak" });
+    assert!(
+        kept["sessions"].as_array().unwrap().contains(&oak),
+        "{kept}"
+    );
+
     let taken = client.call("dev/session/create", takeover("oak", "home"));
     assert_eq!(taken["name"], "oak-here");
     assert_eq!(taken["origin"]["peer"], "home");

@@ -456,6 +456,10 @@ local requests = {
   ["dev/peers"] = function()
     return { peers = { { name = "home", url = "ws://home:7420", prefer = true, state = "connected" } } }
   end,
+  -- What the peer's sessions mirrored here are: one, of an unreachable peer.
+  ["dev/mirror/kept"] = function()
+    return { sessions = { { peer = "home", reached = false, root = "/srv/proj", name = "oak" } } }
+  end,
   ["dev/roots"] = function(params)
     if params.host == "home" then
       return { roots = { { root = "dev://home/srv/proj", name = "proj", state = "idle" } } }

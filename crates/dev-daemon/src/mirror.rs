@@ -87,6 +87,30 @@ pub struct Mirrored {
     pub updates: Vec<Value>,
 }
 
+/// `dev/mirror/kept`: the sessions of the peers that are mirrored here, which
+/// a session of this host can take over: each with its peer, whether that
+/// peer is reached now, its root there and its name.
+pub fn kept(daemon: &Daemon) -> Value {
+    let mut sessions = Vec::new();
+    for (peer, reached) in daemon.peers.reached() {
+        let Some((mirror, _)) = daemon.peers.kept(&peer) else {
+            continue;
+        };
+        let stored = mirror.join("sessions");
+        for (root, with_main) in store::kept(&stored) {
+            let entry = |name: &str| json!({ "peer": peer, "reached": reached, "root": root, "name": name });
+            if with_main {
+                sessions.push(entry(dev_socket::MAIN_SESSION));
+            }
+            let main = store::dir(&stored, &root);
+            for (id, _, saved) in store::sessions(&main, &root) {
+                sessions.push(entry(&saved.name.unwrap_or_else(|| id.to_string())));
+            }
+        }
+    }
+    json!({ "sessions": sessions })
+}
+
 /// What is mirrored here of the session `session` (its name or its id, the
 /// main one when `None`) of the root `root` of `peer`.
 pub fn mirrored(

@@ -7225,6 +7225,29 @@ test(":DevPlugins lists plugins by harness and acts per line: connect once confi
   selects.confirm = nil
 end)
 
+-- Last: the session it makes stays shown.
+test(":DevTakeover takes over a mirrored session of a peer in the local workspace, once confirmed", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(vim.fn.fnameescape(main))
+  selects.session = function(items)
+    return items[1]
+  end
+  selects.session_shown, selects.confirm, selects.confirm_shown = nil, "take over", nil
+  local before = #received("dev/session/create")
+  vim.cmd("DevTakeover")
+  wait(function()
+    return #received("dev/session/create") == before + 1
+  end, "asked: " .. vim.inspect(selects.session_shown))
+  eq({ "home  /srv/proj  oak  unreachable" }, selects.session_shown.items)
+  eq(
+    "dev: take over oak of home:/srv/proj here? The one there is closed once home is reached",
+    selects.confirm_shown[1]
+  )
+  local sent = received("dev/session/create")
+  eq({ root = root, mode = "takeover", peer = "home", from = "/srv/proj", source = "oak" }, sent[#sent].params)
+  selects.confirm = nil
+end)
+
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
   c:stop(true)
 end

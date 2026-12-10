@@ -597,17 +597,22 @@ function M.create(root, opts)
     if opts.isolated and not conn.val(entry.isolated) then
       notify(("this daemon cannot isolate sessions: %s shares the workspace's trees"):format(entry.name))
     end
-    local c = of(root)
-    if not vim.iter(c.list):any(function(e)
-      return e.name == entry.name
-    end) then
-      if #c.list == 0 then
-        c.list[1] = { name = M.MAIN, state = "idle" }
-      end
-      c.list[#c.list + 1] = entry
-    end
-    M.switch(root, entry.name)
+    M.made(root, entry)
   end)
+end
+
+--- Shows the session `entry` of `root` the daemon just made, listing it if it is not yet.
+function M.made(root, entry)
+  local c = of(root)
+  if not vim.iter(c.list):any(function(e)
+    return e.name == entry.name
+  end) then
+    if #c.list == 0 then
+      c.list[1] = { name = M.MAIN, state = "idle" }
+    end
+    c.list[#c.list + 1] = entry
+  end
+  M.switch(root, entry.name)
 end
 
 --- Shows the next open session of `root` (`step` = 1) or the previous one (-1).

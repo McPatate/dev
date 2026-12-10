@@ -902,6 +902,36 @@ fn escape(root: &Path) -> OsString {
     OsString::from_vec(name)
 }
 
+/// The roots with a directory under `sessions`, whether their main session
+/// stored anything or only others did: each with whether the main one did.
+pub fn kept(sessions: &Path) -> Vec<(PathBuf, bool)> {
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    let mut kept: Vec<(PathBuf, bool)> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| {
+            let name = entry.file_name();
+            let mut bytes = name.as_bytes();
+            let mut root = Vec::new();
+            while let Some((&byte, rest)) = bytes.split_first() {
+                let (decoded, rest) = match bytes {
+                    [b'%', b'2', b'F', rest @ ..] => (b'/', rest),
+                    [b'%', b'2', b'5', rest @ ..] => (b'%', rest),
+                    _ => (byte, rest),
+                };
+                root.push(decoded);
+                bytes = rest;
+            }
+            let main = entry.path().join(META).exists();
+            (PathBuf::from(OsString::from_vec(root)), main)
+        })
+        .collect();
+    kept.sort();
+    kept
+}
+
 /// What [`tail`] read of a stored conversation.
 #[derive(Default)]
 pub struct Tail {
@@ -1059,6 +1089,10 @@ mod tests {
 
     #[test]
     fn escapes_reversibly() {
+        let dir = std::env::temp_dir().join(format!("dev-kept-{}", std::process::id()));
+        fs::create_dir_all(dir.join(escape(Path::new("/a/b%2F")))).unwrap();
+        assert_eq!(kept(&dir), [(PathBuf::from("/a/b%2F"), false)]);
+        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(escape(Path::new("/a/b%2F")), "%2Fa%2Fb%252F");
         assert_ne!(escape(Path::new("/a%2Fb")), escape(Path::new("/a/b")));
     }

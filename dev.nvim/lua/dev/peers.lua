@@ -242,6 +242,62 @@ function M.delete()
   end, nil, true)
 end
 
+--- Takes over a session of a peer, as far as it is mirrored here: a session of the local
+--- workspace goes on from its conversation. For when the peer cannot be reached; the one there
+--- is closed once it is, so that the two do not go on side by side.
+function M.takeover()
+  if conn.pinned then
+    return notify("in a workspace of a peer: :DevPeer! first, the takeover is made in a local one")
+  end
+  local root = M.local_root()
+  conn.request(root, "dev/mirror/kept", {}, function(err, res)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        message = "this daemon lists no mirrored session: update it and :DevRestart"
+      end
+      return notify(message, vim.log.levels.WARN)
+    end
+    local kept = val(res.sessions) or {}
+    if #kept == 0 then
+      return notify("no session of a peer is mirrored here")
+    end
+    require("dev.sessions").choose(kept, {
+      prompt = "dev: take over which session of a peer> ",
+      kind = "dev.peers",
+      format_item = function(s)
+        return ("%s  %s  %s%s"):format(s.peer, s.root, s.name, val(s.reached) and "" or "  unreachable")
+      end,
+    }, function(s)
+      if not s then
+        return
+      end
+      local there = ("%s of %s:%s"):format(s.name, s.peer, s.root)
+      local reached = val(s.reached) and ("%s is reachable: :DevPeer goes to that session. "):format(s.peer) or ""
+      local question = ("dev: %stake over %s here? The one there is closed once %s is reached"):format(
+        reached,
+        there,
+        s.peer
+      )
+      require("dev.pr.util").confirm(question, "take over", function()
+        local params = { root = root, mode = "takeover", peer = s.peer, from = s.root, source = s.name }
+        conn.request(root, "dev/session/create", params, function(refused, entry)
+          if refused then
+            return notify(refused.message or vim.inspect(refused), vim.log.levels.WARN)
+          end
+          require("dev.sessions").made(root, entry)
+          notify(
+            ("%s goes on here as %s: what it changed in its files there is not here unless pushed"):format(
+              there,
+              val(entry.name)
+            )
+          )
+        end, true)
+      end)
+    end)
+  end, true)
+end
+
 --- What of the git tree at `tree` is on this host alone, in words; nil when nothing is, or
 --- when it is no git tree.
 local function unpushed(tree)

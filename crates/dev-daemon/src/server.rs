@@ -767,6 +767,7 @@ async fn handle(
             daemon.plugins.forget(&plugin, &harness)?
         }
         "dev/mirror/sessions" => mirror::sessions(daemon),
+        "dev/mirror/kept" => mirror::kept(daemon),
         "dev/mirror/tail" => mirror::tail(daemon, parse(params)?).await?,
         "dev/mirror/supersede" => {
             let root = workspace(daemon, params)?;

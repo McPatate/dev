@@ -231,6 +231,15 @@ impl Peers {
         })
     }
 
+    /// The peers declared, each with whether it is reached now.
+    pub fn reached(&self) -> Vec<(String, bool)> {
+        lock(&self.state)
+            .peers
+            .iter()
+            .map(|(name, peer)| (name.clone(), peer.link == Link::Connected))
+            .collect()
+    }
+
     /// Closes the relays of a client connection that went away.
     pub fn disconnect(&self, conn: u64) {
         lock(&self.state).relays.retain(|(of, _), _| *of != conn);
