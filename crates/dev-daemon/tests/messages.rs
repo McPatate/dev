@@ -124,7 +124,16 @@ fn dev_mcp_answers_the_handshake_and_lists_its_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["list_sessions", "send_message"]);
+    assert_eq!(
+        names,
+        [
+            "list_sessions",
+            "workspace",
+            "add_tree",
+            "create_pr",
+            "send_message"
+        ]
+    );
     assert_eq!(
         ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))["result"],
         json!({})
@@ -186,7 +195,7 @@ fn agents_get_dev_mcp_and_list_their_sessions_through_it() {
         ]
     );
     assert!(
-        text.contains("MCP_TOOLS:list_sessions,send_message"),
+        text.contains("MCP_TOOLS:list_sessions,workspace,add_tree,create_pr,send_message"),
         "{text}"
     );
     let listed = mcp_answer(&turn, "list_sessions");

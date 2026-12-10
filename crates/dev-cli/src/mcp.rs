@@ -1,7 +1,8 @@
 //! `dev mcp`: the MCP server dev-daemon gives each agent session, over stdio
 //! (newline-delimited JSON-RPC), started by the harness. Its tools let the
 //! agent see the sessions of its workspace (or of others) and send them
-//! messages; it talks to the daemon on `$DEV_SOCKET`, as the session
+//! messages, and see the trees of its workspace, add one for a branch and
+//! open that branch's PR; it talks to the daemon on `$DEV_SOCKET`, as the session
 //! `$DEV_SESSION` of the workspace `$DEV_ROOT`, and connects only once a tool
 //! is called.
 //!
@@ -23,7 +24,13 @@ const INSTRUCTIONS: &str = "dev runs several agent sessions side by side in a wo
 list_sessions shows them; send_message hands another session a message, which runs there as \
 a prompt, or reaches its running turn at the agent's next step (mode queue waits for that turn \
 to end instead), never returning its reply: tell it in the message what to send back, and to \
-whom.";
+whom.\n\n\
+A workspace holds git trees: checkouts, each on a branch that is often a pull request's, which \
+the user reviews there. workspace shows them and which one you work in. Keep a tree on its \
+branch: work that does not belong to that branch or its PR (an unrelated fix, a change for a \
+PR of its own) goes in a tree of its own, which add_tree makes, never by switching branches or \
+checking another one out in a tree that exists. create_pr pushes such a tree's branch and \
+opens its draft PR, which the user then finds in the workspace.";
 
 /// Who the server speaks for.
 struct Caller {
@@ -118,6 +125,59 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true },
         },
         {
+            "name": "workspace",
+            "description": "Show the workspace you work in: its git trees, each with its path, \
+                the branch checked out, its pull request if it has one, whether it has \
+                uncommitted changes, and which one is your working directory. Look at it before \
+                starting work that may belong to another branch than the one you are on.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "add_tree",
+            "description": "Add a git tree to your workspace for a branch: a checkout of its \
+                own, in a new directory, beside the trees that exist. The branch is made from \
+                base when it does not exist yet. Use it for work that does not belong to the \
+                branch of the tree you are in (an unrelated fix, a separate PR), not git \
+                checkout or git switch there: that tree and its PR stay as the user reviews \
+                them. Returns the new tree's path: work there with absolute paths.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string", "description": "The branch to check out, made if new." },
+                    "base": {
+                        "type": "string",
+                        "description": "The branch a new one starts from and its PR targets. \
+                            Default: the repository's default branch.",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "owner/name on GitHub. Default: the repository of the \
+                            tree you work in.",
+                    },
+                },
+                "required": ["branch"],
+            },
+        },
+        {
+            "name": "create_pr",
+            "description": "Push the branch of a tree of your workspace and open a draft pull \
+                request of it against its base. Commit first. The tree becomes that PR's, and \
+                the user finds it in the workspace to review. Not for a tree that has a PR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tree": {
+                        "type": "string",
+                        "description": "The tree's path, as workspace or add_tree gave it.",
+                    },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                },
+                "required": ["tree", "title"],
+            },
+        },
+        {
             "name": "send_message",
             "description": "Send a message to another session, as a prompt that says it is \
                 from you. By default (mode now) it goes as the user's prompts do: it starts a turn \
@@ -151,6 +211,9 @@ fn call(caller: &Caller, daemon: &mut Option<Daemon>, params: &Value) -> Value {
     let outcome = match params["name"].as_str().unwrap_or_default() {
         "list_sessions" => list(caller, daemon, arguments["workspace"].as_str()),
         "send_message" => send(caller, daemon, arguments),
+        "workspace" => workspace(caller, daemon),
+        "add_tree" => add_tree(caller, daemon, arguments),
+        "create_pr" => create_pr(daemon, arguments),
         other => Err(anyhow!("unknown tool {other}")),
     };
     match outcome {
@@ -286,4 +349,126 @@ fn send(caller: &Caller, daemon: &mut Option<Daemon>, arguments: &Value) -> Resu
     }
     let told = request(daemon, "dev/session/tell", params)?;
     Ok(told["text"].as_str().unwrap_or("sent").to_owned())
+}
+
+/// The caller's workspace as `dev/workspaces` lists it.
+fn mine(caller: &Caller, daemon: &mut Option<Daemon>) -> Result<Value> {
+    let listed = request(daemon, "dev/workspaces", json!({}))?;
+    let root = caller.root.as_str();
+    listed["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|workspace| {
+            workspace["home"] == root
+                || workspace["trees"]
+                    .as_array()
+                    .is_some_and(|trees| trees.iter().any(|tree| tree["path"] == root))
+        })
+        .cloned()
+        .ok_or_else(|| anyhow!("{root} is not in a workspace dev lists"))
+}
+
+/// A tree of `dev/workspaces` as one line.
+fn tree_line(tree: &Value) -> String {
+    let text = |key: &str| tree[key].as_str().unwrap_or_default();
+    let mut line = format!("- {}", text("path"));
+    if tree["cwd"] == true {
+        line.push_str(" (your working directory)");
+    }
+    match text("branch") {
+        "" => line.push_str(": no branch checked out"),
+        branch => line.push_str(&format!(": on branch {branch}")),
+    }
+    if !text("repo").is_empty() {
+        line.push_str(&format!(" of {}", text("repo")));
+    }
+    for link in tree["stack"].as_array().into_iter().flatten() {
+        let Some(number) = link["pr"].as_u64() else {
+            continue;
+        };
+        let branch = link["branch"].as_str().unwrap_or_default();
+        let state = match (link["state"].as_str(), link["draft"].as_bool()) {
+            (Some("OPEN") | None, Some(true)) => "draft".to_owned(),
+            (Some(state), _) => state.to_lowercase(),
+            (None, _) => "open".to_owned(),
+        };
+        line.push_str(&format!("; PR #{number} ({state}) is of branch {branch}"));
+    }
+    if tree["dirty"] == true {
+        line.push_str("; has uncommitted changes");
+    }
+    line
+}
+
+fn workspace(caller: &Caller, daemon: &mut Option<Daemon>) -> Result<String> {
+    let workspace = mine(caller, daemon)?;
+    let text = |key: &str| workspace[key].as_str().unwrap_or_default();
+    let mut out = format!("workspace {} ({}):\n", text("name"), text("home"));
+    let trees = workspace["trees"].as_array().map_or(&[][..], Vec::as_slice);
+    if trees.is_empty() {
+        out.push_str("no git tree yet\n");
+    }
+    for tree in trees {
+        out.push_str(&tree_line(tree));
+        out.push('\n');
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn add_tree(caller: &Caller, daemon: &mut Option<Daemon>, arguments: &Value) -> Result<String> {
+    let given = |key: &str| {
+        arguments[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let branch = given("branch").ok_or_else(|| anyhow!("give branch: the branch to check out"))?;
+    let workspace = mine(caller, daemon)?;
+    let trees = workspace["trees"].as_array().map_or(&[][..], Vec::as_slice);
+    let repo = match given("repo") {
+        Some(repo) => repo.to_owned(),
+        None => trees
+            .iter()
+            .filter(|tree| tree["cwd"] == true)
+            .chain(trees)
+            .find_map(|tree| tree["repo"].as_str())
+            .ok_or_else(|| anyhow!("give repo: no tree of the workspace has a GitHub repository"))?
+            .to_owned(),
+    };
+    let mut params = json!({ "workspace": workspace["home"], "repo": repo, "branch": branch });
+    if let Some(base) = given("base") {
+        params["base"] = base.into();
+    }
+    let added = request(daemon, "dev/workspace/addTree", params)?;
+    let tree = added["tree"].as_str().unwrap_or_default();
+    Ok(if added["attached"] == true {
+        format!("the workspace already has {branch} checked out, in {tree}: work there")
+    } else {
+        format!("{branch} of {repo} is checked out in {tree}: work there, with absolute paths")
+    })
+}
+
+fn create_pr(daemon: &mut Option<Daemon>, arguments: &Value) -> Result<String> {
+    let given = |key: &str| {
+        arguments[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let tree = given("tree").ok_or_else(|| anyhow!("give tree: the path of the tree"))?;
+    let title = given("title").ok_or_else(|| anyhow!("give title: the PR's title"))?;
+    // The harness asked the user before this call: that is the confirmation.
+    let params = json!({
+        "root": tree,
+        "title": title,
+        "body": arguments["body"].as_str().unwrap_or_default(),
+        "confirm": true,
+    });
+    let created = request(daemon, "dev/context/createPr", params)?;
+    let url = created["url"].as_str().unwrap_or_default();
+    Ok(match created["number"].as_u64() {
+        Some(number) => format!("draft PR #{number} opened: {url}"),
+        None => "the draft PR was opened".to_owned(),
+    })
 }

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+mod common;
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2013,6 +2015,91 @@ fn another_branch_checked_out_in_a_pr_s_worktree_is_not_that_pr() {
     hub.git(&one, &["checkout", "-q", &branch]);
     let back = of(&mut client);
     assert_eq!((&back["kind"], &back["number"]), (&json!("pr"), &json!(1)));
+}
+
+#[test]
+fn an_agent_sees_its_workspace_adds_a_tree_for_other_work_and_opens_its_pr() {
+    let hub = Hub::new("ctx-mcp");
+    let mut client = hub.client();
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "topic" }),
+    );
+    let home = made["home"].as_str().unwrap().to_owned();
+    let first = made["trees"][0]["path"].as_str().unwrap().to_owned();
+
+    let mut server = Command::new(common::dev_cli())
+        .arg("mcp")
+        .env("DEV_ROOT", &home)
+        .env("DEV_SESSION", "main")
+        .env("DEV_SOCKET", &hub.socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut tool = |name: &str, arguments: Value| {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        writeln!(stdin, "{call}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        (text.to_owned(), answer["result"]["isError"] == true)
+    };
+
+    let (shown, _) = tool("workspace", json!({}));
+    assert_eq!(
+        shown,
+        format!(
+            "workspace w ({home}):\n- {first} (your working directory): on branch topic of acme/widget"
+        )
+    );
+
+    // Other work gets a tree of its own; the first stays on its branch.
+    let (added, failed) = tool("add_tree", json!({ "branch": "side" }));
+    assert!(!failed, "{added}");
+    let w = workspace_named(&mut client, "w");
+    let second = w["trees"][1]["path"].as_str().unwrap().to_owned();
+    assert_eq!(
+        added,
+        format!("side of acme/widget is checked out in {second}: work there, with absolute paths")
+    );
+    assert_eq!(w["trees"][0]["branch"], "topic");
+    assert_eq!(w["trees"][1]["branch"], "side");
+    let (again, _) = tool("add_tree", json!({ "branch": "side" }));
+    assert!(again.contains("already has side checked out"), "{again}");
+
+    // Its PR is opened as a draft from there.
+    std::fs::write(Path::new(&second).join("fix.txt"), "fix\n").unwrap();
+    hub.commit(Path::new(&second), "Me", "fix");
+    hub.answer(
+        "created",
+        &json!({ "number": 9, "html_url": "https://github.com/acme/widget/pull/9" }),
+    );
+    let (opened, failed) = tool("create_pr", json!({ "tree": second, "title": "Fix" }));
+    assert!(!failed, "{opened}");
+    assert_eq!(
+        opened,
+        "draft PR #9 opened: https://github.com/acme/widget/pull/9"
+    );
+    assert_eq!(
+        hub.inputs().last().unwrap(),
+        &json!({ "title": "Fix", "body": "", "head": "side", "base": "main", "draft": true })
+    );
+    let (shown, _) = tool("workspace", json!({}));
+    assert!(
+        shown.contains("on branch side of acme/widget; PR #9 (draft) is of branch side"),
+        "{shown}"
+    );
+    let (refused, failed) = tool("create_pr", json!({ "tree": second, "title": "Fix" }));
+    assert!(failed && refused.contains("PR #9 already"), "{refused}");
+    drop(stdin);
+    assert!(server.wait().unwrap().success());
 }
 
 #[test]
