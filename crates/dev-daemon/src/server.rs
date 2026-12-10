@@ -678,6 +678,9 @@ async fn handle(
             poll::contexts_changed(daemon);
             merged
         }
+        "dev/pr/rerun" => {
+            contexts::checks::rerun(&github_pr_path(daemon, params).await?, parse(params)?).await?
+        }
         "dev/pr/checkLog" => {
             contexts::checks::log(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }

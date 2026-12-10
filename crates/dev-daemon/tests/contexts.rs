@@ -356,6 +356,9 @@ impl Hub {
              *reviewThreads*) k=threads ;;\n\
              *'node(id:'*) k=comments-2 ;;\n\
              'pr ready '*) k=ready ;;\n\
+             'pr merge '*) k=ready ;;\n\
+             'run rerun '*) k=ready ;;\n\
+             'api repos/{{owner}}/{{repo}}') k=settings ;;\n\
              *'ReviewThread(input'*) k=resolve ;;\n\
              'api graphql --input -') k=replies ;;\n\
              'api --method POST '*'/events --input -') k=submitted ;;\n\
@@ -1888,6 +1891,62 @@ fn the_checks_of_a_pr_are_listed_and_a_job_gives_its_steps_then_its_log() {
             .iter()
             .any(|line| line == "run view --job 12 --log-failed")
     );
+}
+
+#[test]
+fn a_pr_merges_the_way_its_repository_allows_and_its_failed_jobs_run_again() {
+    let hub = Hub::new("ctx-merge");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    std::fs::write(hub.answers.join("ready.json"), "").unwrap();
+    let asked = hub.asked().len();
+    let error = client.error("dev/pr/merge", json!({ "root": root }));
+    assert!(error.contains("send confirm: true"), "{error}");
+    assert_eq!(hub.asked().len(), asked);
+
+    let settings = json!({ "allow_squash_merge": true, "allow_rebase_merge": true });
+    std::fs::write(hub.answers.join("settings.json"), settings.to_string()).unwrap();
+    let merged = client.call("dev/pr/merge", json!({ "root": root, "confirm": true }));
+    assert_eq!(merged, json!({ "merged": true, "method": "squash" }));
+    let settings = json!({ "allow_squash_merge": false, "allow_rebase_merge": true });
+    std::fs::write(hub.answers.join("settings.json"), settings.to_string()).unwrap();
+    let merged = client.call(
+        "dev/pr/merge",
+        json!({ "root": root, "confirm": true, "admin": true }),
+    );
+    assert_eq!(merged["method"], "rebase");
+
+    let run = |conclusion: &str, run: u64, job: u64| {
+        json!({
+            "__typename": "CheckRun", "name": "job", "status": "COMPLETED", "conclusion": conclusion,
+            "detailsUrl": format!("https://github.com/acme/widget/actions/runs/{run}/job/{job}"),
+        })
+    };
+    let rollup = json!({ "statusCheckRollup": [
+        run("FAILURE", 9, 1), run("CANCELLED", 9, 2), run("SUCCESS", 8, 3), run("CANCELLED", 7, 4),
+    ] });
+    std::fs::write(hub.answers.join("checks.json"), rollup.to_string()).unwrap();
+    let again = client.call("dev/pr/rerun", json!({ "root": root }));
+    assert_eq!(again, json!({ "runs": 2 }));
+    let said: Vec<String> = hub.asked()[asked..]
+        .iter()
+        .filter(|line| line.starts_with("pr merge") || line.starts_with("run rerun"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "pr merge 1 --squash",
+            "pr merge 1 --rebase --admin",
+            "run rerun 7 --failed",
+            "run rerun 9 --failed",
+        ]
+    );
+    let passed = json!({ "statusCheckRollup": [run("SUCCESS", 8, 3)] });
+    std::fs::write(hub.answers.join("checks.json"), passed.to_string()).unwrap();
+    let error = client.error("dev/pr/rerun", json!({ "root": root }));
+    assert!(error.contains("no job"), "{error}");
 }
 
 #[test]

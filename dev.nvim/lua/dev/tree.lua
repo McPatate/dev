@@ -168,9 +168,20 @@ local function layout(h)
       end
     end
   end
+  -- The trees that are the checkout of a PR listed: the PR's line stands for them.
+  local of_pr = {}
+  for _, node in ipairs(nodes) do
+    if node.source == "pr" and node.root == node.tree.path then
+      of_pr[node.root] = true
+    end
+  end
   for _, node in ipairs(nodes) do
     local text, done = node_text(node)
     local active = review.is_active(node)
+    -- Such a tree's own changes are listed when it has some to review.
+    if node.source == "changes" and done and not active and of_pr[node.root] then
+      goto continue
+    end
     local open = view.open[node.key]
     if open == nil then
       open = active and not done
@@ -209,24 +220,36 @@ local function layout(h)
       if ready then
         add("   " .. ready, { node = node, merge = true }, { 3, nil, ready_hl })
       end
-      local passed = {}
+      local passed, others = {}, {}
       local function check_line(c)
         local m = checks.MARKS[c.state] or checks.MARKS.skipped
         local workflow = type(c.workflow) == "string" and c.workflow ~= "" and c.workflow .. " / " or ""
-        local l = ("   %s %s%s"):format(m[1], workflow, c.name or "?")
-        add(l, { node = node, check = c }, { 3, 3 + #m[1], m[2] })
+        local l = ("     %s %s%s"):format(m[1], workflow, c.name or "?")
+        add(l, { node = node, check = c }, { 5, 5 + #m[1], m[2] })
       end
       for _, c in ipairs(ci.checks) do
-        if c.state == "failed" or c.state == "running" then
-          check_line(c)
-        else
-          passed[#passed + 1] = c
+        local to = (c.state == "passed" or c.state == "skipped") and passed or others
+        to[#to + 1] = c
+      end
+      -- Two folds: what did not pass, open until closed, and the rest, closed until opened.
+      if #others > 0 then
+        local closed = view.collapsed[node.key .. "\0others"]
+        local said = {}
+        for _, state in ipairs({ "failed", "cancelled", "running" }) do
+          if ci.counts[state] > 0 then
+            said[#said + 1] = ("%d %s"):format(ci.counts[state], state)
+          end
+        end
+        local l = ("   %s %s"):format(closed and "▸" or "▾", table.concat(said, ", "))
+        add(l, { node = node, fold = "others" }, { 0, nil, "DevTreeReview" })
+        if not closed then
+          vim.iter(others):each(check_line)
         end
       end
       if #passed > 0 then
         local shown = view.collapsed[node.key .. "\0passed"]
         local l = ("   %s %d passed or skipped"):format(shown and "▾" or "▸", #passed)
-        add(l, { node = node, passed = true }, { 0, nil, "DevTreeGone" })
+        add(l, { node = node, fold = "passed" }, { 0, nil, "DevTreeGone" })
         if shown then
           vim.iter(passed):each(check_line)
         end
@@ -295,6 +318,7 @@ local function layout(h)
         end)
       end
     end
+    ::continue::
   end
   return lines, rows, hls
 end
@@ -468,8 +492,8 @@ local function enter()
   if r.merge then
     return require("dev.pr.checks").merge(r.node)
   end
-  if r.passed then
-    local key = r.node.key .. "\0passed"
+  if r.fold then
+    local key = r.node.key .. "\0" .. r.fold
     view.collapsed[key] = not view.collapsed[key] or nil
     return draw()
   end
@@ -539,6 +563,14 @@ local function buffer()
     end
     require("dev.pr.checks").merge(node)
   end, "merge the PR on the line, once confirmed")
+  map("n", "R", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local node = row and row.node
+    if not (node and node.source == "pr" and node.link.pr) then
+      return require("dev.pr.util").notify("R runs the failed jobs of a PR again: put the cursor on one")
+    end
+    require("dev.pr.checks").rerun(node)
+  end, "run again the failed and cancelled jobs of the PR on the line")
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url
@@ -546,6 +578,20 @@ local function buffer()
       vim.ui.open(url)
     end
   end, "open the check on the line in the browser")
+  map("n", "?", function()
+    local found, wk = pcall(require, "which-key")
+    if found and type(wk) == "table" and wk.show then
+      return wk.show({ global = false })
+    end
+    local keys = {}
+    for _, m in ipairs(api.nvim_buf_get_keymap(buf, "n")) do
+      if m.desc and m.desc:sub(1, 5) == "dev: " then
+        keys[#keys + 1] = ("%-5s %s"):format(m.lhs, m.desc:sub(6))
+      end
+    end
+    table.sort(keys)
+    require("dev.pr.util").notify("keys of the review tree\n" .. table.concat(keys, "\n"))
+  end, "show the keys of the review tree")
   map("n", "q", M.close, "close the review tree")
   -- Its window has a jump list of its own, that leads nowhere else.
   map("n", "<C-o>", function()

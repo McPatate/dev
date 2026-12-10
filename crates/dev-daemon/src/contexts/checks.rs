@@ -26,7 +26,7 @@ pub struct Job {
     repo: Option<String>,
 }
 
-/// `passed`, `failed`, `running` or `skipped`, from a check run's status and
+/// `passed`, `failed`, `cancelled`, `running` or `skipped`, from a check run's status and
 /// conclusion or a commit status' state.
 fn state(check: &Value) -> &'static str {
     let conclusion = check["conclusion"].as_str().unwrap_or_default();
@@ -42,6 +42,7 @@ fn state(check: &Value) -> &'static str {
     match conclusion {
         "SUCCESS" => "passed",
         "SKIPPED" | "NEUTRAL" => "skipped",
+        "CANCELLED" => "cancelled",
         _ => "failed",
     }
 }
@@ -96,9 +97,10 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         .collect();
     let order = |check: &Value| match check["state"].as_str() {
         Some("failed") => 0,
-        Some("running") => 1,
-        Some("passed") => 2,
-        _ => 3,
+        Some("cancelled") => 1,
+        Some("running") => 2,
+        Some("passed") => 3,
+        _ => 4,
     };
     checks.sort_by_key(|check| {
         (
@@ -127,13 +129,16 @@ fn readiness(pr: &Value, checks: &[Value]) -> Value {
             .filter(|check| check["state"] == state)
             .count()
     };
-    let (failed, running) = (count("failed"), count("running"));
-    let waiting = match (failed, running) {
-        (0, 0) => None,
-        (0, running) => Some(format!("{running} running")),
-        (failed, 0) => Some(format!("{failed} failed")),
-        (failed, running) => Some(format!("{failed} failed, {running} running")),
-    };
+    let said: Vec<String> = ["failed", "cancelled", "running"]
+        .into_iter()
+        .filter_map(|state| {
+            Some(format!(
+                "{} {state}",
+                Some(count(state)).filter(|n| *n > 0)?
+            ))
+        })
+        .collect();
+    let waiting = (!said.is_empty()).then(|| said.join(", "));
     let review = match pr["reviewDecision"].as_str() {
         Some("REVIEW_REQUIRED") => Some("a review is required"),
         Some("CHANGES_REQUESTED") => Some("changes are requested"),
@@ -210,6 +215,49 @@ pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
     Ok(json!({ "merged": true, "method": method }))
 }
 
+/// The run of GitHub Actions a check's link leads to.
+fn run(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// `dev/pr/rerun`: runs again the jobs of the PR's head that failed or were
+/// cancelled, in each run of GitHub Actions that has some.
+pub async fn rerun(root: &Path, of: Of) -> Result<Value, RpcError> {
+    let number = match of.number {
+        Some(number) => number,
+        None => super::comments::pr_number(root).await?,
+    };
+    let repo = of.repo.or_else(|| super::comments::repo_of(root));
+    let gh = Gh::new(root, repo.as_deref());
+    let number = number.to_string();
+    let pr: Value = gh
+        .json(&["pr", "view", &number, "--json", "statusCheckRollup"])
+        .await?;
+    let mut runs: Vec<u64> = pr["statusCheckRollup"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|check| matches!(state(check), "failed" | "cancelled"))
+        .filter_map(|check| run(check["detailsUrl"].as_str()?))
+        .collect();
+    runs.sort_unstable();
+    runs.dedup();
+    if runs.is_empty() {
+        return Err(RpcError::new(
+            "no job of GitHub Actions failed or was cancelled on this PR",
+        ));
+    }
+    for run in &runs {
+        gh.text(&["run", "rerun", &run.to_string(), "--failed"])
+            .await?;
+    }
+    Ok(json!({ "runs": runs.len() }))
+}
+
 /// `dev/pr/checkLog`: a job of GitHub Actions: its steps, and once it is done
 /// its log, that of the failed steps when it failed, cut to its end.
 pub async fn log(root: &Path, job: Job) -> Result<Value, RpcError> {
@@ -276,7 +324,8 @@ mod tests {
             |status: &str, conclusion: &str| json!({ "status": status, "conclusion": conclusion });
         assert_eq!(state(&run("COMPLETED", "SUCCESS")), "passed");
         assert_eq!(state(&run("COMPLETED", "FAILURE")), "failed");
-        assert_eq!(state(&run("COMPLETED", "CANCELLED")), "failed");
+        assert_eq!(state(&run("COMPLETED", "CANCELLED")), "cancelled");
+        assert_eq!(state(&run("COMPLETED", "TIMED_OUT")), "failed");
         assert_eq!(state(&run("COMPLETED", "SKIPPED")), "skipped");
         assert_eq!(state(&run("IN_PROGRESS", "")), "running");
         assert_eq!(state(&run("QUEUED", "")), "running");
@@ -310,11 +359,16 @@ mod tests {
         assert_eq!(
             said(
                 &blocked,
-                &[check("failed"), check("running"), check("running")]
+                &[
+                    check("failed"),
+                    check("cancelled"),
+                    check("running"),
+                    check("running")
+                ]
             ),
             (
                 false,
-                "a review is required, checks: 1 failed, 2 running".to_owned()
+                "a review is required, checks: 1 failed, 1 cancelled, 2 running".to_owned()
             )
         );
         assert_eq!(
@@ -339,5 +393,7 @@ mod tests {
         let url = "https://github.com/acme/widget/actions/runs/123/job/4567?pr=1";
         assert_eq!(job(url), Some(4567));
         assert_eq!(job("https://ci.example.com/build/9"), None);
+        assert_eq!(run(url), Some(123));
+        assert_eq!(run("https://ci.example.com/build/9"), None);
     }
 }

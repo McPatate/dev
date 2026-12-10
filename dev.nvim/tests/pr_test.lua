@@ -655,11 +655,25 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   wait(function()
     return line_of("   ▸ 2 passed or skipped") ~= nil
   end, "its checks: " .. vim.inspect(tree_lines()))
-  ok(line_of("   ✗ CI / build") < line_of("   ◌ CI / test"), "failed first: " .. vim.inspect(tree_lines()))
-  eq(nil, line_of("   ✓ CI / lint"), "the passed ones are not listed")
+  ok(line_of("     ✗ CI / build") < line_of("     ◌ CI / test"), "failed first: " .. vim.inspect(tree_lines()))
+  eq(nil, line_of("     ✓ CI / lint"), "the passed ones are not listed")
+  -- Those that did not pass fold too.
+  api.nvim_win_set_cursor(twin, { line_of("   ▾ 1 failed, 1 running"), 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  ok(line_of("   ▸ 1 failed, 1 running"), "folded: " .. vim.inspect(tree_lines()))
+  eq(nil, line_of("     ✗ CI / build"))
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  ok(line_of("     ✗ CI / build"), "and back")
+  -- R runs the failed jobs of the PR again.
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys("R", "x", false)
+  wait(function()
+    return #received_any("dev/pr/rerun") == 1
+  end, "run again")
+  eq(12, received_any("dev/pr/rerun")[1].number)
   api.nvim_win_set_cursor(twin, { line_of("   ▸ 2 passed or skipped"), 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
-  ok(line_of("   ✓ CI / lint") and line_of("   – docs"), "until asked: " .. vim.inspect(tree_lines()))
+  ok(line_of("     ✓ CI / lint") and line_of("     – docs"), "until asked: " .. vim.inspect(tree_lines()))
   -- Not ready to merge, it says why; merged anyway, it is as an admin and once confirmed.
   local why = "   ○ not ready to merge: a review is required, checks: 1 failed, 1 running"
   ok(line_of(why), "why it does not merge: " .. vim.inspect(tree_lines()))
@@ -677,7 +691,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   -- A job is followed: its steps while it runs, then the log of what failed.
   local checks = require("dev.pr.checks")
   checks.FOLLOW = 50
-  api.nvim_win_set_cursor(twin, { line_of("   ◌ CI / test"), 0 })
+  api.nvim_win_set_cursor(twin, { line_of("     ◌ CI / test"), 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   local jbuf
   wait(function()

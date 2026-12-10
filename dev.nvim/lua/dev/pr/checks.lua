@@ -8,11 +8,13 @@ local val = conn.val
 
 local M = {}
 
---- How often the checks of a PR are asked again while some run, and a job that runs, in ms.
-M.EVERY, M.FOLLOW = 30000, 5000
+--- How often the checks of a PR are asked again while some run, and a job that runs, in ms;
+--- and how often the checks when none runs: a push starts them again.
+M.EVERY, M.FOLLOW, M.IDLE = 30000, 5000, 120000
 
 M.MARKS = {
   failed = { "✗", "DevCheckFailed" },
+  cancelled = { "⊘", "DevCheckCancelled" },
   running = { "◌", "DevCheckRunning" },
   passed = { "✓", "DevCheckPassed" },
   skipped = { "–", "DevTreeGone" },
@@ -58,7 +60,7 @@ function M.fetch(node)
     end
     s.error, s.checks = nil, val(res.checks) or {}
     s.draft, s.review, s.merge = val(res.draft), val(res.review), val(res.merge)
-    s.counts = { failed = 0, running = 0, passed = 0, skipped = 0 }
+    s.counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }
     for _, c in ipairs(s.checks) do
       s.counts[c.state] = (s.counts[c.state] or 0) + 1
     end
@@ -69,22 +71,21 @@ function M.fetch(node)
     local tree = require("dev.tree")
     tree.refresh()
     vim.cmd.redrawstatus()
-    -- While some run, asked again as long as the tree shows them.
-    if s.counts.running > 0 then
-      vim.defer_fn(function()
-        if tree.is_open() then
-          tree.refresh()
-        end
-      end, M.EVERY)
-    end
+    -- Asked again as long as the tree shows them, sooner while some run.
+    vim.defer_fn(function()
+      if tree.is_open() then
+        tree.refresh()
+      end
+    end, s.counts.running > 0 and M.EVERY or M.IDLE)
   end, true)
 end
 
 --- The checks of the PR of `node` for the tree, fetched when they are not known yet, and
---- again when some run and were last asked a while ago.
+--- again when they were last asked a while ago, a shorter one while some run.
 function M.want(node)
   local s = known[node.key]
-  local stale = s and s.at and s.counts and s.counts.running > 0 and vim.uv.now() - s.at >= M.EVERY
+  local every = s and s.counts and s.counts.running > 0 and M.EVERY or M.IDLE
+  local stale = s and s.at and vim.uv.now() - s.at >= every
   if not s or stale then
     M.fetch(node)
   end
@@ -98,7 +99,7 @@ function M.summary(s)
   if not (s and s.counts) then
     return parts
   end
-  for _, state in ipairs({ "failed", "running" }) do
+  for _, state in ipairs({ "failed", "cancelled", "running" }) do
     if s.counts[state] > 0 then
       parts[#parts + 1] = { (" %s %d"):format(M.MARKS[state][1], s.counts[state]), M.MARKS[state][2] }
     end
@@ -162,6 +163,26 @@ function M.merge(node)
       M.fetch(node)
     end, true)
   end)
+end
+
+--- Runs again the jobs of the PR of `node` that failed or were cancelled.
+function M.rerun(node)
+  if not (node.link and node.link.pr) then
+    return
+  end
+  local root, params = target(node)
+  conn.request(root, "dev/pr/rerun", params, function(err, res)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        message = "this daemon cannot run jobs again: update it and :DevRestart"
+      end
+      return notify(message, vim.log.levels.WARN)
+    end
+    local runs = val(res.runs) or 0
+    notify(("PR #%d: the failed jobs of %d run%s run again"):format(node.link.pr, runs, runs == 1 and "" or "s"))
+    M.fetch(node)
+  end, true)
 end
 
 --- The checks of the PR of the context at `root` for the status line: ` · ✗ 1 ◌ 2`, `""` when
@@ -316,8 +337,12 @@ function M.open(node, check)
 end
 
 function M.highlights()
-  local links =
-    { DevCheckFailed = "DiagnosticError", DevCheckRunning = "DiagnosticWarn", DevCheckPassed = "DiagnosticOk" }
+  local links = {
+    DevCheckFailed = "DiagnosticError",
+    DevCheckCancelled = "DiagnosticInfo",
+    DevCheckRunning = "DiagnosticWarn",
+    DevCheckPassed = "DiagnosticOk",
+  }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end

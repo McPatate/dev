@@ -358,6 +358,11 @@ handlers["dev/pr/merge"] = function(s, p)
   return { merged = true, method = "squash" }
 end
 
+handlers["dev/pr/rerun"] = function(s)
+  s.rerun = (s.rerun or 0) + 1
+  return { runs = 1 }
+end
+
 handlers["dev/pr/checkLog"] = function(s, p)
   s.job_asked = (s.job_asked or 0) + 1
   local steps = { { name = "Set up job", state = "passed" }, { name = "cargo test", state = "running" } }
