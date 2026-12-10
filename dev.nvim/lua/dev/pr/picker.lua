@@ -683,6 +683,19 @@ local function reload(sock, file)
   end)
 end
 
+--- Whether the fzf here listens on a Unix socket (0.66 and later): an older one refuses the
+--- option, and its list then stays as it was opened.
+local listens
+local function can_listen()
+  if listens == nil then
+    local out = vim.system({ "fzf", "--version" }, { text = true }):wait()
+    local major, minor = (out.stdout or ""):match("^(%d+)%.(%d+)")
+    major, minor = tonumber(major) or 0, tonumber(minor) or 0
+    listens = major > 0 or minor >= 66
+  end
+  return listens
+end
+
 local function texts(entries, picked)
   local lines = {}
   for i, e in ipairs(entries) do
@@ -700,11 +713,14 @@ local function fzf_pick(fzf, entries, prompt, make)
   local base = vim.fn.tempname()
   local file, sock = base .. ".lines", base .. ".sock"
   vim.fn.writefile(lines, file)
-  M.reloading = function()
-    local fresh = texts(make(), picked)
-    vim.fn.writefile(fresh, file)
-    reload(sock, file)
-  end
+  local live = can_listen()
+  M.reloading = live
+      and function()
+        local fresh = texts(make(), picked)
+        vim.fn.writefile(fresh, file)
+        reload(sock, file)
+      end
+    or nil
   local closed = require("dev.permission").displace()
   local function done()
     M.reloading = nil
@@ -716,7 +732,7 @@ local function fzf_pick(fzf, entries, prompt, make)
       local e = selected and picked[selected[1]]
       return e and M.preview(e) or {}
     end,
-    fzf_opts = { ["--tiebreak"] = "index", ["--multi"] = false, ["--listen"] = sock },
+    fzf_opts = { ["--tiebreak"] = "index", ["--multi"] = false, ["--listen"] = live and sock or nil },
     actions = {
       default = function(selected, o)
         local ref = context.reference(o and o.last_query)
