@@ -17,6 +17,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
+use super::gh::Gh;
 use super::{Context, base_remote, of, stored};
 use crate::changes::{self, Approved, Edit, Unapprove};
 use crate::snapshot::Repo;
@@ -471,6 +472,149 @@ pub async fn approve(
     }
     let left = changes::Review::of(&changes::net(repo, &approved, &snapshot).await?);
     Ok(json!({ "hunks": left.hunks, "files": left.files }))
+}
+
+/// The files of the PR `number` as GitHub has them for the user: the PR's id
+/// there, its head commit, and whether each file is ticked viewed.
+async fn on_github(
+    gh: Gh<'_>,
+    repo: &str,
+    number: u64,
+) -> Result<(String, String, HashMap<String, bool>), RpcError> {
+    const QUERY: &str = "query=query($owner: String!, $name: String!, $number: Int!, $cursor: String) { \
+        repository(owner: $owner, name: $name) { pullRequest(number: $number) { id headRefOid \
+        files(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } \
+        nodes { path viewerViewedState } } } } }";
+    let (owner, name) = super::repo_name(repo)?;
+    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+    let number = format!("number={number}");
+    let mut files = HashMap::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "api", "graphql", "-F", &owner, "-F", &name, "-F", &number, "-f", QUERY,
+        ];
+        let after = cursor.as_ref().map(|cursor| format!("cursor={cursor}"));
+        if let Some(after) = &after {
+            args.extend(["-f", after]);
+        }
+        let answer: Value = gh.json(&args).await?;
+        let pr = &answer["data"]["repository"]["pullRequest"];
+        for file in pr["files"]["nodes"].as_array().into_iter().flatten() {
+            if let Some(path) = file["path"].as_str() {
+                files.insert(path.to_owned(), file["viewerViewedState"] == "VIEWED");
+            }
+        }
+        let page = &pr["files"]["pageInfo"];
+        match page["endCursor"].as_str() {
+            Some(end) if page["hasNextPage"] == true => cursor = Some(end.to_owned()),
+            _ => {
+                let text = |key: &str| pr[key].as_str().unwrap_or_default().to_owned();
+                return Ok((text("id"), text("headRefOid"), files));
+            }
+        }
+    }
+}
+
+/// Ticks on GitHub the files `mark` of the PR `id` as viewed, and unticks
+/// `unmark`, a request per fifty.
+async fn tick(gh: Gh<'_>, id: &str, mark: &[String], unmark: &[String]) -> Result<(), RpcError> {
+    let changes: Vec<(&str, &String)> = mark
+        .iter()
+        .map(|path| ("markFileAsViewed", path))
+        .chain(unmark.iter().map(|path| ("unmarkFileAsViewed", path)))
+        .collect();
+    for batch in changes.chunks(50) {
+        let fields: String = batch
+            .iter()
+            .enumerate()
+            .map(|(n, (mutation, path))| {
+                format!(
+                    "m{n}: {mutation}(input: {{pullRequestId: {}, path: {}}}) {{ clientMutationId }} ",
+                    json!(id),
+                    json!(path)
+                )
+            })
+            .collect();
+        let query = format!("query=mutation {{ {fields}}}");
+        let _: Value = gh.json(&["api", "graphql", "-f", &query]).await?;
+    }
+    Ok(())
+}
+
+/// `dev/pr/viewed`: brings the viewed state of the PR at `root` and the ticks
+/// of its files on GitHub together. A file is ticked there once all of it is
+/// viewed here. With `pull`, what is ticked there is viewed here too, and what
+/// is viewed here is ticked there; else `files` (all of them when `None`) are
+/// ticked or unticked as they are here. Nothing when the checkout is not at
+/// the head GitHub has: the two would not speak of the same files.
+pub async fn sync(
+    root: &Path,
+    repo: &Repo,
+    files: Option<Vec<String>>,
+    pull: bool,
+) -> Result<Value, RpcError> {
+    let apart = |why: &str| Ok(json!({ "synced": false, "why": why }));
+    let Some((context, number)) =
+        of(root).and_then(|context| Some((context.clone(), context.number?)))
+    else {
+        return apart("no PR");
+    };
+    let gh = Gh::new(root, Some(&context.repo));
+    let (id, head, ticked) = on_github(gh, &context.repo, number).await?;
+    let here = repo.git(&["rev-parse", "HEAD"], &[]).await?;
+    if id.is_empty() || here.trim() != head {
+        return apart("the checkout is not at the PR's head on GitHub");
+    }
+    let base = merge_base(repo).await?;
+    let _lock = lock(repo).await;
+    let (commit, tree) = viewed(repo, &base).await?;
+    let changed = raw(repo, &base, "HEAD").await?;
+    let unviewed: HashSet<String> = raw(repo, &tree, "HEAD")
+        .await?
+        .into_iter()
+        .map(|edit| edit.path)
+        .collect();
+    let asked: Option<HashSet<String>> = files.map(|files| {
+        files
+            .into_iter()
+            .map(|path| format!("{}{path}", repo.prefix()))
+            .collect()
+    });
+    let (mut mark, mut unmark, mut pulled) = (Vec::new(), Vec::new(), Vec::new());
+    for edit in changed {
+        let Some(&there) = ticked.get(&edit.path) else {
+            continue;
+        };
+        let viewed_here = !unviewed.contains(&edit.path);
+        if asked
+            .as_ref()
+            .is_some_and(|asked| !asked.contains(&edit.path))
+        {
+            continue;
+        }
+        match (viewed_here, there) {
+            (true, false) => mark.push(edit.path),
+            (false, true) if pull => pulled.push(edit),
+            (false, true) => unmark.push(edit.path),
+            _ => {}
+        }
+    }
+    if !pulled.is_empty() {
+        let seen = changes::edit_tree(repo, &tree, &pulled).await?;
+        let seen = self::commit(repo, &seen, &base).await?;
+        let name = repo.dev_ref(VIEWED);
+        repo.git(&["update-ref", &name, &seen, &commit], &[])
+            .await?;
+    }
+    drop(_lock);
+    tick(gh, &id, &mark, &unmark).await?;
+    Ok(json!({
+        "synced": true,
+        "marked": mark.len(),
+        "unmarked": unmark.len(),
+        "pulled": pulled.len(),
+    }))
 }
 
 /// `dev/pr/unapprove`: marks `files` not viewed again: each gets back, in the

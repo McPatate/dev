@@ -329,6 +329,16 @@ async fn github_pr_path(daemon: &Daemon, params: &Value) -> Result<PathBuf, RpcE
     Ok(path)
 }
 
+/// Has GitHub's ticks of the PR's `files` follow what was just marked viewed
+/// or not here, without the request waiting for it.
+fn tick_soon(root: PathBuf, repo: Repo, files: Option<Vec<String>>) {
+    tokio::spawn(async move {
+        if let Err(error) = pr::sync(&root, &repo, files, false).await {
+            tracing::debug!("GitHub's viewed files were not updated: {}", error.message);
+        }
+    });
+}
+
 async fn pr_repo(root: &Path) -> Result<Repo, RpcError> {
     Repo::open(root)
         .await
@@ -621,11 +631,29 @@ async fn handle(
         "dev/pr/approve" => {
             let root = pr_path(daemon, params)?;
             let PrApprove { files, all } = parse(params)?;
-            pr::approve(&pr_repo(&root).await?, files, all).await?
+            let paths = files.as_ref().map(|files| {
+                files
+                    .iter()
+                    .map(|file| file.path().to_owned())
+                    .collect::<Vec<String>>()
+            });
+            let repo = pr_repo(&root).await?;
+            let approved = pr::approve(&repo, files, all).await?;
+            tick_soon(root, repo, paths);
+            approved
         }
         "dev/pr/unapprove" => {
             let root = pr_path(daemon, params)?;
-            pr::unapprove(&pr_repo(&root).await?, parse(params)?).await?
+            let repo = pr_repo(&root).await?;
+            let unapprove: changes::Unapprove = parse(params)?;
+            let paths = unapprove.files()?.into_iter().map(str::to_owned).collect();
+            let unapproved = pr::unapprove(&repo, unapprove).await?;
+            tick_soon(root, repo, Some(paths));
+            unapproved
+        }
+        "dev/pr/viewed" => {
+            let root = github_pr_path(daemon, params).await?;
+            pr::sync(&root, &pr_repo(&root).await?, None, true).await?
         }
         "dev/pr/threads" => {
             let Threads { refresh } = parse(params)?;

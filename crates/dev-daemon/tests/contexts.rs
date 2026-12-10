@@ -353,6 +353,8 @@ impl Hub {
              'pr view '*) k=\"view-$3\" ;;\n\
              'api repos/'*'/actions/jobs/'*) k=job ;;\n\
              'run view --job '*) k=joblog ;;\n\
+             *'viewerViewedState'*) k=viewed-files ;;\n\
+             *'FileAsViewed('*) k=ticked ;;\n\
              *'search(query'*) k=search ;;\n\
              *'-f threads=t1'*) k=threads-2 ;;\n\
              *reviewThreads*) k=threads ;;\n\
@@ -2139,6 +2141,73 @@ fn a_merged_pr_is_told_and_leaves_the_stack_once_its_branch_is_not_checked_out()
         .filter_map(|link| link["branch"].as_str())
         .collect();
     assert!(!branches.contains(&"branch-7"), "{stack}");
+}
+
+#[test]
+fn the_files_viewed_follow_github_s_ticks_and_set_them() {
+    let hub = Hub::new("ctx-viewed");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    let file = review["files"][0]["path"].as_str().unwrap().to_owned();
+    let head = hub.git(&one, &["rev-parse", "HEAD"]);
+    let github = |state: &str, head: &str| {
+        json!({ "data": { "repository": { "pullRequest": {
+            "id": "PR_1", "headRefOid": head.trim(),
+            "files": { "pageInfo": { "hasNextPage": false, "endCursor": null },
+                       "nodes": [{ "path": file, "viewerViewedState": state }] },
+        } } } })
+    };
+    hub.answer("ticked", &json!({ "data": {} }));
+    let ticks = |hub: &Hub, mutation: &str| {
+        let wanted = format!("{mutation}(input: {{pullRequestId: \"PR_1\", path: \"{file}\"}})");
+        hub.asked()
+            .iter()
+            .filter(|line| line.contains(&wanted))
+            .count()
+    };
+    let wait_for = |hub: &Hub, mutation: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ticks(hub, mutation) < count {
+            assert!(
+                Instant::now() < deadline,
+                "{mutation} was not asked: {:?}",
+                hub.asked()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Not at the head GitHub has: nothing is compared.
+    hub.answer("viewed-files", &github("VIEWED", "0000"));
+    let apart = client.call("dev/pr/viewed", json!({ "root": root }));
+    assert_eq!(apart["synced"], false);
+
+    // Ticked on GitHub, the file is viewed here.
+    hub.answer("viewed-files", &github("VIEWED", &head));
+    let pulled = client.call("dev/pr/viewed", json!({ "root": root }));
+    assert_eq!(
+        pulled,
+        json!({ "synced": true, "marked": 0, "unmarked": 0, "pulled": 1 })
+    );
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert!(
+        review["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["path"] != file.as_str())
+    );
+    assert!(review["viewed"].as_array().unwrap().contains(&json!(file)));
+
+    // Taken back here, it is unticked there; viewed again, ticked.
+    client.call("dev/pr/unapprove", json!({ "root": root, "files": [file] }));
+    wait_for(&hub, "unmarkFileAsViewed", 1);
+    hub.answer("viewed-files", &github("UNVIEWED", &head));
+    client.call("dev/pr/approve", json!({ "root": root, "all": true }));
+    wait_for(&hub, "markFileAsViewed", 1);
+    assert_eq!(ticks(&hub, "unmarkFileAsViewed"), 1);
 }
 
 #[test]

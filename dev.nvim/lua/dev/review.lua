@@ -1215,6 +1215,19 @@ function fetch(r)
     end
     r.number = tonumber(conn.val(res.number)) or r.number
     r.viewed = conn.val(res.viewed)
+    -- Once for a PR: what is ticked viewed on GitHub is viewed here, and the other way round.
+    if r.source == "pr" and r.number and not r.ticks then
+      r.ticks = true
+      conn.request(r.root, "dev/pr/viewed", { root = r.root }, function(failed, synced)
+        if failed or r.gone or (tonumber(conn.val(synced.pulled)) or 0) == 0 then
+          return
+        elseif r.loading then
+          r.again = true
+        else
+          fetch(r)
+        end
+      end, true)
+    end
     local shown, files, wanted = in_view(r), {}, {}
     for i, item in ipairs(conn.val(res.files) or {}) do
       local f = { path = item.path, status = item.status, skipped = conn.val(item.skipped) }
