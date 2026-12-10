@@ -162,6 +162,14 @@ pub async fn prs(
     fetch(daemon).await
 }
 
+/// Fetches the PR list for what it says of a branch just checked out: its PR
+/// is attached to it. A failure is the next fetch's to tell.
+pub async fn learn(daemon: &Daemon) {
+    if let Err(error) = fetch(daemon).await {
+        tracing::debug!("the PR list was not fetched: {}", error.message);
+    }
+}
+
 /// The PR list as last fetched, if it was.
 pub fn cached(daemon: &Daemon) -> Option<Vec<Value>> {
     lock(&daemon.github.list).prs.clone()

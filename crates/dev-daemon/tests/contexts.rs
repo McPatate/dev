@@ -2746,12 +2746,7 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
         other.ends_with("data/workspaces/widget-work/widget-2"),
         "{other:?}"
     );
-    // A branch whose PR the list knows gets it.
-    let topic = client.call(
-        "dev/workspace/addTree",
-        json!({ "workspace": "widget work", "repo": "acme/widget", "branch": "branch-7" }),
-    );
-    assert!(topic["tree"].as_str().unwrap().ends_with("widget-3"));
+    // A branch whose PR the list knows gets it, the list asked for it.
     hub.answer(
         "search",
         &search(
@@ -2763,6 +2758,13 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
             vec![],
         ),
     );
+    let topic = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "widget work", "repo": "acme/widget", "branch": "branch-7" }),
+    );
+    assert!(topic["tree"].as_str().unwrap().ends_with("widget-3"));
+    let workspace = workspace_named(&mut client, "widget work");
+    assert_eq!(workspace["trees"][2]["stack"][0]["pr"], 7);
     let prs = client.call("dev/prs", json!({}));
     assert_eq!(prs["prs"][0]["number"], 5);
     assert_eq!(prs["prs"][0]["tree"], json!(tree));

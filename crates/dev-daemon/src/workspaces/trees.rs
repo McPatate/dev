@@ -40,7 +40,13 @@ pub async fn add(
     let (tree, attached) = match add.wanted()? {
         Wanted::Pr { repo, number } => add_pr(daemon, outbox, &workspace, &repo, number).await?,
         Wanted::Branch { repo, branch, base } => {
-            add_branch(daemon, outbox, &workspace, &repo, &branch, base.as_deref()).await?
+            let added =
+                add_branch(daemon, outbox, &workspace, &repo, &branch, base.as_deref()).await?;
+            // Its PR, when it has one: nobody may be there to ask the list.
+            if !added.1 {
+                contexts::poll::learn(daemon).await;
+            }
+            added
         }
     };
     daemon.relayout(home);
