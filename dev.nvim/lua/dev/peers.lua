@@ -63,11 +63,25 @@ local function checked_out(tree)
   end
 end
 
+--- `vim.ui.input`, typed into at once: a box opened as a picker closes is left in normal
+--- mode by it.
+local function input(opts, cb)
+  vim.ui.input(opts, cb)
+  local function insert()
+    local floating = vim.api.nvim_win_get_config(0).relative ~= ""
+    if floating and vim.bo.buftype == "prompt" and vim.fn.mode() ~= "i" then
+      vim.cmd("startinsert!")
+    end
+  end
+  vim.schedule(insert)
+  vim.defer_fn(insert, 60)
+end
+
 --- Makes a workspace on peer `host`, then `cb(root)`. Its name is asked, then where the work
 --- happens: a directory there (made when it does not exist), or a branch of a GitHub
 --- repository as `owner/name@branch`, cloned there. `like` is the default of the latter.
 local function create(host, cb, like)
-  vim.ui.input({ prompt = ("dev: name of the new workspace on %s: "):format(host) }, function(name)
+  input({ prompt = ("dev: name of the new workspace on %s: "):format(host) }, function(name)
     name = name and vim.trim(name) or ""
     if name == "" then
       return
@@ -76,7 +90,7 @@ local function create(host, cb, like)
       prompt = ("dev: its directory on %s, or owner/name@branch to clone there: "):format(host),
       default = like or "~/Documents/work/" .. name,
     }
-    vim.ui.input(opts, function(where)
+    input(opts, function(where)
       where = where and vim.trim(where) or ""
       if where == "" then
         return
