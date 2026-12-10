@@ -14,6 +14,10 @@ const BASELINE_REF: &str = "refs/dev/baseline";
 /// a partial clone's lazy fetch included): it would hang the request.
 const NO_PROMPT: (&str, &str) = ("GIT_TERMINAL_PROMPT", "0");
 
+/// Nor a window asking the passphrase of an ssh key, on a desktop nobody may
+/// be at: a key that is not unlocked fails the fetch.
+const NO_ASKPASS: (&str, &str) = ("SSH_ASKPASS_REQUIRE", "never");
+
 /// Keeps the user's hooks out of the daemon's git runs (`post-index-change` on the
 /// private index, `reference-transaction` on `refs/dev/*`).
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
@@ -252,7 +256,8 @@ pub fn command(cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .args(NO_HOOKS)
-        .env(NO_PROMPT.0, NO_PROMPT.1);
+        .env(NO_PROMPT.0, NO_PROMPT.1)
+        .env(NO_ASKPASS.0, NO_ASKPASS.1);
     command
 }
 
