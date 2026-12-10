@@ -39,6 +39,24 @@ pub fn config_path() -> io::Result<PathBuf> {
     Ok(config.join("dev/config.toml"))
 }
 
+/// Where `dev remote service install` puts what makes the daemon a service of
+/// the user's: a launchd agent on macOS, a systemd user unit elsewhere.
+pub fn service_path() -> io::Result<PathBuf> {
+    let home =
+        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?);
+    if cfg!(target_os = "macos") {
+        return Ok(home.join(format!("Library/LaunchAgents/{SERVICE_LABEL}.plist")));
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    Ok(config.join(format!("systemd/user/{SERVICE_UNIT}")))
+}
+
+/// The daemon's launchd label and its systemd unit.
+pub const SERVICE_LABEL: &str = "io.dev.daemon";
+pub const SERVICE_UNIT: &str = "dev-daemon.service";
+
 /// A command line of the config split into its arguments, with no shell:
 /// on whitespace, where a `'…'` or `"…"` span keeps its whitespace and loses
 /// its quotes. Nothing is escaped or expanded. `None` for an unclosed quote.

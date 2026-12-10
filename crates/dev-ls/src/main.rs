@@ -205,8 +205,47 @@ fn connect(socket: &Path) -> io::Result<UnixStream> {
     }
 }
 
-/// Starts dev-daemon in its own process group, detached from the editor's stdio.
+/// Has the daemon started by what keeps it as a service, when it is one on
+/// this host (`dev remote service install`) and the socket is its own: it then
+/// runs with the service's environment, not the editor's, and is the one the
+/// service watches. Whether that was asked.
+fn start_service() -> bool {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if var("DEV_SOCKET").is_some() || var("XDG_STATE_HOME").is_some() {
+        return false;
+    }
+    let installed = dev_socket::service_path().is_ok_and(|path| path.is_file());
+    if !installed {
+        return false;
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = var("HOME").and_then(|home| std::fs::metadata(home).ok()) else {
+            return false;
+        };
+        let target = format!("gui/{}/{}", uid.uid(), dev_socket::SERVICE_LABEL);
+        let mut command = Command::new("launchctl");
+        command.args(["kickstart", &target]);
+        command
+    } else {
+        let mut command = Command::new("systemctl");
+        command.args(["--user", "start", dev_socket::SERVICE_UNIT]);
+        command
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Starts dev-daemon in its own process group, detached from the editor's stdio;
+/// through its service where it is one.
 fn spawn_daemon() -> io::Result<()> {
+    if start_service() {
+        return Ok(());
+    }
     let sibling = std::env::current_exe()?.with_file_name("dev-daemon");
     let program = if sibling.is_file() {
         sibling

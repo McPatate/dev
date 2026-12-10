@@ -510,16 +510,7 @@ fn find_daemon_binary() -> Result<PathBuf> {
 }
 
 fn service_file_path() -> Result<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
-    if cfg!(target_os = "macos") {
-        Ok(home.join("Library/LaunchAgents/io.dev.daemon.plist"))
-    } else {
-        let cfg = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        Ok(cfg.join("systemd/user/dev-daemon.service"))
-    }
+    Ok(dev_socket::service_path()?)
 }
 
 fn render_service_file(daemon_bin: &Path) -> String {
