@@ -107,7 +107,8 @@ local function plural(n, word)
   return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
 end
 
---- The line of `node`: `safetensors · 4 files left`, `#412 · 3 of 9 viewed`; and whether
+--- The line of `node`: `safetensors · 4 files left`, `worktree-412 · 1 file left`, `#412 · 3 of 9
+--- viewed`; and whether
 --- nothing is left in it.
 local function node_text(node)
   local review = require("dev.review")
@@ -117,6 +118,8 @@ local function node_text(node)
     -- A session's worktree goes by the session.
     local session = node.tree.session
     name = type(session) == "table" and session.name or require("dev.workspace").tree_name(node.tree.path)
+    -- The checkout dev made of a PR, `pr-1033`, is told from the PR's own line.
+    name = name:gsub("^pr%-(%d+)$", "worktree-%1")
     if left == 0 then
       return name .. " · nothing to review", true
     end
