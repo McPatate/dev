@@ -708,6 +708,21 @@ async fn handle(
             poll::contexts_changed(daemon);
             merged
         }
+        "dev/pr/describe" => {
+            contexts::checks::describe(&github_pr_path(daemon, params).await?, parse(params)?)
+                .await?
+        }
+        "dev/pr/close" => {
+            let root = github_pr_path(daemon, params).await?;
+            let closed = contexts::checks::close(&root, parse(params)?).await?;
+            poll::learn(daemon).await;
+            poll::contexts_changed(daemon);
+            closed
+        }
+        "dev/pr/rerequest" => {
+            contexts::checks::rerequest(&github_pr_path(daemon, params).await?, parse(params)?)
+                .await?
+        }
         "dev/pr/rerun" => {
             contexts::checks::rerun(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }

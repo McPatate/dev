@@ -258,6 +258,100 @@ pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
     }
 }
 
+/// The PR `of` names, else that of the root's context or branch, as `gh` takes it.
+async fn named(root: &Path, of: &Of) -> Result<String, RpcError> {
+    Ok(match of.number {
+        Some(number) => number,
+        None => super::comments::pr_number(root).await?,
+    }
+    .to_string())
+}
+
+/// `dev/pr/describe`: what the PR says of itself: its title, its description,
+/// who opened it and where it is on GitHub.
+pub async fn describe(root: &Path, of: Of) -> Result<Value, RpcError> {
+    let number = named(root, &of).await?;
+    let repo = of.repo.or_else(|| super::comments::repo_of(root));
+    let pr: Value = Gh::new(root, repo.as_deref())
+        .json(&[
+            "pr",
+            "view",
+            &number,
+            "--json",
+            "number,title,body,author,url,baseRefName,headRefName,state,isDraft",
+        ])
+        .await?;
+    Ok(json!({
+        "number": pr["number"],
+        "title": pr["title"],
+        "body": pr["body"],
+        "author": pr["author"]["login"],
+        "url": pr["url"],
+        "base": pr["baseRefName"],
+        "branch": pr["headRefName"],
+        "state": pr["state"],
+        "draft": pr["isDraft"],
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct Close {
+    #[serde(flatten)]
+    of: Of,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `dev/pr/close`: closes the PR without merging it. Without `confirm`, nothing.
+pub async fn close(root: &Path, close: Close) -> Result<Value, RpcError> {
+    if !close.confirm {
+        return Err(RpcError::new(
+            "closing a PR changes it on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    let number = named(root, &close.of).await?;
+    let repo = close.of.repo.or_else(|| super::comments::repo_of(root));
+    Gh::new(root, repo.as_deref())
+        .text(&["pr", "close", &number])
+        .await?;
+    Ok(json!({ "closed": true }))
+}
+
+/// `dev/pr/rerequest`: asks again for the review of those who reviewed the PR
+/// already, its author aside: `{reviewers}`, their logins.
+pub async fn rerequest(root: &Path, of: Of) -> Result<Value, RpcError> {
+    let number = named(root, &of).await?;
+    let repo = of.repo.or_else(|| super::comments::repo_of(root));
+    let gh = Gh::new(root, repo.as_deref());
+    let pr: Value = gh
+        .json(&["pr", "view", &number, "--json", "latestReviews,author"])
+        .await?;
+    let author = pr["author"]["login"].as_str().unwrap_or_default();
+    let mut reviewers: Vec<&str> = pr["latestReviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|review| review["author"]["login"].as_str())
+        .filter(|login| *login != author && !login.is_empty())
+        .collect();
+    reviewers.sort_unstable();
+    reviewers.dedup();
+    if reviewers.is_empty() {
+        return Err(RpcError::new("nobody reviewed this PR yet"));
+    }
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/requested_reviewers");
+    let fields: Vec<String> = reviewers
+        .iter()
+        .map(|login| format!("reviewers[]={login}"))
+        .collect();
+    let mut args = vec!["api", "--method", "POST", endpoint.as_str()];
+    for field in &fields {
+        args.extend(["-f", field.as_str()]);
+    }
+    gh.text(&args).await?;
+    Ok(json!({ "reviewers": reviewers }))
+}
+
 /// The run of GitHub Actions a check's link leads to.
 fn run(url: &str) -> Option<u64> {
     let (_, rest) = url.split_once("/actions/runs/")?;

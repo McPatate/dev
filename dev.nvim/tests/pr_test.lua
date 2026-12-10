@@ -671,6 +671,44 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     return #received_any("dev/pr/rerun") == 1
   end, "run again")
   eq(12, received_any("dev/pr/rerun")[1].number)
+  -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
+  local shown_before = {}
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    shown_before[w] = api.nvim_win_get_buf(w)
+  end
+  api.nvim_feedkeys("K", "x", false)
+  wait(function()
+    return vim.fn.bufnr("dev://pr/acme/widget#12") > 0
+  end, "its description")
+  eq({
+    "# Add the widget",
+    "",
+    "#12 · open · me · feature into main",
+    "https://github.com/acme/widget/pull/12",
+    "",
+    "Why it is needed.",
+    "",
+    "- one",
+    "- two",
+  }, api.nvim_buf_get_lines(vim.fn.bufnr("dev://pr/acme/widget#12"), 0, -1, false))
+  for w, b in pairs(shown_before) do
+    if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) ~= b then
+      api.nvim_win_set_buf(w, b)
+    end
+  end
+  api.nvim_set_current_win(twin)
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys("gr", "x", false)
+  wait(function()
+    return #received_any("dev/pr/rerequest") == 1
+  end, "asked again")
+  answers["dev.confirm"] = { "close" }
+  api.nvim_feedkeys("X", "x", false)
+  wait(function()
+    return vim.iter(received_any("dev/pr/close")):any(function(p)
+      return p.number == 12 and p.confirm == true
+    end)
+  end, "closed once confirmed")
   api.nvim_win_set_cursor(twin, { line_of("   ▸ 2 passed or skipped"), 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   ok(line_of("     ✓ CI / lint") and line_of("     – docs"), "until asked: " .. vim.inspect(tree_lines()))

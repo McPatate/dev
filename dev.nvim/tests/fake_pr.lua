@@ -358,6 +358,31 @@ handlers["dev/pr/merge"] = function(s, p)
   return { merged = true, method = "squash" }
 end
 
+handlers["dev/pr/describe"] = function(_, p)
+  return {
+    number = p.number,
+    title = "Add the widget",
+    body = "Why it is needed.\r\n\r\n- one\n- two",
+    author = "me",
+    url = "https://github.com/acme/widget/pull/" .. p.number,
+    base = "main",
+    branch = "feature",
+    state = "OPEN",
+    draft = false,
+  }
+end
+
+handlers["dev/pr/close"] = function(_, p)
+  if not p.confirm then
+    return nil, "send confirm: true"
+  end
+  return { closed = true }
+end
+
+handlers["dev/pr/rerequest"] = function()
+  return { reviewers = { "alice", "bob" } }
+end
+
 handlers["dev/pr/rerun"] = function(s)
   s.rerun = (s.rerun or 0) + 1
   return { runs = 1 }

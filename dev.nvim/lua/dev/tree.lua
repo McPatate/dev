@@ -566,6 +566,32 @@ local function buffer()
     end
     require("dev.pr.checks").merge(node)
   end, "merge the PR on the line, once confirmed")
+  -- A key of the PR on the cursor line: `fn(node)` with it, else `hint` is told.
+  local function on_pr(lhs, hint, fn, desc)
+    map("n", lhs, function()
+      local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+      local node = row and row.node
+      if not (node and node.source == "pr" and node.link.pr) then
+        return require("dev.pr.util").notify(("%s %s: put the cursor on one"):format(lhs, hint))
+      end
+      fn(node)
+    end, desc)
+  end
+  on_pr("K", "shows what a PR says of itself", function(node)
+    require("dev.pr.actions").describe(node)
+  end, "show the title and description of the PR on the line")
+  on_pr("X", "closes a PR", function(node)
+    require("dev.pr.actions").close(node)
+  end, "close the PR on the line without merging it, once confirmed")
+  on_pr("gr", "asks a PR's reviewers again", function(node)
+    require("dev.pr.actions").rerequest(node)
+  end, "ask those who reviewed the PR on the line to review it again")
+  on_pr("S", "submits the review of a PR", function(node)
+    if not node.root then
+      return require("dev.pr.util").notify("open the PR first (<CR>): its review is written in its checkout")
+    end
+    require("dev.pr.submit").submit(node.root)
+  end, "submit the pending review of the PR on the line, once confirmed")
   map("n", "R", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local node = row and row.node
