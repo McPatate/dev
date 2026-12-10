@@ -253,11 +253,12 @@ fn ssh_of(name: &str, url: &str) -> Result<String> {
     Ok(host.to_owned())
 }
 
-/// What ssh runs on the peer to open the editor in `dir`: through a login
-/// shell, as the editor is where the user's profile puts it.
+/// What ssh runs on the peer to open the editor in `dir`: through the shell
+/// the user gets when logging in there, interactive too, as the editor is the
+/// one its startup files put first on the path.
 fn editor_in(dir: &str) -> String {
     let dir = dir.replace('\'', r"'\''");
-    format!(r#"cd '{dir}' && exec "${{SHELL:-sh}}" -lc 'exec nvim'"#)
+    format!(r#"cd '{dir}' && exec "${{SHELL:-sh}}" -lic 'exec nvim'"#)
 }
 
 /// `dev peer open`: the editor of the peer, over ssh, in a workspace of its
@@ -312,7 +313,7 @@ mod tests {
     fn the_editor_opens_in_the_workspace_s_directory() {
         assert_eq!(
             editor_in("/srv/it's here"),
-            r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lc 'exec nvim'"#
+            r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lic 'exec nvim'"#
         );
     }
 }
