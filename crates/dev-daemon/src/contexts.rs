@@ -68,6 +68,8 @@ struct Marker {
     base: Option<String>,
     /// The branch it made, which its removal deletes.
     branch: Option<String>,
+    /// The branch its PR is of: another one checked out there is not the PR's.
+    head: Option<String>,
     remote: Option<String>,
     /// `(remote, refspec)`
     fetch: Vec<(String, String)>,
@@ -87,6 +89,7 @@ impl Marker {
                 Some(("pr", number)) => marker.number = number.parse().ok(),
                 Some(("base", base)) => marker.base = Some(base.to_owned()),
                 Some(("branch", branch)) => marker.branch = Some(branch.to_owned()),
+                Some(("head", head)) => marker.head = Some(head.to_owned()),
                 Some(("remote", remote)) => marker.remote = Some(remote.to_owned()),
                 Some(("state", state)) => marker.state = Some(state.to_owned()),
                 Some(("draft", draft)) => marker.draft = draft.parse().ok(),
@@ -119,6 +122,9 @@ impl Marker {
         if let Some(branch) = &self.branch {
             line("branch", branch);
         }
+        if let Some(head) = &self.head {
+            line("head", head);
+        }
         if let Some(remote) = &self.remote {
             line("remote", remote);
         }
@@ -137,10 +143,29 @@ impl Marker {
         text
     }
 
-    /// Replaced at once: [`scan`] reads it meanwhile.
+    /// The branch the PR is of, as far as known: the one it was seen on, else
+    /// the one made for it.
+    fn pr_branch(&self) -> Option<&str> {
+        self.head.as_deref().or(self.branch.as_deref())
+    }
+
+    /// Replaced at once: [`scan`] reads it meanwhile. A PR it did not have
+    /// before is the PR of the branch checked out then.
     fn write(&self, admin: &Path) -> Result<()> {
+        let mut marker = self.clone();
+        if marker.number.is_some() && !marker.checkout {
+            let before = std::fs::read_to_string(admin.join(MARKER))
+                .ok()
+                .map(|text| Self::parse(&text));
+            let same = before.is_some_and(|before| before.number == marker.number);
+            if !same {
+                marker.head = checked_out_at(admin).or(marker.head);
+            } else if marker.head.is_none() && marker.branch.is_none() {
+                marker.head = checked_out_at(admin);
+            }
+        }
         let temporary = admin.join(format!("{MARKER}.tmp"));
-        std::fs::write(&temporary, self.text())?;
+        std::fs::write(&temporary, marker.text())?;
         Ok(std::fs::rename(&temporary, admin.join(MARKER))?)
     }
 
@@ -207,7 +232,17 @@ pub struct Context {
     pub base: Option<String>,
     /// The branch checked out, unless detached.
     pub branch: Option<String>,
+    /// Whether that branch is another than its PR's.
+    apart: bool,
     marker: Marker,
+}
+
+/// The branch checked out in the worktree whose git dir is `admin`.
+fn checked_out_at(admin: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(admin.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_owned)
 }
 
 impl Context {
@@ -216,18 +251,18 @@ impl Context {
         let marker = Marker::parse(&std::fs::read_to_string(admin.join(MARKER)).ok()?);
         let gitdir = std::fs::read_to_string(admin.join("gitdir")).ok()?;
         let path = Path::new(gitdir.trim()).parent()?.to_path_buf();
-        let branch = std::fs::read_to_string(admin.join("HEAD"))
-            .ok()
-            .and_then(|head| {
-                head.trim()
-                    .strip_prefix("ref: refs/heads/")
-                    .map(str::to_owned)
-            });
+        let branch = checked_out_at(admin);
+        // Another branch checked out there than its PR's has no PR of its own yet.
+        let apart = match (marker.pr_branch(), &branch) {
+            (Some(of_pr), Some(branch)) => of_pr != branch,
+            _ => false,
+        };
         Some(Self {
             path,
             admin: admin.to_path_buf(),
             repo: marker.repo.clone()?,
-            number: marker.number,
+            number: marker.number.filter(|_| !apart),
+            apart,
             base: marker.base.clone(),
             branch,
             marker,
@@ -241,11 +276,11 @@ impl Context {
 
     /// What its PR was last seen as: `OPEN`, `CLOSED` or `MERGED`.
     pub fn state(&self) -> Option<&str> {
-        self.marker.state.as_deref()
+        self.marker.state.as_deref().filter(|_| !self.apart)
     }
 
     pub fn draft(&self) -> Option<bool> {
-        self.marker.draft
+        self.marker.draft.filter(|_| !self.apart)
     }
 
     /// Whether it is a review checkout rather than a context.

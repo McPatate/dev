@@ -1950,6 +1950,33 @@ fn a_pr_merges_the_way_its_repository_allows_and_its_failed_jobs_run_again() {
 }
 
 #[test]
+fn another_branch_checked_out_in_a_pr_s_worktree_is_not_that_pr() {
+    let hub = Hub::new("ctx-apart");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let of = |client: &mut Client| client.call("dev/contexts", json!({}))["contexts"][0].clone();
+    let before = of(&mut client);
+    assert_eq!(
+        (&before["kind"], &before["number"]),
+        (&json!("pr"), &json!(1))
+    );
+    let branch = before["branch"].as_str().unwrap().to_owned();
+
+    hub.git(&one, &["checkout", "-q", "-b", "side"]);
+    let apart = of(&mut client);
+    assert_eq!(apart["branch"], "side");
+    assert_eq!(
+        (&apart["kind"], &apart["number"]),
+        (&json!("branch"), &Value::Null)
+    );
+    assert_eq!(apart["state"], Value::Null);
+
+    hub.git(&one, &["checkout", "-q", &branch]);
+    let back = of(&mut client);
+    assert_eq!((&back["kind"], &back["number"]), (&json!("pr"), &json!(1)));
+}
+
+#[test]
 fn removing_a_context_ends_what_the_daemon_holds_there() {
     let hub = Hub::new("ctx-release");
     let mut client = hub.client();
