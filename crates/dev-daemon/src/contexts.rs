@@ -1260,6 +1260,24 @@ async fn drop_context(clone: &Repo, path: &Path, marker: &Marker, force: bool) -
     Ok(())
 }
 
+/// What GitHub says of the PRs `numbers` of `repo`, in one query: under
+/// `pr<number>` each, its `state`, `isDraft` and `headRefOid`.
+pub async fn seen(daemon: &Daemon, repo: &str, numbers: &[u64]) -> Result<Value, RpcError> {
+    let (owner, name) = repo_name(repo)?;
+    let fields: String = numbers
+        .iter()
+        .map(|n| format!("pr{n}: pullRequest(number: {n}) {{ state isDraft headRefOid }} "))
+        .collect();
+    let query = format!(
+        "query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
+    );
+    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+    let answer: Value = Gh::new(&daemon.data, None)
+        .json(&["api", "graphql", "-F", &owner, "-F", &name, "-f", &query])
+        .await?;
+    Ok(answer["data"]["repository"].clone())
+}
+
 /// `dev/context/sweep`: removes the contexts of merged or closed PRs that hold
 /// no work of their own, with one `gh` query per repository; tells why the
 /// others are kept. Branch contexts, whose PR does not exist, are left alone.
@@ -1276,20 +1294,8 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
     let mut removed = Vec::new();
     let mut kept = Vec::new();
     for (repo, contexts) in by_repo {
-        let (owner, name) = repo_name(&repo)?;
-        let fields: String = contexts
-            .iter()
-            .map(|(n, _)| {
-                format!("pr{n}: pullRequest(number: {n}) {{ state isDraft headRefOid }} ")
-            })
-            .collect();
-        let query = format!(
-            "query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields}}} }}"
-        );
-        let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
-        let answer: Value = Gh::new(&daemon.data, None)
-            .json(&["api", "graphql", "-F", &owner, "-F", &name, "-f", &query])
-            .await?;
+        let numbers: Vec<u64> = contexts.iter().map(|(n, _)| *n).collect();
+        let seen = seen(daemon, &repo, &numbers).await?;
         let Some(first) = contexts.first() else {
             continue;
         };
@@ -1303,7 +1309,7 @@ pub async fn sweep(daemon: &Daemon) -> Result<Value, RpcError> {
                 }
                 entry
             };
-            let pr = &answer["data"]["repository"][format!("pr{number}")];
+            let pr = &seen[format!("pr{number}")];
             context.saw(pr["state"].as_str(), pr["isDraft"].as_bool());
             let state = pr["state"].as_str().unwrap_or_default();
             if !matches!(state, "MERGED" | "CLOSED") {

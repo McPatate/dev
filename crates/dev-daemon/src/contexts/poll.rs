@@ -296,7 +296,8 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
         changed
     };
     let linked = crate::workspaces::link::prs(daemon);
-    let told = (marked || linked) && contexts_changed(daemon);
+    let settled = crate::workspaces::link::settle(daemon).await;
+    let told = (marked || linked || settled) && contexts_changed(daemon);
     let result = decorated(daemon).unwrap_or_default();
     if changed && !told {
         github.broadcast(result.clone());

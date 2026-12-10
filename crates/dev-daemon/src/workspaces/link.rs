@@ -7,7 +7,7 @@
 //! PR list knows gets that PR. A stack holds work only: never the default
 //! branch, never a branch with no commit beyond its base.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -589,6 +589,107 @@ pub fn prs(daemon: &Daemon) -> bool {
         }
         changed
     })
+}
+
+/// Learns what became of the stacks' PRs the list of open ones no longer has,
+/// then tidies up after those that were merged or closed: unless its branch
+/// is the one checked out in its tree, such a PR leaves the stack, and the
+/// checkout made for its review goes. Whether that changed any. One query
+/// per repository that has such PRs.
+pub async fn settle(daemon: &Daemon) -> bool {
+    let listed = poll::cached(daemon).unwrap_or_default();
+    let open = |repo: &str, number: u64| {
+        listed.iter().any(|pr| {
+            pr["number"].as_u64() == Some(number)
+                && pr["repo"]
+                    .as_str()
+                    .is_some_and(|r| contexts::same_repo(r, repo))
+        })
+    };
+    let done = |link: &Link| matches!(link.state.as_deref(), Some("MERGED" | "CLOSED"));
+    let mut unknown: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut heads: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let trees: Vec<TreeMeta> = daemon
+        .workspaces
+        .list()
+        .iter()
+        .flat_map(|w| w.trees.clone())
+        .collect();
+    for tree in &trees {
+        let Some(repo) = &tree.repo else {
+            continue;
+        };
+        for link in &tree.stack {
+            let Some(number) = link.pr else {
+                continue;
+            };
+            if !done(link) && !open(repo, number) {
+                unknown.entry(repo.to_lowercase()).or_default().push(number);
+            }
+        }
+        if tree.stack.iter().any(|link| link.pr.is_some()) {
+            heads.insert(tree.path.clone(), current(&tree.path).await);
+        }
+    }
+    let mut seen: HashMap<(String, u64), Value> = HashMap::new();
+    for (repo, mut numbers) in unknown {
+        numbers.sort_unstable();
+        numbers.dedup();
+        match contexts::seen(daemon, &repo, &numbers).await {
+            Ok(found) => {
+                for number in numbers {
+                    seen.insert((repo.clone(), number), found[format!("pr{number}")].clone());
+                }
+            }
+            Err(error) => tracing::debug!("the PRs of {repo} were not asked: {}", error.message),
+        }
+    }
+    let mut gone: Vec<(String, u64)> = Vec::new();
+    let changed = daemon.workspaces.update(|list| {
+        let mut changed = false;
+        for tree in list.iter_mut().flat_map(|w| w.trees.iter_mut()) {
+            let Some(repo) = tree.repo.clone() else {
+                continue;
+            };
+            for link in &mut tree.stack {
+                let found = link.pr.and_then(|n| seen.get(&(repo.to_lowercase(), n)));
+                if let Some(state) = found.and_then(|pr| pr["state"].as_str()) {
+                    let before = link.clone();
+                    link.state = Some(state.to_owned());
+                    link.draft = found.and_then(|pr| pr["isDraft"].as_bool()).or(link.draft);
+                    changed |= *link != before;
+                }
+            }
+            let Some(head) = heads.get(&tree.path) else {
+                continue;
+            };
+            let before = tree.stack.len();
+            tree.stack.retain(|link| {
+                let leaves =
+                    link.pr.is_some() && done(link) && head.as_deref() != Some(&link.branch);
+                if let (true, Some(number)) = (leaves, link.pr) {
+                    gone.push((repo.clone(), number));
+                }
+                !leaves
+            });
+            changed |= tree.stack.len() != before;
+        }
+        changed
+    });
+    for (repo, number) in gone {
+        let checkout = contexts::checkouts(&daemon.data)
+            .into_iter()
+            .find(|c| c.number == Some(number) && contexts::same_repo(&c.repo, &repo));
+        if let Some(checkout) = checkout
+            && let Err(error) = contexts::release_checkout(daemon, &checkout.path, false).await
+        {
+            tracing::debug!(
+                "the review checkout of {repo}#{number} stays: {}",
+                error.message
+            );
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

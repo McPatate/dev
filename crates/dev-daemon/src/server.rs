@@ -675,6 +675,8 @@ async fn handle(
         "dev/pr/merge" => {
             let root = github_pr_path(daemon, params).await?;
             let merged = contexts::checks::merge(&root, parse(params)?).await?;
+            // What the merge leaves behind is tidied up at once.
+            poll::learn(daemon).await;
             poll::contexts_changed(daemon);
             merged
         }

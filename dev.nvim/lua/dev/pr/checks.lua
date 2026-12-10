@@ -107,8 +107,9 @@ function M.summary(s)
   if #parts == 0 and s.counts.passed > 0 then
     parts[1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
   end
-  -- As GitHub's merge button: lit when it would merge, dark until then.
-  if s.merge then
+  -- As GitHub's merge button: lit when it would merge, dark until then; gone once it is over.
+  local over = s.merge and (val(s.merge.why) == "merged" or val(s.merge.why) == "closed")
+  if s.merge and not over then
     parts[#parts + 1] = val(s.merge.ready) and { " ◆ merge", "DevCheckPassed" } or { " ◇ merge", "DevTreeGone" }
   end
   return parts
@@ -122,6 +123,9 @@ function M.merge_line(s)
     return nil
   end
   local why = val(m.why) or ""
+  if why == "merged" or why == "closed" then
+    return why, "DevTreeGone"
+  end
   if val(m.ready) then
     return "◆ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
   end

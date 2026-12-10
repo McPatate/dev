@@ -2103,6 +2103,45 @@ fn an_agent_sees_its_workspace_adds_a_tree_for_other_work_and_opens_its_pr() {
 }
 
 #[test]
+fn a_merged_pr_is_told_and_leaves_the_stack_once_its_branch_is_not_checked_out() {
+    let hub = Hub::new("ctx-settle");
+    let mut client = hub.client();
+    let seven = found("acme/widget", 7, "Topic", "me", "2026-12-01T10:00:00Z");
+    hub.answer("search", &search(vec![seven], vec![], vec![]));
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "branch-7" }),
+    );
+    let tree = PathBuf::from(made["trees"][0]["path"].as_str().unwrap());
+    let links = |client: &mut Client| workspace_named(client, "w")["trees"][0]["stack"].clone();
+    assert_eq!(links(&mut client)[0]["pr"], 7);
+
+    // Merged, it is no longer among the open ones: GitHub is asked what became of it.
+    hub.answer("search", &search(vec![], vec![], vec![]));
+    let merged =
+        json!({ "data": { "repository": { "pr7": { "state": "MERGED", "isDraft": false } } } });
+    hub.answer("graphql", &merged);
+    client.call("dev/prs", json!({ "refresh": true }));
+    let stack = links(&mut client);
+    assert_eq!(
+        (&stack[0]["pr"], &stack[0]["state"]),
+        (&json!(7), &json!("MERGED"))
+    );
+
+    // Its branch left for another, it has nothing more to show.
+    hub.git(&tree, &["checkout", "-q", "-b", "next"]);
+    client.call("dev/prs", json!({ "refresh": true }));
+    let stack = links(&mut client);
+    let branches: Vec<&str> = stack
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|link| link["branch"].as_str())
+        .collect();
+    assert!(!branches.contains(&"branch-7"), "{stack}");
+}
+
+#[test]
 fn removing_a_context_ends_what_the_daemon_holds_there() {
     let hub = Hub::new("ctx-release");
     let mut client = hub.client();
