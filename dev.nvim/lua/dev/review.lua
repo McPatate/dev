@@ -746,14 +746,14 @@ local function position()
   return p.fi, start
 end
 
---- The header of entry `e` at the end of line `row` of window `win`, `review 3/12 · hunk 2/5 ·
+--- The header of entry `e` at the end of line `row` of window `win`, `hunk 2/5 · review 3/12 ·
 --- <origin>` (`PR #12 · 3/12 · ...` for a PR): the task or subject of its origin cut to what
 --- fits after the code there.
 local function header_text(e, win, row)
   local slot = review.walk and review.walk.by_path[e.file.path]
   local text = ("hunk %d/%d"):format(e.k, #e.file.hunks)
   if slot then
-    text = ("%s · %s"):format(place(review, slot.n), text)
+    text = ("%s · %s"):format(text, place(review, slot.n))
   end
   local info = vim.fn.getwininfo(win)[1]
   local line = api.nvim_buf_get_lines(api.nvim_win_get_buf(win), row - 1, row, false)[1] or ""
