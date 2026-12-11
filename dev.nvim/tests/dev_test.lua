@@ -4388,6 +4388,33 @@ test("<leader>aD toggles the inline diffs of every hunk of the file, which follo
   set_review(0)
 end)
 
+test("the lines deleted at the end of a file are scrolled into view with their diff", function()
+  vim.api.nvim_set_current_win(main_win)
+  local kept = {}
+  for i = 1, 60 do
+    kept[i] = "k" .. i
+  end
+  local after = table.concat(kept, "\n") .. "\n"
+  new_review({
+    { path = "src/e.lua", status = "M", before = after .. "gone1\ngone2\n", after = after, origins = { rework }, lines = {} },
+  }, e_file, after)
+  local function hidden()
+    local shown = vim.api.nvim_win_text_height(0, { start_row = vim.fn.line("w0") - 1 }).all
+    return shown - vim.api.nvim_win_get_height(0)
+  end
+  vim.api.nvim_win_set_cursor(0, { 60, 0 })
+  vim.cmd("normal! zb")
+  vim.api.nvim_feedkeys(vim.keycode("\\ad"), "x", false)
+  eq({ "gone1", "gone2" }, vim.tbl_map(function(l)
+    return l[3]
+  end, virt_lines("DevReviewDelete")))
+  ok(hidden() <= 0, "under the last line, in the window")
+  eq(60, vim.api.nvim_win_get_cursor(0)[1], "the cursor stays")
+  vim.cmd("DevReviewDiff!")
+  vim.cmd("silent edit!")
+  set_review(0)
+end)
+
 test("the inline diffs of a file reloaded shorter while hidden are computed again, not drawn at old rows", function()
   vim.api.nvim_set_current_win(main_win)
   local a, b = root .. "/src/ra.lua", root .. "/src/rb.lua"

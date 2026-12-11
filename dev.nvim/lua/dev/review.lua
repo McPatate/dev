@@ -229,10 +229,36 @@ local function draw()
   end
 end
 
---- Scrolls the virtual lines of `s` above the first line into view when that line is at the top.
+--- Scrolls the virtual lines of `s` into view where the window would not show them: those
+--- above the first line when it is at the top, those below a line when they fall under the
+--- window's last row, as do the ones of a deletion at the end of the file, which no cursor
+--- move reaches.
 local function reveal(s)
-  if s.above and s.anchor == 1 and api.nvim_get_current_buf() == s.buf and vim.fn.line("w0") == 1 then
-    vim.fn.winrestview({ topline = 1, topfill = api.nvim_win_get_height(0) })
+  if api.nvim_get_current_buf() ~= s.buf or #s.lines == 0 then
+    return
+  end
+  if s.above then
+    if s.anchor == 1 and vim.fn.line("w0") == 1 then
+      vim.fn.winrestview({ topline = 1, topfill = api.nvim_win_get_height(0) })
+    end
+    return
+  end
+  local height, first = api.nvim_win_get_height(0), vim.fn.line("w0")
+  local anchor = math.min(s.anchor, api.nvim_buf_line_count(s.buf))
+  if anchor > vim.fn.line("w$") then
+    return
+  end
+  -- The cursor's line stays in the window.
+  local top, last = first, math.min(anchor, api.nvim_win_get_cursor(0)[1])
+  while top < last do
+    local shown = api.nvim_win_text_height(0, { start_row = top - 1, end_row = anchor - 1 }).all
+    if shown + #s.lines <= height then
+      break
+    end
+    top = top + 1
+  end
+  if top ~= first then
+    vim.fn.winrestview({ topline = top })
   end
 end
 
@@ -855,6 +881,11 @@ local function jump(i)
   header =
     { buf = buf, row = anchor, win = win, file = e.file, text = header_text(e, win, anchor), autocmds = autocmds }
   draw()
+  for _, d in ipairs(diffs) do
+    if d.entry.file == e.file and d.entry.start == e.start then
+      reveal(d)
+    end
+  end
   if unseen(e.file, e.hunk) then
     local f = e.file
     reattribute(review, f, function()
