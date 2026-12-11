@@ -354,6 +354,7 @@ impl Hub {
              'api repos/'*'/actions/jobs/'*) k=job ;;\n\
              'run view --job '*) k=joblog ;;\n\
              *'viewerViewedState'*) k=viewed-files ;;\n\
+             *diffHunk*) k=conversation ;;\n\
              *'FileAsViewed('*) k=ticked ;;\n\
              *'search(query'*) k=search ;;\n\
              *'-f threads=t1'*) k=threads-2 ;;\n\
@@ -3140,4 +3141,75 @@ fn contexts_are_workspaces_of_their_own_and_workspaces_outlive_the_daemon() {
             .iter()
             .any(|e| e["note"] == "hello")
     );
+}
+
+#[test]
+fn a_pr_is_described_with_what_was_said_of_it_in_the_order_of_time() {
+    let hub = Hub::new("ctx-conversation");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let said = |who: &str, at: &str, body: &str| json!({ "author": { "login": who }, "createdAt": at, "body": body });
+    let thread = |id: &str, review: &str, at: &str, resolved: bool| {
+        let mut first = said("bob", at, "why?");
+        first["diffHunk"] = "@@ -1,6 +1,6 @@\n a\n b\n c\n-d\n+e".into();
+        first["pullRequestReview"] = json!({ "id": review });
+        json!({ "id": id, "path": "src/lib.rs", "line": 5, "startLine": 3, "originalLine": 5,
+                "isResolved": resolved, "isOutdated": false,
+                "comments": { "nodes": [first, said("alice", "2026-01-04T00:00:00Z", "because")] } })
+    };
+    hub.answer(
+        "conversation",
+        &json!({ "data": { "repository": { "pullRequest": {
+            "number": 1, "title": "Add it", "body": "What it does.", "url": "https://github.com/acme/widget/pull/1",
+            "state": "OPEN", "isDraft": false, "baseRefName": "main", "headRefName": "feature",
+            "createdAt": "2026-01-01T00:00:00Z", "author": { "login": "alice" },
+            "comments": { "pageInfo": { "hasNextPage": false },
+                          "nodes": [said("carol", "2026-01-03T00:00:00Z", "nice")] },
+            "reviews": { "pageInfo": { "hasNextPage": false }, "nodes": [
+                { "id": "R1", "author": { "login": "bob" }, "state": "CHANGES_REQUESTED", "body": "",
+                  "submittedAt": "2026-01-02T00:00:00Z" },
+                { "id": "R2", "author": { "login": "alice" }, "state": "COMMENTED", "body": "",
+                  "submittedAt": "2026-01-04T00:00:00Z" },
+                { "id": "R3", "author": { "login": "dave" }, "state": "PENDING", "body": "",
+                  "submittedAt": null },
+            ] },
+            "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": [
+                thread("T1", "R1", "2026-01-02T00:00:00Z", true),
+                thread("T2", "R3", "2026-01-05T00:00:00Z", false),
+            ] },
+        } } } }),
+    );
+    let pr = client.call("dev/pr/describe", json!({ "root": root }));
+    assert_eq!(
+        (&pr["title"], &pr["author"], &pr["truncated"]),
+        (&json!("Add it"), &json!("alice"), &json!(false))
+    );
+    let entries = pr["entries"].as_array().unwrap();
+    let kinds: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["kind"].as_str().unwrap(),
+                entry["author"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // The review that only replied is not listed; the thread of an unlisted review stands alone.
+    assert_eq!(
+        kinds,
+        [("review", "bob"), ("comment", "carol"), ("thread", "bob")]
+    );
+    let opened = &entries[0]["threads"][0];
+    assert_eq!(
+        (
+            &opened["path"],
+            &opened["start_line"],
+            &opened["line"],
+            &opened["resolved"]
+        ),
+        (&json!("src/lib.rs"), &json!(3), &json!(5), &json!(true))
+    );
+    assert_eq!(opened["hunk"], json!([" b", " c", "-d", "+e"]));
+    assert_eq!(opened["comments"][1]["body"], "because");
 }

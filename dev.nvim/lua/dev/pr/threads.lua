@@ -916,6 +916,28 @@ local function go_to(root, t)
   end)
 end
 
+--- Goes to thread `id` of the PR of `root`: its line in its file, with its conversation open;
+--- an outdated one opens its conversation alone. False when `root` has no such thread, as
+--- when it is on another PR.
+function M.go(root, id, cb)
+  M.ensure(root, function(s)
+    local found
+    for _, t in ipairs(s.threads or {}) do
+      if t.id == id then
+        found = t
+      end
+    end
+    if not found then
+      return cb(false)
+    end
+    cb(true)
+    if val(found.outdated) or not tonumber(val(found.line)) then
+      return M.show(root, { found }, {})
+    end
+    go_to(root, found)
+  end)
+end
+
 --- Lists every thread of the PR of the current context to jump to; an outdated one opens its
 --- conversation.
 function M.list()

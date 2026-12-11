@@ -30,37 +30,189 @@ local function ask(node, method, extra, cb)
   end, true)
 end
 
---- Shows what the PR of `node` says of itself, its title and description, in a buffer.
-function M.describe(node)
-  ask(node, "dev/pr/describe", nil, function(pr)
-    local state = val(pr.draft) and "draft" or tostring(val(pr.state) or ""):lower()
-    local lines = {
-      ("# %s"):format(val(pr.title) or ""),
-      "",
-      ("#%s · %s · %s · %s into %s"):format(
-        val(pr.number) or node.link.pr,
-        state,
-        val(pr.author) or "?",
-        val(pr.branch) or "?",
-        val(pr.base) or "?"
-      ),
-      val(pr.url) or "",
-      "",
-    }
-    local body = (val(pr.body) or ""):gsub("\r", "")
-    vim.list_extend(lines, vim.split(body, "\n", { plain = true }))
-    local name = ("dev://pr/%s#%s"):format(node.repo or "", node.link.pr)
-    local buf = vim.fn.bufnr(name)
-    if buf < 0 then
-      buf = api.nvim_create_buf(false, true)
-      api.nvim_buf_set_name(buf, name)
-      vim.bo[buf].buftype, vim.bo[buf].bufhidden, vim.bo[buf].swapfile = "nofile", "wipe", false
-      vim.bo[buf].filetype = "markdown"
+local STATES = { APPROVED = "approved", CHANGES_REQUESTED = "changes requested", COMMENTED = "commented", DISMISSED = "dismissed" }
+
+local function day(at)
+  return tostring(val(at) or ""):sub(1, 10)
+end
+
+local function body_of(text)
+  local body = vim.trim((val(text) or ""):gsub("\r", ""))
+  return body == "" and {} or vim.split(body, "\n", { plain = true })
+end
+
+--- The lines of the conversation of `pr` and what lies on them: `marks[row]` is the thread
+--- whose header row `row` is. A resolved thread is its header alone unless `open[id]`.
+local function conversation(pr, number, open)
+  local state = val(pr.draft) and "draft" or tostring(val(pr.state) or ""):lower()
+  local lines = {
+    ("# %s"):format(val(pr.title) or ""),
+    "",
+    ("#%s · %s · %s · %s into %s"):format(
+      val(pr.number) or number,
+      state,
+      val(pr.author) or "?",
+      val(pr.branch) or "?",
+      val(pr.base) or "?"
+    ),
+    val(pr.url) or "",
+    "",
+  }
+  local marks = {}
+  vim.list_extend(lines, body_of(pr.body))
+  local function add(more)
+    vim.list_extend(lines, more)
+  end
+  local function thread(t)
+    local line, start = tonumber(val(t.line)), tonumber(val(t.start_line))
+    local at = not line and t.path
+      or start and ("%s:L%d-%d"):format(t.path, start, line)
+      or ("%s:L%d"):format(t.path, line)
+    local tags = {}
+    if val(t.resolved) then
+      tags[#tags + 1] = "resolved"
     end
-    vim.bo[buf].modifiable = true
-    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.bo[buf].modifiable = false
-    require("dev.panel").show_in_editor(buf)
+    if val(t.outdated) then
+      tags[#tags + 1] = "outdated"
+    end
+    local folded = val(t.resolved) and not open[t.id]
+    if folded then
+      tags[#tags + 1] = ("%d comment%s"):format(#t.comments, #t.comments == 1 and "" or "s")
+    end
+    add({ "", ("### thread · %s · %s%s"):format(at, t.author, #tags > 0 and " · " .. table.concat(tags, ", ") or "") })
+    marks[#lines] = t
+    if folded then
+      return
+    end
+    if #(val(t.hunk) or {}) > 0 then
+      add({ "```diff" })
+      add(t.hunk)
+      add({ "```" })
+    end
+    for _, c in ipairs(t.comments) do
+      add({ ("**%s** · %s"):format(c.author, day(c.at)) })
+      add(body_of(c.body))
+      add({ "" })
+    end
+    lines[#lines] = nil
+  end
+  for _, e in ipairs(val(pr.entries) or {}) do
+    if e.kind == "thread" then
+      thread(e)
+    elseif e.kind == "review" then
+      local said = STATES[val(e.state)] or tostring(val(e.state) or ""):lower()
+      add({ "", ("## review · %s · %s · %s"):format(e.author, said, day(e.at)) })
+      add(body_of(e.body))
+      for _, t in ipairs(val(e.threads) or {}) do
+        thread(t)
+      end
+    else
+      add({ "", ("## comment · %s · %s"):format(e.author, day(e.at)) })
+      add(body_of(e.body))
+    end
+  end
+  if val(pr.truncated) then
+    add({ "", "_GitHub has more than is shown here._" })
+  end
+  return lines, marks
+end
+
+--- Shows the PR of `node` in a float, the cursor in it: what it says of itself, then what was
+--- said of it in the order of time, the threads a review opened under it. `<CR>` on a
+--- thread goes to its line with its conversation open, `<Tab>` opens or folds it (a resolved
+--- one starts folded), `gx` opens the PR in the browser, `q` closes.
+function M.describe(node)
+  local root = target(node)
+  ask(node, "dev/pr/describe", nil, function(pr)
+    local name = ("dev://pr/%s#%s"):format(node.repo or "", node.link.pr)
+    local old = vim.fn.bufnr(name)
+    if old > 0 then
+      api.nvim_buf_delete(old, { force = true })
+    end
+    local buf = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_name(buf, name)
+    vim.bo[buf].buftype, vim.bo[buf].bufhidden, vim.bo[buf].swapfile = "nofile", "wipe", false
+    vim.bo[buf].filetype = "markdown"
+    pcall(vim.treesitter.start, buf, "markdown")
+    local open, marks = {}, {}
+    local function render()
+      local lines
+      lines, marks = conversation(pr, node.link.pr, open)
+      vim.bo[buf].modifiable = true
+      api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      vim.bo[buf].modifiable = false
+      return #lines
+    end
+    local count = render()
+    local width = math.min(100, vim.o.columns - 8)
+    local height = math.max(1, math.min(count + 2, vim.o.lines - 6))
+    local win = api.nvim_open_win(buf, true, {
+      relative = "editor",
+      row = math.floor((vim.o.lines - height) / 2) - 1,
+      col = math.floor((vim.o.columns - width) / 2),
+      width = width,
+      height = height,
+      border = vim.o.winborder == "" and "rounded" or nil,
+      title = (" PR #%s "):format(node.link.pr),
+      title_pos = "center",
+    })
+    for option, value in pairs({
+      wrap = true,
+      linebreak = true,
+      conceallevel = 2,
+      number = false,
+      relativenumber = false,
+      signcolumn = "no",
+      foldcolumn = "0",
+      statuscolumn = "",
+      spell = false,
+      winfixbuf = true,
+    }) do
+      api.nvim_set_option_value(option, value, { scope = "local", win = win })
+    end
+    local function close()
+      if api.nvim_win_is_valid(win) then
+        api.nvim_win_close(win, true)
+      end
+    end
+    local function map(lhs, fn, desc)
+      vim.keymap.set("n", lhs, fn, { buf = buf, nowait = true, desc = "dev: " .. desc })
+    end
+    local function on_thread(what, fn)
+      local t = marks[api.nvim_win_get_cursor(win)[1]]
+      if not t then
+        return util.notify(what .. ": put the cursor on a thread's line")
+      end
+      fn(t)
+    end
+    map("q", close, "close")
+    map("<Esc>", close, "close")
+    map("gx", function()
+      if val(pr.url) then
+        vim.ui.open(pr.url)
+      end
+    end, "open the PR in the browser")
+    map("<Tab>", function()
+      on_thread("<Tab> opens or folds a thread", function(t)
+        if not val(t.resolved) then
+          return
+        end
+        open[t.id] = not open[t.id] or nil
+        local row = api.nvim_win_get_cursor(win)[1]
+        render()
+        api.nvim_win_set_cursor(win, { row, 0 })
+      end)
+    end, "open or fold the resolved thread on the line")
+    map("<CR>", function()
+      on_thread("<CR> goes to a thread", function(t)
+        require("dev.pr.threads").go(root, t.id, function(found)
+          if found then
+            return close()
+          end
+          util.notify("this PR is not the one checked out here: its threads are answered from its own tree")
+        end)
+      end)
+    end, "go to the thread on the line, its conversation open")
   end)
 end
 

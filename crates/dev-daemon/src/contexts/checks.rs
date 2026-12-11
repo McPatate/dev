@@ -267,30 +267,149 @@ async fn named(root: &Path, of: &Of) -> Result<String, RpcError> {
     .to_string())
 }
 
-/// `dev/pr/describe`: what the PR says of itself: its title, its description,
-/// who opened it and where it is on GitHub.
+const CONVERSATION: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+    number title body url state isDraft baseRefName headRefName createdAt author { login } \
+    comments(first: 100) { pageInfo { hasNextPage } \
+    nodes { author { login } body createdAt } } \
+    reviews(first: 100) { pageInfo { hasNextPage } \
+    nodes { id author { login } state body submittedAt } } \
+    reviewThreads(first: 100) { pageInfo { hasNextPage } \
+    nodes { id path line startLine originalLine isResolved isOutdated \
+    comments(first: 50) { nodes { author { login } body createdAt diffHunk \
+    pullRequestReview { id } } } } } } } }";
+
+/// The lines of a thread's diff hunk shown above it: its last ones.
+const HUNK: usize = 4;
+
+/// `dev/pr/describe`: what the PR says of itself (its title, its description,
+/// who opened it and where it is on GitHub) and what was said of it, as
+/// `entries` in the order of time: a `comment`, a `review` with the threads it
+/// opened, or a `thread` of a review that is not listed. `truncated` when
+/// GitHub has more than the first hundred of a sort.
 pub async fn describe(root: &Path, of: Of) -> Result<Value, RpcError> {
     let number = named(root, &of).await?;
     let repo = of.repo.or_else(|| super::comments::repo_of(root));
-    let pr: Value = Gh::new(root, repo.as_deref())
+    let answer: Value = Gh::new(root, repo.as_deref())
         .json(&[
-            "pr",
-            "view",
-            &number,
-            "--json",
-            "number,title,body,author,url,baseRefName,headRefName,state,isDraft",
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-F",
+            &format!("number={number}"),
+            "-f",
+            &format!("query={CONVERSATION}"),
         ])
         .await?;
+    let pr = &answer["data"]["repository"]["pullRequest"];
+    if pr.is_null() {
+        return Err(RpcError::new(format!(
+            "GitHub has no PR #{number} in this repository"
+        )));
+    }
+    let login = |author: &Value| author["login"].as_str().unwrap_or("ghost").to_owned();
+    let nodes = |field: &str| pr[field]["nodes"].as_array().cloned().unwrap_or_default();
+    let truncated = ["comments", "reviews", "reviewThreads"]
+        .iter()
+        .any(|field| pr[*field]["pageInfo"]["hasNextPage"] == true);
+
+    let mut entries: Vec<Value> = nodes("comments")
+        .iter()
+        .map(|comment| {
+            json!({
+                "kind": "comment",
+                "author": login(&comment["author"]),
+                "at": comment["createdAt"],
+                "body": comment["body"],
+            })
+        })
+        .collect();
+    let mut reviews: Vec<(String, Value, Vec<Value>)> = nodes("reviews")
+        .iter()
+        .filter(|review| review["state"] != "PENDING")
+        .map(|review| {
+            let entry = json!({
+                "kind": "review",
+                "author": login(&review["author"]),
+                "at": review["submittedAt"],
+                "state": review["state"],
+                "body": review["body"],
+            });
+            let id = review["id"].as_str().unwrap_or_default().to_owned();
+            (id, entry, Vec::new())
+        })
+        .collect();
+    for thread in nodes("reviewThreads") {
+        let comments = thread["comments"]["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let Some(first) = comments.first() else {
+            continue;
+        };
+        let hunk: Vec<&str> = first["diffHunk"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .collect();
+        let mut entry = json!({
+            "kind": "thread",
+            "id": thread["id"],
+            "path": thread["path"],
+            "line": if thread["line"].is_null() { &thread["originalLine"] } else { &thread["line"] },
+            "resolved": thread["isResolved"],
+            "outdated": thread["isOutdated"],
+            "author": login(&first["author"]),
+            "at": first["createdAt"],
+            "hunk": hunk[hunk.len().saturating_sub(HUNK)..],
+            "comments": comments
+                .iter()
+                .map(|comment| {
+                    json!({
+                        "author": login(&comment["author"]),
+                        "at": comment["createdAt"],
+                        "body": comment["body"],
+                    })
+                })
+                .collect::<Vec<_>>(),
+        });
+        if let (Some(start), Some(line)) = (thread["startLine"].as_u64(), thread["line"].as_u64())
+            && start < line
+        {
+            entry["start_line"] = start.into();
+        }
+        let of = first["pullRequestReview"]["id"].as_str();
+        match reviews.iter_mut().find(|(id, ..)| Some(id.as_str()) == of) {
+            Some((.., threads)) => threads.push(entry),
+            None => entries.push(entry),
+        }
+    }
+    // A review that says nothing, opens no thread and is a mere comment adds nothing.
+    entries.extend(reviews.into_iter().filter_map(|(_, mut entry, threads)| {
+        let said = entry["body"].as_str().is_some_and(|body| !body.is_empty());
+        if !said && threads.is_empty() && entry["state"] == "COMMENTED" {
+            return None;
+        }
+        entry["threads"] = threads.into();
+        Some(entry)
+    }));
+    entries.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
     Ok(json!({
         "number": pr["number"],
         "title": pr["title"],
         "body": pr["body"],
-        "author": pr["author"]["login"],
+        "author": login(&pr["author"]),
+        "created": pr["createdAt"],
         "url": pr["url"],
         "base": pr["baseRefName"],
         "branch": pr["headRefName"],
         "state": pr["state"],
         "draft": pr["isDraft"],
+        "entries": entries,
+        "truncated": truncated,
     }))
 }
 
