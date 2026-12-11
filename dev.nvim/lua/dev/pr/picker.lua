@@ -347,6 +347,33 @@ local function switch_to(path)
   context.switch(path)
 end
 
+--- Asks which host a new workspace named `name` is made on when a peer is reachable, then
+--- `cb(host)`: nil for this one.
+local function host_of(name, cb)
+  context.request("dev/peers", {}, function(err, res)
+    local hosts = { {} }
+    for _, p in ipairs(not err and res and val(res.peers) or {}) do
+      if p.state == "connected" then
+        hosts[#hosts + 1] = { name = p.name }
+      end
+    end
+    if #hosts == 1 then
+      return cb(nil)
+    end
+    require("dev.sessions").choose(hosts, {
+      prompt = ("dev new workspace %s: on> "):format(name),
+      kind = "dev.workspace.host",
+      format_item = function(h)
+        return h.name or "this host"
+      end,
+    }, function(h)
+      if h then
+        cb(h.name)
+      end
+    end)
+  end, true)
+end
+
 function M.new_workspace()
   if not ws().can() then
     return
@@ -355,71 +382,88 @@ function M.new_workspace()
     if not name then
       return
     end
-    local kinds = {
-      { "empty", "empty, trees added later" },
-      { "branch", "with a repository's branch…" },
-      { "pr", "with a PR…" },
-      { "adopt", "adopting a folder…" },
-      { "adopt_children", "adopting a folder of clones, each a tree…" },
-    }
-    require("dev.sessions").choose(kinds, {
-      prompt = ("dev new workspace %s> "):format(name),
-      kind = "dev.workspace.new",
-      format_item = function(k)
-        return k[2]
-      end,
-    }, function(k)
-      if not k then
-        return
-      end
-      local function create(params)
-        params.name = name
-        util.notify(("making the workspace %s…"):format(name))
-        context.request("dev/workspace/create", params, function(err, r)
-          if err or not r then
-            return util.notify(
-              ("cannot make the workspace %s: %s"):format(name, err and err.message or "no answer"),
-              vim.log.levels.ERROR
-            )
-          end
-          for _, skip in ipairs(val(r.skipped) or {}) do
-            util.notify(("skipped %s: %s"):format(util.tilde(skip.path), skip.reason), vim.log.levels.WARN)
-          end
-          ws().load(function()
-            local w = ws().get(vim.fs.normalize(r.home))
-            if w then
-              switch_to(M.landing_of(w))
-            end
-          end)
-        end, true)
-      end
-      if k[1] == "empty" then
-        return create({})
-      elseif k[1] == "adopt" or k[1] == "adopt_children" then
-        return input("dev adopt folder> ", context.here(), function(dir)
-          if dir then
-            local path = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "")
-            create({ adopt = path, adopt_children = k[1] == "adopt_children" or nil })
-          end
-        end)
-      elseif k[1] == "pr" then
-        return input("dev first PR (owner/name#123 or URL)> ", nil, function(ref)
-          if ref then
-            create({ ref = ref })
+    host_of(name, function(host)
+      M.make_workspace(name, host)
+    end)
+  end)
+end
+
+--- Asks what workspace `name` starts with and makes it, on peer `host` if given: the editor
+--- then goes to it there.
+function M.make_workspace(name, host)
+  local kinds = {
+    { "empty", "empty, trees added later" },
+    { "branch", "with a repository's branch…" },
+    { "pr", "with a PR…" },
+    { "adopt", "adopting a folder…" },
+    { "adopt_children", "adopting a folder of clones, each a tree…" },
+  }
+  require("dev.sessions").choose(kinds, {
+    prompt = ("dev new workspace %s> "):format(name),
+    kind = "dev.workspace.new",
+    format_item = function(k)
+      return k[2]
+    end,
+  }, function(k)
+    if not k then
+      return
+    end
+    local function create(params)
+      params.name, params.host = name, host
+      util.notify(("making the workspace %s%s…"):format(name, host and " on " .. host or ""))
+      context.request("dev/workspace/create", params, function(err, r)
+        if err or not r then
+          return util.notify(
+            ("cannot make the workspace %s: %s"):format(name, err and err.message or "no answer"),
+            vim.log.levels.ERROR
+          )
+        end
+        if host then
+          require("dev.peers").open(("dev://%s%s"):format(host, r.home))
+          return util.notify(
+            ("%s is on %s: `dev peer open %s %s` in a terminal is its editor there"):format(name, host, host, name)
+          )
+        end
+        for _, skip in ipairs(val(r.skipped) or {}) do
+          util.notify(("skipped %s: %s"):format(util.tilde(skip.path), skip.reason), vim.log.levels.WARN)
+        end
+        ws().load(function()
+          local w = ws().get(vim.fs.normalize(r.home))
+          if w then
+            switch_to(M.landing_of(w))
           end
         end)
-      end
-      input("dev first tree: repository (owner/name)> ", nil, function(repo)
-        if not repo then
+      end, true)
+    end
+    if k[1] == "empty" then
+      return create({})
+    elseif k[1] == "adopt" or k[1] == "adopt_children" then
+      local prompt = host and ("dev adopt folder on %s> "):format(host) or "dev adopt folder> "
+      return input(prompt, not host and context.here() or nil, function(dir)
+        if not dir then
           return
         end
-        input("dev first tree: branch> ", nil, function(branch)
-          if not branch then
-            return
-          end
-          input("dev first tree: base (empty: the default branch)> ", nil, function(base)
-            create({ repo = repo, branch = branch, base = base })
-          end)
+        -- A folder of a peer is named as it is there.
+        local path = host and dir or vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("/$", "")
+        create({ adopt = path, adopt_children = k[1] == "adopt_children" or nil })
+      end)
+    elseif k[1] == "pr" then
+      return input("dev first PR (owner/name#123 or URL)> ", nil, function(ref)
+        if ref then
+          create({ ref = ref })
+        end
+      end)
+    end
+    input("dev first tree: repository (owner/name)> ", nil, function(repo)
+      if not repo then
+        return
+      end
+      input("dev first tree: branch> ", nil, function(branch)
+        if not branch then
+          return
+        end
+        input("dev first tree: base (empty: the default branch)> ", nil, function(base)
+          create({ repo = repo, branch = branch, base = base })
         end)
       end)
     end)

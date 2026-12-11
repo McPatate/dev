@@ -369,6 +369,35 @@ handlers["dev/pr/describe"] = function(_, p)
     branch = "feature",
     state = "OPEN",
     draft = false,
+    truncated = false,
+    entries = {
+      {
+        kind = "review",
+        author = "bob",
+        at = "2026-01-02T10:00:00Z",
+        state = "CHANGES_REQUESTED",
+        body = "",
+        threads = {
+          {
+            kind = "thread",
+            id = "T-gone",
+            path = "src/lib.rs",
+            line = 5,
+            start_line = 3,
+            resolved = true,
+            outdated = false,
+            author = "bob",
+            at = "2026-01-02T10:00:00Z",
+            hunk = { " c", "-d", "+e" },
+            comments = {
+              { author = "bob", at = "2026-01-02T10:00:00Z", body = "why?" },
+              { author = "me", at = "2026-01-03T10:00:00Z", body = "because" },
+            },
+          },
+        },
+      },
+      { kind = "comment", author = "carol", at = "2026-01-04T10:00:00Z", body = "nice" },
+    },
   }
 end
 
@@ -501,7 +530,7 @@ return function(requests, notify)
     requests[method] = function(params)
       -- A workspace made on a peer: its own path comes back.
       if method == "dev/workspace/create" and params.host then
-        if params.repo then
+        if not params.adopt then
           return { name = params.name, kind = "made", home = "/home/me/.local/share/dev/workspaces/" .. params.name }
         end
         return { name = params.name, kind = "adopted", home = "/home/me" .. params.adopt:sub(2) }

@@ -72,6 +72,10 @@ vim.ui.select = function(items, opts, cb)
   local shown = vim.tbl_map(opts.format_item or tostring, items)
   asked[#asked + 1] = { kind = opts.kind, prompt = opts.prompt, items = shown }
   local a = answers[opts.kind] and table.remove(answers[opts.kind], 1)
+  -- A workspace is made on this host unless a test says where.
+  if a == nil and opts.kind == "dev.workspace.host" then
+    a = 1
+  end
   local choice
   for i, s in ipairs(shown) do
     if a == s or a == i then
@@ -671,16 +675,20 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     return #received_any("dev/pr/rerun") == 1
   end, "run again")
   eq(12, received_any("dev/pr/rerun")[1].number)
-  -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
+  -- d shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
   local shown_before = {}
   for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
     shown_before[w] = api.nvim_win_get_buf(w)
   end
-  api.nvim_feedkeys("K", "x", false)
+  api.nvim_feedkeys("d", "x", false)
   wait(function()
     return vim.fn.bufnr("dev://pr/acme/widget#12") > 0
   end, "its description")
-  eq({
+  local dbuf = vim.fn.bufnr("dev://pr/acme/widget#12")
+  local function shown()
+    return api.nvim_buf_get_lines(dbuf, 0, -1, false)
+  end
+  local head = {
     "# Add the widget",
     "",
     "#12 · open · me · feature into main",
@@ -690,7 +698,41 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     "",
     "- one",
     "- two",
-  }, api.nvim_buf_get_lines(vim.fn.bufnr("dev://pr/acme/widget#12"), 0, -1, false))
+    "",
+    "## review · bob · changes requested · 2026-01-02",
+    "",
+  }
+  local tail = { "", "## comment · carol · 2026-01-04", "nice" }
+  -- In a float with the cursor in it; the resolved thread is its line alone.
+  local dwin = api.nvim_get_current_win()
+  eq(dbuf, api.nvim_win_get_buf(dwin))
+  ok(api.nvim_win_get_config(dwin).relative ~= "", "a float")
+  local folded = vim.list_extend(vim.deepcopy(head), { "### thread · src/lib.rs:L3-5 · bob · resolved, 2 comments" })
+  eq(vim.list_extend(folded, tail), shown())
+  api.nvim_win_set_cursor(dwin, { 13, 0 })
+  api.nvim_feedkeys(vim.keycode("<Tab>"), "x", false)
+  local open = vim.list_extend(vim.deepcopy(head), {
+    "### thread · src/lib.rs:L3-5 · bob · resolved",
+    "```diff",
+    " c",
+    "-d",
+    "+e",
+    "```",
+    "**bob** · 2026-01-02",
+    "why?",
+    "",
+    "**me** · 2026-01-03",
+    "because",
+  })
+  eq(vim.list_extend(open, tail), shown())
+  -- A thread the checkout does not know stays where it is read.
+  notifications = {}
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return notified("this PR is not the one checked out here")
+  end, "said")
+  api.nvim_feedkeys("q", "x", false)
+  ok(not api.nvim_win_is_valid(dwin), "closed")
   for w, b in pairs(shown_before) do
     if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) ~= b then
       api.nvim_win_set_buf(w, b)
@@ -1919,6 +1961,27 @@ test("a local clone linked to a workspace, unlinked with its own words; a folder
   wait(function()
     return notified(("skipped %s: not a git working tree"):format(tilde(base .. "/clones/notes")))
   end, "what was skipped said")
+end)
+
+test("a new workspace on a reachable peer: asked where, made there, and the editor goes to it", function()
+  answers["dev.workspace.host"] = { "home" }
+  answers["dev.workspace.new"] = { "empty, trees added later" }
+  inputs = { "away" }
+  notifications = {}
+  picker.new_workspace()
+  local function made()
+    return vim.iter(received_any("dev/workspace/create")):find(function(p)
+      return p.name == "away"
+    end)
+  end
+  wait(made, "made")
+  eq("home", made().host, "on the peer")
+  eq({ "this host", "home" }, last_asked("dev.workspace.host").items)
+  wait(function()
+    return notified("away is on home: `dev peer open home away` in a terminal is its editor there")
+  end, "where its editor is said")
+  ok(require("dev.client").pinned:find("^dev://home/"), "the editor is in it")
+  require("dev.peers").leave()
 end)
 
 test("dev/roots carries the counts of each tree: the workspace list is not asked again", function()
