@@ -72,9 +72,18 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
             "view",
             &number,
             "--json",
-            "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state",
+            "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state,headRefOid,isCrossRepository",
         ])
         .await?;
+    // Only the runs of a fork's PR wait for an approval.
+    let awaiting = if pr["isCrossRepository"] == true && pr["state"] == "OPEN" {
+        let gh = Gh::new(root, repo.as_deref());
+        awaiting(&gh, pr["headRefOid"].as_str().unwrap_or_default())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut checks: Vec<Value> = pr["statusCheckRollup"]
         .as_array()
         .into_iter()
@@ -116,21 +125,78 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         "state": pr["state"],
         "review": pr["reviewDecision"],
         "mergeable": pr["mergeable"],
-        "merge": readiness(&pr, &checks),
+        "merge": readiness(&pr, &checks, awaiting.len()),
         "checks": checks,
+        "awaiting": awaiting
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>(),
     }))
+}
+
+/// The runs of GitHub Actions on commit `head` that wait for a maintainer's
+/// approval, as a fork's do: their ids and the names of their workflows.
+async fn awaiting(gh: &Gh<'_>, head: &str) -> Result<Vec<(u64, String)>, RpcError> {
+    let endpoint = format!(
+        "repos/{{owner}}/{{repo}}/actions/runs?head_sha={head}&status=action_required&per_page=100"
+    );
+    let found: Value = gh.json(&["api", &endpoint]).await?;
+    Ok(found["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| {
+            let name = run["name"].as_str().unwrap_or("workflow").to_owned();
+            Some((run["id"].as_u64()?, name))
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+pub struct Approve {
+    #[serde(flatten)]
+    of: Of,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `dev/pr/approveRuns`: lets the workflows of the PR's head that wait for an
+/// approval run. Without `confirm`, nothing.
+pub async fn approve_runs(root: &Path, approve: Approve) -> Result<Value, RpcError> {
+    if !approve.confirm {
+        return Err(RpcError::new(
+            "approving runs a contributor's code in the repository's CI: ask the user, then send confirm: true",
+        ));
+    }
+    let number = named(root, &approve.of).await?;
+    let repo = approve.of.repo.or_else(|| super::comments::repo_of(root));
+    let gh = Gh::new(root, repo.as_deref());
+    let pr: Value = gh
+        .json(&["pr", "view", &number, "--json", "headRefOid"])
+        .await?;
+    let runs = awaiting(&gh, pr["headRefOid"].as_str().unwrap_or_default()).await?;
+    if runs.is_empty() {
+        return Err(RpcError::new(
+            "no workflow of this PR waits for an approval",
+        ));
+    }
+    for (run, _) in &runs {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/actions/runs/{run}/approve");
+        gh.text(&["api", "--method", "POST", &endpoint]).await?;
+    }
+    Ok(json!({ "runs": runs.len() }))
 }
 
 /// Whether GitHub would merge the PR now, as its merge button tells it, and
 /// in a few words what stands in the way, or what to know when nothing does.
-fn readiness(pr: &Value, checks: &[Value]) -> Value {
+fn readiness(pr: &Value, checks: &[Value], awaiting: usize) -> Value {
     let count = |state: &str| {
         checks
             .iter()
             .filter(|check| check["state"] == state)
             .count()
     };
-    let said: Vec<String> = ["failed", "cancelled", "running"]
+    let mut said: Vec<String> = ["failed", "cancelled", "running"]
         .into_iter()
         .filter_map(|state| {
             Some(format!(
@@ -139,6 +205,9 @@ fn readiness(pr: &Value, checks: &[Value]) -> Value {
             ))
         })
         .collect();
+    if awaiting > 0 {
+        said.push(format!("{awaiting} awaiting approval"));
+    }
     let waiting = (!said.is_empty()).then(|| said.join(", "));
     let review = match pr["reviewDecision"].as_str() {
         Some("REVIEW_REQUIRED") => Some("a review is required"),
@@ -596,7 +665,7 @@ mod tests {
         let pr =
             |status: &str| json!({ "state": "OPEN", "isDraft": false, "mergeStateStatus": status });
         let said = |pr: &Value, checks: &[Value]| {
-            let told = readiness(pr, checks);
+            let told = readiness(pr, checks, 0);
             (
                 told["ready"] == true,
                 told["why"].as_str().unwrap().to_owned(),

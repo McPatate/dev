@@ -347,7 +347,23 @@ handlers["dev/pr/checks"] = function(s, p)
   end
   -- Only where the test gave it checks: the others assert the lines without them.
   merge = s.checks and merge or nil
-  return { number = 12, draft = s.draft12 or false, review = "REVIEW_REQUIRED", checks = s.checks or {}, merge = merge }
+  return {
+    number = 12,
+    draft = s.draft12 or false,
+    review = "REVIEW_REQUIRED",
+    checks = s.checks or {},
+    merge = merge,
+    awaiting = s.awaiting or {},
+  }
+end
+
+handlers["dev/pr/approveRuns"] = function(s, p)
+  if not p.confirm then
+    return nil, "send confirm: true"
+  end
+  local runs = #(s.awaiting or {})
+  s.awaiting = nil
+  return { runs = runs }
 end
 
 handlers["dev/pr/merge"] = function(s, p)

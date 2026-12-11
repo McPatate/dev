@@ -223,6 +223,11 @@ local function layout(h)
       if ready then
         add("   " .. ready, { node = node, merge = true }, { 3, nil, ready_hl })
       end
+      if #(ci.awaiting or {}) > 0 then
+        local n = #ci.awaiting
+        local l = ("   %s %d workflow%s awaiting approval · A approves"):format(checks.AWAITING, n, n == 1 and "" or "s")
+        add(l, { node = node }, { 3, nil, "DevCheckRunning" })
+      end
       local passed, others = {}, {}
       local function check_line(c)
         local m = checks.MARKS[c.state] or checks.MARKS.skipped
@@ -600,6 +605,9 @@ local function buffer()
     end
     require("dev.pr.checks").rerun(node)
   end, "run again the failed and cancelled jobs of the PR on the line")
+  on_pr("A", "approves the workflows of a PR that wait to run", function(node)
+    require("dev.pr.checks").approve_runs(node)
+  end, "let the workflows of the PR on the line that await approval run, once confirmed")
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url

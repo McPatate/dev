@@ -675,6 +675,27 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     return #received_any("dev/pr/rerun") == 1
   end, "run again")
   eq(12, received_any("dev/pr/rerun")[1].number)
+  -- The workflows of a fork's PR that wait are told on a line, and A lets them run once confirmed.
+  fake = read_fake()
+  fake.awaiting = { "CI", "Lint" }
+  write_fake()
+  api.nvim_feedkeys("R", "x", false)
+  wait(function()
+    return line_of("   ◷ 2 workflows awaiting approval · A approves") ~= nil
+  end, "those that wait: " .. vim.inspect(tree_lines()))
+  ok(tree_lines()[2]:find(" ◷ 2", 1, true), "counted on the PR's line")
+  answers["dev.confirm"] = { "approve and run" }
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys("A", "x", false)
+  wait(function()
+    return #received_any("dev/pr/approveRuns") == 1
+  end, "approved")
+  eq("dev: let 2 workflows of PR #12 run (CI, Lint)?", last_asked("dev.confirm").prompt)
+  eq(true, received_any("dev/pr/approveRuns")[1].confirm)
+  wait(function()
+    return line_of("   ◷ 2 workflows awaiting approval · A approves") == nil
+  end, "gone once they run")
+  fake.awaiting = nil
   -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
   local shown_before = {}
   for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do

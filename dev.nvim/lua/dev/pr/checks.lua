@@ -20,6 +20,9 @@ M.MARKS = {
   skipped = { "–", "DevTreeGone" },
 }
 
+--- The mark of the workflows that wait for an approval to run.
+M.AWAITING = "◷"
+
 --- What is known of the checks of each PR, by the key of its node: `{ checks, counts, draft,
 --- review, loading, at }`.
 local known = {}
@@ -60,6 +63,7 @@ function M.fetch(node)
     end
     s.error, s.checks = nil, val(res.checks) or {}
     s.draft, s.review, s.merge = val(res.draft), val(res.review), val(res.merge)
+    s.awaiting = val(res.awaiting) or {}
     s.counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }
     for _, c in ipairs(s.checks) do
       s.counts[c.state] = (s.counts[c.state] or 0) + 1
@@ -103,6 +107,9 @@ function M.summary(s)
     if s.counts[state] > 0 then
       parts[#parts + 1] = { (" %s %d"):format(M.MARKS[state][1], s.counts[state]), M.MARKS[state][2] }
     end
+  end
+  if #(s.awaiting or {}) > 0 then
+    parts[#parts + 1] = { (" %s %d"):format(M.AWAITING, #s.awaiting), "DevCheckRunning" }
   end
   if #parts == 0 and s.counts.passed > 0 then
     parts[1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
@@ -194,6 +201,38 @@ function M.rerun(node)
     notify(("PR #%d: the failed jobs of %d run%s run again"):format(node.link.pr, runs, runs == 1 and "" or "s"))
     M.fetch(node)
   end, true)
+end
+
+--- Lets the workflows of the PR of `node` that wait for an approval run, once confirmed: they
+--- run a contributor's code in the repository's CI.
+function M.approve_runs(node)
+  local s = M.want(node)
+  local names = s and s.awaiting or {}
+  if #names == 0 then
+    return notify(("PR #%d has no workflow awaiting approval"):format(node.link.pr))
+  end
+  local question = ("dev: let %d workflow%s of PR #%d run (%s)?"):format(
+    #names,
+    #names == 1 and "" or "s",
+    node.link.pr,
+    table.concat(names, ", ")
+  )
+  require("dev.pr.util").confirm(question, "approve and run", function()
+    local root, params = target(node)
+    params.confirm = true
+    conn.request(root, "dev/pr/approveRuns", params, function(err, res)
+      if err then
+        local message = err.message or vim.inspect(err)
+        if message:find("unknown method", 1, true) then
+          message = "this daemon cannot approve workflows: update it and :DevRestart"
+        end
+        return notify(message, vim.log.levels.WARN)
+      end
+      local runs = val(res.runs) or 0
+      notify(("PR #%d: %d workflow%s approved to run"):format(node.link.pr, runs, runs == 1 and "" or "s"))
+      M.fetch(node)
+    end, true)
+  end)
 end
 
 --- The checks of the PR of the context at `root` for the status line: ` · ✗ 1 ◌ 2`, `""` when

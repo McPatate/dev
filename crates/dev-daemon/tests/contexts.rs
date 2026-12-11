@@ -352,6 +352,8 @@ impl Hub {
              'pr view '*statusCheckRollup*) k=checks ;;\n\
              'pr view '*) k=\"view-$3\" ;;\n\
              'api repos/'*'/actions/jobs/'*) k=job ;;\n\
+             'api repos/'*'/actions/runs?'*) k=awaiting ;;\n\
+             'api --method POST '*'/approve') k=ready ;;\n\
              'run view --job '*) k=joblog ;;\n\
              *'viewerViewedState'*) k=viewed-files ;;\n\
              *diffHunk*) k=conversation ;;\n\
@@ -3212,4 +3214,46 @@ fn a_pr_is_described_with_what_was_said_of_it_in_the_order_of_time() {
     );
     assert_eq!(opened["hunk"], json!([" b", " c", "-d", "+e"]));
     assert_eq!(opened["comments"][1]["body"], "because");
+}
+
+#[test]
+fn the_workflows_of_a_fork_s_pr_that_wait_are_told_and_approved_once_confirmed() {
+    let hub = Hub::new("ctx-awaiting");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    hub.answer(
+        "checks",
+        &json!({ "statusCheckRollup": [], "state": "OPEN", "isDraft": false, "isCrossRepository": true,
+                 "headRefOid": "abc", "mergeStateStatus": "BLOCKED" }),
+    );
+    hub.answer(
+        "awaiting",
+        &json!({ "workflow_runs": [{ "id": 31, "name": "CI" }, { "id": 32, "name": "Lint" }] }),
+    );
+    let checks = client.call("dev/pr/checks", json!({ "root": root }));
+    assert_eq!(checks["awaiting"], json!(["CI", "Lint"]));
+    assert_eq!(checks["merge"]["why"], "checks: 2 awaiting approval");
+
+    let error = client.error("dev/pr/approveRuns", json!({ "root": root }));
+    assert!(error.contains("confirm: true"), "{error}");
+    hub.answer("ready", &json!({}));
+    let asked = hub.asked().len();
+    let approved = client.call(
+        "dev/pr/approveRuns",
+        json!({ "root": root, "confirm": true }),
+    );
+    assert_eq!(approved, json!({ "runs": 2 }));
+    let posted: Vec<String> = hub.asked()[asked..]
+        .iter()
+        .filter(|line| line.contains("/approve"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        posted,
+        [
+            "api --method POST repos/{owner}/{repo}/actions/runs/31/approve",
+            "api --method POST repos/{owner}/{repo}/actions/runs/32/approve",
+        ]
+    );
 }
