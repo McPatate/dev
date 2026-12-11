@@ -577,7 +577,7 @@ local function buffer()
       fn(node)
     end, desc)
   end
-  on_pr("d", "shows what a PR says of itself", function(node)
+  on_pr("K", "shows what a PR says of itself", function(node)
     require("dev.pr.actions").describe(node)
   end, "show the title and description of the PR on the line")
   on_pr("X", "closes a PR", function(node)

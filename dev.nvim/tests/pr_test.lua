@@ -675,12 +675,12 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     return #received_any("dev/pr/rerun") == 1
   end, "run again")
   eq(12, received_any("dev/pr/rerun")[1].number)
-  -- d shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
+  -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
   local shown_before = {}
   for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
     shown_before[w] = api.nvim_win_get_buf(w)
   end
-  api.nvim_feedkeys("d", "x", false)
+  api.nvim_feedkeys("K", "x", false)
   wait(function()
     return vim.fn.bufnr("dev://pr/acme/widget#12") > 0
   end, "its description")
