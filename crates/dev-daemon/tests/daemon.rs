@@ -1073,6 +1073,32 @@ fn review_shows_the_net_diff_with_who_made_it() {
 }
 
 #[test]
+fn what_the_remote_default_branch_has_is_not_left_to_review() {
+    let fixture = Fixture::new("merged-upstream");
+    let root = fixture.root().to_owned();
+    let repo = fixture.repo.clone();
+    std::fs::write(repo.join("merged.txt"), "old\n").unwrap();
+    std::fs::write(repo.join("mine.txt"), "old\n").unwrap();
+    let mut client = fixture.client();
+    assert_eq!(review(&mut client, &root), (vec![], 0));
+
+    // What a pull brings: the file as the remote's default branch has it.
+    std::fs::write(repo.join("merged.txt"), "merged\n").unwrap();
+    std::fs::write(repo.join("mine.txt"), "new\n").unwrap();
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "merged"];
+    git_out(&repo, &["add", "merged.txt"]);
+    git_out(&repo, &[&identity[..], &commit[..]].concat());
+    git_out(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert_eq!(
+        review(&mut client, &root),
+        (to_strings(&["M mine.txt 1"]), 1)
+    );
+    let listed = &client.call("dev/roots", json!({}))["roots"][0];
+    assert_eq!(listed["review_files"], json!(1));
+}
+
+#[test]
 fn approvals_leave_what_was_not_approved() {
     let mut fixture = Fixture::new("approve");
     let root = fixture.root().to_owned();

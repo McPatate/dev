@@ -1014,7 +1014,7 @@ pub async fn review(tree: &Tree, repo: &Repo, idle: bool) -> Result<Value, RpcEr
     let Some(reviewed) = reviewed else {
         return Ok(json!({ "files": [], "hunks": 0 }));
     };
-    let changes = net(repo, &reviewed, &snapshot).await?;
+    let changes = settle(repo, net(repo, &reviewed, &snapshot).await?).await?;
     let ids: Vec<&str> = changes
         .iter()
         .flat_map(|c| c.blobs.iter().flatten())
@@ -1389,7 +1389,10 @@ async fn review_snapshot(tree: &Tree, repo: &Repo, idle: bool) -> Result<(String
 async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
     let counted = async {
         match reviewed(repo).await? {
-            Some((_, tree)) => Ok(Some(Review::of(&net(repo, &tree, snapshot).await?))),
+            Some((_, tree)) => {
+                let changes = settle(repo, net(repo, &tree, snapshot).await?).await?;
+                Ok(Some(Review::of(&changes)))
+            }
             None => anyhow::Ok(None),
         }
     }
@@ -1398,6 +1401,77 @@ async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
         Ok(review) => tree.set_review(review),
         Err(error) => tracing::warn!("cannot count the review: {error:#}"),
     }
+}
+
+/// `changes`, those from the reviewed tree to a snapshot, without the files the
+/// snapshot has as the default branch of the remote has them, which the reviewed
+/// tree takes: what was merged there is not left to review in a tree that a
+/// pull, a rebase or a checkout brought it to.
+async fn settle(repo: &Repo, changes: Vec<Change>) -> Result<Vec<Change>> {
+    if changes.is_empty() {
+        return Ok(changes);
+    }
+    let Some(upstream) = upstream(repo).await? else {
+        return Ok(changes);
+    };
+    let full = |change: &Change| format!("{}{}", repo.prefix(), change.path);
+    let paths: Vec<String> = changes.iter().map(full).collect();
+    let merged = versions(repo, &upstream, &paths).await?;
+    let (merged, left): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| {
+        let now = change.blobs[1].clone().map(|id| (change.mode.clone(), id));
+        merged[&full(change)] == now
+    });
+    if merged.is_empty() {
+        return Ok(left);
+    }
+    let Some((approval, ours)) = reviewed(repo).await? else {
+        return Ok(left);
+    };
+    let edits: Vec<Edit> = merged
+        .iter()
+        .map(|change| Edit {
+            path: full(change),
+            blob: change.blobs[1].clone().map(|id| (change.mode.clone(), id)),
+        })
+        .collect();
+    let settled = edit_tree(repo, &ours, &edits).await?;
+    let env = IDENTITY.map(|(key, value)| (key, OsStr::new(value)));
+    let args = [
+        "commit-tree",
+        "--no-gpg-sign",
+        &settled,
+        "-p",
+        &approval,
+        "-m",
+        "merged upstream",
+    ];
+    let commit = repo.git(&args, &env).await?;
+    let args = [
+        "update-ref",
+        &repo.dev_ref(REVIEWED),
+        commit.trim(),
+        &approval,
+    ];
+    repo.git(&args, &[]).await?;
+    Ok(left)
+}
+
+/// The ref of the default branch as the remote has it: what `upstream/HEAD` or
+/// `origin/HEAD` points to, else `origin/main` or `origin/master`.
+async fn upstream(repo: &Repo) -> Result<Option<String>> {
+    const CANDIDATES: [&str; 4] = [
+        "refs/remotes/upstream/HEAD",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ];
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(CANDIDATES);
+    let found = repo.git(&args, &[]).await?;
+    Ok(CANDIDATES
+        .into_iter()
+        .find(|name| found.lines().any(|line| line == *name))
+        .map(str::to_owned))
 }
 
 /// `path` if it names a path under the root: relative, without `.`, `..` or newlines.
