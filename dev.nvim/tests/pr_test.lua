@@ -1076,6 +1076,49 @@ test("a suggestion holds the HEAD lines its comment spans, the cursor in it", fu
   threads.reload_pending(ctx12)
 end)
 
+test("a comment on lines the PR deleted, read in a float of their own", function()
+  to_editor()
+  api.nvim_set_current_buf(abuf)
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  threads.old()
+  wait(function()
+    return notified("the PR deletes no line here")
+  end, "said where nothing was deleted")
+  -- Buffer line 7 is HEAD line 5, which replaced a5.
+  api.nvim_win_set_cursor(0, { 7, 0 })
+  threads.old()
+  wait(function()
+    return float_lines() ~= nil
+  end, "the deleted lines")
+  local lines, win = float_lines()
+  eq({ "a5" }, lines)
+  eq(win, api.nvim_get_current_win(), "the cursor in them")
+  eq(" deleted · src/a.lua:5 ", api.nvim_win_get_config(win).title[1][1], "titled")
+  api.nvim_feedkeys("c", "x", false)
+  wait(function()
+    local _, w = float_lines()
+    return w ~= nil and w ~= win
+  end, "the editor")
+  eq(" comment on src/a.lua:5, deleted ", api.nvim_win_get_config(select(2, float_lines())).title[1][1])
+  vim.cmd.stopinsert()
+  api.nvim_buf_set_lines(0, 0, -1, false, { "Why not keep it?" })
+  vim.cmd.write()
+  local function sent()
+    return vim.iter(received(ctx12, "dev/pr/comment")):find(function(p)
+      return p.side == "LEFT"
+    end)
+  end
+  wait(sent, "the comment")
+  eq({ root = ctx12, path = "src/a.lua", line = 5, side = "LEFT", body = "Why not keep it?" }, sent())
+  wait(function()
+    return float_lines() == nil
+  end, "the editor closing once saved")
+  fake = read_fake()
+  table.remove(fake.pending)
+  write_fake()
+  threads.reload_pending(ctx12)
+end)
+
 local draft_key = "comment:src/a.lua:18"
 
 test("a refused comment keeps its text, across a close and a restart", function()

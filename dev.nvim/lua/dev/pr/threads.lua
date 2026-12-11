@@ -893,6 +893,128 @@ function M.comment(first, last, suggest)
   end)
 end
 
+--- Opens the comment editor for lines `first`..`last` of `old`, the deleted lines of a hunk
+--- (`{ root, path, start }`, `start` their first line in the PR's base).
+local function comment_old(old, first, last)
+  local line = old.start + last - 1
+  local start = first < last and old.start + first - 1 or nil
+  local lines = start and ("%d-%d"):format(start, line) or tostring(line)
+  editor.open({
+    root = old.root,
+    key = ("comment:%s:old:%s"):format(old.path, lines),
+    title = ("comment on %s:%s, deleted"):format(old.path, lines),
+    send = function(body, done)
+      local params = { root = old.root, path = old.path, line = line, start_line = start, side = "LEFT", body = body }
+      conn.request(old.root, "dev/pr/comment", params, function(err)
+        done(err and (err.message or vim.inspect(err)))
+        if not err then
+          saved(old.root)
+        end
+      end, true)
+    end,
+  })
+end
+
+--- Shows the lines `old.lines` a hunk deleted in a float, the cursor in it: there the comment
+--- keys take the line, or the lines selected, as lines of the PR's base.
+local function show_old(old, filetype)
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  api.nvim_buf_set_lines(buf, 0, -1, false, old.lines)
+  vim.bo[buf].modifiable = false
+  local lang = vim.treesitter.language.get_lang(filetype)
+  if lang then
+    pcall(vim.treesitter.start, buf, lang)
+  end
+  local width = 20
+  for _, l in ipairs(old.lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(l) + 1)
+  end
+  local last = old.start + #old.lines - 1
+  local range = #old.lines > 1 and ("%d-%d"):format(old.start, last) or tostring(last)
+  local win = api.nvim_open_win(buf, true, {
+    relative = "cursor",
+    row = 1,
+    col = 0,
+    width = math.min(width, vim.o.columns - 4),
+    height = math.min(#old.lines, math.floor(vim.o.lines / 2)),
+    border = vim.o.winborder == "" and "rounded" or nil,
+    title = (" deleted · %s:%s "):format(old.path, range),
+    title_pos = "center",
+  })
+  for name, value in pairs({ number = false, relativenumber = false, signcolumn = "no", winfixbuf = true }) do
+    api.nvim_set_option_value(name, value, { scope = "local", win = win })
+  end
+  local function close()
+    if api.nvim_win_is_valid(win) then
+      api.nvim_win_close(win, true)
+    end
+  end
+  local function on(mode, lhs, fn, desc)
+    vim.keymap.set(mode, lhs, fn, { buf = buf, nowait = true, desc = "dev: " .. desc })
+  end
+  on("n", "q", close, "close")
+  on("n", "<Esc>", close, "close")
+  for _, lhs in ipairs({ "<leader>aw", "c" }) do
+    on("n", lhs, function()
+      local row = api.nvim_win_get_cursor(win)[1]
+      close()
+      comment_old(old, row, row)
+    end, "PR comment on the deleted line")
+    on("x", lhs, function()
+      local a, b = vim.fn.line("v"), vim.fn.line(".")
+      api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+      close()
+      comment_old(old, math.min(a, b), math.max(a, b))
+    end, "PR comment on the deleted lines")
+  end
+end
+
+--- Shows what the hunk of the PR on the cursor's line deleted, to comment on it: the cursor
+--- cannot go on deleted lines where the diff draws them.
+function M.old()
+  local buf = api.nvim_get_current_buf()
+  local root, path = file_of(buf)
+  if not root then
+    return util.notify("comments go on lines of a file of a PR context")
+  end
+  if not require("dev.pr.context").number(root) then
+    return util.notify("this branch has no PR yet: create it first (:DevPRCreate)")
+  end
+  local row, filetype = api.nvim_win_get_cursor(0)[1], vim.bo[buf].filetype
+  head_text(root, path, function(head)
+    base_ref(root, function(base)
+      if not (head and base) then
+        return util.notify("the PR's diff of " .. path .. " is not known here", vim.log.levels.WARN)
+      end
+      local back = vim.tbl_map(function(m)
+        return { m[3], m[4], m[1], m[2] }
+      end, moves_of(buf, root .. "\0" .. path, head))
+      local at = map_line(back, row)
+      local args = { "diff", "--no-color", "--no-ext-diff", "-U0", base .. "...HEAD", "--", ":(top,literal)" .. path }
+      util.git(root, args, function(out)
+        local found, hunk
+        for _, l in ipairs(vim.split(out or "", "\n", { plain = true })) do
+          local a, b, bc = l:match("^@@ %-(%d+),?%d* %+(%d+),?(%d*) @@")
+          if a then
+            b, bc = tonumber(b), tonumber(bc) or 1
+            -- A hunk that only deletes is drawn between the line it follows and the next.
+            local here = bc > 0 and at >= b and at < b + bc or bc == 0 and (at == b or at == b + 1)
+            hunk = { root = root, path = path, start = tonumber(a), lines = {} }
+            found = found or here and hunk or nil
+          elseif hunk and l:sub(1, 1) == "-" then
+            hunk.lines[#hunk.lines + 1] = l:sub(2)
+          end
+        end
+        if not (found and #found.lines > 0) then
+          return util.notify("the PR deletes no line here")
+        end
+        show_old(found, filetype)
+      end)
+    end)
+  end)
+end
+
 --- Opens file `path` of `root` in an editor window, with the cursor on the dot of thread `t`.
 local function go_to(root, t)
   local panel = require("dev.panel")

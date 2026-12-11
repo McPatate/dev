@@ -94,6 +94,7 @@ local function keymaps()
   vim.keymap.set("x", "<leader>aw", function()
     threads.comment(selected())
   end, { desc = "dev: PR comment on the lines" })
+  map("<leader>aO", threads.old, "dev: the lines the PR deleted here, to comment on")
   map("<leader>aW", function()
     local line = api.nvim_win_get_cursor(0)[1]
     threads.comment(line, line, true)
