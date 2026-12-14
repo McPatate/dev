@@ -498,6 +498,9 @@ local function lost(v)
   end
 end
 
+-- Set where the regions are made, below.
+local check_regions
+
 local function view(key)
   local v = views[key]
   if v and api.nvim_buf_is_loaded(v.buf) then
@@ -543,6 +546,22 @@ local function view(key)
       parser,
       { queries = { markdown = block_query(), markdown_inline = inline_query() } }
     )
+    -- A parse the highlighter started can leave a region with another one's lines (see
+    -- `same_rows`), with no edit to follow: looked at once the parses of this tick are done.
+    parser:register_cbs({
+      on_changedtree = function()
+        if v.checking then
+          return
+        end
+        v.checking = true
+        vim.schedule(function()
+          v.checking = nil
+          if api.nvim_buf_is_valid(buf) then
+            check_regions(v)
+          end
+        end)
+      end,
+    })
   end
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
@@ -807,28 +826,36 @@ function align(w, follow)
 end
 M.align = align
 
+--- Whether the regions `a` and `b` hold the same lines. A region the LanguageTree has can hold
+--- another region's: it sets a region's ranges on its one parser before parsing it, and a parse
+--- that ran out of time goes on later without setting them again, after another region's parse
+--- may have set its own. The tree then has those, and the LanguageTree takes its regions from
+--- its trees at every edit.
+local function same_rows(a, b)
+  if #a ~= #b then
+    return false
+  end
+  for i, range in ipairs(a) do
+    if range[1] ~= b[i][1] or range[4] ~= b[i][4] then
+      return false
+    end
+  end
+  return true
+end
+
 --- Splits the conversation into markdown trees of about REGION_LINES lines that start at a
 --- prompt (`v.regions` holds the marks of those prompts), so that a change re-parses the last
 --- one only: the markdown parser reads its whole tree again on every change, and the injections
 --- are looked for in every tree. Checks every region against the marks when `all`, else only
 --- adds back the regions that lost their tree to an edit (the LanguageTree keeps only those
---- that have one). Uses private fields of the LanguageTree: without them, it is one tree.
+--- that have one) and those whose lines are not the marks' (see `same_rows`). Returns whether
+--- a region changed. Uses private fields of the LanguageTree: without them, it is one tree.
 local function regions(v, all)
   local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
   if not (parser and parser._trees and parser._valid_regions and parser._num_valid_regions) then
     return
   end
   local have = parser._regions or {}
-  local count = #v.regions + 1
-  if not all then
-    local whole = true
-    for i = 1, count do
-      whole = whole and have[i] ~= nil
-    end
-    if whole then
-      return
-    end
-  end
   local buf = v.buf
   local starts = { 0 }
   for _, mark in ipairs(v.regions) do
@@ -871,23 +898,26 @@ local function regions(v, all)
   end
   local changed = false
   for i = 1, math.max(#want, vim.tbl_count(have)) do
-    if have[i] and want[i] and (not all or vim.deep_equal(have[i], want[i])) then
+    local same = have[i] and want[i] and same_rows(have[i], want[i])
+    if same and (not all or vim.deep_equal(have[i], want[i])) then
       want[i] = have[i]
     else
       changed = true
       parser._valid_regions[i] = nil
-      if not want[i] then
+      -- A tree of other lines than its region's is no start for parsing them.
+      if not want[i] or (have[i] and not same) then
         parser._trees[i] = nil
       end
     end
   end
   if not changed then
-    return
+    return false
   end
   parser._regions = want
   parser._num_regions = #want
   parser._num_valid_regions = vim.tbl_count(parser._valid_regions)
   parser._is_entirely_valid = false
+  return true
 end
 
 --- Parses the regions of the conversation that have no tree yet, a few milliseconds per event
@@ -934,6 +964,12 @@ function update_follow(v)
   if on ~= v.following or unseen ~= v.unseen then
     v.following, v.unseen = on, unseen
     require("dev.input").refresh()
+  end
+end
+
+check_regions = function(v)
+  if regions(v) then
+    parse_regions(v)
   end
 end
 

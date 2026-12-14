@@ -350,6 +350,31 @@ test("a long conversation is parsed in parts that a change re-parses one at a ti
   end
   ok(raw(2, 1), "first turn highlighted")
   ok(raw(vim.api.nvim_buf_line_count(buf) - 1, 6), "last turn highlighted")
+
+  -- A parse of Neovim's that ran out of time can leave a part the tree of another one, and
+  -- the parts are taken from the trees at the next edit.
+  local function starts()
+    return vim.tbl_map(function(region)
+      return region[1][1]
+    end, parser:included_regions())
+  end
+  local right = starts()
+  local function whole()
+    return vim.deep_equal(right, starts())
+  end
+  parser._trees[1] = parser._trees[parts]
+  activity.apply(r, { kind = "message", text = " and `more`" }, false)
+  wait(whole, "an edit puts the part back: " .. vim.inspect(starts()))
+  parser:parse(true)
+  ok(raw(2, 1), "first turn highlighted again")
+
+  parser._trees[1] = parser._trees[parts]
+  parser._regions[1] = parser._regions[parts]
+  parser._valid_regions[parts] = nil
+  parser:parse(true)
+  wait(whole, "so does a parse, with no edit: " .. vim.inspect(starts()))
+  parser:parse(true)
+  ok(raw(2, 1), "and it is highlighted")
 end)
 
 test("a code fence in a prompt leaves the replies after it markdown", function()
