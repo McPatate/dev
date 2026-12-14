@@ -34,6 +34,8 @@ use crate::wire::{self, RpcError};
 const INTERRUPTED: &str = "dev-daemon stopped during this turn, which did not finish";
 
 pub const UNQUEUED: &str = "removed from the queue";
+/// What fails the start of a waiting send that another one took along, see [`Merged`].
+pub const MERGED: &str = "sent with the prompt queued before it";
 
 /// The daemon's own session option of the agents with [`AgentSpec::approvals`]:
 /// `all` answers every permission request with allow, `ask` (the default) asks.
@@ -94,6 +96,8 @@ pub struct ConversationState {
     /// Set while a [`Turn`] exists for this root, including while it is handed to a waiter.
     busy: bool,
     queue: VecDeque<Waiter>,
+    /// The sends the one that just started takes along, until it takes them.
+    merged: Vec<Merged>,
     next_queued: u64,
     /// Bumped by `dev/reset`, so a turn in flight can tell its session was replaced.
     pub epoch: u64,
@@ -207,7 +211,17 @@ impl ConversationState {
 struct Waiter {
     id: u64,
     client_id: Option<String>,
+    /// Its prompt, when it may go with the prompts waiting next to it as one.
+    merges: Option<String>,
     start: oneshot::Sender<Result<Turn, RpcError>>,
+}
+
+/// A waiting send whose prompt goes with the one that waited before it: the
+/// user's prompts that wait while the agent works are sent as one.
+pub struct Merged {
+    pub id: u64,
+    pub client_id: Option<String>,
+    pub note: String,
 }
 
 /// A subagent call: a tool call of one of [`SUBAGENT_TOOLS`].
@@ -667,9 +681,15 @@ impl Conversation {
     pub fn enter(
         self: &Arc<Self>,
         client_id: Option<String>,
+        merges: Option<String>,
         queued: impl FnOnce(u64) -> Value,
     ) -> (u64, Entry) {
-        self.enter_announced(client_id, |_| None, queued)
+        self.enter_announced(client_id, merges, |_| None, queued)
+    }
+
+    /// The sends the one that just started takes along, see [`Merged`].
+    pub fn take_merged(&self) -> Vec<Merged> {
+        std::mem::take(&mut self.state().merged)
     }
 
     /// [`Conversation::enter`], pushing first under the same lock the update
@@ -677,6 +697,7 @@ impl Conversation {
     pub fn enter_announced(
         self: &Arc<Self>,
         client_id: Option<String>,
+        merges: Option<String>,
         announce: impl FnOnce(bool) -> Option<Value>,
         queued: impl FnOnce(u64) -> Value,
     ) -> (u64, Entry) {
@@ -700,6 +721,7 @@ impl Conversation {
         state.queue.push_back(Waiter {
             id,
             client_id,
+            merges,
             start,
         });
         state.push(&self.path, queued(id));
@@ -744,8 +766,24 @@ impl Conversation {
             let turn = Turn {
                 root: Some(self.clone()),
             };
+            let merges = waiter.merges.is_some();
             match waiter.start.send(Ok(turn)) {
-                Ok(()) => return,
+                Ok(()) => {
+                    while merges && state.queue.front().is_some_and(|w| w.merges.is_some()) {
+                        let Some(next) = state.queue.pop_front() else {
+                            break;
+                        };
+                        // One whose client went away is not sent for it.
+                        if next.start.send(Err(RpcError::new(MERGED))).is_ok() {
+                            state.merged.push(Merged {
+                                id: next.id,
+                                client_id: next.client_id,
+                                note: next.merges.unwrap_or_default(),
+                            });
+                        }
+                    }
+                    return;
+                }
                 Err(rejected) => {
                     if let Ok(mut turn) = rejected {
                         turn.root = None;
@@ -2398,6 +2436,10 @@ impl ConversationState {
                 "turn_started" => update["queue_id"].as_u64(),
                 _ => None,
             })
+            .chain(transcript.iter().flat_map(|update| {
+                let merged = update["merged"].as_array().into_iter().flatten();
+                merged.filter_map(|merged| merged["queue_id"].as_u64())
+            }))
             .collect();
         for update in transcript {
             let Some(seq) = update["seq"].as_u64() else {

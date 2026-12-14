@@ -303,6 +303,12 @@ conn.on_update = function(key, u)
     if client_id then
       unsent[client_id] = nil
     end
+    for _, m in ipairs(conn.val(u.merged) or {}) do
+      local along = conn.val(m.client_id)
+      if along then
+        unsent[along] = nil
+      end
+    end
   elseif u.kind == "unqueued" then
     if client_id and unsent[client_id] then
       give_back(client_id)

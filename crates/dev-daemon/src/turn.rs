@@ -10,7 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::changes::{self, Running};
 use crate::conversation::{
-    Conversation, ConversationState, Entry, Plan, Steers, UNQUEUED, Waiting, with_client_id,
+    Conversation, ConversationState, Entry, MERGED, Merged, Plan, Steers, UNQUEUED, Waiting,
+    with_client_id,
 };
 use crate::handover::{self, How};
 use crate::plugins::Plugins;
@@ -175,7 +176,11 @@ pub async fn send(
         }
     }
     let client_id = params.client_id.clone();
-    let (epoch, entry) = root.enter(client_id.clone(), |id| {
+    // The user's prompts that wait go as one; a slash command is a turn of its own.
+    let merges = note
+        .clone()
+        .filter(|note| params.raw && params.message.is_none() && !is_command(note));
+    let (epoch, entry) = root.enter(client_id.clone(), merges, |id| {
         let mut queued = json!({
             "kind": "queued",
             "id": id,
@@ -206,6 +211,7 @@ pub async fn compact(
         return;
     }
     let (epoch, entry) = root.enter_announced(
+        None,
         None,
         |_| Some(json!({ "kind": "note", "text": why })),
         |id| json!({ "kind": "queued", "id": id, "mode": "raw", "note": COMPACT }),
@@ -275,6 +281,7 @@ pub async fn deliver(
     message.fields(&mut queued);
     let (epoch, entry) = root.enter_announced(
         None,
+        None,
         |busy| {
             if busy {
                 delivery = "queued";
@@ -341,19 +348,33 @@ async fn run(
     let (held, queue_id) = match entry {
         Entry::Started(turn) => (turn, None),
         Entry::Queued { id, start } => {
-            let turn = start
+            let started = start
                 .await
-                .unwrap_or_else(|_| Err(RpcError::new("the session was reset")))?;
-            (turn, Some(id))
+                .unwrap_or_else(|_| Err(RpcError::new("the session was reset")));
+            match started {
+                Ok(turn) => (turn, Some(id)),
+                Err(error) if error.message == MERGED => return Ok(json!({ "merged": true })),
+                Err(error) => return Err(error),
+            }
         }
     };
+    // The prompts that waited right behind this one go with it.
+    let merged = root.take_merged();
+    let note = note.map(|note| {
+        let notes = merged.iter().map(|merged| merged.note.as_str());
+        let all: Vec<&str> = std::iter::once(note.as_str()).chain(notes).collect();
+        all.join("\n\n")
+    });
 
-    let prepared = match prepare(daemon, root, params, note, repos, epoch, queue_id).await {
+    let prepared = match prepare(daemon, root, params, note, repos, epoch, queue_id, &merged).await
+    {
         Ok(prepared) => prepared,
         Err(error) => {
-            if let Some(id) = queue_id {
+            let waited = queue_id.map(|id| (id, client_id.as_deref()));
+            let along = merged.iter().map(|m| (m.id, m.client_id.as_deref()));
+            for (id, client_id) in waited.into_iter().chain(along) {
                 let unqueued = json!({ "kind": "unqueued", "id": id, "error": error.message });
-                root.push(with_client_id(unqueued, client_id.as_deref()));
+                root.push(with_client_id(unqueued, client_id));
             }
             return Err(error);
         }
@@ -726,6 +747,7 @@ fn agent<'a>(
 
 /// Builds the prompt against the working tree as it is now and makes sure a
 /// session is up; fails if the conversation was reset since `epoch`.
+#[expect(clippy::too_many_arguments)]
 async fn prepare(
     daemon: &Daemon,
     root: &Arc<Conversation>,
@@ -734,6 +756,7 @@ async fn prepare(
     repos: &[(PathBuf, Repo)],
     epoch: u64,
     queue_id: Option<u64>,
+    merged: &[Merged],
 ) -> Result<Prepared, RpcError> {
     let spec = {
         let mut state = root.state();
@@ -826,6 +849,15 @@ async fn prepare(
     };
     if let Some(id) = queue_id {
         started["queue_id"] = id.into();
+    }
+    if !merged.is_empty() {
+        let along = |merged: &Merged| {
+            with_client_id(
+                json!({ "queue_id": merged.id }),
+                merged.client_id.as_deref(),
+            )
+        };
+        started["merged"] = merged.iter().map(along).collect::<Vec<_>>().into();
     }
     started["agent"] = spec.id.as_str().into();
     let started = with_client_id(started, params.client_id.as_deref());

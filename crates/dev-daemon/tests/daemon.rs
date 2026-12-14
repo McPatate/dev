@@ -401,6 +401,54 @@ fn raw_sends_queue_when_the_agent_cannot_steer() {
 }
 
 #[test]
+fn the_prompts_that_wait_behind_each_other_go_as_one() {
+    let fixture = Fixture::new("merge");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let raw =
+        |note: &str, id: &str| json!({ "root": root, "raw": true, "note": note, "client_id": id });
+
+    let first = client.send("dev/send", raw("first", "c-1"));
+    let permission = client.permission();
+    let second = client.send("dev/send", raw("second", "c-2"));
+    let waits = client.update(|u| u["kind"] == "queued" && u["note"] == "second")["id"].clone();
+    let third = client.send("dev/send", raw("third", "c-3"));
+    let along = client.update(|u| u["kind"] == "queued" && u["note"] == "third")["id"].clone();
+    // The edits of the work tree are a prompt of their own.
+    let fourth = client.send("dev/send", json!({ "root": root, "note": "fourth" }));
+    let apart = client.update(|u| u["kind"] == "queued" && u["note"] == "fourth")["id"].clone();
+
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    let started = client.update(|u| u["kind"] == "turn_started" && u["queue_id"] == waits);
+    assert_eq!(started["note"], "second\n\nthird");
+    assert_eq!(started["client_id"], "c-2");
+    assert_eq!(
+        started["merged"],
+        json!([{ "queue_id": along, "client_id": "c-3" }])
+    );
+    assert_eq!(client.response(third)["result"], json!({ "merged": true }));
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(second)["result"]["stop_reason"], "end_turn");
+    let at = client.position(|m| m["params"]["update"]["queue_id"] == waits);
+    assert_eq!(
+        echoed_prompt(&updates(&client.seen[at..])),
+        "second\n\nthird"
+    );
+    let started = client.update(|u| u["kind"] == "turn_started" && u["queue_id"] == apart);
+    assert!(started.get("merged").is_none(), "{started}");
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(fourth)["result"]["stop_reason"], "end_turn");
+    assert!(
+        updates(&client.seen)
+            .iter()
+            .all(|u| u["kind"] != "unqueued")
+    );
+}
+
+#[test]
 fn unqueue_removes_a_waiting_send() {
     let fixture = Fixture::without_steering("unqueue");
     let root = fixture.root();

@@ -1740,6 +1740,10 @@ local function show(v, u, live)
   if kind == "turn_started" then
     v.tools, v.plan = {}, nil
     take(v, val(u.client_id), val(u.queue_id))
+    -- The prompts that waited behind it went with it, in its note.
+    for _, m in ipairs(val(u.merged) or {}) do
+      take(v, val(m.client_id), val(m.queue_id))
+    end
     prompt(v, u)
   elseif kind == "steered" then
     take(v, val(u.client_id))

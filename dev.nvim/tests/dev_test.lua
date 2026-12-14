@@ -1430,6 +1430,38 @@ test("pending prompts stay in view under the streamed output and come back from 
   )
 end)
 
+test("the prompts that waited behind each other are taken by the one prompt they went as", function()
+  local r = base .. "/merged"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  activity.pend(r, "m-1", "one", "raw")
+  activity.pend(r, "m-2", "two", "raw")
+  activity.pend(r, "m-3", "three", "raw")
+  activity.apply(r, { kind = "queued", id = 1, mode = "raw", note = "one", client_id = "m-1" }, false)
+  activity.apply(r, { kind = "queued", id = 2, mode = "raw", note = "two", client_id = "m-2" }, false)
+  activity.apply(r, { kind = "queued", id = 3, mode = "raw", note = "three", client_id = "m-3" }, false)
+  eq(3, #activity.queue(r), "three wait")
+  activity.apply(r, { kind = "turn_ended", stop_reason = "end_turn" }, false)
+  activity.apply(r, {
+    kind = "turn_started",
+    mode = "raw",
+    note = "one\n\ntwo",
+    client_id = "m-1",
+    queue_id = 1,
+    merged = { { queue_id = 2, client_id = "m-2" } },
+  }, false)
+  eq(
+    { 3 },
+    vim.tbl_map(function(q)
+      return q.id
+    end, activity.queue(r)),
+    "the one not taken along still waits"
+  )
+  eq({ "", "❯ three" }, pending(r)[2])
+  local shown = vim.api.nvim_buf_get_lines(activity.buf(r), 0, -1, false)
+  ok(vim.list_contains(shown, "❯ one") and vim.list_contains(shown, "  two"), vim.inspect(shown))
+  activity.unpend(r, "m-3")
+end)
+
 test("a pending prompt stays on screen while the paragraph above it grows and wraps", function()
   local r = base .. "/pending-wrap"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)

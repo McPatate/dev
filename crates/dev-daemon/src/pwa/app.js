@@ -679,8 +679,10 @@
     }
     if (k === 'turn_started') {
       if (ev.queue_id !== undefined) {
+        // The prompts that waited behind it went with it, in its note.
+        const ran = [ev.queue_id].concat((ev.merged || []).map((m) => m.queue_id));
         const before = state.events.length;
-        state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.queue_id));
+        state.events = state.events.filter((x) => !(x.kind === 'queued' && ran.includes(x.id)));
         if (state.events.length !== before) state.dirtyFull = true;
       }
       state.events.push({ kind: 'prompt', text: ev.note || '(sketch)', from: ev.from });
