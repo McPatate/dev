@@ -282,6 +282,7 @@
       else localRoots = params.roots || [];
       mergeLists();
       renderWorkspaces();
+      renderHeader();
       renderAttention();
       updateReviewBadge();
       return;
@@ -439,13 +440,22 @@
     const parts = [];
     if (info && info.agent) parts.push(info.agent);
     parts.push(busy ? 'working…' : 'idle');
+    // Commands the agent left running: `dev/roots` lists them, by session.
+    const all = localRoots.concat(...Object.values(peer.roots));
+    const told = all.find((r) => r.root === state.activeRoot);
+    const listed =
+      told && state.activeSession !== 'main'
+        ? (told.sessions || []).find((s) => s.name === state.activeSession)
+        : told;
+    const shells = (listed && listed.shells) || [];
+    if (shells.length) parts.push(`${shells.length} in background`);
     if (info && info.usage && info.usage.size) {
       const pct = Math.round(((info.usage.used || 0) / info.usage.size) * 100);
       parts.push(`ctx ${pct}%`);
     }
     $('active-subtitle').textContent = parts.join(' · ');
     $('btn-cancel').classList.toggle('hidden', !busy);
-    $('btn-send').textContent = busy ? 'Steer / Queue' : 'Send';
+    $('btn-send').textContent = busy ? 'Queue' : 'Send';
   }
 
   function renderAgentSelect() {
@@ -668,9 +678,9 @@
       return;
     }
     if (k === 'turn_started') {
-      if (ev.queued_id !== undefined) {
+      if (ev.queue_id !== undefined) {
         const before = state.events.length;
-        state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.queued_id));
+        state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.queue_id));
         if (state.events.length !== before) state.dirtyFull = true;
       }
       state.events.push({ kind: 'prompt', text: ev.note || '(sketch)', from: ev.from });
@@ -1159,7 +1169,7 @@
 
     const chosenAgent = $('sel-agent').value || undefined;
     // dev/send resolves when the turn finishes, so handle errors asynchronously
-    // and restore text if rejected before entering/steering!
+    // and restore text if rejected before it starts or queues!
     rpc('dev/send', {
       root: state.activeRoot,
       session: state.activeSession,
