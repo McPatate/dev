@@ -358,7 +358,9 @@ fn a_queued_message_waits_and_user_prompts_still_steer_past_it() {
     assert_eq!(queued["from"], "main");
     assert_eq!(queued["note"], "after you");
     // What waits in the queue does not hold the user's prompt back.
-    let user = oak.send("dev/send", raw(root, "oak", "user now"));
+    let mut now = raw(root, "oak", "user now");
+    now["steer"] = true.into();
+    let user = oak.send("dev/send", now);
     assert_eq!(oak.response(user)["result"], json!({ "steered": true }));
     oak.update(|u| u["kind"] == "steered" && u["note"] == "user now");
     // Nor a message in the default mode.
