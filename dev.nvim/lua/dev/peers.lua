@@ -427,6 +427,77 @@ local function others(root, cb)
   end, true)
 end
 
+--- Asks for a session of the workspace of `root` among those that run on the other hosts, in
+--- their workspace of the same name, and shows it.
+function M.sessions(root)
+  local sessions = require("dev.sessions")
+  others(root, function(hosts, from)
+    if #hosts == 0 then
+      return notify("no other host is reachable: see `dev peer list`", vim.log.levels.WARN)
+    end
+    local _, path = M.parse(root)
+    path = path or root
+    ask(from, "dev/workspaces", {}, function(listed)
+      local name
+      for _, w in ipairs(val(listed.workspaces) or {}) do
+        if w.home == path then
+          name = val(w.name)
+        end
+      end
+      if not name then
+        return notify("the sessions of other hosts are those of a named workspace: this is none", vim.log.levels.WARN)
+      end
+      local items, waiting = {}, #hosts
+      local function done()
+        waiting = waiting - 1
+        if waiting > 0 then
+          return
+        elseif #items == 0 then
+          return notify(("no session of %s on another host"):format(name))
+        end
+        sessions.choose(items, {
+          prompt = ("dev sessions of %s elsewhere> "):format(name),
+          kind = "dev.session.elsewhere",
+          format_item = function(item)
+            return ("%s  %s  %s"):format(item.label, item.session.name, val(item.session.state) or "")
+          end,
+        }, function(item)
+          if not item then
+            return
+          elseif item.host then
+            M.open(item.root)
+          else
+            conn.pinned = nil
+            conn.ensure(item.root)
+            require("dev.panel").open(item.root)
+          end
+          sessions.made(item.root, item.session)
+        end)
+      end
+      for _, dest in ipairs(hosts) do
+        ask(dest.host, "dev/workspaces", {}, function(theirs)
+          local home
+          for _, w in ipairs(val(theirs.workspaces) or {}) do
+            if val(w.name) == name then
+              home = w.home
+            end
+          end
+          if not home then
+            return done()
+          end
+          local there = dest.host and ("dev://%s%s"):format(dest.host, home) or home
+          conn.request(M.local_root(), "dev/session/list", { root = there }, function(err, res)
+            for _, e in ipairs(not err and res and val(res.sessions) or {}) do
+              items[#items + 1] = { host = dest.host, label = dest.label, root = there, session = e }
+            end
+            done()
+          end, true)
+        end)
+      end
+    end)
+  end)
+end
+
 --- Makes a session of the workspace of `root` on another host than its own: blank (`opts.blank`),
 --- or a fork of the session shown, whose conversation goes ahead of its first prompt. It works
 --- there in a tree of its own, on a new branch that starts at what a tree of `root` has checked
@@ -485,65 +556,69 @@ function M.elsewhere(root, opts)
                   start = head.head,
                   bundle = val(head.bundle),
                 }
-                ask(dest.host, "dev/workspace/addTree", add, function(added)
-                  local home = val(added.workspace)
-                  local there = dest.host and ("dev://%s%s"):format(dest.host, home) or home
-                  local function show(entry)
-                    if dest.host then
-                      M.open(there)
-                    else
-                      conn.pinned = nil
-                      conn.ensure(there)
-                      require("dev.panel").open(there)
+                -- Its base, as this host names it: the other one follows it from there.
+                ask(from, "dev/host", {}, function(host)
+                  add.from = { host = host.id, tree = tree.path, branch = base }
+                  ask(dest.host, "dev/workspace/addTree", add, function(added)
+                    local home = val(added.workspace)
+                    local there = dest.host and ("dev://%s%s"):format(dest.host, home) or home
+                    local function show(entry)
+                      if dest.host then
+                        M.open(there)
+                      else
+                        conn.pinned = nil
+                        conn.ensure(there)
+                        require("dev.panel").open(there)
+                      end
+                      sessions.made(there, entry)
+                      notify(
+                        ("%s runs on %s, in %s on %s, which targets %s"):format(
+                          val(entry.name),
+                          dest.label,
+                          val(added.tree),
+                          branch,
+                          base
+                        )
+                      )
                     end
-                    sessions.made(there, entry)
-                    notify(
-                      ("%s runs on %s, in %s on %s, which targets %s"):format(
-                        val(entry.name),
-                        dest.label,
+                    if opts.blank then
+                      return conn.request(
+                        there,
+                        "dev/session/create",
+                        { root = there, mode = "blank" },
+                        function(err, entry)
+                          if err then
+                            return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+                          end
+                          show(entry)
+                        end,
+                        true
+                      )
+                    end
+                    conn.request(root, "dev/session/handover", { root = root, session = source }, function(err, handed)
+                      if err then
+                        return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+                      end
+                      local where = ("[This session is a fork that runs on another host. It works in the tree %s, on the branch %s, which was cut from %s and targets it.]"):format(
                         val(added.tree),
                         branch,
                         base
                       )
-                    )
-                  end
-                  if opts.blank then
-                    return conn.request(
-                      there,
-                      "dev/session/create",
-                      { root = there, mode = "blank" },
-                      function(err, entry)
-                        if err then
-                          return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+                      local params = {
+                        root = there,
+                        seed = handed.seed .. "\n\n" .. where,
+                        from = handed.from,
+                        agent = val(handed.agent),
+                        fork = true,
+                      }
+                      conn.request(there, "dev/session/receive", params, function(refused, entry)
+                        if refused then
+                          return notify(refused.message or vim.inspect(refused), vim.log.levels.ERROR)
                         end
                         show(entry)
-                      end,
-                      true
-                    )
-                  end
-                  conn.request(root, "dev/session/handover", { root = root, session = source }, function(err, handed)
-                    if err then
-                      return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
-                    end
-                    local where = ("[This session is a fork that runs on another host. It works in the tree %s, on the branch %s, which was cut from %s and targets it.]"):format(
-                      val(added.tree),
-                      branch,
-                      base
-                    )
-                    local params = {
-                      root = there,
-                      seed = handed.seed .. "\n\n" .. where,
-                      from = handed.from,
-                      agent = val(handed.agent),
-                      fork = true,
-                    }
-                    conn.request(there, "dev/session/receive", params, function(refused, entry)
-                      if refused then
-                        return notify(refused.message or vim.inspect(refused), vim.log.levels.ERROR)
-                      end
-                      show(entry)
+                      end, true)
                     end, true)
-                  end, true)
+                  end)
                 end)
               end
               ask(dest.host, "dev/workspaces", {}, function(theirs)

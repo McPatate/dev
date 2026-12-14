@@ -25,7 +25,7 @@ use crate::store;
 use crate::tree::Tree;
 use crate::turn;
 use crate::wire::{self, RpcError};
-use crate::workspaces::{self, trees};
+use crate::workspaces::{self, bases, trees};
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -592,12 +592,18 @@ async fn handle(
                 return Ok(Some(trees::link_path(daemon, &home, path).await?));
             }
             let mut target = params.clone();
+            let mut from = None;
             if let Some(fields) = target.as_object_mut() {
                 fields.remove("workspace");
+                from = fields.remove("from").filter(|from| !from.is_null());
             }
-            trees::add(daemon, outbox, &home, parse(&target)?).await?
+            let from = from.as_ref().map(parse).transpose()?;
+            trees::add(daemon, outbox, &home, parse(&target)?, from).await?
         }
         "dev/tree/head" => trees::head(parse(params)?).await?,
+        "dev/tree/follow" => bases::follow(daemon, parse(params)?)?,
+        "dev/tree/rebase" => bases::rebase(daemon, parse(params)?).await?,
+        "dev/host" => json!({ "id": daemon.peers.id }),
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,

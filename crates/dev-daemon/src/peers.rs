@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::mirror;
@@ -37,6 +37,8 @@ use crate::ws::{self, End};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long a peer has to answer [`Peers::ask`]: a bundle may be long to make.
+const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize, Default)]
 struct File {
@@ -72,6 +74,8 @@ struct Peer {
     prefer: bool,
     target: Result<Target, String>,
     link: Link,
+    /// Its [`Peers::id`], once it said it.
+    id: Option<String>,
     /// The task that keeps [`Peer::link`] true.
     watch: Option<AbortHandle>,
 }
@@ -90,6 +94,12 @@ struct State {
 }
 
 pub struct Peers {
+    /// What names this host to the others whatever they call it: made once,
+    /// kept in `host-id` of the state directory.
+    pub id: String,
+    /// Wakes the watch of each peer to ask again what the trees here are
+    /// based on there, see [`crate::bases`].
+    pub recheck: watch::Sender<()>,
     config: Option<PathBuf>,
     tokens: PathBuf,
     /// Where each peer's conversations are mirrored, see [`crate::mirror`].
@@ -100,6 +110,8 @@ pub struct Peers {
 impl Peers {
     pub fn new(config: Option<PathBuf>, state_dir: &Path) -> Self {
         Self {
+            id: host_id(&state_dir.join("host-id")),
+            recheck: watch::Sender::new(()),
             config,
             tokens: state_dir.join("peers"),
             mirrors: state_dir.join("mirrors"),
@@ -137,6 +149,7 @@ impl Peers {
                     prefer,
                     target,
                     link,
+                    id: None,
                     watch,
                 };
                 (name, peer)
@@ -166,6 +179,56 @@ impl Peers {
             list(&state)
         };
         daemon.tell_watchers("dev/peers/changed", listed);
+    }
+
+    /// Keeps the id the peer `name` gave for itself.
+    pub fn learned(&self, name: &str, id: &str) {
+        if let Some(peer) = lock(&self.state).peers.get_mut(name) {
+            peer.id = Some(id.to_owned());
+        }
+    }
+
+    /// The name here of the peer whose id is `id`.
+    pub fn named(&self, id: &str) -> Option<String> {
+        let state = lock(&self.state);
+        let mut named = state.peers.iter();
+        named
+            .find(|(_, peer)| peer.id.as_deref() == Some(id))
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Asks the peer `name` one thing over a connection of its own.
+    pub async fn ask(&self, name: &str, method: &str, params: Value) -> Result<Value, RpcError> {
+        let target = lock(&self.state)
+            .peers
+            .get(name)
+            .and_then(|peer| peer.target.clone().ok())
+            .ok_or_else(|| RpcError::new(format!("there is no peer named {name}")))?;
+        let unreachable = |why: String| RpcError::new(format!("{name} is unreachable: {why}"));
+        let mut socket = Socket::connect(&target)
+            .await
+            .map_err(|error| unreachable(error.to_string()))?;
+        socket.send(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+        );
+        loop {
+            let text = tokio::time::timeout(ASK_TIMEOUT, socket.incoming.recv())
+                .await
+                .map_err(|_| unreachable("no answer".to_owned()))?
+                .ok_or_else(|| unreachable("the connection closed".to_owned()))?;
+            let Ok(mut message) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if message["id"] != 1 {
+                continue;
+            }
+            return match message.get("error") {
+                Some(error) => Err(RpcError::new(
+                    error["message"].as_str().unwrap_or("it failed").to_owned(),
+                )),
+                None => Ok(message["result"].take()),
+            };
+        }
     }
 
     /// Sends a request of the client connection `conn` to the peer `host`,
@@ -251,6 +314,25 @@ impl Peers {
             state.relays.remove(key);
         }
     }
+}
+
+/// The id kept at `path`, made if there is none.
+fn host_id(path: &Path) -> String {
+    if let Ok(id) = std::fs::read_to_string(path)
+        && !id.trim().is_empty()
+    {
+        return id.trim().to_owned();
+    }
+    let mut bytes = [0u8; 8];
+    let _ = fill_random(&mut bytes);
+    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(error) = std::fs::write(path, &id) {
+        tracing::warn!("cannot keep this host's id: {error}");
+    }
+    id
 }
 
 fn refuse(outbox: &Outbox, id: &Value, why: &str) {
@@ -381,7 +463,7 @@ async fn watch(daemon: Arc<Daemon>, name: String, target: Target) {
                 daemon.peers.set_link(&daemon, &name, Link::Connected);
                 retry = RETRY_MIN;
                 if let Some((mirror, fences)) = daemon.peers.kept(&name) {
-                    mirror::follow(&mirror, &fences, &mut socket).await;
+                    mirror::follow(&daemon, &name, &mirror, &fences, &mut socket).await;
                 }
                 "the connection closed".to_owned()
             }

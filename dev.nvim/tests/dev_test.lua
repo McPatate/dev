@@ -7377,6 +7377,28 @@ test("a tree of a workspace is not subscribed to as a conversation of its own", 
 end)
 
 -- Last: the session it makes on the peer stays.
+test("a tree cut from a branch of another host says when that branch moved, and is rebased onto it", function()
+  local ws = require("dev.workspace")
+  local function tree(origin)
+    origin = vim.tbl_extend("force", { host = "home", branch = "feat/x", start = ("a"):rep(40) }, origin)
+    return { path = root, branch = "feat/x-mac", origin = origin }
+  end
+  eq(nil, ws.base_moved(tree({})), "on top of it")
+  eq(nil, ws.base_moved({ path = root }), "cut from nothing elsewhere")
+  eq("base moved on home · 3 behind", ws.base_moved(tree({ behind = 3, rewritten = false })))
+  eq("base rewritten on home", ws.base_moved(tree({ behind = 1, rewritten = true })))
+  eq("base feat/x gone on home", ws.base_moved(tree({ gone = true })))
+  eq("base moved · 1 behind", ws.base_moved(tree({ host = vim.NIL, behind = 1 })), "a host not reached")
+  eq({ "[base moved on home · 3 behind]" }, ws.marks(tree({ behind = 3 })))
+  notifications = {}
+  ws.rebase(tree({ behind = 3 }))
+  wait(function()
+    return (messages()[#messages()] or ""):find("2 commits now on top of feat/x of home", 1, true) ~= nil
+  end, "rebased: " .. vim.inspect(messages()))
+  local asked = received("dev/tree/rebase")
+  eq(root, asked[#asked].params.path)
+end)
+
 test("a session on another host works there in a tree of its own, on a new branch that targets the one here", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd.edit(vim.fn.fnameescape(main))
@@ -7418,7 +7440,8 @@ test("a session on another host works there in a tree of its own, on a new branc
     base = "feat/x",
     start = ("a"):rep(40),
     bundle = "QlVORExF",
-  }, added[#added].params)
+    from = { host = "feedbeef", tree = root, branch = "feat/x" },
+  }, added[#added].params, "with what it is cut from, for the other host to follow it")
   local created = there("dev/session/create")
   eq({ root = remote, mode = "blank" }, created[#created].params)
   ok(
@@ -7437,6 +7460,22 @@ test("a session on another host works there in a tree of its own, on a new branc
   ok(params.seed:find("feat/x-home", 1, true), "its branch: " .. params.seed)
   vim.cmd("DevPeer!")
   vim.ui.input = ui_input
+
+  -- The sessions that run there, in its workspace of the same name.
+  local theirs = { { name = "proj", home = "/srv/proj", trees = {} } }
+  assert(client():request_sync("test/workspaces", { here = here, home = theirs }, 2000))
+  local ui_select, offered = vim.ui.select, nil
+  vim.ui.select = function(items, opts, cb)
+    offered = vim.tbl_map(opts.format_item, items)
+    cb(items[#items])
+  end
+  require("dev.peers").sessions(root)
+  wait(function()
+    return offered ~= nil and dev_client.pinned == remote
+  end, "one of them shown: " .. vim.inspect(offered))
+  ok(offered[1]:find("^home  main  "), "by host and name: " .. offered[1])
+  vim.ui.select = ui_select
+  vim.cmd("DevPeer!")
   assert(client():request_sync("test/workspaces", { off = true }, 2000))
 end)
 

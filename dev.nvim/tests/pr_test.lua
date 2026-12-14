@@ -1965,6 +1965,40 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   tree.close()
 end)
 
+test("the review tree says a tree's base moved on another host, and B rebases it", function()
+  local tree = require("dev.tree")
+  local ws = require("dev.workspace")
+  if not tree.is_open() then
+    tree.open()
+  end
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function first()
+    return api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+  end
+  local before = vim.deepcopy(ws.list())
+  local moved = vim.deepcopy(before)
+  local w = vim.iter(moved):find(function(e)
+    return e.home == home
+  end)
+  w.trees[1].origin = { host = "laptop", branch = "feat/base", start = ("a"):rep(40), behind = 2, rewritten = false }
+  ws.changed({ workspaces = moved })
+  wait(function()
+    return first():find(" · base moved on laptop · 2 behind · B rebases", 1, true) ~= nil
+  end, "said on the tree's first line: " .. first())
+  api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  api.nvim_feedkeys("B", "x", false)
+  wait(function()
+    return #received_any("dev/tree/rebase") > 0
+  end, "asked for")
+  eq(w.trees[1].path, received_any("dev/tree/rebase")[1].path)
+  ws.changed({ workspaces = before })
+  wait(function()
+    return not first():find("base moved", 1, true)
+  end, "gone with it: " .. first())
+  tree.close()
+end)
+
 test("the review tree shows by itself with the panel, and stays closed once the user closed it", function()
   local tree = require("dev.tree")
   panel.close()

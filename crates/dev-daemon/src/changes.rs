@@ -55,6 +55,9 @@ use crate::wire::RpcError;
 
 const CHAIN: &str = "changes";
 const REVIEWED: &str = "reviewed";
+/// The head of the branch of another host the tree was last rebased onto, see
+/// [`crate::workspaces::bases`].
+pub const BASE: &str = "base";
 /// Files above this size are not shown.
 pub(crate) const LARGE: u64 = 2 << 20;
 
@@ -997,6 +1000,11 @@ pub async fn recount_now(tree: &Tree) {
     };
     let _lock = lock(&repo).await;
     if !resolves(&repo, &repo.dev_ref(CHAIN)).await {
+        // Not reviewed here, its head still tells the other hosts it moved.
+        let head = repo
+            .git(&["rev-parse", "-q", "--verify", "HEAD"], &[])
+            .await;
+        tree.set_head(head.ok().map(|head| head.trim().to_owned()));
         return;
     }
     flush(&tree.path, &repo).await;
@@ -1387,6 +1395,10 @@ async fn review_snapshot(tree: &Tree, repo: &Repo, idle: bool) -> Result<(String
 /// Sets what waits for review on the root to the diff from the reviewed tree to
 /// `snapshot`, which is one `git diff` of two trees.
 async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
+    let head = repo
+        .git(&["rev-parse", "-q", "--verify", "HEAD"], &[])
+        .await;
+    tree.set_head(head.ok().map(|head| head.trim().to_owned()));
     let counted = async {
         match reviewed(repo).await? {
             Some((_, tree)) => {
@@ -1463,7 +1475,8 @@ async fn settle(repo: &Repo, changes: Vec<Change>) -> Result<Vec<Change>> {
 
 /// The refs whose content is not this tree's to review: the default branch as
 /// the remote has it (what `upstream/HEAD` or `origin/HEAD` points to, else
-/// `origin/main` or `origin/master`), and what the branch checked out tracks.
+/// `origin/main` or `origin/master`), what the branch checked out tracks, and
+/// the branch of another host it was rebased onto ([`BASE`]), reviewed there.
 async fn upstreams(repo: &Repo) -> Result<Vec<String>> {
     const CANDIDATES: [&str; 4] = [
         "refs/remotes/upstream/HEAD",
@@ -1491,6 +1504,10 @@ async fn upstreams(repo: &Repo) -> Result<Vec<String>> {
         && !refs.iter().any(|name| name == tracked.trim())
     {
         refs.push(tracked.trim().to_owned());
+    }
+    let base = repo.dev_ref(BASE);
+    if resolves(repo, &base).await {
+        refs.push(base);
     }
     Ok(refs)
 }

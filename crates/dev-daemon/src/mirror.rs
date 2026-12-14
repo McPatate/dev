@@ -28,6 +28,7 @@ use crate::peers::{Peers, Socket};
 use crate::state::{Daemon, Root};
 use crate::store::{self, Saved, Store};
 use crate::wire::RpcError;
+use crate::workspaces::bases;
 
 /// How often the sessions of the workspaces a peer is busy with are read again.
 const EVERY: Duration = Duration::from_secs(2);
@@ -228,11 +229,21 @@ enum Asked {
     Sessions,
     Tail(PathBuf, u64),
     Supersede(Fence),
+    Host,
+    /// For the tree at that path here, see [`bases`].
+    Head(PathBuf),
 }
 
-/// Mirrors under `mirrors` what the peer behind `socket` stores, and delivers
-/// the fences kept for it at `fenced`, until the connection closes.
-pub async fn follow(mirrors: &Path, fenced: &Path, socket: &mut Socket) {
+/// Mirrors under `mirrors` what the peer `name` behind `socket` stores,
+/// delivers the fences kept for it at `fenced`, and asks it what the trees
+/// here are based on there, until the connection closes.
+pub async fn follow(
+    daemon: &Daemon,
+    name: &str,
+    mirrors: &Path,
+    fenced: &Path,
+    socket: &mut Socket,
+) {
     let sessions_dir = mirrors.join("sessions");
     let mut followed: HashMap<(PathBuf, u64), Followed> = HashMap::new();
     // The roots of the peer's last `dev/roots`: where something may be stored.
@@ -250,13 +261,22 @@ pub async fn follow(mirrors: &Path, fenced: &Path, socket: &mut Socket) {
     requests += 1;
     asked.insert(requests, Asked::Sessions);
     send(socket, requests, "dev/mirror/sessions", json!({}));
+    requests += 1;
+    asked.insert(requests, Asked::Host);
+    send(socket, requests, "dev/host", json!({}));
+    // The peer's id, once it said it.
+    let mut host: Option<String> = None;
+    let mut recheck = daemon.peers.recheck.subscribe();
 
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // The sessions to read again, once this event is taken in.
         let mut stale: Vec<(PathBuf, u64)> = Vec::new();
+        // The bases to ask for again.
+        let mut moved = false;
         tokio::select! {
+            Ok(()) = recheck.changed() => moved = true,
             text = socket.incoming.recv() => {
                 let Some(text) = text else { return };
                 let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
@@ -278,7 +298,20 @@ pub async fn follow(mirrors: &Path, fenced: &Path, socket: &mut Socket) {
                     asked.insert(requests, Asked::Sessions);
                     send(socket, requests, "dev/mirror/sessions", json!({}));
                 }
+                moved = message["method"] == "dev/workspaces/changed";
                 match answered {
+                    Some(Asked::Host) => {
+                        if let Some(id) = message["result"]["id"].as_str() {
+                            daemon.peers.learned(name, id);
+                            host = Some(id.to_owned());
+                            moved = true;
+                        }
+                    }
+                    Some(Asked::Head(tree)) => {
+                        if message.get("error").is_none() {
+                            bases::seen(daemon, &tree, &message["result"]).await;
+                        }
+                    }
                     Some(Asked::Sessions) => {
                         let listed = message["result"]["sessions"].as_array();
                         for session in listed.into_iter().flatten() {
@@ -327,6 +360,13 @@ pub async fn follow(mirrors: &Path, fenced: &Path, socket: &mut Socket) {
                         asked.insert(requests, Asked::Supersede(fence));
                     }
                 }
+            }
+        }
+        if let Some(host) = host.as_ref().filter(|_| moved) {
+            for (tree, params) in bases::asks(daemon, host) {
+                requests += 1;
+                asked.insert(requests, Asked::Head(tree));
+                send(socket, requests, "dev/tree/head", params);
             }
         }
         for key in stale {

@@ -15,9 +15,11 @@
 //! that appears in the home becomes a tree, a branch made in a tree joins its
 //! stack, and the PR of a stack's branch, once known, is attached.
 
+pub mod bases;
 pub mod link;
 pub mod trees;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -83,6 +85,9 @@ pub struct TreeMeta {
     /// It is the worktree of a session of the workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionTree>,
+    /// Its branch started from a branch of another host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<bases::Origin>,
 }
 
 /// What makes a tree a session's own worktree.
@@ -374,6 +379,9 @@ fn tree_entry(daemon: &Daemon, path: &Path, layout: &Layout) -> Value {
         "review_files": review.files,
         "branch": checked_out(path),
     });
+    if let Some(head) = daemon.tree(path).head() {
+        entry["head"] = head.into();
+    }
     if layout.cwd == path {
         entry["cwd"] = true.into();
     }
@@ -425,6 +433,9 @@ fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
             if let Some(session) = &tree.session {
                 entry["session"] = session_of(daemon, &workspace.home, &session.id);
                 entry["from"] = json!({ "tree": session.from, "branch": session.base });
+            }
+            if let Some(origin) = &tree.origin {
+                entry["origin"] = origin.entry(daemon);
             }
             entry
         })
@@ -544,29 +555,35 @@ pub fn listed(daemon: &Daemon) -> Value {
 }
 
 /// `dev/workspaces`: every workspace with its trees, each with the state of its
-/// work tree against its upstream. No network.
+/// work tree against its upstream. No network. The heads it finds moved, by a
+/// commit made outside dev, are told as any change of the workspaces is.
 pub async fn list(daemon: &Daemon) -> Result<Value, RpcError> {
-    let mut listed = every(daemon);
-    let paths: Vec<PathBuf> = listed.iter().flat_map(|l| l.trees.clone()).collect();
+    let paths: Vec<PathBuf> = every(daemon).into_iter().flat_map(|l| l.trees).collect();
     let statuses = futures::future::join_all(paths.iter().map(|path| contexts::status(path))).await;
-    let mut statuses = paths.into_iter().zip(statuses);
+    for (path, status) in paths.iter().zip(&statuses) {
+        if let Ok(status) = status {
+            daemon.tree(path).set_head(status.head.clone());
+        }
+    }
+    changed(daemon);
+    let mut listed = every(daemon);
+    let statuses: HashMap<PathBuf, _> = paths.into_iter().zip(statuses).collect();
     for item in &mut listed {
         let Some(trees) = item.entry["trees"].as_array_mut() else {
             continue;
         };
         for tree in trees.iter_mut() {
-            let Some((_, status)) = statuses.next() else {
-                break;
-            };
-            match status {
-                Ok(status) => {
+            let path = tree["path"].as_str().map(PathBuf::from);
+            match path.and_then(|path| statuses.get(&path)) {
+                Some(Ok(status)) => {
                     tree["branch"] = status.branch.clone().into();
                     tree["head"] = status.head.clone().into();
                     tree["dirty"] = status.dirty.into();
                     tree["ahead"] = status.ahead.into();
                     tree["behind"] = status.behind.into();
                 }
-                Err(error) => tree["error"] = format!("{error:#}").into(),
+                Some(Err(error)) => tree["error"] = format!("{error:#}").into(),
+                None => {}
             }
         }
     }
@@ -730,7 +747,7 @@ pub async fn create(
     daemon.relayout(&home);
     tracing::info!("made the workspace {name} at {}", home.display());
     if first {
-        let added = trees::add(daemon, outbox, &home, create.tree).await;
+        let added = trees::add(daemon, outbox, &home, create.tree, None).await;
         if let Err(error) = added {
             changed(daemon);
             return Err(RpcError::new(format!(

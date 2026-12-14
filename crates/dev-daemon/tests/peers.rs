@@ -5,6 +5,7 @@ mod common;
 
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -590,6 +591,151 @@ fn a_language_server_runs_on_a_peer_its_messages_carried_in_order() {
             .starts_with("cannot run no-such-language-server here"),
         "{unknown}"
     );
+}
+
+/// The message of the error `method` answers with.
+fn error(client: &mut Client, method: &str, params: Value) -> String {
+    let answer = client.call_raw(method, params);
+    answer["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The tree at `path` as `fixture`'s daemon lists it, once `done` holds of it.
+fn tree_listed(fixture: &Fixture, path: &Path, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = fixture.client().call("dev/workspaces", json!({}));
+        let trees = listed["workspaces"].as_array().unwrap().iter();
+        let tree = trees
+            .flat_map(|workspace| workspace["trees"].as_array().unwrap())
+            .find(|tree| tree["path"] == json!(path))
+            .cloned()
+            .unwrap_or_default();
+        if done(&tree) {
+            return tree;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tree never got there: {tree}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_tree_based_on_a_peer_s_branch_is_told_when_it_moves_and_rebased_onto_it() {
+    let pair = Pair::new("p-base");
+    pair.linked("connected");
+    let commit = |dir: &Path, file: &str, text: &str, message: &str| {
+        std::fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", file]);
+        let args = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", message];
+        git(dir, &args);
+        git_out(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let identify = |dir: &Path| {
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "test"]);
+    };
+    // The base, on `home`, and a tree of `mac` whose branch is cut from it.
+    let base = std::fs::canonicalize(&pair.home.dir).unwrap().join("base");
+    std::fs::create_dir(&base).unwrap();
+    git(&base, &["init", "-q", "-b", "feature"]);
+    identify(&base);
+    let start = commit(&base, "a.txt", "a\n", "a");
+    let child = std::fs::canonicalize(&pair.mac.dir).unwrap().join("child");
+    let (from, to) = (base.to_str().unwrap(), child.to_str().unwrap());
+    git(&pair.mac.dir, &["clone", "-q", from, to]);
+    identify(&child);
+    git(&child, &["checkout", "-q", "-b", "feature-mac"]);
+    git(&child, &["remote", "remove", "origin"]);
+    let mine = commit(&child, "mine.txt", "mine\n", "mine");
+
+    let mut mac = pair.mac.client();
+    let made = mac.call("dev/workspace/create", json!({ "name": "work" }));
+    mac.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": made["home"], "path": child }),
+    );
+    let id = pair.home.client().call("dev/host", json!({}))["id"].clone();
+    assert_ne!(id, mac.call("dev/host", json!({}))["id"]);
+    let follow = json!({
+        "path": child,
+        "from": { "host": id, "tree": base, "branch": "feature" },
+        "start": start,
+    });
+    mac.call("dev/tree/follow", follow);
+    let tree = tree_listed(&pair.mac, &child, |tree| tree["origin"]["host"] == "home");
+    let origin = json!({ "host": "home", "branch": "feature", "start": start });
+    assert_eq!(tree["origin"], origin);
+
+    // The base moves: told once `home` says its trees changed, or when asked.
+    commit(&base, "b.txt", "b\n", "b");
+    let head = commit(&base, "c.txt", "c\n", "c");
+    let mut home = pair.home.client();
+    home.call("dev/subscribe", json!({ "root": base, "session": "main" }));
+    home.call("dev/workspaces", json!({}));
+    let tree = tree_listed(&pair.mac, &child, |tree| tree["origin"]["behind"] == 2);
+    assert_eq!(tree["origin"]["rewritten"], false);
+
+    std::fs::write(child.join("mine.txt"), "dirty\n").unwrap();
+    let dirty = error(&mut mac, "dev/tree/rebase", json!({ "path": child }));
+    assert!(dirty.contains("uncommitted changes"), "{dirty}");
+    git(&child, &["checkout", "-q", "mine.txt"]);
+    let rebased = mac.call("dev/tree/rebase", json!({ "path": child }));
+    assert_eq!(rebased, json!({ "head": head, "rebased": 1 }));
+    assert_eq!(git_out(&child, &["rev-parse", "HEAD^"]).trim(), head);
+    assert_ne!(git_out(&child, &["rev-parse", "HEAD"]).trim(), mine);
+    assert_eq!(std::fs::read_to_string(child.join("c.txt")).unwrap(), "c\n");
+    let tree = tree_listed(&pair.mac, &child, |tree| tree["origin"]["start"] == head);
+    assert!(tree["origin"].get("behind").is_none(), "{tree}");
+
+    // Rewritten there, and a change that does not apply on top of it.
+    std::fs::write(base.join("mine.txt"), "theirs\n").unwrap();
+    git(&base, &["add", "mine.txt"]);
+    let args = [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--amend",
+        "-m",
+        "c2",
+    ];
+    git(&base, &args);
+    mac.call(
+        "dev/workspace/refresh",
+        json!({ "workspace": made["home"] }),
+    );
+    let tree = tree_listed(&pair.mac, &child, |tree| {
+        tree["origin"]["rewritten"] == true
+    });
+    assert_eq!(tree["origin"]["behind"], 1);
+    let before = git_out(&child, &["rev-parse", "HEAD"]);
+    let stopped = error(&mut mac, "dev/tree/rebase", json!({ "path": child }));
+    assert!(stopped.contains("stopped and was undone"), "{stopped}");
+    assert_eq!(git_out(&child, &["rev-parse", "HEAD"]), before);
+    assert!(git_out(&child, &["status", "--porcelain"]).is_empty());
+
+    // Rebased by hand onto what was fetched for it, it is on top again.
+    git(&child, &["reset", "-q", "--hard", "HEAD^"]);
+    let amended = git_out(&base, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&child, &["reset", "-q", "--hard", &amended]);
+    mac.call(
+        "dev/workspace/refresh",
+        json!({ "workspace": made["home"] }),
+    );
+    tree_listed(&pair.mac, &child, |tree| tree["origin"]["start"] == amended);
+
+    git(&base, &["checkout", "-q", "-b", "other"]);
+    git(&base, &["branch", "-q", "-D", "feature"]);
+    mac.call(
+        "dev/workspace/refresh",
+        json!({ "workspace": made["home"] }),
+    );
+    tree_listed(&pair.mac, &child, |tree| tree["origin"]["gone"] == true);
 }
 
 #[test]

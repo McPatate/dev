@@ -393,8 +393,16 @@ impl Daemon {
                     .map(|path| self.tree(path))
                     .collect()
             };
-            for tree in trees {
-                changes::recount_now(&tree).await;
+            for tree in &trees {
+                changes::recount_now(tree).await;
+            }
+            // A tree rebased by hand may be on top of its base's head now.
+            let based = self.workspaces.all().iter().any(|workspace| {
+                let mut based = workspace.trees.iter().filter(|tree| tree.origin.is_some());
+                based.any(|tree| stale.contains(&tree.path))
+            });
+            if based {
+                self.peers.recheck.send_replace(());
             }
             workspaces::changed(self);
         }

@@ -651,7 +651,8 @@ pub async fn open(daemon: &Daemon, outbox: &Outbox, open: Open) -> Result<Value,
             .workspaces
             .find(&workspace)
             .ok_or_else(|| RpcError::new(format!("there is no workspace {workspace}")))?;
-        return crate::workspaces::trees::add(daemon, outbox, &workspace.home, open.target).await;
+        return crate::workspaces::trees::add(daemon, outbox, &workspace.home, open.target, None)
+            .await;
     }
     let context = match open.target.wanted()? {
         Wanted::Pr { repo, number } => open_pr(daemon, outbox, &repo, number, None, None).await,
@@ -872,7 +873,8 @@ async fn start(
         fetch(repo, "origin", &[&spec]).await?;
         format!("refs/remotes/origin/{branch}")
     } else if let Some(from) = from {
-        take(repo, from).await?;
+        let kept = format!("refs/dev/start/{}", &from.commit[..12]);
+        take(repo, from, "HEAD", &kept).await?;
         from.commit.clone()
     } else {
         format!("refs/remotes/origin/{base}")
@@ -899,34 +901,43 @@ async fn start(
 }
 
 /// Makes sure the clone `repo` holds the commit of `from`, taking it from its
-/// bundle when it has one. A bundle leaves out what its host knew GitHub to
-/// have, so what is missing of that is fetched once.
-async fn take(repo: &Repo, from: &Start) -> Result<()> {
+/// bundle when it has one, where it is named `name`, and keeps it at the ref
+/// `kept`. A bundle leaves out what its host knew GitHub to have, so what is
+/// missing of that is fetched once.
+pub async fn take(repo: &Repo, from: &Start, name: &str, kept: &str) -> Result<()> {
     let commit = format!("{}^{{commit}}", from.commit);
     let has = async || repo.git(&["cat-file", "-e", &commit], &[]).await.is_ok();
-    if has().await {
-        return Ok(());
+    let all = ["+refs/heads/*:refs/remotes/origin/*"];
+    if !has().await {
+        match &from.bundle {
+            Some(bundle) => {
+                let file = repo
+                    .git_dir()
+                    .join(format!("dev-start-{}.bundle", &from.commit[..12]));
+                std::fs::write(&file, bundle)?;
+                let spec = format!("+{name}:{kept}");
+                let unbundle = async || fetch(repo, utf8(&file)?, &[&spec]).await;
+                let mut taken = unbundle().await;
+                if taken.is_err() {
+                    fetch(repo, "origin", &all).await?;
+                    taken = unbundle().await;
+                }
+                let _ = std::fs::remove_file(&file);
+                taken.context("cannot take the commits sent along")?;
+                anyhow::ensure!(has().await, "what was sent along does not hold the commit");
+            }
+            None => {
+                fetch(repo, "origin", &all).await?;
+                if !has().await {
+                    bail!(
+                        "the commit {} is not on GitHub: push it, or send it along",
+                        &from.commit[..12]
+                    );
+                }
+            }
+        }
     }
-    let Some(bundle) = &from.bundle else {
-        bail!(
-            "the commit {} is not on GitHub: push it, or send it along",
-            &from.commit[..12]
-        );
-    };
-    let file = repo
-        .git_dir()
-        .join(format!("dev-start-{}.bundle", &from.commit[..12]));
-    std::fs::write(&file, bundle)?;
-    let kept = format!("+HEAD:refs/dev/start/{}", &from.commit[..12]);
-    let unbundle = async || fetch(repo, utf8(&file)?, &[&kept]).await;
-    let mut taken = unbundle().await;
-    if taken.is_err() {
-        fetch(repo, "origin", &["+refs/heads/*:refs/remotes/origin/*"]).await?;
-        taken = unbundle().await;
-    }
-    let _ = std::fs::remove_file(&file);
-    taken.context("cannot take the commits sent along")?;
-    anyhow::ensure!(has().await, "what was sent along does not hold the commit");
+    repo.git(&["update-ref", kept, &from.commit], &[]).await?;
     Ok(())
 }
 

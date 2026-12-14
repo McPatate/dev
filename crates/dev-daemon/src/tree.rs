@@ -22,6 +22,8 @@ struct TreeState {
     review: Option<Review>,
     /// The snapshot of the work tree the last `dev/review` (or fresh `dev/reviewFile`) took.
     reviewing: Option<String>,
+    /// The commit checked out when last looked at.
+    head: Option<String>,
 }
 
 impl Tree {
@@ -45,6 +47,18 @@ impl Tree {
         let mut state = self.state();
         if state.review != review {
             state.review = review;
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn head(&self) -> Option<String> {
+        self.state().head.clone()
+    }
+
+    pub fn set_head(&self, head: Option<String>) {
+        let mut state = self.state();
+        if state.head != head {
+            state.head = head;
             self.changed.notify_one();
         }
     }

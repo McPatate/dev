@@ -36,6 +36,7 @@ function M.highlights()
     DevTreeNumber = "Comment",
     DevTreeCurrent = "Title",
     DevTreeDraft = "Comment",
+    DevTreeBase = "DiagnosticWarn",
   }
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
@@ -178,6 +179,7 @@ local function layout(h)
       of_pr[node.root] = true
     end
   end
+  local based = {}
   for _, node in ipairs(nodes) do
     local text, done = node_text(node)
     local active = review.is_active(node)
@@ -207,6 +209,14 @@ local function layout(h)
       { #line, #line + #unresolved, "DevThread" },
       { #line + #unresolved, #full, "DevThreadPending" },
     }
+    -- Said once per tree, on its first line.
+    local base = not based[node.tree.path] and require("dev.workspace").base_moved(node.tree)
+    based[node.tree.path] = true
+    if base then
+      base = " · " .. base .. " · B rebases"
+      marks[#marks + 1] = { #full, #full + #base, "DevTreeBase" }
+      full = full .. base
+    end
     for _, part in ipairs(checks.summary(ci)) do
       marks[#marks + 1] = { #full, #full + #part[1], part[2] }
       full = full .. part[1]
@@ -615,6 +625,14 @@ local function buffer()
   on_pr("A", "approves the workflows of a PR that wait to run", function(node)
     require("dev.pr.checks").approve_runs(node)
   end, "let the workflows of the PR on the line that await approval run, once confirmed")
+  map("n", "B", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local tree = row and row.node and row.node.tree
+    if not (tree and tree.origin) then
+      return require("dev.pr.util").notify("B rebases a tree onto its base on another host: put the cursor on one")
+    end
+    require("dev.workspace").rebase(tree)
+  end, "rebase the tree on the line onto the branch it was cut from on another host")
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url

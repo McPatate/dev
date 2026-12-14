@@ -14,6 +14,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::bases;
 use super::link::{self, current, tree_meta};
 use super::{Link, TreeMeta, Workspace};
 use crate::contexts::{self, Context, PullRequest, Target, Wanted, same_repo};
@@ -27,12 +28,14 @@ pub type Add = Target;
 
 /// `dev/workspace/addTree` to the named workspace at `home`: its tree for the
 /// PR or branch, made unless it exists. Answers `{workspace, tree, attached}`,
-/// `attached` when it joined a tree the workspace had.
+/// `attached` when it joined a tree the workspace had. A new branch that
+/// starts at a commit of another host is based on `from` there.
 pub async fn add(
     daemon: &Daemon,
     outbox: &Outbox,
     home: &Path,
     add: Add,
+    from: Option<bases::Base>,
 ) -> Result<Value, RpcError> {
     let workspace = daemon
         .workspaces
@@ -60,6 +63,9 @@ pub async fn add(
             // Its PR, when it has one: nobody may be there to ask the list.
             if !added.1 {
                 contexts::poll::learn(daemon).await;
+                if let (Some(from), Some(start)) = (from, &start) {
+                    bases::record(daemon, &added.0, from.origin(&start.commit))?;
+                }
             }
             added
         }
@@ -76,48 +82,91 @@ pub struct Head {
     /// Also answer the bundle of what GitHub is not known to have.
     #[serde(default)]
     bundle: bool,
+    /// The branch of its repository to tell of, in place of what is checked out.
+    branch: Option<String>,
+    /// A commit a tree of another host has of it: also answer how far the
+    /// head went from it, and the bundle leaves out what leads to it.
+    since: Option<String>,
 }
 
 /// The most a bundle sent to another host may weigh.
 const BUNDLE_LIMIT: usize = 64 << 20;
 
-/// `dev/tree/head`: what the tree at `path` has checked out, for a tree of
-/// another host to start from it: `{repo?, branch?, head, ahead}`, `ahead` the
-/// commits of `head` that no remote-tracking ref has, as far as this host
-/// knows. With `bundle`, those commits as a git bundle in base64 when there
-/// are any.
+/// `dev/tree/head`: what the tree at `path` has checked out, or the `branch`
+/// asked of its repository, for a tree of another host to start from it or
+/// follow it: `{repo?, branch?, head, ahead}`, `ahead` the commits of `head`
+/// that no remote-tracking ref has, as far as this host knows. With `bundle`,
+/// those commits as a git bundle in base64 when there are any, under the name
+/// `HEAD`, or `refs/heads/<branch>` for a branch asked. With `since`, also
+/// `behind`, the commits of `head` that `since` does not have, and `rewritten`
+/// when `since` does not lead to `head`. `{gone: true}` for a branch asked
+/// that is not there.
 pub async fn head(head: Head) -> Result<Value, RpcError> {
     let failed = |error: anyhow::Error| RpcError::new(format!("{error:#}"));
     let repo = Repo::open(&head.path).await.map_err(failed)?;
-    let commit = repo
-        .git(&["rev-parse", "HEAD"], &[])
-        .await
-        .map_err(failed)?;
-    let branch = repo
-        .git(&["branch", "--show-current"], &[])
-        .await
-        .map_err(failed)?;
-    let ahead = repo
-        .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"], &[])
-        .await
-        .map_err(failed)?;
-    let ahead: u64 = ahead.trim().parse().unwrap_or_default();
+    let name = match &head.branch {
+        Some(branch) => format!("refs/heads/{branch}"),
+        None => "HEAD".to_owned(),
+    };
+    let commit = match repo.git(&["rev-parse", "--verify", "-q", &name], &[]).await {
+        Ok(commit) => commit.trim().to_owned(),
+        Err(_) if head.branch.is_some() => return Ok(json!({ "gone": true })),
+        Err(error) => return Err(failed(error)),
+    };
+    let branch = match head.branch {
+        Some(branch) => branch,
+        None => repo
+            .git(&["branch", "--show-current"], &[])
+            .await
+            .map_err(failed)?
+            .trim()
+            .to_owned(),
+    };
+    let count = async |args: &[&str]| -> Option<u64> {
+        let mut counted = vec!["rev-list", "--count"];
+        counted.extend(args);
+        repo.git(&counted, &[]).await.ok()?.trim().parse().ok()
+    };
+    let ahead = count(&[&name, "--not", "--remotes"]).await.unwrap_or(0);
     let mut told = json!({
-        "head": commit.trim(),
+        "head": commit,
         "ahead": ahead,
         "repo": tree_meta(&head.path, false).await.repo,
     });
-    if !branch.trim().is_empty() {
-        told["branch"] = branch.trim().into();
+    if !branch.is_empty() {
+        told["branch"] = branch.into();
     }
-    if head.bundle && ahead > 0 {
-        let bundle = repo
-            .git_bytes(&["bundle", "create", "-q", "-", "HEAD", "--not", "--remotes"])
+    // A commit this host does not have leads nowhere here.
+    let since = match &head.since {
+        Some(since) => {
+            let known = format!("{since}^{{commit}}");
+            let has = repo.git(&["cat-file", "-e", &known], &[]).await.is_ok();
+            let leads = has
+                && repo
+                    .git(&["merge-base", "--is-ancestor", since, &commit], &[])
+                    .await
+                    .is_ok();
+            told["rewritten"] = (!leads).into();
+            if has {
+                told["behind"] = count(&[&commit, "--not", since]).await.into();
+            }
+            has.then_some(since.as_str())
+        }
+        None => None,
+    };
+    let sent = match since {
+        Some(since) => count(&[&name, "--not", "--remotes", since])
             .await
-            .map_err(failed)?;
+            .unwrap_or(0),
+        None => ahead,
+    };
+    if head.bundle && sent > 0 {
+        let mut args = vec!["bundle", "create", "-q", "-", &name, "--not", "--remotes"];
+        args.extend(since);
+        let bundle = repo.git_bytes(&args).await.map_err(failed)?;
         if bundle.len() > BUNDLE_LIMIT {
             return Err(RpcError::new(format!(
-                "the {ahead} commits GitHub does not have weigh {} MB: push the branch instead",
+                "the {sent} commits GitHub does not have weigh {} MB: push the branch instead",
                 bundle.len() >> 20
             )));
         }
@@ -564,11 +613,13 @@ pub async fn release(daemon: &Daemon, release: Release) -> Result<Value, RpcErro
 }
 
 /// `dev/workspace/refresh`: links what the workspace's agents made, as the end
-/// of a turn does. Answers its entry.
+/// of a turn does, and has the other hosts asked again for what its trees are
+/// based on there. Answers its entry.
 pub async fn refresh(daemon: &Daemon, home: &Path) -> Result<Value, RpcError> {
     if link::link(daemon, home).await {
         daemon.relayout(home);
     }
+    daemon.peers.recheck.send_replace(());
     super::changed(daemon);
     Ok(super::entry(daemon, home))
 }

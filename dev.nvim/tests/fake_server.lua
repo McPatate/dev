@@ -505,6 +505,12 @@ local requests = {
   ["dev/tree/head"] = function()
     return { head = ("a"):rep(40), ahead = 2, branch = "feat/x", repo = "o/r", bundle = "QlVORExF" }
   end,
+  ["dev/host"] = function()
+    return { id = "feedbeef" }
+  end,
+  ["dev/tree/rebase"] = function()
+    return { head = ("b"):rep(40), rebased = 2 }
+  end,
   -- A session moved to a peer: handed over here, received there, told here.
   ["dev/session/handover"] = function(params)
     return {

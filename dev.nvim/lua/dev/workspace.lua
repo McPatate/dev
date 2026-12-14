@@ -409,6 +409,48 @@ function M.link_label(l)
   return ("%s → %s"):format(l.branch, l.base or "default branch")
 end
 
+--- What the branch `t` was cut from on another host did since, when it did something: `base
+--- moved on home · 3 behind`.
+function M.base_moved(t)
+  local o = type(t.origin) == "table" and t.origin or nil
+  if not o then
+    return nil
+  end
+  local host = val(o.host)
+  local on = host and " on " .. host or ""
+  if val(o.gone) then
+    return ("base %s gone%s"):format(o.branch, on)
+  end
+  local behind = tonumber(val(o.behind))
+  if val(o.rewritten) then
+    return ("base rewritten%s"):format(on)
+  end
+  if behind and behind > 0 then
+    return ("base moved%s · %d behind"):format(on, behind)
+  end
+  return nil
+end
+
+--- Rebases the tree `t` onto the head of the branch it was cut from on another host.
+function M.rebase(t)
+  local util = require("dev.pr.util")
+  local o = t.origin
+  local host = val(o.host) or "its host"
+  util.notify(("rebasing %s onto %s of %s…"):format(t.branch or M.tree_name(t.path), o.branch, host))
+  require("dev.pr.context").request("dev/tree/rebase", { path = t.path }, function(err, res)
+    if err then
+      return util.notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+    end
+    local n = tonumber(val(res.rebased)) or 0
+    if n == 0 and val(res.head) == val(o.start) then
+      return util.notify(("%s of %s has not moved"):format(o.branch, host))
+    end
+    util.notify(("%d commit%s now on top of %s of %s"):format(n, n == 1 and "" or "s", o.branch, host))
+    vim.cmd("checktime")
+    M.load()
+  end, true)
+end
+
 --- The state of a work tree as marks: `[dirty] [↑2]`.
 function M.marks(t)
   local marks = {}
@@ -426,6 +468,10 @@ function M.marks(t)
   end
   if (tonumber(t.behind) or 0) > 0 then
     marks[#marks + 1] = ("[↓%d]"):format(t.behind)
+  end
+  local base = M.base_moved(t)
+  if base then
+    marks[#marks + 1] = "[" .. base .. "]"
   end
   return marks
 end

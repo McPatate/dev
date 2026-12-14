@@ -1051,6 +1051,7 @@ function M.pick(root)
     { new = "blank", text = "+ new blank session" },
     { elsewhere = "fork", text = ("+ new session on another host, a fork of %s…"):format(from) },
     { elsewhere = "blank", text = "+ new blank session on another host…" },
+    { elsewhere = "list", text = "  sessions of this workspace on other hosts…" },
     { new = "agent", text = "+ new session with another agent…" },
   })
   if M.several(root) then
@@ -1067,6 +1068,8 @@ function M.pick(root)
       return
     elseif item.session then
       M.go(root, item.session.name)
+    elseif item.elsewhere == "list" then
+      require("dev.peers").sessions(root)
     elseif item.elsewhere then
       require("dev.peers").elsewhere(root, { blank = item.elsewhere == "blank" })
     elseif item.new == "agent" then
