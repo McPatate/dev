@@ -696,6 +696,22 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     return line_of("   ◷ 2 workflows awaiting approval · A approves") == nil
   end, "gone once they run")
   fake.awaiting = nil
+  -- P brings the PR's tree to its head on GitHub; commits of the tree alone are asked about.
+  answers["dev.confirm"] = { "take GitHub's" }
+  notifications = {}
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys("P", "x", false)
+  wait(function()
+    return #received_any("dev/pr/sync") == 2
+  end, "synced, then forced")
+  eq(
+    "dev: 2 commits of this tree are not in PR #12 as GitHub has it. Take GitHub's and leave them behind?",
+    last_asked("dev.confirm").prompt
+  )
+  eq(true, received_any("dev/pr/sync")[2].force)
+  wait(function()
+    return notified("PR #12 follows its head on GitHub, rewritten there; what this tree had is kept at refs/dev/backup/pr-12")
+  end, "said")
   -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
   local shown_before = {}
   for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do

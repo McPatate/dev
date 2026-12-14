@@ -216,6 +216,43 @@ function M.describe(node)
   end)
 end
 
+--- Brings the tree the PR of `node` is checked out in to the head GitHub has, as after a push
+--- or a rebase there. Commits of the tree that the PR has not are only left behind once
+--- confirmed, and kept under a ref.
+function M.sync(node, force)
+  local number = node.link.pr
+  local function commits(n)
+    return ("%d commit%s"):format(n, n == 1 and "" or "s")
+  end
+  ask(node, "dev/pr/sync", { force = force or nil }, function(res)
+    local state = val(res.state)
+    if state == "diverged" then
+      local question = ("dev: %s of this tree %s not in PR #%d as GitHub has it. Take GitHub's and leave %s behind?"):format(
+        commits(res.mine),
+        res.mine == 1 and "is" or "are",
+        number,
+        res.mine == 1 and "it" or "them"
+      )
+      return util.confirm(question, "take GitHub's", function()
+        M.sync(node, true)
+      end)
+    end
+    local said = ({
+      current = "is at the head GitHub has",
+      ahead = ("has %s GitHub has not: nothing to take"):format(commits(val(res.commits) or 0)),
+      forwarded = ("took %s"):format(commits(val(res.commits) or 0)),
+      reset = ("follows its head on GitHub, rewritten there; what this tree had is kept at %s"):format(
+        val(res.backup) or "?"
+      ),
+    })[state] or tostring(state)
+    util.notify(("PR #%d %s"):format(number, said))
+    if state == "forwarded" or state == "reset" then
+      vim.cmd("checktime")
+      require("dev.pr.checks").fetch(node)
+    end
+  end)
+end
+
 --- Closes the PR of `node` without merging it, once confirmed.
 function M.close(node)
   local number = node.link.pr

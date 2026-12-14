@@ -357,6 +357,13 @@ handlers["dev/pr/checks"] = function(s, p)
   }
 end
 
+handlers["dev/pr/sync"] = function(_, p)
+  if p.force then
+    return { state = "reset", mine = 2, backup = "refs/dev/backup/pr-12", head = "abc" }
+  end
+  return { state = "diverged", mine = 2, head = "abc" }
+end
+
 handlers["dev/pr/approveRuns"] = function(s, p)
   if not p.confirm then
     return nil, "send confirm: true"

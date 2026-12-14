@@ -726,6 +726,14 @@ async fn handle(
         "dev/pr/rerun" => {
             contexts::checks::rerun(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }
+        "dev/pr/sync" => {
+            contexts::checks::sync(
+                daemon,
+                &github_pr_path(daemon, params).await?,
+                parse(params)?,
+            )
+            .await?
+        }
         "dev/pr/approveRuns" => {
             contexts::checks::approve_runs(&github_pr_path(daemon, params).await?, parse(params)?)
                 .await?

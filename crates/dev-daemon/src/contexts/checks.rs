@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::gh::Gh;
+use crate::changes::{self, Rebased};
+use crate::snapshot::Repo;
+use crate::state::Daemon;
 use crate::wire::RpcError;
 
 /// The most of a log sent to an editor, its end.
@@ -503,6 +506,116 @@ pub async fn close(root: &Path, close: Close) -> Result<Value, RpcError> {
         .text(&["pr", "close", &number])
         .await?;
     Ok(json!({ "closed": true }))
+}
+
+#[derive(Deserialize)]
+pub struct Sync {
+    #[serde(flatten)]
+    of: Of,
+    /// Takes the PR's head though commits of this tree are not in it.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `dev/pr/sync`: brings the tree at `root`, on the PR's branch or detached at
+/// its head, to the head GitHub has, fetched as `refs/pull/N/head` whatever
+/// the branch tracks. `state` tells what was done: `current`, `forwarded`,
+/// `ahead` (nothing to take), `reset` after a rebase or a forced push there,
+/// or `diverged` when `mine` commits of this tree are not in the PR's, by
+/// their patches: those are only left behind with `force`. What a reset
+/// leaves is kept under `backup`. A tree with uncommitted changes is refused.
+pub async fn sync(daemon: &Daemon, root: &Path, sync: Sync) -> Result<Value, RpcError> {
+    let number = named(root, &sync.of).await?;
+    let slug = sync.of.repo.or_else(|| super::comments::repo_of(root));
+    let pr: Value = Gh::new(root, slug.as_deref())
+        .json(&["pr", "view", &number, "--json", "headRefName"])
+        .await?;
+    let repo = Repo::open(root).await?;
+    let git = async |args: &[&str]| repo.git(args, &[]).await.map(|out| out.trim().to_owned());
+    let branch = git(&["branch", "--show-current"]).await?;
+    let theirs = pr["headRefName"].as_str().unwrap_or_default();
+    if !branch.is_empty() && branch != theirs {
+        return Err(RpcError::new(format!(
+            "this tree is on {branch}, not on {theirs}, the branch of PR #{number}"
+        )));
+    }
+    if !git(&["status", "--porcelain", "--untracked-files=no"])
+        .await?
+        .is_empty()
+    {
+        return Err(RpcError::new(
+            "this tree has uncommitted changes: commit or stash them, then sync again",
+        ));
+    }
+    let remote = super::base_remote(&repo).await?.name;
+    let fetched = format!("refs/dev/pr-head/{number}");
+    let spec = format!("+refs/pull/{number}/head:{fetched}");
+    git(&["fetch", "--no-tags", &remote, &spec]).await?;
+    let (old, new) = (
+        git(&["rev-parse", "HEAD"]).await?,
+        git(&["rev-parse", &fetched]).await?,
+    );
+    let ancestor =
+        async |a: &str, b: &str| git(&["merge-base", "--is-ancestor", a, b]).await.is_ok();
+    let count = async |range: String| {
+        let counted = git(&["rev-list", "--count", &range]).await;
+        counted
+            .ok()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let take = async || {
+        let before = repo.snapshot().await?;
+        if branch.is_empty() {
+            git(&["checkout", "-q", "--detach", &new]).await?;
+        } else {
+            git(&["reset", "-q", "--hard", &new]).await?;
+            // What the branch tracks follows, for the tools that compare with it.
+            if let Ok(upstream) = git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]).await
+                && upstream.starts_with("refs/remotes/")
+            {
+                git(&["update-ref", &upstream, &new]).await?;
+            }
+        }
+        // What the PR brought is its review's, not a change made here to review.
+        let moved = Rebased {
+            before: &before,
+            base: &old,
+            onto: &new,
+            into: theirs,
+        };
+        if let Err(error) = changes::rebased(&daemon.tree(root), &repo, moved).await {
+            tracing::warn!(
+                "cannot keep the review of {} as it was: {error:#}",
+                root.display()
+            );
+        }
+        anyhow::Ok(())
+    };
+    if old == new {
+        return Ok(json!({ "state": "current", "head": new }));
+    }
+    if ancestor(&new, &old).await {
+        let commits = count(format!("{new}..{old}")).await;
+        return Ok(json!({ "state": "ahead", "commits": commits, "head": new }));
+    }
+    if ancestor(&old, &new).await {
+        take().await?;
+        let commits = count(format!("{old}..{new}")).await;
+        return Ok(json!({ "state": "forwarded", "commits": commits, "head": new }));
+    }
+    let mine = git(&["cherry", &new, &old])
+        .await?
+        .lines()
+        .filter(|line| line.starts_with('+'))
+        .count();
+    if mine > 0 && !sync.force {
+        return Ok(json!({ "state": "diverged", "mine": mine, "head": new }));
+    }
+    let backup = format!("refs/dev/backup/pr-{number}");
+    git(&["update-ref", &backup, &old]).await?;
+    take().await?;
+    Ok(json!({ "state": "reset", "mine": mine, "backup": backup, "head": new }))
 }
 
 /// `dev/pr/rerequest`: asks again for the review of those who reviewed the PR

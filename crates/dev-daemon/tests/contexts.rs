@@ -3257,3 +3257,88 @@ fn the_workflows_of_a_fork_s_pr_that_wait_are_told_and_approved_once_confirmed()
         ]
     );
 }
+
+#[test]
+fn a_pr_s_tree_is_brought_to_the_head_github_has_also_after_a_rebase_there() {
+    let hub = Hub::new("ctx-sync");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let seed = hub.dir.join("seed");
+    let base_url = hub.base.to_str().unwrap().to_owned();
+    let push = |hub: &Hub| {
+        hub.git(
+            &seed,
+            &["push", "-qf", &base_url, "feature:refs/pull/1/head"],
+        );
+        hub.git(&seed, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let head = |hub: &Hub| hub.git(&one, &["rev-parse", "HEAD"]).trim().to_owned();
+    let sync = |client: &mut Client, force: bool| {
+        client.call("dev/pr/sync", json!({ "root": root, "force": force }))
+    };
+    assert_eq!(sync(&mut client, false)["state"], "current");
+
+    // A commit more there: taken, and not left to review as a change made here.
+    hub.git(&seed, &["checkout", "-q", "feature"]);
+    std::fs::write(seed.join("feature.txt"), "f1\nf2\nf3\n").unwrap();
+    hub.commit(&seed, "Ada", "even more");
+    let pushed = push(&hub);
+    let synced = sync(&mut client, false);
+    assert_eq!(
+        (&synced["state"], &synced["commits"]),
+        (&json!("forwarded"), &json!(1))
+    );
+    assert_eq!(head(&hub), pushed);
+    let review = client.call("dev/review", json!({ "root": root }));
+    assert_eq!(review["files"], json!([]));
+
+    // Rebased there, the same patches: the tree follows, what it had is kept.
+    let was = head(&hub);
+    hub.git(&seed, &["checkout", "-q", "main"]);
+    std::fs::write(seed.join("main.txt"), "moved on\n").unwrap();
+    hub.commit(&seed, "Bob", "main moves");
+    hub.git(&seed, &["checkout", "-q", "feature"]);
+    hub.git(&seed, &["-c", "user.name=Ada", "rebase", "-q", "main"]);
+    let pushed = push(&hub);
+    let synced = sync(&mut client, false);
+    assert_eq!(
+        (&synced["state"], &synced["mine"]),
+        (&json!("reset"), &json!(0))
+    );
+    assert_eq!(head(&hub), pushed);
+    let backup = hub.git(&one, &["rev-parse", "refs/dev/backup/pr-1"]);
+    assert_eq!(backup.trim(), was);
+
+    // A commit of this tree that the PR has not: left alone until forced.
+    std::fs::write(one.join("mine.txt"), "mine\n").unwrap();
+    hub.commit(&one, "Me", "my own");
+    let mine = head(&hub);
+    hub.git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Ada",
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "reworded",
+        ],
+    );
+    let pushed = push(&hub);
+    let synced = sync(&mut client, false);
+    assert_eq!(
+        (&synced["state"], &synced["mine"]),
+        (&json!("diverged"), &json!(1))
+    );
+    assert_eq!(head(&hub), mine);
+    std::fs::write(one.join("lib.txt"), "dirty\n").unwrap();
+    let error = client.error("dev/pr/sync", json!({ "root": root, "force": true }));
+    assert!(error.contains("uncommitted changes"), "{error}");
+    hub.git(&one, &["checkout", "-q", "lib.txt"]);
+    assert_eq!(sync(&mut client, true)["state"], "reset");
+    assert_eq!(head(&hub), pushed);
+    let backup = hub.git(&one, &["rev-parse", "refs/dev/backup/pr-1"]);
+    assert_eq!(backup.trim(), mine);
+}
