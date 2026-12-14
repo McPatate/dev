@@ -70,6 +70,7 @@
         <nav class="tabs">
           <button class="tab active" data-tab="chat">Chat</button>
           <button class="tab" data-tab="review">Review <span id="review-count" class="pill hidden">0</span></button>
+          <button class="tab" data-tab="prs">PRs</button>
           <button class="tab" data-tab="top">Top</button>
         </nav>
       </header>
@@ -116,6 +117,14 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section id="tab-prs" class="tab-view hidden">
+        <div class="top-toolbar">
+          <span class="muted">Pull requests of the workspace</span>
+          <button id="btn-refresh-prs" class="chip-btn">↻ Refresh</button>
+        </div>
+        <div id="prs-list" class="top-list"></div>
       </section>
 
       <section id="tab-top" class="tab-view hidden">

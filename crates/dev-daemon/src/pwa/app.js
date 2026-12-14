@@ -1087,12 +1087,345 @@
     }
   }
 
+  // PRs tab: the PRs of the workspace's trees, each with its checks, what was said of it and
+  // what can be done to it. What changes GitHub is asked about first.
+  const prs = { open: null, all: false, log: null };
+
+  function workspacePrs() {
+    const ws = state.workspaces.find((w) => w.home === state.activeRoot);
+    const host = hostOf(state.activeRoot);
+    const out = [];
+    for (const t of (ws && ws.trees) || []) {
+      for (const l of t.stack || []) {
+        if (!l.pr) continue;
+        out.push({
+          key: `${t.path}#${l.pr}`,
+          root: qualify(host, t.path),
+          repo: t.repo,
+          number: l.pr,
+          branch: l.branch,
+          base: l.base,
+          state: l.state,
+          draft: l.draft,
+          // Its review is written in its tree: only the PR checked out there has one.
+          own: l.branch === t.branch,
+        });
+      }
+    }
+    return out;
+  }
+
+  function prParams(pr, more) {
+    return { root: pr.root, number: pr.number, repo: pr.repo, ...more };
+  }
+
+  async function reloadWorkspaces() {
+    const host = hostOf(state.activeRoot);
+    const res = await rpc('dev/workspaces', host ? { host } : {}).catch(() => null);
+    if (!res) return;
+    if (host) {
+      peer.workspaces[host] = (res.workspaces || []).map((w) => ({ ...w, home: qualify(host, w.home) }));
+    } else {
+      localWorkspaces = res.workspaces || [];
+    }
+    mergeLists();
+  }
+
+  const CHECK_MARKS = { passed: '✓', failed: '✗', running: '◌', skipped: '–', cancelled: '✗' };
+
+  function checkClass(state) {
+    if (state === 'passed') return 'pr-ok';
+    if (state === 'failed' || state === 'cancelled') return 'pr-bad';
+    if (state === 'running') return 'pr-run';
+    return 'muted';
+  }
+
+  function when(at) {
+    return at ? String(at).replace('T', ' ').replace(/:\d\dZ$/, '') : '';
+  }
+
+  function renderPrs() {
+    const list = $('prs-list');
+    const all = workspacePrs();
+    list.innerHTML = '';
+    if (!state.activeRoot) {
+      list.innerHTML = '<div class="empty-state">Pick a workspace first.</div>';
+      return;
+    }
+    if (!all.length) {
+      list.innerHTML = '<div class="empty-state">No pull request in this workspace.</div>';
+      return;
+    }
+    for (const pr of all) {
+      const card = document.createElement('div');
+      card.className = 'top-card pr-card';
+      const what = pr.draft ? 'draft' : (pr.state || '').toLowerCase();
+      const head = document.createElement('button');
+      head.className = 'pr-head';
+      head.innerHTML = `
+        <span class="pr-number">#${pr.number}</span>
+        <span class="pr-branch mono">${escapeHtml(pr.branch)} → ${escapeHtml(pr.base || 'default')}</span>
+        <span class="pr-state pr-state-${escapeHtml(what)}">${escapeHtml(what)}</span>`;
+      head.onclick = () => {
+        prs.open = prs.open === pr.key ? null : pr.key;
+        prs.all = false;
+        prs.log = null;
+        renderPrs();
+      };
+      card.appendChild(head);
+      if (prs.open === pr.key) {
+        const body = document.createElement('div');
+        body.className = 'pr-body';
+        body.innerHTML = '<div class="muted">Loading…</div>';
+        card.appendChild(body);
+        loadPr(pr, body);
+      }
+      list.appendChild(card);
+    }
+  }
+
+  async function loadPr(pr, body) {
+    const failed = (e) => ({ error: e.message });
+    const [checks, said, pending] = await Promise.all([
+      rpc('dev/pr/checks', prParams(pr)).catch(failed),
+      rpc('dev/pr/describe', prParams(pr)).catch(failed),
+      pr.own ? rpc('dev/pr/pending', { root: pr.root }).catch(() => null) : null,
+    ]);
+    if (prs.open !== pr.key || !body.isConnected) return;
+    body.innerHTML = '';
+    const add = (cls, html) => {
+      const el = document.createElement('div');
+      el.className = cls;
+      el.innerHTML = html;
+      body.appendChild(el);
+      return el;
+    };
+    const again = () => loadPr(pr, body);
+    // An action of the PR: asked about first when it changes GitHub.
+    const act = (label, cls, question, method, params, done) => {
+      const b = document.createElement('button');
+      b.className = `btn compact ${cls}`;
+      b.textContent = label;
+      b.onclick = async () => {
+        if (question && !window.confirm(question)) return;
+        b.disabled = true;
+        try {
+          const res = await rpc(method, params);
+          showToast(done(res));
+          await reloadWorkspaces();
+          if (prs.open === pr.key && body.isConnected) again();
+        } catch (e) {
+          showToast(e.message);
+          b.disabled = false;
+        }
+      };
+      return b;
+    };
+
+    if (said.error) {
+      add('pr-error', escapeHtml(said.error));
+    } else {
+      add('pr-title', `${escapeHtml(said.title || '')}
+        <div class="muted pr-meta">${escapeHtml(said.author || '')} · ${escapeHtml(when(said.created))} ·
+        <a href="${escapeHtml(said.url || '#')}" target="_blank" rel="noopener">GitHub ↗</a></div>`);
+    }
+
+    const open = !checks.error && checks.state === 'OPEN';
+    if (checks.error) {
+      add('pr-error', escapeHtml(checks.error));
+    } else {
+      const list = checks.checks || [];
+      const count = (s) => list.filter((c) => c.state === s).length;
+      const bad = count('failed') + count('cancelled');
+      const merge = checks.merge || {};
+      const review = (checks.review || '').toLowerCase().replace(/_/g, ' ');
+      add('pr-merge', `<span class="${merge.ready ? 'pr-ok' : 'muted'}">${merge.ready ? 'ready to merge' : escapeHtml(merge.why || '')}</span>${review ? ` · ${escapeHtml(review)}` : ''}`);
+
+      const actions = add('pr-actions', '');
+      if (bad > 0) {
+        actions.appendChild(act('Rerun failed', '', null, 'dev/pr/rerun', prParams(pr),
+          (r) => (r.runs ? `Failed jobs run again in ${r.runs} run${r.runs === 1 ? '' : 's'}` : 'No failed job of GitHub Actions to run again')));
+      }
+      const waiting = (checks.awaiting || []).length;
+      if (waiting > 0) {
+        actions.appendChild(act(`Approve ${waiting} workflow${waiting === 1 ? '' : 's'}`, '',
+          `Let the workflows of #${pr.number} that await approval run?`,
+          'dev/pr/approveRuns', prParams(pr, { confirm: true }), (r) => `${r.runs || 0} approved`));
+      }
+      if (open) {
+        const ready = !checks.draft;
+        actions.appendChild(act(ready ? 'Back to draft' : 'Ready for review', '',
+          ready ? `Make #${pr.number} a draft again?` : `Mark #${pr.number} ready for review?`,
+          'dev/pr/ready', prParams(pr, { ready: !ready, confirm: true }),
+          () => (ready ? 'A draft again' : 'Ready for review')));
+        // GitHub merges no draft.
+        if (ready) actions.appendChild(act('Merge', 'success', `Merge #${pr.number} into ${pr.base || 'its base'}?`,
+          'dev/pr/merge', prParams(pr, { confirm: true }),
+          (r) => (r.merged ? `Merged (${r.method})` : `Not merged yet: ${r.status || 'waiting'}`)));
+        if (pr.own) actions.appendChild(act('Pull', '', null, 'dev/pr/sync', { root: pr.root },
+          (r) => ({ current: 'At the head GitHub has', ahead: 'This tree is ahead of GitHub', forwarded: `Took ${r.commits} commit${r.commits === 1 ? '' : 's'}`, diverged: 'Diverged from GitHub: sync it from the editor', reset: 'Follows its head on GitHub, rewritten there' }[r.state] || String(r.state))));
+      }
+
+      const summary = ['failed', 'running', 'passed', 'skipped']
+        .map((s) => [s, s === 'failed' ? bad : count(s)])
+        .filter(([, n]) => n > 0)
+        .map(([s, n]) => `<span class="${checkClass(s)}">${CHECK_MARKS[s]} ${n}</span>`)
+        .join(' ');
+      const shown = prs.all ? list : list.filter((c) => c.state !== 'passed' && c.state !== 'skipped');
+      const box = add('pr-checks', `<div class="pr-checks-head"><span class="pr-counts">${summary || '<span class="muted">no checks</span>'}</span>
+        ${list.length > shown.length || prs.all ? `<button class="chip-btn pr-all">${prs.all ? 'failed and running only' : 'show all'}</button>` : ''}</div>`);
+      const toggle = box.querySelector('.pr-all');
+      if (toggle) {
+        toggle.onclick = () => {
+          prs.all = !prs.all;
+          again();
+        };
+      }
+      for (const c of shown) {
+        const row = document.createElement('button');
+        row.className = 'pr-check';
+        row.innerHTML = `<span class="${checkClass(c.state)}">${CHECK_MARKS[c.state] || '·'}</span>
+          <span class="pr-check-name">${escapeHtml(c.workflow ? `${c.workflow} / ${c.name}` : c.name)}</span>`;
+        row.onclick = () => showCheckLog(pr, c, row);
+        box.appendChild(row);
+      }
+    }
+
+    if (!said.error) {
+      if (said.body) add('pr-text', renderMarkdownLite(said.body));
+      for (const entry of said.entries || []) renderPrEntry(pr, entry, body, again);
+      if (said.truncated) add('muted', 'GitHub has more than is shown here.');
+    }
+
+    const waiting = pending && (pending.comments || []).length;
+    if (pr.own && (open || waiting)) {
+      const bar = add('pr-actions pr-submit', `<span class="muted">${waiting ? `${waiting} repl${waiting === 1 ? 'y' : 'ies'} not submitted` : 'Your review'}</span>`);
+      const submit = (label, cls, event, question) => act(label, cls, question, 'dev/pr/submit',
+        { root: pr.root, event, confirm: true }, () => 'Review submitted');
+      if (waiting) bar.appendChild(submit('Submit replies', 'primary', 'COMMENT', `Post your ${waiting} repl${waiting === 1 ? 'y' : 'ies'} on #${pr.number}?`));
+      if (open) bar.appendChild(submit('Approve', 'success', 'APPROVE', `Approve #${pr.number}?`));
+    }
+  }
+
+  function renderPrEntry(pr, entry, body, again) {
+    const el = document.createElement('div');
+    el.className = 'pr-entry';
+    if (entry.kind === 'thread') {
+      renderPrThread(pr, entry, el, again);
+    } else {
+      const state = entry.kind === 'review' && entry.state ? ` · ${entry.state.toLowerCase().replace(/_/g, ' ')}` : '';
+      el.innerHTML = `<div class="pr-who"><b>${escapeHtml(entry.author || '')}</b><span class="muted">${escapeHtml(state)} · ${escapeHtml(when(entry.at))}</span></div>
+        ${entry.body ? `<div class="pr-text">${renderMarkdownLite(entry.body)}</div>` : ''}`;
+      for (const thread of entry.threads || []) {
+        const inner = document.createElement('div');
+        renderPrThread(pr, thread, inner, again);
+        el.appendChild(inner);
+      }
+    }
+    body.appendChild(el);
+  }
+
+  function renderPrThread(pr, thread, el, again) {
+    el.classList.add('pr-thread');
+    if (thread.resolved) el.classList.add('pr-resolved');
+    const marks = [thread.resolved ? 'resolved' : '', thread.outdated ? 'outdated' : ''].filter(Boolean).join(' · ');
+    const head = document.createElement('button');
+    head.className = 'pr-thread-head mono';
+    head.innerHTML = `${escapeHtml(thread.path || '')}${thread.line ? `:${thread.line}` : ''}
+      <span class="muted">${escapeHtml(marks)}</span>`;
+    const inside = document.createElement('div');
+    inside.className = thread.resolved ? 'hidden' : '';
+    head.onclick = () => inside.classList.toggle('hidden');
+    const hunk = (thread.hunk || []).map((l) => {
+      const cls = l.startsWith('+') ? 'pr-add' : l.startsWith('-') ? 'pr-del' : '';
+      return `<div class="${cls}">${escapeHtml(l) || ' '}</div>`;
+    }).join('');
+    inside.innerHTML = `${hunk ? `<div class="pr-hunk mono">${hunk}</div>` : ''}${(thread.comments || []).map((c) => `
+      <div class="pr-comment"><div class="pr-who"><b>${escapeHtml(c.author || '')}</b><span class="muted"> · ${escapeHtml(when(c.at))}</span></div>
+      <div class="pr-text">${renderMarkdownLite(c.body || '')}</div></div>`).join('')}`;
+    if (pr.own && thread.id) {
+      const row = document.createElement('div');
+      row.className = 'pr-reply';
+      const box = document.createElement('textarea');
+      box.rows = 2;
+      box.placeholder = 'Reply (posted when you submit)…';
+      const send = document.createElement('button');
+      send.className = 'btn compact';
+      send.textContent = 'Reply';
+      send.onclick = async () => {
+        const text = box.value.trim();
+        if (!text) return;
+        send.disabled = true;
+        try {
+          await rpc('dev/pr/reply', { root: pr.root, thread: thread.id, body: text });
+          showToast('Reply kept: submit it below');
+          again();
+        } catch (e) {
+          showToast(e.message);
+          send.disabled = false;
+        }
+      };
+      const resolve = document.createElement('button');
+      resolve.className = 'btn compact';
+      resolve.textContent = thread.resolved ? 'Unresolve' : 'Resolve';
+      resolve.onclick = async () => {
+        if (!window.confirm(`${thread.resolved ? 'Unresolve' : 'Resolve'} this thread on GitHub?`)) return;
+        try {
+          await rpc('dev/pr/resolve', { root: pr.root, thread: thread.id, resolved: !thread.resolved, confirm: true });
+          again();
+        } catch (e) {
+          showToast(e.message);
+        }
+      };
+      row.append(box, send, resolve);
+      inside.appendChild(row);
+    }
+    el.append(head, inside);
+  }
+
+  async function showCheckLog(pr, check, row) {
+    const next = row.nextElementSibling;
+    if (next && next.classList.contains('pr-log')) {
+      next.remove();
+      return;
+    }
+    const box = document.createElement('div');
+    box.className = 'pr-log mono';
+    row.after(box);
+    if (!check.job) {
+      box.innerHTML = `<a href="${escapeHtml(check.url || '#')}" target="_blank" rel="noopener">Open the check ↗</a>`;
+      return;
+    }
+    box.textContent = 'Loading…';
+    try {
+      const res = await rpc('dev/pr/checkLog', { root: pr.root, job: check.job, repo: pr.repo });
+      const steps = (res.steps || []).map((s) => {
+        const state = s.state || s.conclusion || s.status || '';
+        return `<div class="${checkClass(state)}">${CHECK_MARKS[state] || '·'} ${escapeHtml(s.name || '')}</div>`;
+      }).join('');
+      const log = res.log
+        ? `<pre>${res.log.cut ? '…\n' : ''}${escapeHtml((res.log.lines || []).join('\n'))}</pre>`
+        : '';
+      box.innerHTML = `${steps}${log}<a href="${escapeHtml(res.url || check.url || '#')}" target="_blank" rel="noopener">Open the job ↗</a>`;
+    } catch (e) {
+      box.textContent = e.message;
+    }
+  }
+
+  async function refreshPrs() {
+    await reloadWorkspaces();
+    renderPrs();
+  }
+
   function switchTab(tabName) {
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     $('tab-chat').classList.toggle('hidden', tabName !== 'chat');
     $('tab-review').classList.toggle('hidden', tabName !== 'review');
     $('tab-top').classList.toggle('hidden', tabName !== 'top');
-    if (tabName === 'review') {
+    $('tab-prs').classList.toggle('hidden', tabName !== 'prs');
+    if (tabName === 'prs') {
+      refreshPrs();
+    } else if (tabName === 'review') {
       updateReviewBadge().then(renderReviewList);
     } else if (tabName === 'top') {
       refreshTop();
@@ -1291,6 +1624,7 @@
   };
 
   $('btn-refresh-top').onclick = refreshTop;
+  $('btn-refresh-prs').onclick = refreshPrs;
 
   $('btn-logout').onclick = async () => {
     await postJson('/api/logout', {}).catch(() => {});
