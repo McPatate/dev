@@ -549,8 +549,30 @@ handlers["dev/pr/resolve"] = function(s, p)
 end
 
 return function(requests, notify)
+  -- The named workspaces by host (`here` for this one) once `test/workspaces` set them, with
+  -- no fake GitHub: a workspace or a tree made is under `/srv`.
+  local spaces
+  requests["test/workspaces"] = function(params)
+    spaces = not params.off and params or nil
+    return vim.empty_dict()
+  end
+  local placed = {
+    ["dev/workspaces"] = function(params)
+      return { workspaces = spaces[params.host or "here"] or {} }
+    end,
+    ["dev/workspace/create"] = function(params)
+      return { name = params.name, home = "/srv/" .. params.name }
+    end,
+    ["dev/workspace/addTree"] = function(params)
+      local home = "/srv/" .. params.workspace
+      return { workspace = home, tree = home .. "/r", attached = false }
+    end,
+  }
   for method, fn in pairs(handlers) do
     requests[method] = function(params)
+      if spaces and placed[method] then
+        return placed[method](params)
+      end
       -- A workspace made on a peer: its own path comes back.
       if method == "dev/workspace/create" and params.host then
         if not params.adopt then

@@ -808,6 +808,7 @@ version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "base64 0.23.1",
  "dev-socket",
  "flate2",
  "futures",

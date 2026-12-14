@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,9 +40,23 @@ pub async fn add(
         .ok_or_else(|| RpcError::new(format!("{} is no named workspace", home.display())))?;
     let (tree, attached) = match add.wanted()? {
         Wanted::Pr { repo, number } => add_pr(daemon, outbox, &workspace, &repo, number).await?,
-        Wanted::Branch { repo, branch, base } => {
-            let added =
-                add_branch(daemon, outbox, &workspace, &repo, &branch, base.as_deref()).await?;
+        Wanted::Branch {
+            repo,
+            branch,
+            base,
+            start,
+        } => {
+            let base = base.as_deref();
+            let added = add_branch(
+                daemon,
+                outbox,
+                &workspace,
+                &repo,
+                &branch,
+                base,
+                start.as_ref(),
+            )
+            .await?;
             // Its PR, when it has one: nobody may be there to ask the list.
             if !added.1 {
                 contexts::poll::learn(daemon).await;
@@ -52,6 +67,63 @@ pub async fn add(
     daemon.relayout(home);
     super::changed(daemon);
     Ok(json!({ "workspace": home, "tree": tree, "attached": attached }))
+}
+
+#[derive(Deserialize)]
+pub struct Head {
+    /// A git working tree of this host.
+    path: PathBuf,
+    /// Also answer the bundle of what GitHub is not known to have.
+    #[serde(default)]
+    bundle: bool,
+}
+
+/// The most a bundle sent to another host may weigh.
+const BUNDLE_LIMIT: usize = 64 << 20;
+
+/// `dev/tree/head`: what the tree at `path` has checked out, for a tree of
+/// another host to start from it: `{repo?, branch?, head, ahead}`, `ahead` the
+/// commits of `head` that no remote-tracking ref has, as far as this host
+/// knows. With `bundle`, those commits as a git bundle in base64 when there
+/// are any.
+pub async fn head(head: Head) -> Result<Value, RpcError> {
+    let failed = |error: anyhow::Error| RpcError::new(format!("{error:#}"));
+    let repo = Repo::open(&head.path).await.map_err(failed)?;
+    let commit = repo
+        .git(&["rev-parse", "HEAD"], &[])
+        .await
+        .map_err(failed)?;
+    let branch = repo
+        .git(&["branch", "--show-current"], &[])
+        .await
+        .map_err(failed)?;
+    let ahead = repo
+        .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"], &[])
+        .await
+        .map_err(failed)?;
+    let ahead: u64 = ahead.trim().parse().unwrap_or_default();
+    let mut told = json!({
+        "head": commit.trim(),
+        "ahead": ahead,
+        "repo": tree_meta(&head.path, false).await.repo,
+    });
+    if !branch.trim().is_empty() {
+        told["branch"] = branch.trim().into();
+    }
+    if head.bundle && ahead > 0 {
+        let bundle = repo
+            .git_bytes(&["bundle", "create", "-q", "-", "HEAD", "--not", "--remotes"])
+            .await
+            .map_err(failed)?;
+        if bundle.len() > BUNDLE_LIMIT {
+            return Err(RpcError::new(format!(
+                "the {ahead} commits GitHub does not have weigh {} MB: push the branch instead",
+                bundle.len() >> 20
+            )));
+        }
+        told["bundle"] = BASE64_STANDARD.encode(bundle).into();
+    }
+    Ok(told)
 }
 
 /// `dev/workspace/addTree {workspace, path}`: links the existing git working
@@ -203,6 +275,7 @@ async fn add_branch(
     repo: &str,
     branch: &str,
     base: Option<&str>,
+    start: Option<&contexts::Start>,
 ) -> Result<(PathBuf, bool), RpcError> {
     if let Some(tree) =
         of_repo(workspace, repo).find(|tree| tree.stack.iter().any(|l| l.branch == branch))
@@ -210,7 +283,8 @@ async fn add_branch(
         return Ok((tree.path.clone(), true));
     }
     let at = workspace.free_tree_path(repo);
-    let context = contexts::open_branch(daemon, outbox, repo, branch, base, Some(&at)).await?;
+    let context =
+        contexts::open_branch(daemon, outbox, repo, branch, base, start, Some(&at)).await?;
     let path = taken(daemon, workspace, &context, &at)?;
     push(daemon, workspace, &path).await;
     Ok((path, false))

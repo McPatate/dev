@@ -597,6 +597,7 @@ async fn handle(
             }
             trees::add(daemon, outbox, &home, parse(&target)?).await?
         }
+        "dev/tree/head" => trees::head(parse(params)?).await?,
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,

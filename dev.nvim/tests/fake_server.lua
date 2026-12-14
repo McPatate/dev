@@ -498,6 +498,10 @@ local requests = {
     notify("dev/lsp/exit", { id = params.id, root = params.root, host = "home" })
     return vim.empty_dict()
   end,
+  -- A tree two commits ahead of what GitHub has.
+  ["dev/tree/head"] = function()
+    return { head = ("a"):rep(40), ahead = 2, branch = "feat/x", repo = "o/r", bundle = "QlVORExF" }
+  end,
   -- A session moved to a peer: handed over here, received there, told here.
   ["dev/session/handover"] = function(params)
     return { session = params.session, from = params.session .. " of " .. params.root, agent = "opencode", seed = "SEED" }

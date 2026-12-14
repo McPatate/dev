@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -526,6 +527,19 @@ pub struct Target {
     reference: Option<String>,
     branch: Option<String>,
     base: Option<String>,
+    /// For a new branch: the commit it starts at, in place of its base's head
+    /// on GitHub.
+    start: Option<String>,
+    /// With `start`: a git bundle that holds it, in base64, for a commit that
+    /// is on another host alone.
+    bundle: Option<String>,
+}
+
+/// Where a new branch starts when not at its base's head on GitHub.
+pub struct Start {
+    pub commit: String,
+    /// A bundle that holds the commit.
+    pub bundle: Option<Vec<u8>>,
 }
 
 /// What a [`Target`] names.
@@ -538,6 +552,7 @@ pub enum Wanted {
         repo: String,
         branch: String,
         base: Option<String>,
+        start: Option<Start>,
     },
 }
 
@@ -558,6 +573,8 @@ impl Target {
                 number: None,
                 branch: None,
                 base: None,
+                start: None,
+                bundle: None,
             } => {
                 let (repo, number) = reference(&text)?;
                 Ok(Wanted::Pr { repo, number })
@@ -568,6 +585,8 @@ impl Target {
                 reference: None,
                 branch: None,
                 base: None,
+                start: None,
+                bundle: None,
             } => {
                 repo_name(&repo)?;
                 Ok(Wanted::Pr { repo, number })
@@ -576,14 +595,37 @@ impl Target {
                 repo: Some(repo),
                 branch: Some(branch),
                 base,
+                start,
+                bundle,
                 reference: None,
                 number: None,
             } => {
                 repo_name(&repo)?;
-                Ok(Wanted::Branch { repo, branch, base })
+                let start = match start {
+                    Some(commit) => {
+                        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(RpcError::invalid_params("start must be a full commit id"));
+                        }
+                        let bundle = bundle
+                            .map(|bundle| BASE64_STANDARD.decode(bundle))
+                            .transpose()
+                            .map_err(|_| RpcError::invalid_params("bundle must be base64"))?;
+                        Some(Start { commit, bundle })
+                    }
+                    None if bundle.is_some() => {
+                        return Err(RpcError::invalid_params("a bundle goes with start"));
+                    }
+                    None => None,
+                };
+                Ok(Wanted::Branch {
+                    repo,
+                    branch,
+                    base,
+                    start,
+                })
             }
             _ => Err(RpcError::invalid_params(
-                "give a PR as {repo, number} or {ref}, or a branch as {repo, branch, base?}",
+                "give a PR as {repo, number} or {ref}, or a branch as {repo, branch, base?, start?}",
             )),
         }
     }
@@ -613,8 +655,14 @@ pub async fn open(daemon: &Daemon, outbox: &Outbox, open: Open) -> Result<Value,
     }
     let context = match open.target.wanted()? {
         Wanted::Pr { repo, number } => open_pr(daemon, outbox, &repo, number, None, None).await,
-        Wanted::Branch { repo, branch, base } => {
-            open_branch(daemon, outbox, &repo, &branch, base.as_deref(), None).await
+        Wanted::Branch {
+            repo,
+            branch,
+            base,
+            start,
+        } => {
+            let base = base.as_deref();
+            open_branch(daemon, outbox, &repo, &branch, base, start.as_ref(), None).await
         }
     }?;
     poll::contexts_changed(daemon);
@@ -755,6 +803,7 @@ pub async fn open_branch(
     repo: &str,
     branch: &str,
     base: Option<&str>,
+    from: Option<&Start>,
     at: Option<&Path>,
 ) -> Result<Context, RpcError> {
     repo_name(repo)?;
@@ -789,7 +838,7 @@ pub async fn open_branch(
         base: Some(base.clone()),
         ..Marker::default()
     };
-    let made = start(&repo, branch, &base, &path, &mut marker).await;
+    let made = start(&repo, branch, &base, from, &path, &mut marker).await;
     let context = finish(&repo, &path, made, &marker).await?;
     tracing::info!(
         "opened the context of {}:{branch} at {}",
@@ -800,12 +849,14 @@ pub async fn open_branch(
 }
 
 /// Makes the worktree of a new branch `branch` of the clone `repo`: from the
-/// remote branch of that name if there is one, else from `base`. The branch
-/// pushes to `origin` under its own name, and its review is against `base`.
+/// remote branch of that name if there is one, else from the commit `from`,
+/// else from `base`. The branch pushes to `origin` under its own name, and its
+/// review is against `base`.
 async fn start(
     repo: &Repo,
     branch: &str,
     base: &str,
+    from: Option<&Start>,
     path: &Path,
     marker: &mut Marker,
 ) -> Result<()> {
@@ -820,6 +871,9 @@ async fn start(
         let spec = format!("+{head}:refs/remotes/origin/{branch}");
         fetch(repo, "origin", &[&spec]).await?;
         format!("refs/remotes/origin/{branch}")
+    } else if let Some(from) = from {
+        take(repo, from).await?;
+        from.commit.clone()
     } else {
         format!("refs/remotes/origin/{base}")
     };
@@ -841,6 +895,38 @@ async fn start(
     set("merge", head.clone()).await?;
     set("gh-merge-base", base.to_owned()).await?;
     marker.write(Repo::open(path).await?.git_dir())?;
+    Ok(())
+}
+
+/// Makes sure the clone `repo` holds the commit of `from`, taking it from its
+/// bundle when it has one. A bundle leaves out what its host knew GitHub to
+/// have, so what is missing of that is fetched once.
+async fn take(repo: &Repo, from: &Start) -> Result<()> {
+    let commit = format!("{}^{{commit}}", from.commit);
+    let has = async || repo.git(&["cat-file", "-e", &commit], &[]).await.is_ok();
+    if has().await {
+        return Ok(());
+    }
+    let Some(bundle) = &from.bundle else {
+        bail!(
+            "the commit {} is not on GitHub: push it, or send it along",
+            &from.commit[..12]
+        );
+    };
+    let file = repo
+        .git_dir()
+        .join(format!("dev-start-{}.bundle", &from.commit[..12]));
+    std::fs::write(&file, bundle)?;
+    let kept = format!("+HEAD:refs/dev/start/{}", &from.commit[..12]);
+    let unbundle = async || fetch(repo, utf8(&file)?, &[&kept]).await;
+    let mut taken = unbundle().await;
+    if taken.is_err() {
+        fetch(repo, "origin", &["+refs/heads/*:refs/remotes/origin/*"]).await?;
+        taken = unbundle().await;
+    }
+    let _ = std::fs::remove_file(&file);
+    taken.context("cannot take the commits sent along")?;
+    anyhow::ensure!(has().await, "what was sent along does not hold the commit");
     Ok(())
 }
 

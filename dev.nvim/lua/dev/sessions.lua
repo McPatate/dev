@@ -1049,6 +1049,8 @@ function M.pick(root)
     { new = "fork", text = ("+ new session, a fork of %s"):format(from) },
     { new = "fork", isolated = true, text = ("+ new session in its own worktree, a fork of %s"):format(from) },
     { new = "blank", text = "+ new blank session" },
+    { elsewhere = "fork", text = ("+ new session on another host, a fork of %s…"):format(from) },
+    { elsewhere = "blank", text = "+ new blank session on another host…" },
     { new = "agent", text = "+ new session with another agent…" },
   })
   if M.several(root) then
@@ -1065,6 +1067,8 @@ function M.pick(root)
       return
     elseif item.session then
       M.go(root, item.session.name)
+    elseif item.elsewhere then
+      require("dev.peers").elsewhere(root, { blank = item.elsewhere == "blank" })
     elseif item.new == "agent" then
       M.new_with_agent(root)
     elseif item.new then

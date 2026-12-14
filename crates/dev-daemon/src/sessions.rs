@@ -367,6 +367,9 @@ pub struct Receive {
     from: String,
     agent: Option<String>,
     name: Option<String>,
+    /// The session there goes on too: the one here is a fork of it.
+    #[serde(default)]
+    fork: bool,
 }
 
 /// `dev/session/handover`: the conversation of a session at rest as a session
@@ -424,9 +427,14 @@ pub fn receive(daemon: &Daemon, root: &Arc<Root>, receive: Receive) -> Result<Va
         };
         root.create(receive.name.as_deref(), saved)?
     };
-    let origin = json!({ "how": "moved", "from": receive.from });
+    let (how, what) = if receive.fork {
+        ("fork", "a fork of")
+    } else {
+        ("moved", "moved here from")
+    };
+    let origin = json!({ "how": how, "from": receive.from });
     let text = format!(
-        "moved here from {} on another host: its conversation goes ahead of the first prompt, \
+        "{what} {} on another host: its conversation goes ahead of the first prompt, \
          ~{} tokens. What it changed in its files there is not here unless it was pushed",
         receive.from,
         handover::tokens(receive.seed.chars().count())

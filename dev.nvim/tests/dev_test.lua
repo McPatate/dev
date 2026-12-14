@@ -7316,6 +7316,67 @@ test(":DevTakeover takes over a mirrored session of a peer in the local workspac
   selects.confirm = nil
 end)
 
+-- Last: the session it makes on the peer stays.
+test("a session on another host works there in a tree of its own, on a new branch that targets the one here", function()
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd.edit(vim.fn.fnameescape(main))
+  panel.open(root)
+  vim.api.nvim_set_current_win(main_win)
+  local remote = "dev://home/srv/proj"
+  local here = { { name = "proj", home = root, trees = { { path = root, repo = "o/r", branch = "feat/x" } } } }
+  assert(client():request_sync("test/workspaces", { here = here }, 2000))
+  local ui_input, asked = vim.ui.input, nil
+  vim.ui.input = function(opts, cb)
+    asked = opts
+    cb(opts.default)
+  end
+  local function there(method)
+    local all = assert(dev_client.get(remote):request_sync("test/received", {}, 2000)).result
+    return vim.tbl_filter(function(m)
+      return m.method == method
+    end, all)
+  end
+  local function ran()
+    local last = messages()[#messages()] or ""
+    return dev_client.pinned == remote and last:find("runs on home", 1, true) ~= nil
+  end
+
+  notifications = {}
+  require("dev.peers").elsewhere(root, { blank = true })
+  wait(ran, "a blank one: " .. vim.inspect(messages()))
+  eq("dev: new branch on home, from feat/x: ", asked.prompt)
+  local head = received("dev/tree/head")
+  eq({ path = root, bundle = true }, head[#head].params, "what the tree here has, with what GitHub lacks")
+  local made = received("dev/workspace/create")
+  eq({ host = "home", name = "proj" }, made[#made].params, "its workspace there, by the same name")
+  local added = received("dev/workspace/addTree")
+  eq({
+    host = "home",
+    workspace = "proj",
+    repo = "o/r",
+    branch = "feat/x-home",
+    base = "feat/x",
+    start = ("a"):rep(40),
+    bundle = "QlVORExF",
+  }, added[#added].params)
+  local created = there("dev/session/create")
+  eq({ root = remote, mode = "blank" }, created[#created].params)
+  ok(messages()[#messages()]:find(" runs on home, in /srv/proj/r on feat/x-home, which targets feat/x", 1, true), messages()[#messages()])
+  vim.cmd("DevPeer!")
+
+  notifications = {}
+  require("dev.peers").elsewhere(root, {})
+  wait(ran, "a fork: " .. vim.inspect(messages()))
+  local got = there("dev/session/receive")
+  local params = got[#got].params
+  ok(params.fork, "the one here goes on")
+  ok(vim.startswith(params.seed, "SEED\n\n[This session is a fork"), "where it works is told: " .. params.seed)
+  ok(params.seed:find("feat/x-home", 1, true), "its branch: " .. params.seed)
+  vim.cmd("DevPeer!")
+  vim.ui.input = ui_input
+  assert(client():request_sync("test/workspaces", { off = true }, 2000))
+end)
+
 for _, c in ipairs(vim.lsp.get_clients({ name = "dev" })) do
   c:stop(true)
 end

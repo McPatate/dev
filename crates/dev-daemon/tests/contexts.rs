@@ -2478,6 +2478,50 @@ fn branch_contexts_become_prs() {
 }
 
 #[test]
+fn a_new_branch_starts_at_a_commit_of_another_host_that_came_in_a_bundle() {
+    let hub = Hub::new("ctx-start");
+    let mut client = hub.client();
+    // Another host's tree, one commit ahead of what GitHub has.
+    let there = hub.dir.join("there");
+    let (base, to) = (hub.base.to_str().unwrap(), there.to_str().unwrap());
+    hub.git(&hub.dir, &["clone", "-q", base, to]);
+    std::fs::write(there.join("ahead.txt"), "ahead\n").unwrap();
+    hub.git(&there, &["add", "ahead.txt"]);
+    hub.commit(&there, "Me", "ahead");
+    let head = client.call("dev/tree/head", json!({ "path": there, "bundle": true }));
+    assert_eq!(head["branch"], "main");
+    assert_eq!(head["ahead"], 1);
+    assert_eq!(head["head"], hub.git(&there, &["rev-parse", "HEAD"]).trim());
+    let same = hub.dir.join("same");
+    hub.git(&hub.dir, &["clone", "-q", base, same.to_str().unwrap()]);
+    let pushed = client.call("dev/tree/head", json!({ "path": same, "bundle": true }));
+    assert_eq!(pushed["ahead"], 0);
+    assert!(pushed.get("bundle").is_none(), "{pushed}");
+
+    let target = json!({ "repo": "acme/widget", "branch": "main-there", "base": "main" });
+    let mut alone = target.clone();
+    alone["start"] = head["head"].clone();
+    let error = client.error("dev/context/open", alone.clone());
+    assert!(error.contains("is not on GitHub"), "{error}");
+    let mut sent = alone;
+    sent["bundle"] = head["bundle"].clone();
+    let opened = client.call("dev/context/open", sent);
+    assert_eq!(opened["base"], "main");
+    let path = PathBuf::from(opened["path"].as_str().unwrap());
+    assert_eq!(hub.git(&path, &["rev-parse", "HEAD"]).trim(), head["head"]);
+    assert_eq!(
+        hub.git(&path, &["config", "branch.main-there.gh-merge-base"])
+            .trim(),
+        "main"
+    );
+    let invalid = client.error(
+        "dev/context/open",
+        json!({ "repo": "acme/widget", "branch": "other", "start": "abc" }),
+    );
+    assert!(invalid.contains("full commit id"), "{invalid}");
+}
+
+#[test]
 fn concurrent_opens_make_one_clone_and_one_context() {
     let hub = Hub::new("ctx-concurrent");
     let mut first = hub.client();

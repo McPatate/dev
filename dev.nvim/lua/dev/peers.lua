@@ -370,4 +370,198 @@ function M.move()
   end, true)
 end
 
+--- What this host is called next to the peers' names.
+local function here()
+  return (vim.uv.os_gethostname():match("^[^.]+") or "here"):lower()
+end
+
+--- Asks the daemon of `host` (the local one for nil) for `method`; `cb(result)`, a failure is said.
+local function ask(host, method, params, cb)
+  params.host = host
+  conn.request(M.local_root(), method, params, function(err, res)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        message = ("the daemon of %s is too old for this: update it and :DevRestart"):format(host or "this host")
+      end
+      return notify(message, vim.log.levels.ERROR)
+    end
+    cb(res)
+  end, true)
+end
+
+--- The hosts a session of the workspace `root` could run on besides its own: `cb(hosts, from)`,
+--- each `{ host?, label }` (no `host` for this one), `from` the host of `root` (nil for this one).
+local function others(root, cb)
+  local from = M.parse(root)
+  conn.request(M.local_root(), "dev/peers", {}, function(err, res)
+    local hosts = {}
+    if from then
+      hosts[1] = { label = ("%s, this host"):format(here()) }
+    end
+    for _, p in ipairs(not err and res and val(res.peers) or {}) do
+      if p.state == "connected" and p.name ~= from then
+        hosts[#hosts + 1] = { host = p.name, label = p.name }
+      end
+    end
+    cb(hosts, from)
+  end, true)
+end
+
+--- Makes a session of the workspace of `root` on another host than its own: blank (`opts.blank`),
+--- or a fork of the session shown, whose conversation goes ahead of its first prompt. It works
+--- there in a tree of its own, on a new branch that starts at what a tree of `root` has checked
+--- out and targets that tree's branch: the two hosts never share a branch. The commits GitHub
+--- does not have go along; what is not committed stays.
+function M.elsewhere(root, opts)
+  opts = opts or {}
+  local sessions = require("dev.sessions")
+  local source = sessions.current_name(root)
+  others(root, function(hosts, from)
+    if #hosts == 0 then
+      return notify("no other host to run it on: see `dev peer add` and `dev peer list`", vim.log.levels.WARN)
+    end
+    local _, path = M.parse(root)
+    path = path or root
+    local function on(dest)
+      ask(from, "dev/workspaces", {}, function(listed)
+        local workspace
+        for _, w in ipairs(val(listed.workspaces) or {}) do
+          if w.home == path then
+            workspace = w
+          end
+        end
+        if not workspace then
+          return notify("a session elsewhere is for a named workspace: this is none", vim.log.levels.WARN)
+        end
+        local trees = vim.tbl_filter(function(t)
+          return val(t.repo) and not val(t.session)
+        end, val(workspace.trees) or {})
+        if #trees == 0 then
+          return notify("the workspace has no tree of a GitHub repository to start from", vim.log.levels.WARN)
+        end
+        local function from_tree(tree)
+          ask(from, "dev/tree/head", { path = tree.path, bundle = true }, function(head)
+            local base = val(head.branch)
+            if not base then
+              return notify(("%s is on no branch: nothing for the new branch to target"):format(tree.path), vim.log.levels.WARN)
+            end
+            local prompt = ("dev: new branch on %s, from %s: "):format(dest.label, base)
+            local default = ("%s-%s"):format(base, dest.host or here())
+            input({ prompt = prompt, default = default }, function(branch)
+              branch = branch and vim.trim(branch) or ""
+              if branch == "" then
+                return
+              end
+              local function made_workspace()
+                notify(("making the tree of %s on %s…"):format(branch, dest.label))
+                local add = {
+                  workspace = workspace.name,
+                  repo = tree.repo,
+                  branch = branch,
+                  base = base,
+                  start = head.head,
+                  bundle = val(head.bundle),
+                }
+                ask(dest.host, "dev/workspace/addTree", add, function(added)
+                  local home = val(added.workspace)
+                  local there = dest.host and ("dev://%s%s"):format(dest.host, home) or home
+                  local function show(entry)
+                    if dest.host then
+                      M.open(there)
+                    else
+                      conn.pinned = nil
+                      conn.ensure(there)
+                      require("dev.panel").open(there)
+                    end
+                    sessions.made(there, entry)
+                    notify(
+                      ("%s runs on %s, in %s on %s, which targets %s"):format(
+                        val(entry.name),
+                        dest.label,
+                        val(added.tree),
+                        branch,
+                        base
+                      )
+                    )
+                  end
+                  if opts.blank then
+                    return conn.request(there, "dev/session/create", { root = there, mode = "blank" }, function(err, entry)
+                      if err then
+                        return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+                      end
+                      show(entry)
+                    end, true)
+                  end
+                  conn.request(root, "dev/session/handover", { root = root, session = source }, function(err, handed)
+                    if err then
+                      return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+                    end
+                    local where = ("[This session is a fork that runs on another host. It works in the tree %s, on the branch %s, which was cut from %s and targets it.]"):format(
+                      val(added.tree),
+                      branch,
+                      base
+                    )
+                    local params = {
+                      root = there,
+                      seed = handed.seed .. "\n\n" .. where,
+                      from = handed.from,
+                      agent = val(handed.agent),
+                      fork = true,
+                    }
+                    conn.request(there, "dev/session/receive", params, function(refused, entry)
+                      if refused then
+                        return notify(refused.message or vim.inspect(refused), vim.log.levels.ERROR)
+                      end
+                      show(entry)
+                    end, true)
+                  end, true)
+                end)
+              end
+              ask(dest.host, "dev/workspaces", {}, function(theirs)
+                for _, w in ipairs(val(theirs.workspaces) or {}) do
+                  if w.name == workspace.name then
+                    return made_workspace()
+                  end
+                end
+                ask(dest.host, "dev/workspace/create", { name = workspace.name }, made_workspace)
+              end)
+            end)
+          end)
+        end
+        if #trees == 1 then
+          return from_tree(trees[1])
+        end
+        sessions.choose(trees, {
+          prompt = "dev: start its branch from> ",
+          kind = "dev.session.tree",
+          format_item = function(t)
+            local branch = val(t.branch)
+            local name = vim.fs.basename(t.path)
+            return branch and ("%s  %s"):format(name, branch) or name
+          end,
+        }, function(t)
+          if t then
+            from_tree(t)
+          end
+        end)
+      end)
+    end
+    if #hosts == 1 then
+      return on(hosts[1])
+    end
+    sessions.choose(hosts, {
+      prompt = "dev: run the new session on> ",
+      kind = "dev.workspace.host",
+      format_item = function(h)
+        return h.label
+      end,
+    }, function(h)
+      if h then
+        on(h)
+      end
+    end)
+  end)
+end
+
 return M

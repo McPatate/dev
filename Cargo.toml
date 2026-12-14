@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 agent-client-protocol = "5.6.1"
 anyhow = "1.0.105"
+base64 = "0.23.1"
 dev-socket = { path = "crates/dev-socket" }
 flate2 = "1.1.11"
 futures = "0.3.34"

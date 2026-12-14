@@ -519,6 +519,13 @@ fn a_session_is_moved_to_a_peer_with_its_conversation() {
         json!({ "root": pair.root, "seed": seed, "from": handed["from"] }),
     );
     assert_ne!(again["name"], "main");
+
+    // A fork made on another host: the session it came from goes on there.
+    let forked = client.call(
+        "dev/session/receive",
+        json!({ "root": pair.root, "seed": seed, "from": handed["from"], "fork": true }),
+    );
+    assert_eq!(forked["origin"]["how"], "fork");
 }
 
 #[test]
