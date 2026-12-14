@@ -1965,6 +1965,23 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   tree.close()
 end)
 
+test("lines quoted from a tree with a PR name it above their place", function()
+  local quoted = tree_a .. "/quoted.lua"
+  vim.fn.mkdir(tree_a, "p")
+  vim.fn.writefile({ "one", "two", "three" }, quoted)
+  vim.cmd.edit(vim.fn.fnameescape(quoted))
+  local input = require("dev.input")
+  api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  api.nvim_feedkeys(vim.keycode("Vj<leader>aa"), "x", false)
+  vim.cmd.stopinsert()
+  local lines = api.nvim_buf_get_lines(input.buf(home), 0, 5, false)
+  eq({ "PR #12 of acme/widget", "quoted.lua:1-2", "```lua", "one", "two" }, lines)
+  api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
+  vim.cmd.bwipeout({ quoted, bang = true })
+  vim.fn.delete(quoted)
+end)
+
 test("the review tree says a tree's base moved on another host, and B rebases it", function()
   local tree = require("dev.tree")
   local ws = require("dev.workspace")

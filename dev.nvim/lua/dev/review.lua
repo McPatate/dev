@@ -1462,6 +1462,13 @@ function M.hunk(dir)
 end
 
 --- The review hunk under the cursor of the current window, if any.
+--- The root of the review shown, and the number of its PR when it is a PR's.
+function M.shown()
+  if review then
+    return review.root, review.source == "pr" and review.number or nil
+  end
+end
+
 function M.hunk_at_cursor()
   if not (review and review.files) then
     return nil

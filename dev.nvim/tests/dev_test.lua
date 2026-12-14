@@ -3567,6 +3567,17 @@ local function ask_keys(keys)
   return input_lines(), entered
 end
 
+test("an attachment under the line that names its PR folds with it, and says the PR", function()
+  local blocks = require("dev.attach").blocks
+  local body = { "l1", "l2", "l3", "l4", "l5", "l6" }
+  local lines = { "PR #412 of o/r", "src/a.lua:1-6", "```lua" }
+  vim.list_extend(lines, body)
+  vim.list_extend(lines, { "```", "", "PR #7", "```diff", "--- a/x/b.lua", "+++ b/x/b.lua", "@@ -1,6 +3,6 @@" })
+  vim.list_extend(lines, body)
+  vim.list_extend(lines, { "```", "PR #9 is what I mean", "> quoted" })
+  eq({ { 1, 10, "[a.lua L1-6 · PR #412]" }, { 12, 23, "[b.lua hunk L3-8 · PR #7]" } }, blocks(lines))
+end)
+
 test("<leader>aa appends the review hunk, then a selection, to the input", function()
   local draft = vim.fn.stdpath("state") .. "/dev/drafts/" .. root:gsub("/", "%%")
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})

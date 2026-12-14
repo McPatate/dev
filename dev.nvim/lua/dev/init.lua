@@ -632,6 +632,17 @@ local function fenced(lines, info)
   return out
 end
 
+--- `block` under the line that names the PR of the context `c` (number `number`, else its
+--- own), when there is one: which PR lines or a hunk are of is not in their path.
+local function of_pr(block, c, number)
+  number = number or (c and c.number)
+  if number then
+    local repo = c and c.repo
+    table.insert(block, 1, repo and ("PR #%d of %s"):format(number, repo) or ("PR #%d"):format(number))
+  end
+  return block
+end
+
 --- The visual selection of the current buffer: a fenced block with its place for a file under
 --- `root`, else a blockquote; ends visual mode.
 local function selection(root)
@@ -650,7 +661,7 @@ local function selection(root)
   local first, last = math.min(from[2], to[2]), math.max(from[2], to[2])
   local name = require("dev.workspace").agent_path(root, path)
   table.insert(block, 1, ("%s:%d-%d"):format(name, first, last))
-  return block
+  return of_pr(block, require("dev.pr.context").of_file(path))
 end
 
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
@@ -663,7 +674,17 @@ local function attachment(root)
     return selection(root)
   end
   local hunk = review.hunk_at_cursor()
-  return hunk and fenced(review.patch(hunk), "diff")
+  if not hunk then
+    return nil
+  end
+  local patch = review.patch(hunk)
+  local tree, number = review.shown()
+  -- The agent works from the workspace's directory: a hunk of a tree below it says which.
+  local path = require("dev.workspace").agent_path(root, tree .. "/" .. hunk.file.path)
+  if path:sub(1, 1) ~= "/" then
+    patch[1], patch[2] = "--- a/" .. path, "+++ b/" .. path
+  end
+  return of_pr(fenced(patch, "diff"), require("dev.pr.context").github(tree), number)
 end
 
 --- Opens the panel of `root` if needed, on its current session, and starts insert mode at the

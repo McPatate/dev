@@ -1,7 +1,8 @@
 --- The attachments of a prompt, as `<leader>aa` writes them: a file's lines (`path:12-162` over
 --- a fenced block), a review hunk (a fenced `diff` block with its `---`/`+++`/`@@` lines) and
---- transcript text (a blockquote). Those longer than MAX_LINES fold to one line saying what
---- they are; the text stays as it is.
+--- transcript text (a blockquote). Lines or a hunk of a tree with a PR have a line above them
+--- that names it, `PR #412 of owner/name`. Those longer than MAX_LINES fold to one line saying
+--- what they are; the text stays as it is.
 local M = {}
 
 M.MAX_LINES = 5
@@ -21,6 +22,13 @@ function M.blocks(lines)
   local out = {}
   local i, n = 1, #lines
   while i <= n do
+    -- The line that names the PR is part of what follows it.
+    local first = i
+    local pr = lines[i + 1] and lines[i]:match("^PR (#%d+)")
+    if pr then
+      i = i + 1
+    end
+    local of = pr and " · PR " .. pr or ""
     local line = lines[i]
     local path, from, to = line:match("^(%S+):(%d+)%-(%d+)$")
     local fence = path and (lines[i + 1] or ""):match("^(```+)")
@@ -28,7 +36,7 @@ function M.blocks(lines)
     if fence then
       last = closing(lines, i + 1, fence)
       if last and last - i - 2 > M.MAX_LINES then
-        out[#out + 1] = { i, last, ("[%s L%s-%s]"):format(vim.fs.basename(path), from, to) }
+        out[#out + 1] = { first, last, ("[%s L%s-%s%s]"):format(vim.fs.basename(path), from, to, of) }
       end
     elseif line:match("^```+diff$") then
       fence = line:match("^(```+)")
@@ -38,7 +46,7 @@ function M.blocks(lines)
       if last and last - i - 4 > M.MAX_LINES then
         start, count = tonumber(start), tonumber(count) or 1
         local range = count > 1 and ("L%d-%d"):format(start, start + count - 1) or ("L%d"):format(start)
-        out[#out + 1] = { i, last, ("[%s hunk %s]"):format(vim.fs.basename(file), range) }
+        out[#out + 1] = { first, last, ("[%s hunk %s%s]"):format(vim.fs.basename(file), range, of) }
       end
     elseif line:match("^>") then
       last = i
