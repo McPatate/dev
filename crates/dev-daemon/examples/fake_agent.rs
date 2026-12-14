@@ -571,6 +571,33 @@ async fn run_turn(
         else {
             continue;
         };
+        // A command left running in the background, as Claude Code's adapter
+        // tells it to a client that shows terminals, and its end.
+        let terminal = |key: &str| json!({ key: { "terminal_id": id } }).as_object().cloned();
+        match what {
+            "bg" => {
+                send(SessionUpdate::ToolCall(
+                    ToolCall::new(id.to_owned(), format!("sleep {id}"))
+                        .kind(ToolKind::Execute)
+                        .status(ToolCallStatus::InProgress)
+                        .meta(terminal("terminal_info")),
+                ))?;
+                let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+                send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    id.to_owned(),
+                    fields,
+                )))?;
+                continue;
+            }
+            "exit" => {
+                send(SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(id.to_owned(), ToolCallUpdateFields::new())
+                        .meta(terminal("terminal_exit")),
+                ))?;
+                continue;
+            }
+            _ => {}
+        }
         let call = match what {
             "start" => ToolCall::new(id.to_owned(), "Agent")
                 .kind(ToolKind::Think)

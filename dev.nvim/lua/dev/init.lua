@@ -510,6 +510,11 @@ function input.subagents(key)
   return st and st.subagents or {}
 end
 
+function input.shells(key)
+  local st = conn.states[key]
+  return st and st.shells or {}
+end
+
 input.review = review.indicator
 input.follow = activity.follow
 input.on_bars = function()
@@ -1194,6 +1199,9 @@ function M.status()
     state = "waiting for permission"
   end
   local text = named(key, name .. " " .. state)
+  if #st.shells > 0 then
+    text = ("%s · %d in background"):format(text, #st.shells)
+  end
   return changes and ("%s · %s"):format(text, changes) or text
 end
 

@@ -8,7 +8,8 @@ local M = {}
 --- agent id used for the last send, `vim.uv.now()` at the start of the running turn when it
 --- was seen live, bytes of text the agent streamed in the running turn, the latest context
 --- usage (`{ used, size, cost? }`), the session's config options (`{ id, name, category?,
---- value, options }[]`), the live subagents (`{ id, name, task?, tools, model?, effort? }[]`), the
+--- value, options }[]`), the live subagents (`{ id, name, task?, tools, model?, effort? }[]`), the commands running in
+--- the background (`shells`: `{ id, command, since }[]`), the
 --- slash commands (`{ name, description?, hint? }[]`), whether a compaction runs, the numbers of
 --- hunks and of files waiting for review, and requests queued until the client is initialized.
 ---@type table<string, {session?: table, seq?: integer, agent?: string, turn_started?: integer, streamed: integer, usage?: table, config?: table[], subagents: table[], commands?: table[], compacting?: boolean, review?: integer, files?: integer, queue: function[]}>
@@ -53,7 +54,7 @@ M.val = val
 function M.state(root)
   local st = M.states[root]
   if not st then
-    st = { queue = {}, streamed = 0, subagents = {} }
+    st = { queue = {}, streamed = 0, subagents = {}, shells = {} }
     M.states[root] = st
   end
   return st
@@ -247,6 +248,7 @@ local function on_roots(_, params)
   for _, r in ipairs(M.roots) do
     local st = M.state(r.root)
     st.subagents = val(r.subagents) or {}
+    st.shells = val(r.shells) or {}
     st.compacting = val(r.compacting) == true
     M.on_roots(r)
   end
@@ -306,6 +308,7 @@ function M.subscribe(key, done)
     -- Before its agent ran, the options are those that agent last listed elsewhere.
     st.config = st.session and val(st.session.config) or val(result.config)
     st.subagents = st.session and val(st.session.subagents) or {}
+    st.shells = st.session and val(st.session.shells) or {}
     st.commands = st.session and val(st.session.commands)
     st.compacting = st.session and val(st.session.compacting) == true
     local events = val(result.events) or {}

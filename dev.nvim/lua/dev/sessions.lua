@@ -247,6 +247,7 @@ local function subagents_of(root, list)
     if key and conn.states[key] then
       local st = conn.states[key]
       st.subagents = conn.val(e.subagents) or {}
+      st.shells = conn.val(e.shells) or {}
       st.compacting = conn.val(e.compacting) == true
       local live = {}
       for _, a in ipairs(st.subagents) do

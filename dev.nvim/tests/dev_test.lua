@@ -1494,6 +1494,20 @@ test("subagents: their work is a count on their tool call line, named, their tas
     return not input_bar():find("running", 1, true)
   end, "agents gone")
 
+  local shells = { { id = "c1", command = "sleep 300", since = os.time() } }
+  local left = { root = root, agent = "opencode", state = "idle", turns = 3, queued = 0, shells = shells }
+  assert(client():request_sync("test/roots", { roots = { left } }, 2000))
+  wait(function()
+    return input_bar():find("1 command in background", 1, true)
+  end, "an idle agent's command in the background, in the bar")
+  ok(require("dev").status():find("1 in background", 1, true), "and in the status: " .. require("dev").status())
+  assert(
+    client():request_sync("test/roots", { roots = { { root = root, state = "idle", turns = 3, queued = 0 } } }, 2000)
+  )
+  wait(function()
+    return not input_bar():find("background", 1, true)
+  end, "until it exits")
+
   assert(client():request_sync("test/session", { usage = { used = 1, size = 4 }, subagents = { subagents[2] } }, 2000))
   dev_client.subscribe(root)
   wait(function()
@@ -6679,6 +6693,7 @@ test(":DevTop lists the sessions of a context under it, their subagents indented
           queued = 0,
           tools = 1,
           subagents = { { id = "s1", name = "lucky-bison", task = "map it", tools = 2 } },
+          shells = { { id = "c1", command = "cargo watch", since = os.time() - 65 } },
         },
         { name = "cedar", state = "closed", turns = 2, queued = 0, subagents = {} },
       },
@@ -6687,13 +6702,14 @@ test(":DevTop lists the sessions of a context under it, their subagents indented
   vim.cmd("DevTop")
   local buf = vim.api.nvim_get_current_buf()
   wait(function()
-    return vim.api.nvim_buf_line_count(buf) == 5
+    return vim.api.nvim_buf_line_count(buf) == 6
   end, "rows")
   local rows = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   ok(rows[2]:match("^~?%S+%s+main%s+OpenCode%s+%-%s+working") ~= nil, "main first, with the root: " .. rows[2])
   ok(rows[3]:match("^%s+oak%s+Claude Code%s+%-%s+waiting.*waiting for permission$") ~= nil, "oak: " .. rows[3])
   ok(rows[4]:match("^%s+  lucky%-bison%s") ~= nil, "its subagent indented: " .. rows[4])
-  ok(rows[5]:match("^%s+cedar%s+%-%s+%-%s+closed") ~= nil, "cedar: " .. rows[5])
+  ok(rows[5]:match("^%s+  shell%s+background%s+1m%S*%s+cargo watch$") ~= nil, "what it left running: " .. rows[5])
+  ok(rows[6]:match("^%s+cedar%s+%-%s+%-%s+closed") ~= nil, "cedar: " .. rows[6])
   vim.cmd("DevTop")
   set_top({})
 end)

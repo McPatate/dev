@@ -384,8 +384,13 @@ async fn drive(
             async move |cx: ConnectionTo<Agent>| {
                 let session =
                     ClientSessionCapabilities::new().compaction(CompactionCapabilities::new());
+                // Claude Code's adapter then tells when a command it left running
+                // in the background ends (see `terminal`).
+                let terminals = json!({ "terminal_output": true }).as_object().cloned();
                 let initialize = InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(ClientCapabilities::new().session(session))
+                    .client_capabilities(
+                        ClientCapabilities::new().session(session).meta(terminals),
+                    )
                     .client_info(Implementation::new("dev", env!("CARGO_PKG_VERSION")));
                 let initialized = cx.send_request(initialize).block_task().await?;
                 let steering = initialized
@@ -754,10 +759,21 @@ fn launches_in_background(update: &SessionUpdate) -> bool {
     input.is_some_and(|input| input["run_in_background"] == true)
 }
 
-/// Adds what Claude Code's adapter tells in `_meta.claudeCode`: the tool's name
-/// and the subagent call the update belongs to.
+/// Adds what Claude Code's adapter tells in `_meta`: of the terminal of a command
+/// (`terminal` on a call that has one, `exited` once its command ended, which for
+/// one left running in the background comes after the call completed), and in
+/// `claudeCode` the tool's name and the subagent call the update belongs to.
 fn claude_code(value: &mut Value, meta: Option<&Meta>) {
-    let Some(claude_code) = meta.and_then(|meta| meta.get("claudeCode")) else {
+    let Some(meta) = meta else {
+        return;
+    };
+    if meta.contains_key("terminal_info") {
+        value["terminal"] = true.into();
+    }
+    if meta.contains_key("terminal_exit") {
+        value["exited"] = true.into();
+    }
+    let Some(claude_code) = meta.get("claudeCode") else {
         return;
     };
     if let Some(name) = claude_code["toolName"].as_str() {

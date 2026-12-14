@@ -82,7 +82,8 @@ end
 
 --- The table rows of the `dev/top` `roots`: `{ cells, root?, current?, group? }[]`, a root's
 --- sessions under it when it has several (each named, its subagents indented under it), else
---- its subagents. A subagent's task shows while it does nothing else.
+--- its subagents. A subagent's task shows while it does nothing else. The commands a session
+--- left running in the background follow its subagents.
 local function rows(roots, current)
   local now = os.time()
   local out = { { cells = HEADER, header = true } }
@@ -141,6 +142,12 @@ local function rows(roots, current)
         cells[STATE] = "background"
       end
       out[#out + 1] = { cells = cells }
+    end
+    for _, s in ipairs(conn.val(r.shells) or {}) do
+      local name = indent .. "shell"
+      out[#out + 1] = {
+        cells = { "", name, "", "", "background", elapsed(s.since, now), "", "", "", "", "", doing(s.command) },
+      }
     end
   end
   for _, r in ipairs(roots) do

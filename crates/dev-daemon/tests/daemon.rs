@@ -1865,6 +1865,37 @@ fn a_background_subagent_lives_until_its_turn_ends() {
 }
 
 #[test]
+fn a_command_left_in_the_background_is_told_until_it_exits() {
+    let fixture = Fixture::new("shells");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "go\n[bg 300]" }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    let idle = top(&mut fixture.client());
+    assert_eq!(idle["state"], "idle", "{idle}");
+    let shells = idle["shells"].as_array().unwrap();
+    assert_eq!(shells.len(), 1, "{idle}");
+    assert_eq!(shells[0]["id"], "300");
+    assert_eq!(shells[0]["command"], "sleep 300");
+    assert!(shells[0]["since"].is_u64(), "{idle}");
+
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "go\n[exit 300]" }),
+    );
+    let permission = client.permission();
+    let after = top(&mut fixture.client());
+    assert!(after.get("shells").is_none(), "{after}");
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+}
+
+#[test]
 fn a_subagent_this_daemon_did_not_see_start_is_listed() {
     let fixture = Fixture::new("orphan");
     let root = fixture.root();

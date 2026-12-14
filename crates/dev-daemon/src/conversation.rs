@@ -111,6 +111,8 @@ pub struct ConversationState {
     compaction: Option<Compaction>,
     /// The session's subagents, finished ones too, in the order they started.
     subagents: Vec<Subagent>,
+    /// The commands running in the background, in the order they started.
+    shells: Vec<Shell>,
     /// When the running turn started, in unix seconds.
     since: Option<u64>,
     /// The tool calls the main agent made in the current or last turn.
@@ -242,6 +244,19 @@ struct OpenCall {
     title: String,
     /// The subagent call it belongs to; `None` for the main agent's.
     parent: Option<String>,
+    /// Its command has a terminal, which the agent tells the end of.
+    terminal: bool,
+}
+
+/// A command a call left running in the background: the call completed and its
+/// terminal has not exited. It outlives the turn, and ends with the agent at the latest.
+struct Shell {
+    /// Its call's id.
+    id: String,
+    /// The command: its call's title.
+    command: String,
+    /// When its call returned, in unix seconds.
+    since: u64,
 }
 
 /// The right to run a turn in a conversation; at most one exists per
@@ -540,6 +555,7 @@ impl Conversation {
                 return;
             }
             state.subagents.clear();
+            state.shells.clear();
             state.open.clear();
             let session = state.session.take();
             if let (Some(session), Some(delay)) = (&session, self.idle_stop) {
@@ -634,9 +650,12 @@ impl Conversation {
             }
             _ => {}
         }
-        let changed = state.track(&mut update, background);
-        state.follow_call(&update);
-        state.push(&self.path, update);
+        let mut changed = state.track(&mut update, background);
+        let (shells, said) = state.follow_shell(&mut update);
+        changed |= shells;
+        if said {
+            state.push(&self.path, update);
+        }
         if changed {
             self.settle(&mut state);
             self.changed.notify_one();
@@ -780,6 +799,9 @@ impl Conversation {
                 "turns": state.saved.turns,
                 "subagents": state.subagents(true),
             });
+            if !state.shells.is_empty() {
+                session["shells"] = state.shells().into();
+            }
             if let Some(usage) = &state.usage {
                 session["usage"] = usage.clone();
             }
@@ -1315,6 +1337,7 @@ impl Conversation {
         }
         state.session = None;
         state.subagents.clear();
+        state.shells.clear();
         state.open.clear();
         state.permissions.retain(|_, p| p.generation != generation);
         state.end_compaction(&self.path);
@@ -1351,6 +1374,7 @@ impl Conversation {
             state.commands = None;
             state.compaction = None;
             state.subagents.clear();
+            state.shells.clear();
             state.since = None;
             state.tools = 0;
             state.open.clear();
@@ -1387,6 +1411,7 @@ impl Conversation {
                 state.drop_waiter(&self.path, waiter, error);
             }
             state.subagents.iter_mut().for_each(|s| s.live = false);
+            state.shells.clear();
             state.open.clear();
             state.end_compaction(&self.path);
             state.store_unstored();
@@ -1531,6 +1556,8 @@ impl ConversationState {
             Some("the agent is compacting its context")
         } else if self.subagents.iter().any(|s| s.live) {
             Some("subagents still run here")
+        } else if !self.shells.is_empty() {
+            Some("commands still run here in the background")
         } else {
             None
         }
@@ -1744,6 +1771,7 @@ impl ConversationState {
             && self.permissions.is_empty()
             && self.subscribers.is_empty()
             && !self.subagents.iter().any(|s| s.live)
+            && self.shells.is_empty()
             && !self.compacting()
             && self.store.is_some()
     }
@@ -2053,6 +2081,9 @@ impl ConversationState {
             "queued": self.queue.len(),
             "subagents": self.subagents(tools),
         });
+        if !self.shells.is_empty() {
+            summary["shells"] = self.shells().into();
+        }
         if self.compacting() {
             summary["compacting"] = true.into();
         }
@@ -2267,6 +2298,7 @@ impl ConversationState {
                         id: id.to_owned(),
                         title: text("title").unwrap_or_default().to_owned(),
                         parent: parent.map(str::to_owned),
+                        terminal: false,
                     });
                 }
             }
@@ -2299,6 +2331,60 @@ impl ConversationState {
                 subagent
             })
             .collect()
+    }
+
+    /// The commands running in the background: `since` as for a subagent.
+    fn shells(&self) -> Vec<Value> {
+        self.shells
+            .iter()
+            .map(|s| json!({ "id": s.id, "command": s.command, "since": s.since }))
+            .collect()
+    }
+
+    /// Follows the commands left running in the background through an agent
+    /// update, whose `terminal` and `exited` marks it takes: a call with a
+    /// terminal that completes before its terminal exited left its command
+    /// running, until an update tells the exit. Returns whether the running ones
+    /// changed, and whether the update says anything else than an exit. Also
+    /// follows the open calls (see [`State::follow_call`]).
+    fn follow_shell(&mut self, update: &mut Value) -> (bool, bool) {
+        let Some(fields) = update.as_object_mut() else {
+            return (false, true);
+        };
+        let terminal = fields.remove("terminal").is_some();
+        let exited = fields.remove("exited").is_some();
+        let said = !exited || fields.len() > 2;
+        let Some(id) = fields.get("id").and_then(Value::as_str) else {
+            return (false, said);
+        };
+        if exited {
+            let before = self.shells.len();
+            self.shells.retain(|shell| shell.id != id);
+            let changed = self.shells.len() != before;
+            self.follow_call(update);
+            return (changed, said);
+        }
+        let id = id.to_owned();
+        let known = self.open.iter().find(|call| call.id == id);
+        let started = fields.get("status").and_then(Value::as_str) == Some("completed")
+            && (terminal || known.is_some_and(|call| call.terminal))
+            && !self.shells.iter().any(|shell| shell.id == id);
+        if started {
+            let title = fields.get("title").and_then(Value::as_str);
+            self.shells.push(Shell {
+                command: title
+                    .or(known.map(|call| call.title.as_str()))
+                    .unwrap_or_default()
+                    .to_owned(),
+                id: id.clone(),
+                since: now(),
+            });
+        }
+        self.follow_call(update);
+        if terminal && let Some(call) = self.open.iter_mut().find(|call| call.id == id) {
+            call.terminal = true;
+        }
+        (started, said)
     }
 
     /// Rebuilds the log from a stored transcript and settles what the daemon that

@@ -50,6 +50,12 @@ M.usage = function()
   return nil
 end
 
+--- The commands the agent of `key` left running in the background; set by `dev`.
+---@type fun(key: string): table[]
+M.shells = function()
+  return {}
+end
+
 --- The live subagents of the agent of `key`: `{ id, name }[]`; set by `dev`.
 ---@type fun(key: string): table[]
 M.subagents = function()
@@ -633,6 +639,10 @@ local function bar(key)
   end
   if subagents > 0 then
     add("DevInputHint", ("  %d agent%s running"):format(subagents, subagents == 1 and "" or "s"))
+  end
+  local shells = #M.shells(key)
+  if shells > 0 then
+    add("DevInputHint", ("  %d command%s in background"):format(shells, shells == 1 and "" or "s"))
   end
   if queued > 0 then
     add("DevInputQueue", ("  ⧗ %d"):format(queued))
