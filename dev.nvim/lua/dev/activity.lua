@@ -501,6 +501,31 @@ end
 -- Set where the regions are made, below.
 local check_regions
 
+-- Neovim's highlighter stops drawing a buffer for good once a parse it started took longer
+-- than 'redrawtime': it waits for that parse, which is over. A window of a conversation that is
+-- drawn finds it so and has it start again; what was parsed is kept, so it gets there.
+api.nvim_set_decoration_provider(api.nvim_create_namespace("dev.activity.revive"), {
+  on_win = function(_, _, buf)
+    if not vim.b[buf].dev_conv then
+      return false
+    end
+    local highlighter = vim.treesitter.highlighter.active[buf]
+    if not (highlighter and highlighter.parsing) then
+      return false
+    end
+    local parser = highlighter.tree
+    if parser and parser._ranges_being_parsed and next(parser._ranges_being_parsed) == nil then
+      highlighter.parsing = false
+      vim.schedule(function()
+        if api.nvim_buf_is_valid(buf) then
+          api.nvim__redraw({ buf = buf, valid = false, flush = false })
+        end
+      end)
+    end
+    return false
+  end,
+})
+
 local function view(key)
   local v = views[key]
   if v and api.nvim_buf_is_loaded(v.buf) then
@@ -925,6 +950,20 @@ end
 local function parse_regions(v)
   local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
   if not (parser and parser._trees and parser._regions) then
+    return
+  end
+  -- The LanguageTree has one parser: a parse here while one the highlighter started waits for
+  -- its next slice of time takes that one's progress away, and both go on for seconds.
+  if next(parser._ranges_being_parsed or {}) then
+    if not v.waiting then
+      v.waiting = true
+      vim.defer_fn(function()
+        v.waiting = nil
+        if api.nvim_buf_is_valid(v.buf) then
+          parse_regions(v)
+        end
+      end, 20)
+    end
     return
   end
   local start = vim.uv.hrtime()

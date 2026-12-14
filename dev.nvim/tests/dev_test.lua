@@ -377,6 +377,19 @@ test("a long conversation is parsed in parts that a change re-parses one at a ti
   ok(raw(2, 1), "and it is highlighted")
 end)
 
+test("a highlighter Neovim left waiting for a parse that is over draws the conversation again", function()
+  panel.open(root)
+  local buf = activity.buf(root)
+  local highlighter = assert(vim.treesitter.highlighter.active[buf], "the conversation's highlighter")
+  vim.cmd("redraw")
+  highlighter.parsing = true
+  vim.cmd("redraw!")
+  wait(function()
+    vim.cmd("redraw!")
+    return highlighter.parsing == false
+  end, "drawn again")
+end)
+
 test("a code fence in a prompt leaves the replies after it markdown", function()
   local r = base .. "/fenced"
   -- As pasted: the fence that closes the paste would open a block for the parser.
@@ -1246,7 +1259,9 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
   type_and_send("hold")
   wait(has_line("❯ hold"), "turn")
   notifications = {}
-  type_and_send("steer: also this")
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "steer: also this" })
+  vim.api.nvim_feedkeys("gs", "x", false)
   wait(has_line("❯ steer: also this"), "steered prompt")
   eq({ "" }, input_lines(), "input cleared")
   eq({}, activity.queue(root), "not queued")
@@ -5574,6 +5589,15 @@ test(":DevPeerDelete deletes a workspace of a peer, asking again for what holds 
   local sent = received("dev/workspace/delete")
   eq({ host = "home", workspace = "/srv/proj", confirm = true }, sent[1].params)
   eq({ host = "home", workspace = "/srv/proj", confirm = true, force = true }, sent[2].params)
+end)
+
+test(":DevPeers says the peers and the state of their links", function()
+  notifications = {}
+  vim.cmd("DevPeers")
+  wait(function()
+    return #messages() > 0
+  end, "said")
+  eq("dev: peers\nhome  ws://home:7420  connected  preferred", messages()[#messages()])
 end)
 
 test(":DevMove moves the session shown to a workspace of a peer, which the editor then is in", function()

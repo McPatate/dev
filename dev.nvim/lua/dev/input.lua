@@ -393,7 +393,9 @@ function M.append(key, lines)
   return #text
 end
 
-local function submit(key)
+--- Sends what the input of `key` holds. While the agent works it waits for it to be done,
+--- unless `steer`: the agent then gets it at its next step.
+local function submit(key, steer)
   local buf = bufs[key]
   local text = text_of(buf)
   if text == "" then
@@ -407,7 +409,7 @@ local function submit(key)
   browsing[key] = nil
   vim.cmd.stopinsert()
   set_text(key, {})
-  M.on_send(key, text)
+  M.on_send(key, text, steer)
 end
 
 --- Replaces the input with the prompt `step` entries away in the history of its root (-1 =
@@ -536,7 +538,12 @@ function M.buf(key)
       end
     end,
   })
-  vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send" })
+  vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send; waits while the agent works" })
+  for _, lhs in ipairs({ "gs", "<C-CR>" }) do
+    vim.keymap.set("n", lhs, function()
+      submit(key, true)
+    end, { buf = buf, desc = "dev: send now, into what the agent is doing" })
+  end
   for lhs, step in pairs({ ["<Up>"] = -1, ["<Down>"] = 1 }) do
     vim.keymap.set("n", lhs, function()
       browse(key, step)

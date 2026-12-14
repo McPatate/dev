@@ -548,8 +548,12 @@ fn spawn_sleep_inhibitor() -> Option<Child> {
                 "--what=idle",
                 "--who=dev-daemon",
                 "--why=coding agent active",
-                "sleep",
-                "infinity",
+                // Ends with the daemon however it ends: killed, it kills no child.
+                "tail",
+                "--pid",
+                &pid,
+                "-f",
+                "/dev/null",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

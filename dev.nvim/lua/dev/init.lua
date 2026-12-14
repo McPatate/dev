@@ -340,8 +340,8 @@ function M.send(note)
   })
 end
 
-input.on_send = function(key, text)
-  send(key, { note = text, raw = true })
+input.on_send = function(key, text, steer)
+  send(key, { note = text, raw = true, steer = steer or nil })
 end
 
 --- Name of the agent the next send of `key` goes to, as far as known.
@@ -1253,6 +1253,9 @@ local function commands()
       require("dev.peers").pick()
     end
   end, { bang = true, desc = "dev: go to a workspace of another host's daemon; with !, back to the local one" })
+  cmd("DevPeers", function()
+    require("dev.peers").status()
+  end, { desc = "dev: the other hosts' daemons this one knows, and whether each is reached" })
   cmd("DevPeerDelete", function()
     require("dev.peers").delete()
   end, { desc = "dev: delete a workspace of another host's daemon" })

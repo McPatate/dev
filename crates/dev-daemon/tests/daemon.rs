@@ -282,12 +282,20 @@ fn raw_sends_steer_a_running_turn() {
 
     let first = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "first" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "first" }),
     );
     let permission = client.permission();
+    // Without `steer`, it waits for the turn's end.
+    client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "after it" }),
+    );
+    let waiting = client.update(|u| u["kind"] == "queued");
+    assert_eq!(waiting["note"], "after it");
+    client.call("dev/unqueue", json!({ "root": root, "id": waiting["id"] }));
     let steer = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "also this" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "also this" }),
     );
     assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
     let steered = client.update(|u| u["kind"] == "steered");
@@ -299,7 +307,7 @@ fn raw_sends_steer_a_running_turn() {
 
     let command = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "/usage" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "/usage" }),
     );
     let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "/usage");
     // Either response may come first.
@@ -310,14 +318,14 @@ fn raw_sends_steer_a_running_turn() {
     // The agent says no turn runs: the prompt falls back to the queue.
     let idle = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "[idle] later" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "[idle] later" }),
     );
     let queued = client.update(|u| u["kind"] == "queued" && u["note"] == "[idle] later");
     assert_eq!(queued["mode"], "raw");
     // What waits in the queue does not keep a raw send from steering.
     let past = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "past it" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "past it" }),
     );
     assert_eq!(client.response(past)["result"], json!({ "steered": true }));
     client.update(|u| u["kind"] == "steered" && u["note"] == "past it");
@@ -1465,7 +1473,7 @@ fn edits_are_attributed_to_the_tool_call_that_made_them() {
     .join("\n");
     let send = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": note }),
+        json!({ "root": root, "raw": true, "steer": true, "note": note }),
     );
     let permission = client.permission();
     client.allow(&permission);
@@ -1483,7 +1491,7 @@ fn edits_are_attributed_to_the_tool_call_that_made_them() {
     std::fs::write(&shared, "main 1\nbase 2\nuser 3\n").unwrap();
     let saved = json!({ "root": root, "path": shared, "before": "main 1\nbase 2\n" });
     assert_eq!(client.call("dev/saved", saved), json!({}));
-    let steer = json!({ "root": root, "raw": true, "note": "also look at this" });
+    let steer = json!({ "root": root, "raw": true, "steer": true, "note": "also look at this" });
     assert_eq!(client.call("dev/send", steer), json!({ "steered": true }));
     client.allow(&ask);
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
@@ -2017,14 +2025,14 @@ fn client_ids_are_echoed() {
 
     let first = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "first", "client_id": "c-1" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "first", "client_id": "c-1" }),
     );
     let permission = client.permission();
     let started = client.update(|u| u["kind"] == "turn_started");
     assert_eq!(started["client_id"], "c-1");
     let steer = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "steer", "client_id": "c-2" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "steer", "client_id": "c-2" }),
     );
     assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
     assert_eq!(
@@ -2066,7 +2074,8 @@ fn client_ids_are_echoed() {
     );
 
     // Without a client_id, none is echoed.
-    let (_, notifications) = client.turn(json!({ "root": root, "raw": true, "note": "plain" }));
+    let (_, notifications) =
+        client.turn(json!({ "root": root, "raw": true, "steer": true, "note": "plain" }));
     let started = updates(&notifications)
         .into_iter()
         .find(|u| u["kind"] == "turn_started")
@@ -3752,7 +3761,7 @@ fn a_second_prompt_steers_an_agent_that_takes_it_so() {
     let first = lingering(&mut client, root, "first");
     let steer = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "also this" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "also this" }),
     );
     assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
     let steered = client.update(|u| u["kind"] == "steered");
@@ -3808,7 +3817,7 @@ fn a_steer_answered_before_the_prompt_it_steered_ends_the_turn_once() {
     let first = lingering(&mut client, root, "first");
     let steer = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "[early] now" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "[early] now" }),
     );
     assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
     client.update(|u| u["kind"] == "steered" && u["note"] == "[early] now");
@@ -3828,7 +3837,7 @@ fn cancel_ends_a_turn_steered_by_a_second_prompt() {
     let first = lingering(&mut client, root, "first");
     let steer = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "more" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "more" }),
     );
     assert_eq!(client.response(steer)["result"], json!({ "steered": true }));
     client.permission();
@@ -3841,7 +3850,7 @@ fn cancel_ends_a_turn_steered_by_a_second_prompt() {
     // Steering closed with the turn: the next prompt starts one of its own.
     let next = client.send(
         "dev/send",
-        json!({ "root": root, "raw": true, "note": "after" }),
+        json!({ "root": root, "raw": true, "steer": true, "note": "after" }),
     );
     let permission = client.permission();
     client.allow(&permission);

@@ -35,6 +35,10 @@ pub struct SendParams {
     agent: Option<String>,
     #[serde(default)]
     raw: bool,
+    /// While a turn runs: the prompt goes into it, when the agent takes one
+    /// there, in place of waiting for its end.
+    #[serde(default)]
+    steer: bool,
     /// The editor's name for this send, echoed on the updates about it.
     client_id: Option<String>,
     /// The message of another session this turn runs, which none sends on the wire.
@@ -123,7 +127,8 @@ async fn open_trees(
 /// Runs one `dev/send` turn in `root`, a session of `context`, and
 /// returns `{stop_reason}` once the agent's turn ends. While another turn runs
 /// in the session, the send waits in its queue first, unless it is a raw prompt
-/// the agent steers into that turn: it then returns `{steered: true}` at once.
+/// sent with `steer` that the agent takes into that turn: it then returns
+/// `{steered: true}` at once.
 ///
 /// The connection that sends is subscribed to the session, without a replay,
 /// for as long as it stays open: an editor sends from any buffer without
@@ -156,6 +161,7 @@ pub async fn send(
     let gate = root.gate.lock().await;
     // A slash command waits for its own turn: steered, it would cut the running one.
     if params.raw
+        && params.steer
         && let Some(note) = &note
         && !is_command(note)
         && let Some((cx, session_id, how)) = root.steerable()
@@ -213,6 +219,7 @@ pub async fn compact(
             diagnostics: None,
             agent: None,
             raw: true,
+            steer: false,
             client_id: None,
             message: None,
         };
@@ -294,6 +301,7 @@ pub async fn deliver(
             diagnostics: None,
             agent: None,
             raw: true,
+            steer: false,
             client_id: None,
             message: Some(message),
         };

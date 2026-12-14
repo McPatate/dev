@@ -205,6 +205,25 @@ local function choose(prompt, cb, like, existing)
   end, true)
 end
 
+--- Says the peers the local daemon has, each with the state of its link.
+function M.status()
+  conn.request(M.local_root(), "dev/peers", {}, function(err, res)
+    if err then
+      return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+    end
+    local peers = val(res.peers) or {}
+    if #peers == 0 then
+      return notify("no peer declared: see `dev peer add`")
+    end
+    local lines = {}
+    for _, p in ipairs(peers) do
+      local state = val(p.error) and ("%s: %s"):format(p.state, p.error) or p.state
+      lines[#lines + 1] = ("%s  %s  %s%s"):format(p.name, p.url, state, val(p.prefer) and "  preferred" or "")
+    end
+    notify("peers\n" .. table.concat(lines, "\n"))
+  end, true)
+end
+
 --- Picks a workspace of a peer to go to, or makes one there.
 function M.pick()
   choose("dev peer workspaces> ", M.open)
