@@ -142,7 +142,31 @@ local function runs_of(command)
   return type(command) == "string" and { { cmd = { "sh", "-c", command } } } or command
 end
 
-local function refresh(pane)
+-- Runs with the same output after which an idle agent's pane is taken as settled, and how
+-- often it is then looked at, in milliseconds: an animation of the command's goes on to its
+-- end, and one that starts with no event of the agent's is seen.
+local SETTLED, IDLE = 3, 5000
+
+local refresh
+
+--- Runs the command of `pane` again later: at its interval while its agent works or its output
+--- still changes, else every `IDLE`.
+local function again(pane)
+  if not panes[pane] or pane.timer:is_closing() then
+    return
+  end
+  local lively = pane.working or (pane.same or 0) < SETTLED
+  pane.timer:stop()
+  pane.timer:start(
+    lively and pane.every or math.max(pane.every, IDLE),
+    0,
+    vim.schedule_wrap(function()
+      refresh(pane)
+    end)
+  )
+end
+
+refresh = function(pane)
   local command = command_of(pane.root)
   -- One run at a time: a slow command is not started again until it is done (or timed out).
   if pane.running or not command then
@@ -162,11 +186,14 @@ local function refresh(pane)
     for i = 1, #runs do
       parts[#parts + 1] = outs[i]
     end
-    if #parts > 0 then
-      vim.schedule(function()
-        render(pane, table.concat(parts, "\n"))
-      end)
-    end
+    vim.schedule(function()
+      local out = #parts > 0 and table.concat(parts, "\n") or pane.last
+      pane.same = out == pane.last and (pane.same or 0) + 1 or 0
+      if #parts > 0 then
+        render(pane, out)
+      end
+      again(pane)
+    end)
   end
   for i, run in ipairs(runs) do
     local started = pcall(
@@ -199,7 +226,7 @@ local function told_key(root)
 end
 
 --- Runs the command of the panes of `root` now, then every `opts.interval` seconds while
---- its agent works.
+--- its agent works or the output still changes (see `again`).
 function M.update(root)
   local working, every
   for pane in pairs(panes) do
@@ -209,18 +236,9 @@ function M.update(root)
         working = M.opts.working and M.opts.working(root)
         every = math.max(1, select(2, command_of(root)) or M.opts.interval or 1) * 1000
       end
+      pane.working, pane.every, pane.same = working, every, 0
+      pane.timer:stop()
       refresh(pane)
-      if not working then
-        pane.timer:stop()
-      elseif not pane.timer:is_active() then
-        pane.timer:start(
-          every,
-          every,
-          vim.schedule_wrap(function()
-            refresh(pane)
-          end)
-        )
-      end
     end
   end
 end
@@ -239,7 +257,8 @@ function M.check(root)
 end
 
 --- Shows the output of `opts.command` in a pane under window `win`, refreshed when the agent
---- of `root` starts or ends a turn, and every `opts.interval` seconds while it works. The
+--- of `root` starts or ends a turn, every `opts.interval` seconds while it works or the output
+--- still changes, and every few seconds otherwise. The
 --- command gets a JSON object on stdin, shaped like the one Claude Code gives its `statusLine`
 --- command. Returns nil without a command, else `{ win, stop }`: the caller owns the pane's
 --- window and calls `stop()` when it closes.

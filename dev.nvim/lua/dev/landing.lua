@@ -276,7 +276,9 @@ function M.close()
   if api.nvim_buf_is_valid(p.buf) then
     for _, w in ipairs(vim.fn.win_findbuf(p.buf)) do
       local others = vim.iter(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(w))):any(function(o)
-        return o ~= w and api.nvim_win_get_config(o).relative == "" and require("dev.client").is_file_buf(api.nvim_win_get_buf(o))
+        return o ~= w
+          and api.nvim_win_get_config(o).relative == ""
+          and require("dev.client").is_file_buf(api.nvim_win_get_buf(o))
       end)
       if not (others and pcall(api.nvim_win_close, w, true)) then
         api.nvim_win_set_buf(w, api.nvim_create_buf(true, false))

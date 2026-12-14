@@ -444,7 +444,10 @@ function M.elsewhere(root, opts)
           ask(from, "dev/tree/head", { path = tree.path, bundle = true }, function(head)
             local base = val(head.branch)
             if not base then
-              return notify(("%s is on no branch: nothing for the new branch to target"):format(tree.path), vim.log.levels.WARN)
+              return notify(
+                ("%s is on no branch: nothing for the new branch to target"):format(tree.path),
+                vim.log.levels.WARN
+              )
             end
             local prompt = ("dev: new branch on %s, from %s: "):format(dest.label, base)
             local default = ("%s-%s"):format(base, dest.host or here())
@@ -486,12 +489,18 @@ function M.elsewhere(root, opts)
                     )
                   end
                   if opts.blank then
-                    return conn.request(there, "dev/session/create", { root = there, mode = "blank" }, function(err, entry)
-                      if err then
-                        return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
-                      end
-                      show(entry)
-                    end, true)
+                    return conn.request(
+                      there,
+                      "dev/session/create",
+                      { root = there, mode = "blank" },
+                      function(err, entry)
+                        if err then
+                          return notify(err.message or vim.inspect(err), vim.log.levels.ERROR)
+                        end
+                        show(entry)
+                      end,
+                      true
+                    )
                   end
                   conn.request(root, "dev/session/handover", { root = root, session = source }, function(err, handed)
                     if err then

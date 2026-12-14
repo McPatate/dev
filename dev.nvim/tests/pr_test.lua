@@ -710,7 +710,9 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   )
   eq(true, received_any("dev/pr/sync")[2].force)
   wait(function()
-    return notified("PR #12 follows its head on GitHub, rewritten there; what this tree had is kept at refs/dev/backup/pr-12")
+    return notified(
+      "PR #12 follows its head on GitHub, rewritten there; what this tree had is kept at refs/dev/backup/pr-12"
+    )
   end, "said")
   -- K shows what the PR says of itself, gr asks its reviewers again, X closes it once confirmed.
   local shown_before = {}
@@ -912,7 +914,11 @@ test("resolving asks first, then sends confirm", function()
   vim.wait(50)
   eq(0, #received(ctx12, "dev/pr/resolve"), "nothing sent when cancelled")
   eq("dev: resolve this thread on GitHub (src/a.lua:5)?", last_asked("dev.confirm").prompt)
-  eq(" r reply · R resolve · i ask the agent · gx open · q close ", api.nvim_win_get_config(win).footer[1][1], "the keys")
+  eq(
+    " r reply · R resolve · i ask the agent · gx open · q close ",
+    api.nvim_win_get_config(win).footer[1][1],
+    "the keys"
+  )
   answers["dev.confirm"] = { "resolve" }
   vim.api.nvim_feedkeys("R", "x", false)
   wait(function()
@@ -922,7 +928,11 @@ test("resolving asks first, then sends confirm", function()
   wait(function()
     return (float_lines() or {})[1] == "## src/a.lua:5 · resolved"
   end, "the resolved state")
-  eq(" r reply · R unresolve · i ask the agent · gx open · q close ", api.nvim_win_get_config(win).footer[1][1], "R unresolves now")
+  eq(
+    " r reply · R unresolve · i ask the agent · gx open · q close ",
+    api.nvim_win_get_config(win).footer[1][1],
+    "R unresolves now"
+  )
   close_floats()
 end)
 

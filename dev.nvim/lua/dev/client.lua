@@ -348,9 +348,21 @@ end
 
 local function on_init(client)
   local st = M.state(client.root_dir)
-  -- After a restart, again the sessions this editor looked at.
-  for _, key in ipairs(require("dev.sessions").subscribed(client.root_dir)) do
-    M.subscribe(key)
+  -- After a restart, again the sessions this editor looked at. A tree of a workspace has no
+  -- conversation of its own: asked as one, it would get its workspace's whole conversation in
+  -- a view nothing shows, so the workspaces are known first.
+  local function again()
+    if M.home(client.root_dir) == client.root_dir then
+      for _, key in ipairs(require("dev.sessions").subscribed(client.root_dir)) do
+        M.subscribe(key)
+      end
+    end
+  end
+  local workspace = require("dev.workspace")
+  if workspace.list() then
+    again()
+  else
+    workspace.load(again)
   end
   client:request("dev/agents", {}, function(err, result)
     if not err and result then

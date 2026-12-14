@@ -30,7 +30,8 @@ local function ask(node, method, extra, cb)
   end, true)
 end
 
-local STATES = { APPROVED = "approved", CHANGES_REQUESTED = "changes requested", COMMENTED = "commented", DISMISSED = "dismissed" }
+local STATES =
+  { APPROVED = "approved", CHANGES_REQUESTED = "changes requested", COMMENTED = "commented", DISMISSED = "dismissed" }
 
 local function day(at)
   return tostring(val(at) or ""):sub(1, 10)
@@ -79,7 +80,10 @@ local function conversation(pr, number, open)
     if folded then
       tags[#tags + 1] = ("%d comment%s"):format(#t.comments, #t.comments == 1 and "" or "s")
     end
-    add({ "", ("### thread · %s · %s%s"):format(at, t.author, #tags > 0 and " · " .. table.concat(tags, ", ") or "") })
+    add({
+      "",
+      ("### thread · %s · %s%s"):format(at, t.author, #tags > 0 and " · " .. table.concat(tags, ", ") or ""),
+    })
     marks[#lines] = t
     if folded then
       return

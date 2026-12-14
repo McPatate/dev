@@ -225,7 +225,11 @@ local function layout(h)
       end
       if #(ci.awaiting or {}) > 0 then
         local n = #ci.awaiting
-        local l = ("   %s %d workflow%s awaiting approval · A approves"):format(checks.AWAITING, n, n == 1 and "" or "s")
+        local l = ("   %s %d workflow%s awaiting approval · A approves"):format(
+          checks.AWAITING,
+          n,
+          n == 1 and "" or "s"
+        )
         add(l, { node = node }, { 3, nil, "DevCheckRunning" })
       end
       local passed, others = {}, {}

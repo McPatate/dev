@@ -410,9 +410,12 @@ test("a code fence in a prompt leaves the replies after it markdown", function()
   ok(vim.tbl_contains(captures(row_of("sample 15"), 2), "markup.raw.block"), "the reply's block")
   local heading = captures(row_of("## Next"), 4)
   ok(not vim.tbl_contains(heading, "markup.raw.block"), "the heading after it is no code: " .. vim.inspect(heading))
-  ok(vim.iter(heading):any(function(c)
-    return c:find("^markup.heading") ~= nil
-  end), "but a heading: " .. vim.inspect(heading))
+  ok(
+    vim.iter(heading):any(function(c)
+      return c:find("^markup.heading") ~= nil
+    end),
+    "but a heading: " .. vim.inspect(heading)
+  )
   ok(vim.tbl_contains(captures(row_of("and `code`"), 6), "markup.raw"), "inline code after it")
   ok(vim.tbl_contains(captures(row_of("a `first` reply"), 4), "markup.raw"), "and before the prompt")
   eq({}, captures(row_of("  sample[1]: cannot examine process 3"), 4), "the prompt is left as typed")
@@ -2770,8 +2773,11 @@ test("status pane renders the command's coloured output under the input", functi
   eq({ 0, 3 }, { marks[1][3], marks[1][4].end_col }, "span covers `red`")
   eq(0xff0000, vim.api.nvim_get_hl(0, { name = marks[1][4].hl_group }).fg, "span colour")
   eq(2, vim.api.nvim_win_get_height(pane), "pane height follows the output")
-  vim.wait(1300)
-  eq(1, #vim.fn.readfile(runs), "not run again while the agent is idle")
+  -- An idle agent's: run at its interval until its output stays the same, then rarely.
+  vim.wait(1500)
+  ok(#vim.fn.readfile(runs) >= 2, "run again while its output may still change")
+  vim.wait(3000)
+  eq(4, #vim.fn.readfile(runs), "settled once the output stayed the same")
   local inp = panel.input_win()
   eq(screen_row(inp) + vim.api.nvim_win_get_height(inp) + 1, screen_row(pane), "pane under the input")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(pane) + vim.api.nvim_win_get_height(pane), "pane at the bottom")
@@ -4435,7 +4441,14 @@ test("the lines deleted at the end of a file are scrolled into view with their d
   end
   local after = table.concat(kept, "\n") .. "\n"
   new_review({
-    { path = "src/e.lua", status = "M", before = after .. "gone1\ngone2\n", after = after, origins = { rework }, lines = {} },
+    {
+      path = "src/e.lua",
+      status = "M",
+      before = after .. "gone1\ngone2\n",
+      after = after,
+      origins = { rework },
+      lines = {},
+    },
   }, e_file, after)
   local function hidden()
     local shown = vim.api.nvim_win_text_height(0, { start_row = vim.fn.line("w0") - 1 }).all
@@ -4444,9 +4457,12 @@ test("the lines deleted at the end of a file are scrolled into view with their d
   vim.api.nvim_win_set_cursor(0, { 60, 0 })
   vim.cmd("normal! zb")
   vim.api.nvim_feedkeys(vim.keycode("\\ad"), "x", false)
-  eq({ "gone1", "gone2" }, vim.tbl_map(function(l)
-    return l[3]
-  end, virt_lines("DevReviewDelete")))
+  eq(
+    { "gone1", "gone2" },
+    vim.tbl_map(function(l)
+      return l[3]
+    end, virt_lines("DevReviewDelete"))
+  )
   ok(hidden() <= 0, "under the last line, in the window")
   eq(60, vim.api.nvim_win_get_cursor(0)[1], "the cursor stays")
   vim.cmd("DevReviewDiff!")
@@ -5448,7 +5464,13 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   local init = carried()[1]
   eq(
     { "initialize", vim.NIL, "/srv/proj", "file:///srv/proj", "file:///srv/proj" },
-    { init.method, init.params.processId, init.params.rootPath, init.params.rootUri, init.params.workspaceFolders[1].uri }
+    {
+      init.method,
+      init.params.processId,
+      init.params.rootPath,
+      init.params.rootUri,
+      init.params.workspaceFolders[1].uri,
+    }
   )
   eq(false, init.params.capabilities.workspace.didChangeWatchedFiles.dynamicRegistration, "the server watches")
   local started = vim.tbl_filter(function(m)
@@ -5486,7 +5508,10 @@ test("a file of a peer's workspace is read and written through the daemon, and r
   eq({ root = remote, path = "notes.md", text = "# notes\n\nsecond\n" }, sent("dev/file/write")[1].params)
   -- Without a last end of line, none is added; a file that is not there is a new one.
   vim.cmd.edit(remote .. "/src/main.rs")
-  eq({ { "fn main() {}" }, false, "rust" }, { vim.api.nvim_buf_get_lines(0, 0, -1, false), vim.bo.endofline, vim.bo.filetype })
+  eq(
+    { { "fn main() {}" }, false, "rust" },
+    { vim.api.nvim_buf_get_lines(0, 0, -1, false), vim.bo.endofline, vim.bo.filetype }
+  )
   notifications = {}
   vim.cmd.edit(remote .. "/new.txt")
   eq({ "" }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
@@ -6314,14 +6339,10 @@ test(
     wait(function()
       return #notifications > before
     end, "landed")
-    eq(
-      {
-        prompt = ("dev: land dev/%s into main of %s> "):format(name, home),
-        items = { "land 2 commits (rebase onto main)", "land as one commit (squash 2 commits)", "cancel" },
-      },
-      selects.session_shown,
-      "the branch, where and how, with a squash"
-    )
+    eq({
+      prompt = ("dev: land dev/%s into main of %s> "):format(name, home),
+      items = { "land 2 commits (rebase onto main)", "land as one commit (squash 2 commits)", "cancel" },
+    }, selects.session_shown, "the branch, where and how, with a squash")
     eq(("dev: landed dev/%s into main of %s (rebase, fedcba987654)"):format(name, home), messages()[#messages()])
     local lands = sreceived("dev/session/land")
     eq({ root = sroot, session = name, confirm = true }, lands[#lands].params, "confirmed by the choice")
@@ -6353,14 +6374,10 @@ test(
     wait(function()
       return #sreceived("dev/send") > sends
     end, "the session asked")
-    eq(
-      {
-        prompt = ("dev: dev/%s conflicts with main in a.rs, b.rs> "):format(name),
-        items = { ("ask %s to rebase on main and resolve the conflicts"):format(name), "cancel" },
-      },
-      selects.session_shown,
-      "no landing offered"
-    )
+    eq({
+      prompt = ("dev: dev/%s conflicts with main in a.rs, b.rs> "):format(name),
+      items = { ("ask %s to rebase on main and resolve the conflicts"):format(name), "cancel" },
+    }, selects.session_shown, "no landing offered")
     local sent = sreceived("dev/send")
     sent = sent[#sent].params
     eq(name, sent.session, "to the session")
@@ -7316,6 +7333,30 @@ test(":DevTakeover takes over a mirrored session of a peer in the local workspac
   selects.confirm = nil
 end)
 
+test("a tree of a workspace is not subscribed to as a conversation of its own", function()
+  local home = base .. "/spanning"
+  local tree = home .. "/tree"
+  vim.fn.mkdir(tree .. "/.git", "p")
+  home, tree = vim.uv.fs_realpath(home), vim.uv.fs_realpath(tree)
+  require("dev.workspace").changed({
+    workspaces = { { name = "spanning", kind = "made", home = home, trees = { { path = tree } } } },
+  })
+  eq(home, dev_client.home(tree))
+  local c = assert(dev_client.ensure(tree))
+  wait(function()
+    return c.initialized
+  end, "its client")
+  local function asked()
+    return vim.tbl_filter(function(m)
+      return m.method == "dev/subscribe"
+    end, assert(c:request_sync("test/received", {}, 2000)).result)
+  end
+  -- What it asks at its start is in by the time this is answered.
+  assert(c:request_sync("dev/agents", {}, 2000))
+  eq({}, asked(), "its workspace's conversation is the home's")
+  require("dev.workspace").changed({ workspaces = {} })
+end)
+
 -- Last: the session it makes on the peer stays.
 test("a session on another host works there in a tree of its own, on a new branch that targets the one here", function()
   vim.api.nvim_set_current_win(main_win)
@@ -7361,7 +7402,10 @@ test("a session on another host works there in a tree of its own, on a new branc
   }, added[#added].params)
   local created = there("dev/session/create")
   eq({ root = remote, mode = "blank" }, created[#created].params)
-  ok(messages()[#messages()]:find(" runs on home, in /srv/proj/r on feat/x-home, which targets feat/x", 1, true), messages()[#messages()])
+  ok(
+    messages()[#messages()]:find(" runs on home, in /srv/proj/r on feat/x-home, which targets feat/x", 1, true),
+    messages()[#messages()]
+  )
   vim.cmd("DevPeer!")
 
   notifications = {}

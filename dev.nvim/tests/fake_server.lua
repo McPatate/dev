@@ -478,7 +478,10 @@ local requests = {
     local m = vim.json.decode(params.message)
     local function say(message)
       message.jsonrpc = "2.0"
-      notify("dev/lsp/message", { id = params.id, root = params.root, host = "home", message = vim.json.encode(message) })
+      notify(
+        "dev/lsp/message",
+        { id = params.id, root = params.root, host = "home", message = vim.json.encode(message) }
+      )
     end
     if m.method == "initialize" then
       say({ id = m.id, result = { capabilities = { textDocumentSync = 1, hoverProvider = true } } })
@@ -504,7 +507,12 @@ local requests = {
   end,
   -- A session moved to a peer: handed over here, received there, told here.
   ["dev/session/handover"] = function(params)
-    return { session = params.session, from = params.session .. " of " .. params.root, agent = "opencode", seed = "SEED" }
+    return {
+      session = params.session,
+      from = params.session .. " of " .. params.root,
+      agent = "opencode",
+      seed = "SEED",
+    }
   end,
   ["dev/session/receive"] = function()
     return { name = "main", origin = { how = "moved" } }

@@ -444,7 +444,12 @@ handlers["dev/pr/checkLog"] = function(s, p)
   s.job_asked = (s.job_asked or 0) + 1
   local steps = { { name = "Set up job", state = "passed" }, { name = "cargo test", state = "running" } }
   if s.job_asked == 1 then
-    return { name = "test", url = "https://github.com/acme/widget/actions/runs/9/job/" .. p.job, done = false, steps = steps }
+    return {
+      name = "test",
+      url = "https://github.com/acme/widget/actions/runs/9/job/" .. p.job,
+      done = false,
+      steps = steps,
+    }
   end
   steps[2].state = "failed"
   return {
@@ -533,7 +538,8 @@ end
 
 handlers["dev/pr/ready"] = function(_, p)
   if p.confirm ~= true then
-    return nil, "marking a PR ready for review, or a draft again, changes it on GitHub: ask the user, then send confirm: true"
+    return nil,
+      "marking a PR ready for review, or a draft again, changes it on GitHub: ask the user, then send confirm: true"
   end
   return { draft = not p.ready }
 end
