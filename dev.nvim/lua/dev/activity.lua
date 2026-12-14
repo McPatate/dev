@@ -821,33 +821,57 @@ end
 -- Empty rows the view keeps under the end of the conversation, above the input.
 M.MARGIN = 2
 
---- The top line that puts the end of the conversation of window `w` (its last line and the
---- virtual lines under it) MARGIN rows above the bottom edge; 1 when it all fits above them.
-local function bottom_top(w)
+--- The view that puts the end of the conversation of window `w` (its last line and the virtual
+--- lines under it) MARGIN rows above the bottom edge: its top line, 1 when it all fits above
+--- them, and the columns of that line left out above the window. A wrapped line too high to
+--- show whole above the end is shown from the row that fits, down to the last line alone: what
+--- is under it (the prompts that wait) stays in view while it grows.
+local function bottom_view(w)
   local want = api.nvim_win_get_height(w) - M.MARGIN
   local lo, hi = 1, api.nvim_buf_line_count(api.nvim_win_get_buf(w))
+  local function height(first, last)
+    return api.nvim_win_text_height(w, { start_row = first - 1, end_row = last and last - 1 })
+  end
   -- The first line from which the rest fits.
   while lo < hi do
     local mid = math.floor((lo + hi) / 2)
-    if api.nvim_win_text_height(w, { start_row = mid - 1 }).all <= want then
+    if height(mid).all <= want then
       hi = mid
     else
       lo = mid + 1
     end
   end
-  return lo
+  local width = api.nvim_win_get_width(w) - vim.fn.getwininfo(w)[1].textoff
+  if not vim.wo[w].wrap or width <= 0 then
+    return lo, 0
+  end
+  local rest = height(lo).all
+  if rest > want then
+    -- The last line alone is too high: its first rows go.
+    local own = height(lo, lo)
+    local text = own.all - own.fill
+    return lo, math.max(0, math.min(rest - want, text - 1)) * width
+  elseif lo > 1 and rest < want then
+    local above = height(lo - 1, lo - 1)
+    if above.fill == 0 and above.all > want - rest then
+      return lo - 1, (above.all - (want - rest)) * width
+    end
+  end
+  return lo, 0
 end
 
 --- Keeps the view of window `w` from going past the end of its conversation (its last line
 --- MARGIN rows above the bottom edge); with `follow`, puts it at that end.
 function align(w, follow)
-  local top = bottom_top(w)
-  local now = vim.fn.line("w0", w)
-  if now > top or (follow and now < top) then
-    api.nvim_win_call(w, function()
-      vim.fn.winrestview({ topline = top, topfill = 0 })
-    end)
-  end
+  local top, skip = bottom_view(w)
+  api.nvim_win_call(w, function()
+    local view = vim.fn.winsaveview()
+    local now, skipped = view.topline, view.skipcol or 0
+    local past = now > top or (now == top and skipped > skip)
+    if past or (follow and (now ~= top or skipped ~= skip)) then
+      vim.fn.winrestview({ topline = top, topfill = 0, skipcol = skip })
+    end
+  end)
 end
 M.align = align
 

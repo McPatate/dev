@@ -1430,6 +1430,41 @@ test("pending prompts stay in view under the streamed output and come back from 
   )
 end)
 
+test("a pending prompt stays on screen while the paragraph above it grows and wraps", function()
+  local r = base .. "/pending-wrap"
+  activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+  panel.open(r)
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  local function shown()
+    vim.cmd.redraw()
+    local pos, rows = vim.fn.win_screenpos(conv), {}
+    for row = pos[1], pos[1] + vim.api.nvim_win_get_height(conv) - 1 do
+      local chars = {}
+      for col = pos[2], pos[2] + vim.api.nvim_win_get_width(conv) - 1 do
+        chars[#chars + 1] = vim.fn.screenstring(row, col)
+      end
+      rows[#rows + 1] = table.concat(chars)
+    end
+    return table.concat(rows, "\n")
+  end
+  for k = 1, vim.api.nvim_win_get_height(conv) do
+    activity.apply(r, { kind = "message", text = "line " .. k .. "\n\n" }, false)
+  end
+  activity.pend(r, "w-1", "waiting for its turn", "raw")
+  ok(shown():find("❯ waiting for its turn", 1, true), "shown at first:\n" .. shown())
+  local lost = {}
+  for k = 1, 400 do
+    activity.apply(r, { kind = "message", text = "word" .. k .. " " }, false)
+    if not shown():find("❯ waiting for its turn", 1, true) then
+      lost[#lost + 1] = k
+    end
+  end
+  eq({}, lost, "never off screen:\n" .. shown())
+  activity.unpend(r, "w-1")
+  panel.close()
+  panel.open(root)
+end)
+
 test("the bar counts the tokens the agent streams and shows how full its context is", function()
   type_and_send("hold")
   wait(working, "turn")
