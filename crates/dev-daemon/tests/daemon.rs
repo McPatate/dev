@@ -1096,6 +1096,36 @@ fn what_the_remote_default_branch_has_is_not_left_to_review() {
     );
     let listed = &client.call("dev/roots", json!({}))["roots"][0];
     assert_eq!(listed["review_files"], json!(1));
+
+    // Nor is what the branch it tracks has, as after a pull made with any tool.
+    git_out(&repo, &["add", "mine.txt"]);
+    git_out(
+        &repo,
+        &[
+            &identity[..],
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "pulled"],
+        ]
+        .concat(),
+    );
+    git_out(&repo, &["update-ref", "refs/remotes/origin/work", "HEAD"]);
+    let branch = git_out(&repo, &["branch", "--show-current"]);
+    let key = |field: &str| format!("branch.{}.{field}", branch.trim());
+    git_out(&repo, &["config", "remote.origin.url", "/nowhere"]);
+    git_out(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git_out(&repo, &["config", &key("remote"), "origin"]);
+    git_out(&repo, &["config", &key("merge"), "refs/heads/work"]);
+    std::fs::write(repo.join("merged.txt"), "local\n").unwrap();
+    assert_eq!(
+        review(&mut client, &root),
+        (to_strings(&["M merged.txt 1"]), 1)
+    );
 }
 
 #[test]

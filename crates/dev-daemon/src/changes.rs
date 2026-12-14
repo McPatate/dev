@@ -1404,22 +1404,27 @@ async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
 }
 
 /// `changes`, those from the reviewed tree to a snapshot, without the files the
-/// snapshot has as the default branch of the remote has them, which the reviewed
-/// tree takes: what was merged there is not left to review in a tree that a
-/// pull, a rebase or a checkout brought it to.
+/// snapshot has as the remote has them, on its default branch or on the branch
+/// this one tracks, which the reviewed tree takes: what is there already is
+/// not left to review in a tree that a pull, a rebase or a checkout brought it
+/// to, whatever tool did.
 async fn settle(repo: &Repo, changes: Vec<Change>) -> Result<Vec<Change>> {
     if changes.is_empty() {
         return Ok(changes);
     }
-    let Some(upstream) = upstream(repo).await? else {
+    let upstreams = upstreams(repo).await?;
+    if upstreams.is_empty() {
         return Ok(changes);
-    };
+    }
     let full = |change: &Change| format!("{}{}", repo.prefix(), change.path);
     let paths: Vec<String> = changes.iter().map(full).collect();
-    let merged = versions(repo, &upstream, &paths).await?;
+    let mut there = Vec::with_capacity(upstreams.len());
+    for upstream in &upstreams {
+        there.push(versions(repo, upstream, &paths).await?);
+    }
     let (merged, left): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| {
         let now = change.blobs[1].clone().map(|id| (change.mode.clone(), id));
-        merged[&full(change)] == now
+        there.iter().any(|versions| versions[&full(change)] == now)
     });
     if merged.is_empty() {
         return Ok(left);
@@ -1456,9 +1461,10 @@ async fn settle(repo: &Repo, changes: Vec<Change>) -> Result<Vec<Change>> {
     Ok(left)
 }
 
-/// The ref of the default branch as the remote has it: what `upstream/HEAD` or
-/// `origin/HEAD` points to, else `origin/main` or `origin/master`.
-async fn upstream(repo: &Repo) -> Result<Option<String>> {
+/// The refs whose content is not this tree's to review: the default branch as
+/// the remote has it (what `upstream/HEAD` or `origin/HEAD` points to, else
+/// `origin/main` or `origin/master`), and what the branch checked out tracks.
+async fn upstreams(repo: &Repo) -> Result<Vec<String>> {
     const CANDIDATES: [&str; 4] = [
         "refs/remotes/upstream/HEAD",
         "refs/remotes/origin/HEAD",
@@ -1468,10 +1474,25 @@ async fn upstream(repo: &Repo) -> Result<Option<String>> {
     let mut args = vec!["for-each-ref", "--format=%(refname)"];
     args.extend(CANDIDATES);
     let found = repo.git(&args, &[]).await?;
-    Ok(CANDIDATES
+    let mut refs: Vec<String> = CANDIDATES
         .into_iter()
         .find(|name| found.lines().any(|line| line == *name))
-        .map(str::to_owned))
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let tracked = repo
+        .git(
+            &["rev-parse", "--symbolic-full-name", "-q", "@{upstream}"],
+            &[],
+        )
+        .await;
+    if let Ok(tracked) = tracked
+        && tracked.trim().starts_with("refs/remotes/")
+        && !refs.iter().any(|name| name == tracked.trim())
+    {
+        refs.push(tracked.trim().to_owned());
+    }
+    Ok(refs)
 }
 
 /// `path` if it names a path under the root: relative, without `.`, `..` or newlines.
