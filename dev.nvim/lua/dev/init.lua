@@ -1591,7 +1591,6 @@ function M.setup(opts)
       interval = 1,
       resolve = status_resolver(M.opts.statusline),
       context = status_context,
-      working = sessions.busy,
     }
   end
   vim.o.autoread = true

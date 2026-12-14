@@ -7,7 +7,7 @@ local M = {}
 --- shell line, or commands run without a shell, `{ cmd: string[], env: table? }[]`, whose
 --- outputs show one under the other.
 ---@alias dev.StatusCommand string|{ cmd: string[], env: table<string, string>? }[]
----@type { command: dev.StatusCommand?, interval: number, resolve: (fun(root: string): dev.StatusCommand?, number?)?, context: fun(root: string): table, working: (fun(root: string): boolean)? }
+---@type { command: dev.StatusCommand?, interval: number, resolve: (fun(root: string): dev.StatusCommand?, number?)?, context: fun(root: string): table }
 M.opts = { interval = 1 }
 
 local function command_of(root)
@@ -142,23 +142,17 @@ local function runs_of(command)
   return type(command) == "string" and { { cmd = { "sh", "-c", command } } } or command
 end
 
--- Runs with the same output after which an idle agent's pane is taken as settled, and how
--- often it is then looked at, in milliseconds: an animation of the command's goes on to its
--- end, and one that starts with no event of the agent's is seen.
-local SETTLED, IDLE = 3, 5000
-
 local refresh
 
---- Runs the command of `pane` again later: at its interval while its agent works or its output
---- still changes, else every `IDLE`.
+--- Runs the command of `pane` again after its interval, whatever its agent does: the command
+--- may animate at any time.
 local function again(pane)
   if not panes[pane] or pane.timer:is_closing() then
     return
   end
-  local lively = pane.working or (pane.same or 0) < SETTLED
   pane.timer:stop()
   pane.timer:start(
-    lively and pane.every or math.max(pane.every, IDLE),
+    pane.every,
     0,
     vim.schedule_wrap(function()
       refresh(pane)
@@ -187,10 +181,8 @@ refresh = function(pane)
       parts[#parts + 1] = outs[i]
     end
     vim.schedule(function()
-      local out = #parts > 0 and table.concat(parts, "\n") or pane.last
-      pane.same = out == pane.last and (pane.same or 0) + 1 or 0
       if #parts > 0 then
-        render(pane, out)
+        render(pane, table.concat(parts, "\n"))
       end
       again(pane)
     end)
@@ -226,17 +218,16 @@ local function told_key(root)
 end
 
 --- Runs the command of the panes of `root` now, then every `opts.interval` seconds while
---- its agent works or the output still changes (see `again`).
+--- while its pane is open.
 function M.update(root)
-  local working, every
+  local every
   for pane in pairs(panes) do
     if pane.root == root then
       if not every then
         told[root] = told_key(root)
-        working = M.opts.working and M.opts.working(root)
         every = math.max(1, select(2, command_of(root)) or M.opts.interval or 1) * 1000
       end
-      pane.working, pane.every, pane.same = working, every, 0
+      pane.every = every
       pane.timer:stop()
       refresh(pane)
     end
@@ -257,8 +248,7 @@ function M.check(root)
 end
 
 --- Shows the output of `opts.command` in a pane under window `win`, refreshed when the agent
---- of `root` starts or ends a turn, every `opts.interval` seconds while it works or the output
---- still changes, and every few seconds otherwise. The
+--- of `root` starts or ends a turn, and every `opts.interval` seconds while it is open. The
 --- command gets a JSON object on stdin, shaped like the one Claude Code gives its `statusLine`
 --- command. Returns nil without a command, else `{ win, stop }`: the caller owns the pane's
 --- window and calls `stop()` when it closes.

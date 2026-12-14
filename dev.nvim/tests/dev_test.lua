@@ -2773,11 +2773,9 @@ test("status pane renders the command's coloured output under the input", functi
   eq({ 0, 3 }, { marks[1][3], marks[1][4].end_col }, "span covers `red`")
   eq(0xff0000, vim.api.nvim_get_hl(0, { name = marks[1][4].hl_group }).fg, "span colour")
   eq(2, vim.api.nvim_win_get_height(pane), "pane height follows the output")
-  -- An idle agent's: run at its interval until its output stays the same, then rarely.
-  vim.wait(1500)
-  ok(#vim.fn.readfile(runs) >= 2, "run again while its output may still change")
-  vim.wait(3000)
-  eq(4, #vim.fn.readfile(runs), "settled once the output stayed the same")
+  -- An idle agent's too: the command may animate at any time.
+  vim.wait(2500)
+  ok(#vim.fn.readfile(runs) >= 3, "run again at its interval while the agent is idle")
   local inp = panel.input_win()
   eq(screen_row(inp) + vim.api.nvim_win_get_height(inp) + 1, screen_row(pane), "pane under the input")
   eq(vim.o.lines - vim.o.cmdheight, screen_row(pane) + vim.api.nvim_win_get_height(pane), "pane at the bottom")
@@ -5462,16 +5460,13 @@ test("a file of a peer's workspace is read and written through the daemon, and r
     return out
   end
   local init = carried()[1]
-  eq(
-    { "initialize", vim.NIL, "/srv/proj", "file:///srv/proj", "file:///srv/proj" },
-    {
-      init.method,
-      init.params.processId,
-      init.params.rootPath,
-      init.params.rootUri,
-      init.params.workspaceFolders[1].uri,
-    }
-  )
+  eq({ "initialize", vim.NIL, "/srv/proj", "file:///srv/proj", "file:///srv/proj" }, {
+    init.method,
+    init.params.processId,
+    init.params.rootPath,
+    init.params.rootUri,
+    init.params.workspaceFolders[1].uri,
+  })
   eq(false, init.params.capabilities.workspace.didChangeWatchedFiles.dynamicRegistration, "the server watches")
   local started = vim.tbl_filter(function(m)
     return m.method == "dev/lsp/start"
