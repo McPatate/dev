@@ -720,8 +720,36 @@ function M.ready_node(node)
   end)
 end
 
+--- The tree the editor was in when it last exited with files open, by its workspace's home.
+local function last_trees()
+  local file = io.open(vim.fn.stdpath("state") .. "/dev/contexts/last.json", "r")
+  if not file then
+    return {}
+  end
+  local ok, trees = pcall(vim.json.decode, file:read("*a"))
+  file:close()
+  return ok and type(trees) == "table" and trees or {}
+end
+
+--- Keeps `dir` (nil for none) as the tree the editor left the workspace at `home` in.
+local function keep_last(home, dir)
+  local trees = last_trees()
+  if trees[home] == dir then
+    return
+  end
+  trees[home] = dir
+  local path = vim.fn.stdpath("state") .. "/dev/contexts/last.json"
+  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  local file = io.open(path, "w")
+  if file then
+    file:write(vim.json.encode(trees))
+    file:close()
+  end
+end
+
 --- As the editor exits in a workspace or a context: saves the session of its directory, with
---- whether the panel was open and which review was in use, for `M.resume` at the next start.
+--- whether the panel was open and which review was in use, for `M.resume` at the next start,
+--- wherever in the workspace the editor starts then.
 function M.keep()
   local dir = M.here()
   -- Killed by a signal, the buffers are gone already.
@@ -732,11 +760,15 @@ function M.keep()
   local files = vim.iter(api.nvim_list_bufs()):any(function(buf)
     return vim.bo[buf].buflisted and conn.is_file_buf(buf) and api.nvim_buf_get_name(buf) ~= ""
   end)
+  local home = conn.home(dir)
   if not files then
     os.remove(M.session_file(dir))
+    if last_trees()[home] == dir then
+      keep_last(home, nil)
+    end
     return
   end
-  local home = conn.home(dir)
+  keep_last(home, dir)
   local left = {
     panel = require("dev.panel").is_open() or nil,
     review = require("dev.review").in_use(home),
@@ -753,15 +785,33 @@ end
 
 --- With nothing open yet (the landing page, or the empty buffer the editor started with), in a
 --- directory `M.keep` saved the session of: restores it, the panel and the review in use with
---- it. True when it did. Not to be called from an autocommand: the files it opens would be read
+--- it. The editor goes to the tree of the workspace it exited in, whichever of its trees it
+--- started in: a workspace is opened in its own directory, left from the tree under review.
+--- True when it did. Not to be called from an autocommand: the files it opens would be read
 --- without theirs.
 function M.resume()
   local dir = M.here()
-  local file = M.session_file(dir)
   local buf = api.nvim_get_current_buf()
   local empty = vim.b[buf].dev_landing
     or (api.nvim_buf_get_name(buf) == "" and not vim.bo[buf].modified and api.nvim_buf_line_count(buf) == 1)
-  if not empty or not vim.uv.fs_stat(file) then
+  if not empty then
+    return false
+  end
+  local started = conn.home(dir)
+  local last = last_trees()[started]
+  if
+    last
+    and last ~= dir
+    and conn.home(last) == started
+    and vim.uv.fs_stat(last)
+    and vim.uv.fs_stat(M.session_file(last))
+  then
+    dir, here = last, last
+    vim.cmd.cd(vim.fn.fnameescape(dir))
+    require("dev.workspace").set_focus(started, dir)
+  end
+  local file = M.session_file(dir)
+  if not vim.uv.fs_stat(file) then
     return false
   end
   vim.g.dev_left = nil
@@ -770,7 +820,8 @@ function M.resume()
     util.notify("the session of " .. util.tilde(dir) .. " did not load fully: " .. err, WARN)
   end
   vim.cmd.cd(vim.fn.fnameescape(dir))
-  local decoded, left = pcall(vim.json.decode, vim.g.dev_left or "{}")
+  -- A session saved when the editor went to another tree says nothing of the panel: it shows.
+  local decoded, left = pcall(vim.json.decode, vim.g.dev_left or '{"panel":true}')
   vim.g.dev_left = nil
   left = decoded and type(left) == "table" and left or {}
   local home = conn.home(dir)

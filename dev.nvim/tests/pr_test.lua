@@ -1965,6 +1965,32 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   tree.close()
 end)
 
+test("a workspace opened in one tree comes back in the tree the editor exited in", function()
+  vim.fn.mkdir(tree_b .. "/src", "p")
+  vim.fn.writefile({ "b1", "b2", "b3" }, tree_b .. "/src/b.lua")
+  context.switch(tree_b)
+  edit(tree_b .. "/src/b.lua")
+  api.nvim_win_set_cursor(0, { 3, 0 })
+  if not panel.is_open() then
+    panel.open(home)
+  end
+  context.keep()
+  -- A new editor, started in the workspace's other tree.
+  vim.cmd("silent! %bwipeout!")
+  vim.cmd.cd(vim.fn.fnameescape(tree_a))
+  context.switch(tree_a, tree_a)
+  eq(tree_b .. "/src/b.lua", api.nvim_buf_get_name(0), "the file it left")
+  eq(3, api.nvim_win_get_cursor(0)[1])
+  eq(tree_b, context.here(), "in the tree it left")
+  wait(function()
+    return panel.is_open()
+  end, "the panel is back")
+  to_editor()
+  vim.cmd("silent! %bwipeout!")
+  context.keep()
+  context.switch(tree_a)
+end)
+
 test("lines quoted from a tree with a PR name it above their place", function()
   local quoted = tree_a .. "/quoted.lua"
   vim.fn.mkdir(tree_a, "p")
