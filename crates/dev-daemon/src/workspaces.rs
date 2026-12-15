@@ -398,8 +398,9 @@ fn session_of(daemon: &Daemon, home: &Path, id: &str) -> Value {
     json!({ "id": id, "name": name })
 }
 
-/// The named workspace `workspace` as listed.
-fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
+/// The named workspace `workspace` as listed; a PR of a stack that has one of
+/// the review `checkouts` says where, as `checkout`.
+fn named(daemon: &Daemon, workspace: &Workspace, checkouts: &[contexts::Context]) -> Listed {
     let layout = workspace.layout();
     let trees: Vec<Value> = workspace
         .trees
@@ -426,7 +427,22 @@ fn named(daemon: &Daemon, workspace: &Workspace) -> Listed {
             if let Some(context) = &context {
                 link::overlay(&mut stack, context);
             }
-            entry["stack"] = stack.iter().map(Link::entry).collect::<Vec<_>>().into();
+            let links = stack.iter().map(|link| {
+                let mut entry = link.entry();
+                let checkout = checkouts.iter().find(|c| {
+                    c.number.is_some()
+                        && c.number == link.pr
+                        && tree
+                            .repo
+                            .as_deref()
+                            .is_some_and(|repo| contexts::same_repo(&c.repo, repo))
+                });
+                if let Some(checkout) = checkout {
+                    entry["checkout"] = json!(checkout.path);
+                }
+                entry
+            });
+            entry["stack"] = links.collect::<Vec<_>>().into();
             if tree.auto {
                 entry["auto"] = true.into();
             }
@@ -523,7 +539,11 @@ fn every(daemon: &Daemon) -> Vec<Listed> {
             .iter()
             .any(|w| w.home == path || w.tree(path).is_some())
     };
-    let mut listed: Vec<Listed> = sorted.iter().map(|w| named(daemon, w)).collect();
+    let checkouts = contexts::checkouts(&daemon.data);
+    let mut listed: Vec<Listed> = sorted
+        .iter()
+        .map(|w| named(daemon, w, &checkouts))
+        .collect();
     listed.extend(
         contexts::scan(&daemon.data)
             .iter()

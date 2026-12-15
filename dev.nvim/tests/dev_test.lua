@@ -3594,6 +3594,33 @@ test("a tree's review count survives dev/workspaces/changed, and a count change 
   ws.changed({ workspaces = {} })
 end)
 
+test("a PR of a stack whose review checkout was made before the editor started is reviewed there", function()
+  local ws = require("dev.workspace")
+  local home, at = base .. "/wsk", base .. "/checkouts/acme/widget/pr-5"
+  local entry = {
+    name = "wsk",
+    home = home,
+    kind = "adopted",
+    sessions = { count = 1 },
+    trees = {
+      {
+        path = home,
+        repo = "acme/widget",
+        branch = "feature",
+        stack = { { branch = "feature", pr = 1 }, { branch = "feature-2", pr = 5, checkout = at } },
+      },
+    },
+  }
+  eq(nil, ws.checkout_of("acme/widget", 5), "unknown before")
+  ws.changed({ workspaces = { entry } })
+  eq(at, ws.checkout_of("acme/widget", 5), "told by the workspace")
+  eq(nil, ws.checkout_of("acme/widget", 1), "the PR checked out in its tree has none")
+  local nodes = require("dev.review").nodes(home)
+  eq({ home, at }, { nodes[2].root, nodes[3].root }, "where each is reviewed")
+  ws.release_checkouts(home, {})
+  ws.changed({ workspaces = {} })
+end)
+
 test("the inline diff of a hunk, or of the whole file, toggles", function()
   review_step("1DevReviewNext", "hunk 1/3 · review 1/3 · you")
   local buf = vim.api.nvim_get_current_buf()

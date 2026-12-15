@@ -130,6 +130,17 @@ local function take_all(entries)
     out[i], fresh[w.home] = w, w
   end
   list, by_home = out, fresh
+  -- The review checkouts made before this editor started.
+  for _, w in ipairs(out) do
+    for _, t in ipairs(w.trees) do
+      for _, l in ipairs(t.stack or {}) do
+        local path = val(l.checkout) and norm(l.checkout)
+        if path and l.pr and t.repo and not checkouts[path] then
+          checkouts[path] = { home = w.home, repo = t.repo, number = l.pr }
+        end
+      end
+    end
+  end
   publish()
   require("dev.input").refresh()
   vim.cmd.redrawstatus()
