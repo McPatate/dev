@@ -151,8 +151,9 @@ local function thread_marks(c)
 end
 
 --- `nodes` with the trees of one stack of GitHub's together, from the bottom of the stack,
---- where the first of them stood; and, by the node each stack's line goes before, that stack as
---- `{ number, size, here }`, `here` being how many of its PRs the workspace has. A tree is of
+--- where the first of them stood; by the node each stack's line goes before, that stack as
+--- `{ number, size, here }`, `here` being how many of its PRs the workspace has; and the nodes
+--- that are of a stack, as a set. A tree is of
 --- the stack its PR was last seen in, which `of(node)` tells as its checks: known once those
 --- were asked for.
 local function by_stack(nodes, of)
@@ -173,7 +174,7 @@ local function by_stack(nodes, of)
       end
     end
   end
-  local out, heads, placed = {}, {}, {}
+  local out, heads, placed, inside = {}, {}, {}, {}
   for _, group in ipairs(groups) do
     local of = { group }
     if group.stack and not placed[group.stack] then
@@ -194,9 +195,12 @@ local function by_stack(nodes, of)
     end
     for _, g in ipairs(of) do
       vim.list_extend(out, g.nodes)
+      for _, node in ipairs(g.stack and g.nodes or {}) do
+        inside[node] = true
+      end
     end
   end
-  return out, heads
+  return out, heads, inside
 end
 M.by_stack = by_stack
 
@@ -204,7 +208,7 @@ M.by_stack = by_stack
 local function layout(h)
   local review = require("dev.review")
   local ws = require("dev.workspace")
-  local nodes, stacks = by_stack(review.nodes(h))
+  local nodes, stacks, stacked = by_stack(review.nodes(h))
   local keep = {}
   for _, node in ipairs(nodes) do
     if node.root and node.root ~= node.tree.path then
@@ -213,12 +217,14 @@ local function layout(h)
   end
   ws.release_checkouts(h, keep)
   local lines, rows, hls = {}, {}, {}
+  -- What the lines of a stack's trees stand in from its line by.
+  local pad = ""
   local function add(line, row, ...)
-    lines[#lines + 1], rows[#lines + 1] = line, row
+    lines[#lines + 1], rows[#lines + 1] = pad .. line, row
     for i = 1, select("#", ...) do
       local hl = select(i, ...)
       if hl then
-        hls[#hls + 1] = { #lines - 1, hl[1], hl[2] or #line, hl[3] }
+        hls[#hls + 1] = { #lines - 1, #pad + hl[1], #pad + (hl[2] or #line), hl[3] }
       end
     end
   end
@@ -232,10 +238,12 @@ local function layout(h)
   local based = {}
   for _, node in ipairs(nodes) do
     local stack = stacks[node]
+    pad = ""
     if stack then
       local l = (" ⧉ stack #%d · %d of %d here"):format(stack.number, stack.here, stack.size)
       add(l, { stack = stack.number }, { 1, nil, "DevTreeGone" })
     end
+    pad = stacked[node] and "  " or ""
     local text, done = node_text(node)
     local active = review.is_active(node)
     -- Such a tree's own changes are listed when it has some to review.

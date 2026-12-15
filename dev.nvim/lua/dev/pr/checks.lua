@@ -104,8 +104,9 @@ function M.summary(s)
   if not (s and s.counts) then
     return parts
   end
+  -- Its place in its stack, whose line it stands under.
   if s.stack then
-    parts[1] = { (" ⧉ %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
+    parts[1] = { (" %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
   end
   local marked = #parts
   for _, state in ipairs({ "failed", "cancelled", "running" }) do
@@ -140,7 +141,7 @@ local function takes_others(s)
 end
 
 --- What stands between the PR and its merge, in a line: `ready to merge`, `not ready: a review
---- is required`, with its stack; nil before it is known.
+--- is required`; nil before it is known.
 function M.merge_line(s)
   local m = s and s.merge
   if not m then
@@ -150,11 +151,10 @@ function M.merge_line(s)
   if why == "merged" or why == "closed" then
     return why, "DevTreeGone"
   end
-  local stack = s.stack and (" · stack #%d"):format(s.stack.number) or ""
   if val(m.ready) then
-    return "◆ ready to merge" .. (why ~= "" and " · " .. why or "") .. stack, "DevCheckPassed"
+    return "◆ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
   end
-  return "◇ not ready to merge: " .. why .. stack, "DevTreeGone"
+  return "◇ not ready to merge: " .. why, "DevTreeGone"
 end
 
 --- What is asked before the PR `number` of `s` is merged, which says what else merges with it:

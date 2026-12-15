@@ -351,6 +351,7 @@ handlers["dev/pr/checks"] = function(s, p)
     number = 12,
     draft = s.draft12 or false,
     review = "REVIEW_REQUIRED",
+    stack = s.stack,
     checks = s.checks or {},
     merge = merge,
     awaiting = s.awaiting or {},
@@ -618,6 +619,13 @@ return function(requests, notify)
     end
     vim.list_extend(out, s.locals or {})
     notify("dev/contexts/changed", { contexts = out })
+    return vim.empty_dict()
+  end
+  -- PR 12 is in the stack `{ number, position, size }` from then on; in none without a number.
+  requests["test/stack"] = function(params)
+    local s = load()
+    s.stack = params.number and params or nil
+    save(s)
     return vim.empty_dict()
   end
   -- Sends `{ method, params }` to the editor, as the daemon's poller would.

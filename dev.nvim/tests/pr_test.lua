@@ -816,13 +816,13 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     stack = { number = 38, position = 2, size = 5 },
   }
   eq(
-    { " ⧉ 2/5", " ✓ 3", " ◆ merge" },
+    { " 2/5", " ✓ 3", " ◆ merge" },
     vim.tbl_map(function(p)
       return p[1]
     end, checks.summary(in_stack)),
     "on the PR's line"
   )
-  eq("◆ ready to merge · stack #38", (checks.merge_line(in_stack)))
+  eq("◆ ready to merge", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12 and the PRs under it in stack #38, 2 of 5?", checks.merge_question(12, in_stack))
   eq(
     "dev: merge PR #12 and the 2 open PRs under it in stack #38, 2 of 5 (#4, #5 draft)?",
@@ -831,7 +831,6 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   )
   eq("dev: merge PR #12?", checks.merge_question(12, in_stack, {}), "those under it are merged already")
   in_stack.stack.position = 1
-  eq("◆ ready to merge · stack #38", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12?", checks.merge_question(12, in_stack))
   in_stack.stack, in_stack.merge = nil, { ready = false, why = "a review is required" }
   eq(
@@ -1973,13 +1972,15 @@ test("the trees of one stack of GitHub's stand together in the review tree, from
     [c] = { number = 38, position = 1, size = 5 },
     [d] = { number = 50, position = 2, size = 2 },
   }
-  local nodes, heads = tree.by_stack({ a, b, changes, c, d }, function(n)
+  local nodes, heads, inside = tree.by_stack({ a, b, changes, c, d }, function(n)
     return { stack = stacks[n] }
   end)
   eq({ changes, c, a, b, d }, nodes, "the stack where its first tree stood, the lowest PR first")
   eq({ number = 38, size = 5, here = 2 }, heads[changes], "said before its first tree")
   eq({ number = 50, size = 2, here = 1 }, heads[d])
   eq(nil, heads[b], "a PR of no stack")
+  eq({ true, true, true, true }, { inside[changes], inside[c], inside[a], inside[d] }, "stand in under it")
+  eq(nil, inside[b])
 end)
 
 test("the review tree lists every review of the workspace; a PR's files are fetched once opened", function()
@@ -1998,6 +1999,24 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   ok(shown()[2]:find("^ ▸ #12 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its checks: " .. shown()[2])
   eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
   ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
+  -- A PR of a stack of GitHub's: its tree stands in under the stack's line.
+  local dev = vim.lsp.get_clients({ name = "dev" })[1]
+  local pr12 = vim.iter(require("dev.review").nodes(home)):find(function(n)
+    return n.link and n.link.pr == 12
+  end)
+  assert(dev:request_sync("test/stack", { number = 38, position = 2, size = 5 }, 2000))
+  require("dev.pr.checks").fetch(pr12)
+  wait(function()
+    return shown()[1] == " ⧉ stack #38 · 1 of 5 here"
+  end, "the stack's line: " .. vim.inspect(shown()))
+  ok(shown()[2]:match("^   ▸ widget · %d files? left$"), "its tree, under it: " .. shown()[2])
+  ok(shown()[3]:find("^   ▸ #12 2/5 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its place: " .. shown()[3])
+  ok(shown()[5]:find("^ ▸ .*gadget"), "tree B, of no stack, stays out: " .. shown()[5])
+  assert(dev:request_sync("test/stack", { none = true }, 2000))
+  require("dev.pr.checks").fetch(pr12)
+  wait(function()
+    return shown()[1]:match("^ ▸ widget") ~= nil
+  end, "as it was without the stack: " .. vim.inspect(shown()))
   local function pr_reviews(root)
     return #vim.tbl_filter(function(p)
       return p.root == root
