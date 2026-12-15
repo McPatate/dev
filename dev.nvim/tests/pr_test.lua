@@ -822,7 +822,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     end, checks.summary(in_stack)),
     "on the PR's line"
   )
-  eq("◆ ready to merge · stack #38, 2 of 5: merges with those under it", (checks.merge_line(in_stack)))
+  eq("◆ ready to merge · stack #38", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12 and the PRs under it in stack #38, 2 of 5?", checks.merge_question(12, in_stack))
   eq(
     "dev: merge PR #12 and the 2 open PRs under it in stack #38, 2 of 5 (#4, #5 draft)?",
@@ -831,7 +831,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   )
   eq("dev: merge PR #12?", checks.merge_question(12, in_stack, {}), "those under it are merged already")
   in_stack.stack.position = 1
-  eq("◆ ready to merge · stack #38, 1 of 5", (checks.merge_line(in_stack)), "the lowest merges alone")
+  eq("◆ ready to merge · stack #38", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12?", checks.merge_question(12, in_stack))
   in_stack.stack, in_stack.merge = nil, { ready = false, why = "a review is required" }
   eq(

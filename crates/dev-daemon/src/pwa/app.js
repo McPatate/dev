@@ -1295,7 +1295,7 @@
       // GitHub merges a PR of a stack with those under it.
       const k = checks.stack;
       const under = k && k.position > 1;
-      const stackNote = k ? ` · stack #${Number(k.number)}, ${Number(k.position)} of ${Number(k.size)}${under ? ': merges with those under it' : ''}` : '';
+      const stackNote = k ? ` · stack #${Number(k.number)}` : '';
       add('pr-merge', `<span class="${merge.ready ? 'pr-ok' : 'muted'}">${merge.ready ? 'ready to merge' : escapeHtml(merge.why || '')}</span>${review ? ` · ${escapeHtml(review)}` : ''}${stackNote}`);
 
       const actions = add('pr-actions', '');

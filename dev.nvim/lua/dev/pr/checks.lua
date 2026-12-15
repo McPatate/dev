@@ -140,7 +140,7 @@ local function takes_others(s)
 end
 
 --- What stands between the PR and its merge, in a line: `ready to merge`, `not ready: a review
---- is required`, with its place in its stack; nil before it is known.
+--- is required`, with its stack; nil before it is known.
 function M.merge_line(s)
   local m = s and s.merge
   if not m then
@@ -150,8 +150,7 @@ function M.merge_line(s)
   if why == "merged" or why == "closed" then
     return why, "DevTreeGone"
   end
-  local stack = stacked(s)
-  stack = stack and (" · %s%s"):format(stack, takes_others(s) and ": merges with those under it" or "") or ""
+  local stack = s.stack and (" · stack #%d"):format(s.stack.number) or ""
   if val(m.ready) then
     return "◆ ready to merge" .. (why ~= "" and " · " .. why or "") .. stack, "DevCheckPassed"
   end
