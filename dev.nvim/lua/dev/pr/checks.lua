@@ -110,7 +110,7 @@ function M.summary(s)
   end
   -- Its place in its stack, whose line it stands under.
   if s.stack then
-    parts[1] = { (" %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
+    parts[1] = { (" ⧉ %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
   end
   local marked = #parts
   for _, state in ipairs({ "failed", "cancelled", "running" }) do
