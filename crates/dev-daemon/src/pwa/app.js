@@ -1292,7 +1292,11 @@
       const bad = count('failed') + count('cancelled');
       const merge = checks.merge || {};
       const review = (checks.review || '').toLowerCase().replace(/_/g, ' ');
-      add('pr-merge', `<span class="${merge.ready ? 'pr-ok' : 'muted'}">${merge.ready ? 'ready to merge' : escapeHtml(merge.why || '')}</span>${review ? ` · ${escapeHtml(review)}` : ''}`);
+      // GitHub merges a PR of a stack with those under it.
+      const k = checks.stack;
+      const under = k && k.position > 1;
+      const stackNote = k ? ` · stack #${Number(k.number)}, ${Number(k.position)} of ${Number(k.size)}${under ? ': merges with those under it' : ''}` : '';
+      add('pr-merge', `<span class="${merge.ready ? 'pr-ok' : 'muted'}">${merge.ready ? 'ready to merge' : escapeHtml(merge.why || '')}</span>${review ? ` · ${escapeHtml(review)}` : ''}${stackNote}`);
 
       const actions = add('pr-actions', '');
       if (bad > 0) {
@@ -1312,7 +1316,7 @@
           'dev/pr/ready', prParams(pr, { ready: !ready, confirm: true }),
           () => (ready ? 'A draft again' : 'Ready for review')));
         // GitHub merges no draft.
-        if (ready) actions.appendChild(act('Merge', 'success', `Merge #${pr.number} into ${pr.base || 'its base'}?`,
+        if (ready) actions.appendChild(act('Merge', 'success', under ? `Merge #${pr.number} and the PRs under it in stack #${Number(k.number)}?` : `Merge #${pr.number} into ${pr.base || 'its base'}?`,
           'dev/pr/merge', prParams(pr, { confirm: true }),
           (r) => (r.merged ? `Merged (${r.method})` : `Not merged yet: ${r.status || 'waiting'}`)));
         if (pr.own) actions.appendChild(act('Pull', '', null, 'dev/pr/sync', { root: pr.root },

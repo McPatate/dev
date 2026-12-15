@@ -64,6 +64,7 @@ function M.fetch(node)
     s.error, s.checks = nil, val(res.checks) or {}
     s.draft, s.review, s.merge = val(res.draft), val(res.review), val(res.merge)
     s.awaiting = val(res.awaiting) or {}
+    s.stack = val(res.stack)
     s.counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }
     for _, c in ipairs(s.checks) do
       s.counts[c.state] = (s.counts[c.state] or 0) + 1
@@ -103,6 +104,10 @@ function M.summary(s)
   if not (s and s.counts) then
     return parts
   end
+  if s.stack then
+    parts[1] = { (" ⧉ %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
+  end
+  local marked = #parts
   for _, state in ipairs({ "failed", "cancelled", "running" }) do
     if s.counts[state] > 0 then
       parts[#parts + 1] = { (" %s %d"):format(M.MARKS[state][1], s.counts[state]), M.MARKS[state][2] }
@@ -111,8 +116,8 @@ function M.summary(s)
   if #(s.awaiting or {}) > 0 then
     parts[#parts + 1] = { (" %s %d"):format(M.AWAITING, #s.awaiting), "DevCheckRunning" }
   end
-  if #parts == 0 and s.counts.passed > 0 then
-    parts[1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
+  if #parts == marked and s.counts.passed > 0 then
+    parts[#parts + 1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
   end
   -- As GitHub's merge button: lit when it would merge, dark until then; gone once it is over.
   local over = s.merge and (val(s.merge.why) == "merged" or val(s.merge.why) == "closed")
@@ -122,8 +127,20 @@ function M.summary(s)
   return parts
 end
 
+--- Where the PR of `s` is in a stack of GitHub's, which merges it with the PRs under it:
+--- `stack #38, 2 of 5`; nil for a PR of no stack.
+local function stacked(s)
+  local k = s and s.stack
+  return k and ("stack #%d, %d of %d"):format(k.number, k.position, k.size) or nil
+end
+
+--- Whether merging the PR of `s` merges others: those under it in its stack.
+local function takes_others(s)
+  return s and s.stack and s.stack.position > 1
+end
+
 --- What stands between the PR and its merge, in a line: `ready to merge`, `not ready: a review
---- is required`; nil before it is known.
+--- is required`, with its place in its stack; nil before it is known.
 function M.merge_line(s)
   local m = s and s.merge
   if not m then
@@ -133,10 +150,62 @@ function M.merge_line(s)
   if why == "merged" or why == "closed" then
     return why, "DevTreeGone"
   end
+  local stack = stacked(s)
+  stack = stack and (" · %s%s"):format(stack, takes_others(s) and ": merges with those under it" or "") or ""
   if val(m.ready) then
-    return "◆ ready to merge" .. (why ~= "" and " · " .. why or ""), "DevCheckPassed"
+    return "◆ ready to merge" .. (why ~= "" and " · " .. why or "") .. stack, "DevCheckPassed"
   end
-  return "◇ not ready to merge: " .. why, "DevTreeGone"
+  return "◇ not ready to merge: " .. why .. stack, "DevTreeGone"
+end
+
+--- What is asked before the PR `number` of `s` is merged, which says what else merges with it.
+function M.merge_question(number, s)
+  local ready, why = val(s.merge.ready), val(s.merge.why) or ""
+  local what = takes_others(s) and ("PR #%d and the PRs under it in %s"):format(number, stacked(s))
+    or ("PR #%d"):format(number)
+  if ready then
+    return ("dev: merge %s?%s"):format(what, why ~= "" and " (" .. why .. ")" or "")
+  end
+  return ("dev: PR #%d is not ready: %s. Merge %s anyway, as an admin?"):format(
+    number,
+    why,
+    takes_others(s) and "it and the PRs under it in " .. stacked(s) or "it"
+  )
+end
+
+--- The PR of `node` was merged: offers to delete the worktree it is checked out in, unless that
+--- is the workspace's home, a session's or a folder dev did not make. The branch on GitHub is
+--- its repository's to delete. What the tree still holds (changes not committed, an agent at
+--- work) keeps it, and is said.
+function M.offer_removal(node)
+  local t = node.tree
+  if node.root ~= t.path or t.path == node.home or t.linked or type(t.session) == "table" then
+    return
+  end
+  local util = require("dev.pr.util")
+  local question = ("dev: PR #%d is merged. Delete its worktree %s?"):format(node.link.pr, util.tilde(t.path))
+  require("dev.permission").select(
+    { "delete worktree", "keep" },
+    { prompt = question, kind = "dev.tree.delete" },
+    function(choice)
+      if choice ~= "delete worktree" then
+        return
+      end
+      local context = require("dev.pr.context")
+      context.request("dev/workspace/removeTree", { path = t.path }, function(err)
+        if err then
+          return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+        end
+        -- The editor does not stay in a directory that is gone.
+        local here = context.here()
+        if here == t.path or conn.under(t.path, here) then
+          context.switch(node.home, here)
+        end
+        notify(("deleted the worktree %s"):format(util.tilde(t.path)))
+        require("dev.workspace").load()
+      end, true)
+    end
+  )
 end
 
 --- Merges the PR of `node` once confirmed, the way its repository allows (squashed where it
@@ -157,9 +226,7 @@ function M.merge(node)
       ("PR #%d is %s: %s"):format(number, why, why == "a draft" and "mark it ready first (r)" or "nothing to merge")
     )
   end
-  local question = ready and ("dev: merge PR #%d?%s"):format(number, why ~= "" and " (" .. why .. ")" or "")
-    or ("dev: PR #%d is not ready: %s. Merge it anyway, as an admin?"):format(number, why)
-  require("dev.pr.util").confirm(question, ready and "merge" or "merge as admin", function()
+  require("dev.pr.util").confirm(M.merge_question(number, s), ready and "merge" or "merge as admin", function()
     local root, params = target(node)
     params.confirm, params.admin = true, not ready or nil
     conn.request(root, "dev/pr/merge", params, function(err, res)
@@ -173,6 +240,7 @@ function M.merge(node)
       local status = val(res.status)
       if val(res.merged) then
         notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
+        M.offer_removal(node)
       elseif status == "queued" then
         notify(("PR #%d is in the merge queue"):format(number))
       else

@@ -798,6 +798,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   ok(line_of("     ✓ CI / lint") and line_of("     – docs"), "until asked: " .. vim.inspect(tree_lines()))
   -- Not ready to merge, it says why; merged anyway, it is as an admin and once confirmed.
+  local checks = require("dev.pr.checks")
   local why = "   ◇ not ready to merge: a review is required, checks: 1 failed, 1 running"
   ok(line_of(why), "why it does not merge: " .. vim.inspect(tree_lines()))
   api.nvim_win_set_cursor(twin, { 2, 0 })
@@ -808,11 +809,53 @@ test("dots on the lines with threads and pending comments, the old side mapped",
       return p.number == 12 and p.confirm == true and p.admin == true and p.repo == "acme/widget"
     end)
   end, "merged as an admin")
+  -- A PR of a stack says where it is in it, and that its merge takes those under it.
+  local in_stack = {
+    counts = { failed = 0, cancelled = 0, running = 0, passed = 3, skipped = 0 },
+    merge = { ready = true, why = "" },
+    stack = { number = 38, position = 2, size = 5 },
+  }
+  eq(
+    { " ⧉ 2/5", " ✓ 3", " ◆ merge" },
+    vim.tbl_map(function(p)
+      return p[1]
+    end, checks.summary(in_stack)),
+    "on the PR's line"
+  )
+  eq("◆ ready to merge · stack #38, 2 of 5: merges with those under it", (checks.merge_line(in_stack)))
+  eq("dev: merge PR #12 and the PRs under it in stack #38, 2 of 5?", checks.merge_question(12, in_stack))
+  in_stack.stack.position = 1
+  eq("◆ ready to merge · stack #38, 1 of 5", (checks.merge_line(in_stack)), "the lowest merges alone")
+  eq("dev: merge PR #12?", checks.merge_question(12, in_stack))
+  in_stack.stack, in_stack.merge = nil, { ready = false, why = "a review is required" }
+  eq(
+    "dev: PR #12 is not ready: a review is required. Merge it anyway, as an admin?",
+    checks.merge_question(12, in_stack)
+  )
+  -- Its tree is the workspace's own folder: nothing to delete. A worktree of its own is asked
+  -- about, and goes when that is the answer.
+  eq(nil, last_asked("dev.tree.delete"), "not asked for the home")
+  local wt = base .. "/merged-wt"
+  local merged = { root = wt, home = base .. "/merged-home", tree = { path = wt }, link = { pr = 12 } }
+  checks.offer_removal(merged)
+  wait(function()
+    return last_asked("dev.tree.delete") ~= nil
+  end, "asked about the worktree of the merged PR")
+  eq({ "delete worktree", "keep" }, last_asked("dev.tree.delete").items)
+  ok(last_asked("dev.tree.delete").prompt:find("^dev: PR #12 is merged%. Delete its worktree "), "the question")
+  eq(0, #received_any("dev/workspace/removeTree"), "kept unless asked for")
+  checks.offer_removal(vim.tbl_extend("force", merged, { tree = { path = wt, session = { id = "1" } } }))
+  checks.offer_removal(vim.tbl_extend("force", merged, { tree = { path = wt, linked = true } }))
+  answers["dev.tree.delete"] = { "delete worktree" }
+  checks.offer_removal(merged)
+  wait(function()
+    return got_any("dev/workspace/removeTree", { path = wt })
+  end, "deleted once confirmed")
+  eq(1, #received_any("dev/workspace/removeTree"), "a session's worktree and a linked folder are left alone")
   wait(function()
     return line_of("   ◆ ready to merge") ~= nil
   end, "the light, once GitHub would merge: " .. vim.inspect(tree_lines()))
   -- A job is followed: its steps while it runs, then the log of what failed.
-  local checks = require("dev.pr.checks")
   checks.FOLLOW = 50
   api.nvim_win_set_cursor(twin, { line_of("     ◌ CI / test"), 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)

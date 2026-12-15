@@ -61,7 +61,9 @@ fn job(url: &str) -> Option<u64> {
 }
 
 /// `dev/pr/checks`: the checks of the head of the PR, failed ones first, then
-/// those that run; with whether it is a draft and what its reviews decided.
+/// those that run; with whether it is a draft and what its reviews decided,
+/// and, for a PR of a stack of GitHub's, the `stack`: its `number`, the PR's
+/// `position` in it from the bottom and its `size`.
 pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
     let number = match of.number {
         Some(number) => number,
@@ -69,15 +71,20 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
     };
     let repo = of.repo.or_else(|| super::comments::repo_of(root));
     let number = number.to_string();
-    let pr: Value = Gh::new(root, repo.as_deref())
-        .json(&[
-            "pr",
-            "view",
-            &number,
-            "--json",
-            "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state,headRefOid,isCrossRepository",
-        ])
-        .await?;
+    let gh = Gh::new(root, repo.as_deref());
+    let stacked = format!("repos/{{owner}}/{{repo}}/pulls/{number}");
+    // Only the REST API tells the stack.
+    let view = [
+        "pr",
+        "view",
+        &number,
+        "--json",
+        "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state,headRefOid,isCrossRepository",
+    ];
+    let of_stack = ["api", &stacked, "--jq", ".stack"];
+    let (pr, stack) = tokio::join!(gh.json::<Value>(&view), gh.json::<Value>(&of_stack));
+    let pr = pr?;
+    let stack = stack.ok().filter(|stack| stack["number"].is_u64());
     // Only the runs of a fork's PR wait for an approval.
     let awaiting = if pr["isCrossRepository"] == true && pr["state"] == "OPEN" {
         let gh = Gh::new(root, repo.as_deref());
@@ -124,6 +131,11 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
     });
     Ok(json!({
         "number": pr["number"].as_u64().or(number.parse().ok()),
+        "stack": stack.map(|stack| json!({
+            "number": stack["number"],
+            "position": stack["position"],
+            "size": stack["size"],
+        })),
         "draft": pr["isDraft"],
         "state": pr["state"],
         "review": pr["reviewDecision"],

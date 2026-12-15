@@ -352,6 +352,7 @@ impl Hub {
              'pr view '*statusCheckRollup*) k=checks ;;\n\
              'pr view '*) k=\"view-$3\" ;;\n\
              'api repos/'*'/actions/jobs/'*) k=job ;;\n\
+             'api repos/'*'/pulls/'*' --jq .stack') k=stack ;;\n\
              'api repos/'*'/actions/runs?'*) k=awaiting ;;\n\
              'api --method POST '*'/approve') k=ready ;;\n\
              'run view --job '*) k=joblog ;;\n\
@@ -1825,6 +1826,17 @@ fn the_checks_of_a_pr_are_listed_and_a_job_gives_its_steps_then_its_log() {
     let listed = client.call("dev/pr/checks", json!({ "root": root }));
     assert_eq!(listed["draft"], true);
     assert_eq!(listed["review"], "REVIEW_REQUIRED");
+    assert_eq!(listed["stack"], Value::Null, "of no stack");
+    hub.answer(
+        "stack",
+        &json!({ "id": 7, "number": 38, "position": 2, "size": 5, "base": { "ref": "main" } }),
+    );
+    let stacked = client.call("dev/pr/checks", json!({ "root": root }));
+    assert_eq!(
+        stacked["stack"],
+        json!({ "number": 38, "position": 2, "size": 5 })
+    );
+    std::fs::remove_file(hub.answers.join("stack.json")).unwrap();
     let brief: Vec<(String, String, Value)> = listed["checks"]
         .as_array()
         .unwrap()
@@ -3110,6 +3122,11 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
         hub.git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "feature"
     );
+    // The workspace says where, for an editor that starts later.
+    let listed = client.call("dev/workspaces", json!({}));
+    let links = listed["workspaces"][0]["trees"][0]["stack"].clone();
+    assert_eq!(links[1]["checkout"], json!(at), "{links}");
+    assert!(links[0].get("checkout").is_none(), "{links}");
     // Again, the same one; the PR its tree has checked out is reviewed there.
     let again = client.call("dev/pr/checkout", json!({ "ref": "acme/widget#5" }));
     assert_eq!(again["path"], json!(at));
@@ -3138,6 +3155,17 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
             .len(),
         2
     );
+
+    // Merged on GitHub as it is here, its commits are no work to lose.
+    let head = hub.git(&tree, &["rev-parse", "HEAD"]);
+    hub.answer(
+        "graphql",
+        &json!({ "data": { "repository": {
+            "pr1": { "state": "MERGED", "headRefOid": head.trim() },
+        } } }),
+    );
+    client.call("dev/workspace/removeTree", json!({ "path": tree }));
+    assert!(!tree.exists());
 }
 
 #[test]

@@ -468,7 +468,8 @@ pub struct Remove {
 /// `dev/workspace/removeTree`: removes the tree at `path` from its named
 /// workspace, and from disk when dev made it (see [`deletes`]): anything else
 /// is only unlinked. Deleting refuses to lose uncommitted or unpushed work, a
-/// running turn or an unsubmitted review unless `force`.
+/// running turn or an unsubmitted review unless `force`; the commits of a PR
+/// GitHub merged as they are here are no unpushed work.
 pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> {
     let path = store::resolve(&remove.path);
     let workspace = daemon
@@ -523,6 +524,37 @@ pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> 
     Ok(json!({}))
 }
 
+/// Whether the branch checked out in the tree at `path` is that of a PR GitHub
+/// merged with the head the tree is at: GitHub has all its commits, whatever
+/// became of the branch there.
+async fn merged_as_is(daemon: &Daemon, path: &Path, status: &contexts::Status) -> bool {
+    let (Some(branch), Some(head)) = (&status.branch, &status.head) else {
+        return false;
+    };
+    let tree = daemon
+        .workspaces
+        .all()
+        .iter()
+        .find_map(|w| w.tree(path).cloned());
+    let context = contexts::of(path).filter(|c| c.path == path);
+    let linked = tree.as_ref().and_then(|tree| {
+        let link = tree.stack.iter().find(|link| &link.branch == branch)?;
+        Some((tree.repo.clone()?, link.pr?))
+    });
+    let Some((repo, number)) =
+        linked.or_else(|| context.and_then(|c| Some((c.repo.clone(), c.number?))))
+    else {
+        return false;
+    };
+    match contexts::seen(daemon, &repo, &[number]).await {
+        Ok(found) => {
+            let pr = &found[format!("pr{number}")];
+            pr["state"] == "MERGED" && pr["headRefOid"].as_str() == Some(head)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Why removing the tree at `path` would lose work, if it would.
 pub async fn unsafe_to_remove(daemon: &Daemon, path: &Path) -> Option<String> {
     if !path.is_dir() {
@@ -530,7 +562,9 @@ pub async fn unsafe_to_remove(daemon: &Daemon, path: &Path) -> Option<String> {
     }
     match contexts::status(path).await {
         Ok(status) => {
-            if let Some(why) = status.unsafe_to_remove() {
+            if let Some(why) = status.unsafe_to_remove()
+                && (status.dirty || !merged_as_is(daemon, path, &status).await)
+            {
                 return Some(why);
             }
         }
