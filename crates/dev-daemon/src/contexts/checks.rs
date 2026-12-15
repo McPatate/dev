@@ -20,8 +20,8 @@ const LOG: usize = 400_000;
 #[derive(Deserialize)]
 pub struct Of {
     /// The PR, when it is not the one of the root's context or branch.
-    number: Option<u64>,
-    repo: Option<String>,
+    pub(super) number: Option<u64>,
+    pub(super) repo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -344,7 +344,8 @@ pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
 
 /// `dev/pr/stack`: the stack of GitHub's the PR is in: its `number` and its
 /// `prs` from the bottom, each `{number, title, branch, state, draft}`, the
-/// state `open`, `merged` or `closed`. `{}` for a PR of no stack.
+/// state `open`, `merged` or `closed`, and the branch it is made to, `base`.
+/// `{}` for a PR of no stack.
 pub async fn stack(root: &Path, of: Of) -> Result<Value, RpcError> {
     let number = named(root, &of).await?;
     let repo = of.repo.or_else(|| super::comments::repo_of(root));
@@ -376,7 +377,7 @@ pub async fn stack(root: &Path, of: Of) -> Result<Value, RpcError> {
             })
         })
         .collect();
-    Ok(json!({ "number": stack, "prs": prs }))
+    Ok(json!({ "number": stack, "base": whole["base"]["ref"], "prs": prs }))
 }
 
 /// The PR `of` names, else that of the root's context or branch, as `gh` takes it.
@@ -565,10 +566,10 @@ pub async fn close(root: &Path, close: Close) -> Result<Value, RpcError> {
 #[derive(Deserialize)]
 pub struct Sync {
     #[serde(flatten)]
-    of: Of,
+    pub(super) of: Of,
     /// Takes the PR's head though commits of this tree are not in it.
     #[serde(default)]
-    force: bool,
+    pub(super) force: bool,
 }
 
 /// `dev/pr/sync`: brings the tree at `root`, on the PR's branch or detached at

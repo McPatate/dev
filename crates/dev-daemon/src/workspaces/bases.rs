@@ -274,7 +274,7 @@ pub async fn rebase(daemon: &Daemon, rebase: Rebase) -> Result<Value, RpcError> 
     contexts::take(&repo, &from, &name, &kept)
         .await
         .map_err(failed)?;
-    signs(&repo).await?;
+    contexts::signing(&repo).await?;
     let moved = repo
         .git(
             &["rev-list", "--count", "HEAD", "--not", &origin.start],
@@ -305,31 +305,4 @@ pub async fn rebase(daemon: &Daemon, rebase: Rebase) -> Result<Value, RpcError> 
     changes::stale(&path);
     super::changed(daemon);
     Ok(json!({ "head": head, "rebased": moved.trim().parse::<u64>().unwrap_or(0) }))
-}
-
-/// Refuses when the commits a rebase makes would be signed and gpg cannot
-/// sign without asking for the passphrase: the daemon has no terminal to ask in.
-async fn signs(repo: &Repo) -> Result<(), RpcError> {
-    let wanted = repo.git(&["config", "--bool", "commit.gpgsign"], &[]).await;
-    if !wanted.is_ok_and(|value| value.trim() == "true") {
-        return Ok(());
-    }
-    let format = repo.git(&["config", "gpg.format"], &[]).await;
-    if format.is_ok_and(|format| !matches!(format.trim(), "" | "openpgp")) {
-        return Ok(());
-    }
-    let program = repo.git(&["config", "gpg.program"], &[]).await;
-    let program = program.map_or_else(|_| "gpg".to_owned(), |program| program.trim().to_owned());
-    let mut probe = tokio::process::Command::new(program);
-    probe
-        .args(["--batch", "--pinentry-mode", "error", "--clearsign"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match probe.status().await {
-        Ok(status) if status.success() => Ok(()),
-        _ => Err(RpcError::new(
-            "gpg is locked and the rebased commits are to be signed: unlock it first",
-        )),
-    }
 }

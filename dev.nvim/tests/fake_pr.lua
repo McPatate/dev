@@ -382,6 +382,19 @@ handlers["dev/pr/merge"] = function(s, p)
   return { merged = true, method = "squash" }
 end
 
+handlers["dev/pr/resign"] = function(_, p)
+  local branches = { { number = 12, branch = "feature" }, { number = 40, branch = "top" } }
+  if not p.confirm then
+    return { state = "plan", commits = 3, branches = branches }
+  end
+  return {
+    state = "resigned",
+    commits = 3,
+    branches = branches,
+    trees = { { path = "/tmp/elsewhere", branch = "top", state = "diverged" } },
+  }
+end
+
 handlers["dev/pr/describe"] = function(_, p)
   return {
     number = p.number,

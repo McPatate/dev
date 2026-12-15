@@ -761,6 +761,92 @@ fn contexts_follow_their_pr_for_pull_and_push() {
 }
 
 #[test]
+fn the_commits_github_rewrote_in_a_stack_are_signed_again_and_pushed() {
+    let hub = Hub::new("ctx-resign");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    // `feature` (#1), and `feature-top` (#9) one commit above it, as GitHub left them.
+    let seed = hub.dir.join("seed");
+    let base_url = hub.base.to_str().unwrap().to_owned();
+    hub.git(&seed, &["checkout", "-q", "-B", "feature-top", "feature"]);
+    std::fs::write(seed.join("top.txt"), "top\n").unwrap();
+    hub.commit(&seed, "Carol", "the top\n\nWith a body.");
+    hub.git(&seed, &["push", "-q", &base_url, "feature-top"]);
+    let in_stack = |number: u64, branch: &str| {
+        json!({ "number": number, "title": branch, "state": "open", "draft": false,
+                "merged_at": null, "head": { "ref": branch } })
+    };
+    hub.answer("stack", &json!({ "number": 38, "position": 1, "size": 2 }));
+    hub.answer(
+        "stack-prs",
+        &json!({ "number": 38, "base": { "ref": "main" },
+                 "pull_requests": [in_stack(1, "feature"), in_stack(9, "feature-top")] }),
+    );
+    let global = |key: &str, value: &str| {
+        hub.git(&hub.dir, &["config", "--global", key, value]);
+    };
+    let there =
+        |format: &str, rev: &str| hub.git(&hub.base, &["log", &format!("--format={format}"), rev]);
+
+    // The user's git signs nothing: nothing is to sign.
+    let off = client.call("dev/pr/resign", json!({ "root": root, "confirm": true }));
+    assert_eq!(off, json!({ "state": "off" }));
+
+    // It signs, with an ssh key: first what it would do, then done once confirmed.
+    let key = hub.dir.join("signing");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    global("commit.gpgsign", "true");
+    global("gpg.format", "ssh");
+    global(
+        "user.signingkey",
+        key.with_extension("pub").to_str().unwrap(),
+    );
+    let before = there("%T %an %s", "feature-top");
+    let old_top = there("%H", "feature-top");
+    let plan = client.call("dev/pr/resign", json!({ "root": root }));
+    assert_eq!(
+        plan,
+        json!({ "state": "plan", "commits": 3, "branches": [
+            { "number": 1, "branch": "feature" },
+            { "number": 9, "branch": "feature-top" },
+        ] })
+    );
+    assert_eq!(there("%H", "feature-top"), old_top, "nothing pushed yet");
+    let done = client.call("dev/pr/resign", json!({ "root": root, "confirm": true }));
+    assert_eq!(
+        (&done["state"], &done["commits"]),
+        (&json!("resigned"), &json!(3)),
+        "{done}"
+    );
+    // The same trees, authors and messages, each commit signed, one above the other.
+    assert_eq!(there("%T %an %s", "feature-top"), before);
+    assert_ne!(there("%H", "feature-top"), old_top);
+    assert_eq!(there("%b", "feature-top^!").trim(), "With a body.");
+    for rev in ["main..feature", "main..feature-top"] {
+        for commit in there("%H", rev).lines() {
+            let raw = hub.git(&hub.base, &["cat-file", "commit", commit]);
+            assert!(raw.contains("\ngpgsig "), "{raw}");
+        }
+    }
+    assert_eq!(
+        there("%H", "feature^!"),
+        there("%H", "feature-top~1^!"),
+        "the lower branch is under the upper one"
+    );
+    assert_eq!(there("%H", "main..feature-top").lines().count(), 3);
+    // Signed by the user, they are left alone from then on.
+    let again = client.call("dev/pr/resign", json!({ "root": root, "confirm": true }));
+    assert_eq!(again, json!({ "state": "signed" }));
+    global("commit.gpgsign", "false");
+}
+
+#[test]
 fn a_clone_made_blobless_is_made_whole_when_the_daemon_starts() {
     let mut hub = Hub::new("ctx-whole");
     let old = hub.data.join("repos/acme/old");

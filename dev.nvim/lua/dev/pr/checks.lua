@@ -12,6 +12,10 @@ local M = {}
 --- and how often the checks when none runs: a push starts them again.
 M.EVERY, M.FOLLOW, M.IDLE = 30000, 5000, 120000
 
+--- How long after a merge in a stack its commits are looked at, in ms: GitHub rebases the
+--- branches left in it a moment after the merge.
+M.RESIGN_AFTER = 8000
+
 M.MARKS = {
   failed = { "✗", "DevCheckFailed" },
   cancelled = { "⊘", "DevCheckCancelled" },
@@ -277,6 +281,74 @@ function M.merge(node)
   end
 end
 
+--- Signs again, once confirmed, the commits of the stack of the PR of `node` that GitHub
+--- rewrote when it rebased the stack after a merge, and pushes them over GitHub's; the trees on
+--- those branches follow. `quiet` says nothing when there is nothing to sign.
+function M.resign(node, quiet)
+  if not (node.link and node.link.pr) then
+    return
+  end
+  local root, params = target(node)
+  local function failed(err)
+    local message = err.message or vim.inspect(err)
+    if message:find("unknown method", 1, true) then
+      message = "this daemon cannot sign a stack again: update it and :DevRestart"
+    elseif quiet and message:find("in no stack", 1, true) then
+      return
+    end
+    notify(message, vim.log.levels.WARN)
+  end
+  conn.request(root, "dev/pr/resign", params, function(err, res)
+    if err or not res then
+      return failed(err or { message = "no answer" })
+    end
+    local state = val(res.state)
+    if state ~= "plan" then
+      if not quiet then
+        notify(
+          state == "off" and "your git configuration signs no commit: nothing to sign again"
+            or "the commits of the stack are yours and signed: nothing to sign again"
+        )
+      end
+      return
+    end
+    local names = vim.tbl_map(function(b)
+      return b.branch
+    end, val(res.branches) or {})
+    local question = ("dev: GitHub rewrote %d commit%s of the stack (%s). Sign %s again and push over GitHub's?"):format(
+      res.commits,
+      res.commits == 1 and "" or "s",
+      table.concat(names, ", "),
+      res.commits == 1 and "it" or "them"
+    )
+    require("dev.pr.util").confirm(question, "sign and push", function()
+      params.confirm = true
+      conn.request(root, "dev/pr/resign", params, function(err2, done)
+        if err2 or not done then
+          return failed(err2 or { message = "no answer" })
+        end
+        local branches = #(val(done.branches) or {})
+        local lines = {
+          ("signed %d commit%s again on %d branch%s"):format(
+            val(done.commits) or 0,
+            done.commits == 1 and "" or "s",
+            branches,
+            branches == 1 and "" or "es"
+          ),
+        }
+        for _, t in ipairs(val(done.trees) or {}) do
+          local said = val(t.error) or (val(t.state) == "diverged" and "has commits of its own: pull it (P)")
+          if said then
+            lines[#lines + 1] = ("%s: %s"):format(require("dev.pr.util").tilde(t.path), said)
+          end
+        end
+        notify(table.concat(lines, "\n"))
+        M.fetch(node)
+      end, true)
+    end)
+  end, true)
+end
+
 --- Merges the PR of `node`, which was confirmed; as an admin unless it is `ready`.
 function M.merge_now(node, ready)
   local number = node.link.pr
@@ -294,6 +366,12 @@ function M.merge_now(node, ready)
     if val(res.merged) then
       notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
       M.offer_removal(node)
+      local s = M.of(node)
+      if s and s.stack then
+        vim.defer_fn(function()
+          M.resign(node, true)
+        end, M.RESIGN_AFTER)
+      end
     elseif status == "queued" then
       notify(("PR #%d is in the merge queue"):format(number))
     else

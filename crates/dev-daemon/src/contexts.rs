@@ -15,6 +15,7 @@ pub mod clone;
 pub mod comments;
 mod gh;
 pub mod poll;
+pub mod resign;
 pub mod review;
 
 use std::collections::{BTreeMap, HashMap};
@@ -1706,6 +1707,35 @@ async fn remotes(repo: &Repo) -> Result<(Vec<Remote>, Option<String>)> {
         }
     }
     Ok((remotes, resolved))
+}
+
+/// Whether the commits made in `repo` are signed, by the user's git
+/// configuration as it is now (`commit.gpgsign`). Refuses when they are and
+/// gpg cannot sign without asking for the passphrase: the daemon has no
+/// terminal to ask in, and a window asking would come up on the user's screen.
+pub async fn signing(repo: &Repo) -> Result<bool, RpcError> {
+    let wanted = repo.git(&["config", "--bool", "commit.gpgsign"], &[]).await;
+    if !wanted.is_ok_and(|value| value.trim() == "true") {
+        return Ok(false);
+    }
+    let format = repo.git(&["config", "gpg.format"], &[]).await;
+    if format.is_ok_and(|format| !matches!(format.trim(), "" | "openpgp")) {
+        return Ok(true);
+    }
+    let program = repo.git(&["config", "gpg.program"], &[]).await;
+    let program = program.map_or_else(|_| "gpg".to_owned(), |program| program.trim().to_owned());
+    let mut probe = tokio::process::Command::new(program);
+    probe
+        .args(["--batch", "--pinentry-mode", "error", "--clearsign"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match probe.status().await {
+        Ok(status) if status.success() => Ok(true),
+        _ => Err(RpcError::new(
+            "gpg is locked and the commits are to be signed: unlock it first",
+        )),
+    }
 }
 
 /// The remote of the repository PRs are made to, chosen as gh chooses it: the one

@@ -837,6 +837,22 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     "dev: PR #12 is not ready: a review is required. Merge it anyway, as an admin?",
     checks.merge_question(12, in_stack)
   )
+  -- What GitHub rewrote in a stack is signed again once confirmed, and what did not follow is said.
+  answers["dev.confirm"] = { "sign and push" }
+  api.nvim_win_set_cursor(twin, { 2, 0 })
+  api.nvim_feedkeys("gs", "x", false)
+  wait(function()
+    return vim.iter(received_any("dev/pr/resign")):any(function(p)
+      return p.number == 12 and p.confirm == true
+    end)
+  end, "signed again once confirmed")
+  eq(
+    "dev: GitHub rewrote 3 commits of the stack (feature, top). Sign them again and push over GitHub's?",
+    last_asked("dev.confirm").prompt
+  )
+  wait(function()
+    return notified("signed 3 commits again on 2 branches\n/tmp/elsewhere: has commits of its own: pull it (P)")
+  end, "said, with the tree that did not follow")
   -- Its tree is the workspace's own folder: nothing to delete. A worktree of its own is asked
   -- about, and goes when that is the answer.
   eq(nil, last_asked("dev.tree.delete"), "not asked for the home")
