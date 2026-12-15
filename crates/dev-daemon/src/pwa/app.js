@@ -287,6 +287,11 @@
       updateReviewBadge();
       return;
     }
+    if (method === 'dev/workspaces/changed') {
+      const before = JSON.stringify(workspacePrs());
+      reloadWorkspaces().then(() => prsChanged(before));
+      return;
+    }
     if (method === 'dev/sessions/changed') {
       if (params.root === state.activeRoot) {
         state.sessions = params.sessions || [];
@@ -1089,7 +1094,8 @@
 
   // PRs tab: the PRs of the workspace's trees, each with its checks, what was said of it and
   // what can be done to it. What changes GitHub is asked about first.
-  const prs = { open: null, all: false, log: null };
+  // `cache` holds what GitHub last said of each PR opened, shown at once when it is opened again.
+  const prs = { open: null, all: false, cache: new Map() };
 
   function workspacePrs() {
     const ws = state.workspaces.find((w) => w.home === state.activeRoot);
@@ -1159,7 +1165,8 @@
     for (const pr of all) {
       const card = document.createElement('div');
       card.className = 'top-card pr-card';
-      const what = pr.draft ? 'draft' : (pr.state || '').toLowerCase();
+      card.dataset.key = pr.key;
+      const what = prWhat(pr);
       const head = document.createElement('button');
       head.className = 'pr-head';
       head.innerHTML = `
@@ -1169,7 +1176,6 @@
       head.onclick = () => {
         prs.open = prs.open === pr.key ? null : pr.key;
         prs.all = false;
-        prs.log = null;
         renderPrs();
       };
       card.appendChild(head);
@@ -1184,14 +1190,56 @@
     }
   }
 
-  async function loadPr(pr, body) {
+  // Draft, open, merged or closed: as GitHub last said when the PR was opened here, else as the
+  // workspace has it.
+  function prWhat(pr) {
+    const checks = (prs.cache.get(pr.key) || {}).checks;
+    if (checks && !checks.error && checks.state) {
+      return checks.draft && checks.state === 'OPEN' ? 'draft' : checks.state.toLowerCase();
+    }
+    return pr.draft ? 'draft' : (pr.state || '').toLowerCase();
+  }
+
+  // Text typed in a reply, which painting the PR anew would lose.
+  function prTyped() {
+    return [...$('prs-list').querySelectorAll('textarea')].some((t) => t.value.trim());
+  }
+
+  // Asks GitHub about the PR and keeps each answer as it comes; one that differs from what was
+  // known is shown: in the PR's tag, and in the PR if it is the open one.
+  function fetchPr(pr) {
+    const data = prs.cache.get(pr.key) || {};
+    prs.cache.set(pr.key, data);
     const failed = (e) => ({ error: e.message });
-    const [checks, said, pending] = await Promise.all([
-      rpc('dev/pr/checks', prParams(pr)).catch(failed),
-      rpc('dev/pr/describe', prParams(pr)).catch(failed),
-      pr.own ? rpc('dev/pr/pending', { root: pr.root }).catch(() => null) : null,
+    const take = (name) => (value) => {
+      const same = JSON.stringify(data[name]) === JSON.stringify(value);
+      data[name] = value;
+      if (same) return;
+      for (const card of $('prs-list').querySelectorAll('.pr-card')) {
+        if (card.dataset.key !== pr.key) continue;
+        const tag = card.querySelector('.pr-state');
+        tag.textContent = prWhat(pr);
+        tag.className = `pr-state pr-state-${prWhat(pr)}`;
+        const body = card.querySelector('.pr-body');
+        if (body && prs.open === pr.key && !prTyped()) paintPr(pr, body, data);
+      }
+    };
+    return Promise.all([
+      rpc('dev/pr/checks', prParams(pr)).catch(failed).then(take('checks')),
+      rpc('dev/pr/describe', prParams(pr)).catch(failed).then(take('said')),
+      pr.own ? rpc('dev/pr/pending', { root: pr.root }).catch(() => null).then(take('pending')) : null,
     ]);
-    if (prs.open !== pr.key || !body.isConnected) return;
+  }
+
+  // Shows the PR as last known, then as GitHub has it now.
+  function loadPr(pr, body) {
+    const data = prs.cache.get(pr.key);
+    if (data && (data.checks || data.said)) paintPr(pr, body, data);
+    return fetchPr(pr);
+  }
+
+  function paintPr(pr, body, data) {
+    const { checks, said, pending } = data;
     body.innerHTML = '';
     const add = (cls, html) => {
       const el = document.createElement('div');
@@ -1222,16 +1270,21 @@
       return b;
     };
 
-    if (said.error) {
+    if (!said) {
+      add('muted', 'Loading…');
+    } else if (said.error) {
       add('pr-error', escapeHtml(said.error));
     } else {
       add('pr-title', `${escapeHtml(said.title || '')}
         <div class="muted pr-meta">${escapeHtml(said.author || '')} · ${escapeHtml(when(said.created))} ·
+        ${said.additions == null ? '' : `<span class="pr-ok">+${Number(said.additions)}</span>/<span class="pr-bad">-${Number(said.deletions)}</span> ·`}
         <a href="${escapeHtml(said.url || '#')}" target="_blank" rel="noopener">GitHub ↗</a></div>`);
     }
 
-    const open = !checks.error && checks.state === 'OPEN';
-    if (checks.error) {
+    const open = checks && !checks.error && checks.state === 'OPEN';
+    if (!checks) {
+      add('muted', 'Loading the checks…');
+    } else if (checks.error) {
       add('pr-error', escapeHtml(checks.error));
     } else {
       const list = checks.checks || [];
@@ -1278,7 +1331,7 @@
       if (toggle) {
         toggle.onclick = () => {
           prs.all = !prs.all;
-          again();
+          paintPr(pr, body, data);
         };
       }
       for (const c of shown) {
@@ -1291,7 +1344,7 @@
       }
     }
 
-    if (!said.error) {
+    if (said && !said.error) {
       if (said.body) add('pr-text', renderMarkdownLite(said.body));
       for (const entry of said.entries || []) renderPrEntry(pr, entry, body, again);
       if (said.truncated) add('muted', 'GitHub has more than is shown here.');
@@ -1412,9 +1465,27 @@
     }
   }
 
+  // How many PRs are asked about before any is opened, so that opening one shows it at once.
+  const PRS_AHEAD = 8;
+
+  // Shows the PRs anew if the workspace's list of them changed and no reply is being typed.
+  function prsChanged(before) {
+    if ($('tab-prs').classList.contains('hidden') || prTyped()) return;
+    if (JSON.stringify(workspacePrs()) !== before) renderPrs();
+  }
+
+  // The daemon asks GitHub for the PRs only while a client wants them: asking here is what has it
+  // learn that one was merged or closed elsewhere.
   async function refreshPrs() {
-    await reloadWorkspaces();
     renderPrs();
+    for (const pr of workspacePrs().slice(0, PRS_AHEAD)) {
+      if (pr.key !== prs.open) fetchPr(pr);
+    }
+    const before = JSON.stringify(workspacePrs());
+    const host = hostOf(state.activeRoot);
+    await rpc('dev/prs', { refresh: true, ...(host ? { host } : {}) }).catch(() => null);
+    await reloadWorkspaces();
+    prsChanged(before);
   }
 
   function switchTab(tabName) {

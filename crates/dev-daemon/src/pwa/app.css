@@ -607,7 +607,7 @@ html, body {
 }
 
 /* PRs */
-.pr-card { padding: 0; overflow: hidden; }
+.pr-card { padding: 0; overflow: hidden; flex: none; }
 .pr-head {
   display: flex; gap: 8px; align-items: baseline; width: 100%;
   background: none; border: 0; color: var(--fg); padding: 10px 12px; text-align: left; font: inherit;
