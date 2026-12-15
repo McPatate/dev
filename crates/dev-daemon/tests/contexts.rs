@@ -761,7 +761,45 @@ fn contexts_follow_their_pr_for_pull_and_push() {
 }
 
 #[test]
-fn the_clone_is_bare_and_blobless_and_tells_how_it_goes() {
+fn a_clone_made_blobless_is_made_whole_when_the_daemon_starts() {
+    let mut hub = Hub::new("ctx-whole");
+    let old = hub.data.join("repos/acme/old");
+    std::fs::create_dir_all(&old).unwrap();
+    hub.git(&old, &["init", "-q", "--bare"]);
+    hub.git(
+        &old,
+        &["remote", "add", "origin", hub.base.to_str().unwrap()],
+    );
+    let fetch = [
+        "fetch",
+        "-q",
+        "--filter=blob:none",
+        "--no-tags",
+        "origin",
+        "+refs/heads/main:refs/remotes/origin/main",
+    ];
+    hub.git(&old, &fetch);
+    let missing = |hub: &Hub| {
+        let listed = ["rev-list", "--objects", "--all", "--missing=print"];
+        hub.git(&old, &listed)
+            .lines()
+            .filter(|line| line.starts_with('?'))
+            .count()
+    };
+    assert!(missing(&hub) > 0);
+    let path = std::env::var("PATH").unwrap();
+    hub.restart(&path);
+    let config = || std::fs::read_to_string(old.join("config")).unwrap();
+    let started = std::time::Instant::now();
+    while config().contains("promisor") {
+        assert!(started.elapsed().as_secs() < 20, "{}", config());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(missing(&hub), 0);
+}
+
+#[test]
+fn the_clone_is_bare_and_whole_and_tells_how_it_goes() {
     let hub = Hub::new("ctx-clone");
     let mut client = hub.client();
     let id = client.send(
@@ -789,13 +827,13 @@ fn the_clone_is_bare_and_blobless_and_tells_how_it_goes() {
         "{progress:#?}"
     );
     assert_eq!(hub.config("core.bare"), "true");
-    assert_eq!(hub.config("remote.origin.promisor"), "true");
-    assert_eq!(hub.config("remote.origin.partialclonefilter"), "blob:none");
+    let config = std::fs::read_to_string(hub.bare().join("config")).unwrap();
+    assert!(!config.contains("promisor"), "{config}");
     assert_eq!(
         hub.git(&hub.bare(), &["symbolic-ref", "refs/remotes/origin/HEAD"]),
         "refs/remotes/origin/main\n"
     );
-    // The blobs nothing read are not there: main's lib.txt, which the PR changes.
+    // All of main is there, for a blame to read without a fetch.
     let missing = |hub: &Hub| {
         hub.git(
             &hub.bare(),
@@ -810,8 +848,7 @@ fn the_clone_is_bare_and_blobless_and_tells_how_it_goes() {
         .filter(|line| line.starts_with('?'))
         .count()
     };
-    assert!(missing(&hub) > 0);
-    // The PR's review reads them, fetched as it goes.
+    assert_eq!(missing(&hub), 0);
     let one = hub.context(1);
     let review = client.call("dev/pr/review", json!({ "root": one }));
     assert_eq!(files(&review), ["A feature.txt 1", "M lib.txt 1"]);

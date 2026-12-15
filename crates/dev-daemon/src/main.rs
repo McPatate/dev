@@ -148,6 +148,7 @@ async fn run(socket: &Path) -> Result<()> {
     std::thread::spawn(store::back_up);
     daemon.remote.start_configured().await;
     daemon.peers.reload(&daemon);
+    tokio::spawn(contexts::clone::complete_all(daemon.data.clone()));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {

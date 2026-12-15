@@ -1,9 +1,9 @@
 //! The clone of a repository that its contexts are worktrees of, at
 //! `repos/<owner>/<name>`: bare, as nothing works in it but its worktrees, and
-//! blobless (`--filter=blob:none`): commits and trees come with a fetch, a blob
-//! once something reads it (a checkout, a diff, a blame), from `origin`, which
-//! the clone takes as its promisor. Made with the default branch alone; the
-//! branches a context needs are fetched when it is made.
+//! whole: a blame or a diff of old commits reads what is there, where the
+//! user's git may not reach GitHub (an editor over ssh has no agent). Made
+//! with the default branch alone; the branches a context needs are fetched
+//! when it is made. The clones made blobless before are [completed](complete).
 
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
@@ -160,7 +160,6 @@ async fn make(dir: &Path, url: &str, default: &str, progress: &mut Progress<'_>)
     let mut child = snapshot::command(dir)
         .args([
             "fetch",
-            "--filter=blob:none",
             "--no-tags",
             "--no-write-fetch-head",
             "--progress",
@@ -198,6 +197,92 @@ async fn make(dir: &Path, url: &str, default: &str, progress: &mut Progress<'_>)
     repo.git(&["symbolic-ref", "refs/remotes/origin/HEAD", &head], &[])
         .await?;
     Ok(())
+}
+
+/// Whether the clone at `dir` was made blobless: `origin` is its promisor.
+fn partial(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config")).is_ok_and(|config| config.contains("promisor"))
+}
+
+/// The objects the refs and reflogs of the clone reach that it does not hold.
+async fn missing(repo: &Repo) -> Result<Vec<String>> {
+    let listed = repo
+        .git(
+            &[
+                "rev-list",
+                "--objects",
+                "--all",
+                "--reflog",
+                "--missing=print",
+            ],
+            &[],
+        )
+        .await?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| line.strip_prefix('?'))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Makes whole the clone at `dir`, made blobless: fetches in one go what it
+/// does not hold, then no longer takes `origin` as its promisor. It stays as
+/// it was, fetching a blob when one is read, if something is still missing.
+pub async fn complete(dir: &Path) -> Result<()> {
+    let repo = Repo::at(dir);
+    let wanted = missing(&repo).await?;
+    if !wanted.is_empty() {
+        let mut input = wanted.join("\n");
+        input.push('\n');
+        // As git fetches a blob that is read, all of them at once.
+        repo.git_stdin(
+            &[
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "fetch",
+                "origin",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--filter=blob:none",
+                "--stdin",
+            ],
+            input.as_bytes(),
+        )
+        .await?;
+        let left = missing(&repo).await?.len();
+        if left > 0 {
+            bail!("{left} objects are still missing");
+        }
+    }
+    for key in ["remote.origin.promisor", "remote.origin.partialclonefilter"] {
+        repo.git(&["config", "--unset-all", key], &[]).await?;
+    }
+    tracing::info!(
+        "the clone at {} is whole: {} objects fetched",
+        dir.display(),
+        wanted.len()
+    );
+    Ok(())
+}
+
+/// Completes, one after the other, the clones under `data` made blobless.
+pub async fn complete_all(data: PathBuf) {
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    for owner in dirs(&data.join(REPOS)) {
+        for dir in dirs(&owner) {
+            if !partial(&dir) {
+                continue;
+            }
+            if let Err(error) = complete(&dir).await {
+                tracing::warn!("the clone at {} stays blobless: {error:#}", dir.display());
+            }
+        }
+    }
 }
 
 /// How often a phase's percentage is told at most.
