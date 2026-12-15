@@ -824,6 +824,12 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   )
   eq("◆ ready to merge · stack #38, 2 of 5: merges with those under it", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12 and the PRs under it in stack #38, 2 of 5?", checks.merge_question(12, in_stack))
+  eq(
+    "dev: merge PR #12 and the 2 open PRs under it in stack #38, 2 of 5 (#4, #5 draft)?",
+    checks.merge_question(12, in_stack, { { number = 4, draft = false }, { number = 5, draft = true } }),
+    "named when GitHub listed them"
+  )
+  eq("dev: merge PR #12?", checks.merge_question(12, in_stack, {}), "those under it are merged already")
   in_stack.stack.position = 1
   eq("◆ ready to merge · stack #38, 1 of 5", (checks.merge_line(in_stack)), "the lowest merges alone")
   eq("dev: merge PR #12?", checks.merge_question(12, in_stack))
@@ -1953,6 +1959,27 @@ test("a PR not in the workspace: asked once whether it joins it", function()
     return notified("acme/gadget#15 is a tree of the workspace demo")
   end, "said")
   eq(home, panel.root(), "the conversation stays")
+end)
+
+test("the trees of one stack of GitHub's stand together in the review tree, from its bottom", function()
+  local tree = require("dev.tree")
+  local function node(path, source, pr)
+    return { key = path .. source, source = source, tree = { path = path }, link = pr and { pr = pr } }
+  end
+  local a, b, c, d = node("/a", "pr", 3), node("/b", "pr", 9), node("/c", "pr", 1), node("/d", "pr", 2)
+  local changes = node("/c", "changes")
+  local stacks = {
+    [a] = { number = 38, position = 3, size = 5 },
+    [c] = { number = 38, position = 1, size = 5 },
+    [d] = { number = 50, position = 2, size = 2 },
+  }
+  local nodes, heads = tree.by_stack({ a, b, changes, c, d }, function(n)
+    return { stack = stacks[n] }
+  end)
+  eq({ changes, c, a, b, d }, nodes, "the stack where its first tree stood, the lowest PR first")
+  eq({ number = 38, size = 5, here = 2 }, heads[changes], "said before its first tree")
+  eq({ number = 50, size = 2, here = 1 }, heads[d])
+  eq(nil, heads[b], "a PR of no stack")
 end)
 
 test("the review tree lists every review of the workspace; a PR's files are fetched once opened", function()

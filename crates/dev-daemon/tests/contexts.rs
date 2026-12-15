@@ -353,6 +353,7 @@ impl Hub {
              'pr view '*) k=\"view-$3\" ;;\n\
              'api repos/'*'/actions/jobs/'*) k=job ;;\n\
              'api repos/'*'/pulls/'*' --jq .stack') k=stack ;;\n\
+             'api repos/'*'/stacks/'*) k=stack-prs ;;\n\
              'api repos/'*'/actions/runs?'*) k=awaiting ;;\n\
              'api --method POST '*'/approve') k=ready ;;\n\
              'run view --job '*) k=joblog ;;\n\
@@ -1836,7 +1837,43 @@ fn the_checks_of_a_pr_are_listed_and_a_job_gives_its_steps_then_its_log() {
         stacked["stack"],
         json!({ "number": 38, "position": 2, "size": 5 })
     );
-    std::fs::remove_file(hub.answers.join("stack.json")).unwrap();
+    // The stack whole, from the bottom, for what is asked before a merge.
+    let in_stack = |number: u64, state: &str, merged: Value, draft: bool| {
+        json!({ "number": number, "title": format!("PR {number}"), "state": state, "draft": draft,
+                "merged_at": merged, "head": { "ref": format!("b{number}") } })
+    };
+    hub.answer(
+        "stack-prs",
+        &json!({ "number": 38, "pull_requests": [
+            in_stack(4, "closed", json!("2026-01-01T00:00:00Z"), false),
+            in_stack(5, "open", Value::Null, true),
+            in_stack(1, "open", Value::Null, false),
+        ] }),
+    );
+    let whole = client.call("dev/pr/stack", json!({ "root": root }));
+    assert_eq!(whole["number"], 38);
+    let brief: Vec<(u64, &str, bool)> = whole["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pr| {
+            (
+                pr["number"].as_u64().unwrap(),
+                pr["state"].as_str().unwrap(),
+                pr["draft"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        brief,
+        [(4, "merged", false), (5, "open", true), (1, "open", false)]
+    );
+    assert_eq!(whole["prs"][1]["branch"], "b5");
+    hub.answer("stack", &Value::Null);
+    assert_eq!(
+        client.call("dev/pr/stack", json!({ "root": root })),
+        json!({})
+    );
     let brief: Vec<(String, String, Value)> = listed["checks"]
         .as_array()
         .unwrap()

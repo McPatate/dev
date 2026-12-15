@@ -715,6 +715,9 @@ async fn handle(
             poll::contexts_changed(daemon);
             merged
         }
+        "dev/pr/stack" => {
+            contexts::checks::stack(&github_pr_path(daemon, params).await?, parse(params)?).await?
+        }
         "dev/pr/describe" => {
             contexts::checks::describe(&github_pr_path(daemon, params).await?, parse(params)?)
                 .await?

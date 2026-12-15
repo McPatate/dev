@@ -150,11 +150,61 @@ local function thread_marks(c)
   return c.open > 0 and (" ● %d"):format(c.open) or "", c.pending > 0 and (" ●+ %d"):format(c.pending) or ""
 end
 
+--- `nodes` with the trees of one stack of GitHub's together, from the bottom of the stack,
+--- where the first of them stood; and, by the node each stack's line goes before, that stack as
+--- `{ number, size, here }`, `here` being how many of its PRs the workspace has. A tree is of
+--- the stack its PR was last seen in, which `of(node)` tells as its checks: known once those
+--- were asked for.
+local function by_stack(nodes, of)
+  of = of or require("dev.pr.checks").of
+  local groups, last = {}, nil
+  for _, node in ipairs(nodes) do
+    if not last or last.path ~= node.tree.path then
+      last = { path = node.tree.path, nodes = {}, prs = 0 }
+      groups[#groups + 1] = last
+    end
+    last.nodes[#last.nodes + 1] = node
+    local s = node.source == "pr" and node.link.pr and of(node)
+    local k = s and s.stack
+    if k then
+      last.prs = last.prs + 1
+      if not last.stack or k.position < last.position then
+        last.stack, last.position, last.size = k.number, k.position, k.size
+      end
+    end
+  end
+  local out, heads, placed = {}, {}, {}
+  for _, group in ipairs(groups) do
+    local of = { group }
+    if group.stack and not placed[group.stack] then
+      placed[group.stack] = true
+      of = vim.tbl_filter(function(g)
+        return g.stack == group.stack
+      end, groups)
+      table.sort(of, function(a, b)
+        return a.position < b.position
+      end)
+      local here = 0
+      for _, g in ipairs(of) do
+        here = here + g.prs
+      end
+      heads[of[1].nodes[1]] = { number = group.stack, size = group.size, here = here }
+    elseif group.stack then
+      of = {}
+    end
+    for _, g in ipairs(of) do
+      vim.list_extend(out, g.nodes)
+    end
+  end
+  return out, heads
+end
+M.by_stack = by_stack
+
 --- The lines of the tree, what each one is, and their highlights.
 local function layout(h)
   local review = require("dev.review")
   local ws = require("dev.workspace")
-  local nodes = review.nodes(h)
+  local nodes, stacks = by_stack(review.nodes(h))
   local keep = {}
   for _, node in ipairs(nodes) do
     if node.root and node.root ~= node.tree.path then
@@ -181,6 +231,11 @@ local function layout(h)
   end
   local based = {}
   for _, node in ipairs(nodes) do
+    local stack = stacks[node]
+    if stack then
+      local l = (" ⧉ stack #%d · %d of %d here"):format(stack.number, stack.here, stack.size)
+      add(l, { stack = stack.number }, { 1, nil, "DevTreeGone" })
+    end
     local text, done = node_text(node)
     local active = review.is_active(node)
     -- Such a tree's own changes are listed when it has some to review.

@@ -158,19 +158,59 @@ function M.merge_line(s)
   return "◇ not ready to merge: " .. why .. stack, "DevTreeGone"
 end
 
---- What is asked before the PR `number` of `s` is merged, which says what else merges with it.
-function M.merge_question(number, s)
+--- What is asked before the PR `number` of `s` is merged, which says what else merges with it:
+--- the PRs under it in its stack, named when `under` lists those still open (`{ number, draft }`
+--- each; none when all were merged).
+function M.merge_question(number, s, under)
   local ready, why = val(s.merge.ready), val(s.merge.why) or ""
-  local what = takes_others(s) and ("PR #%d and the PRs under it in %s"):format(number, stacked(s))
-    or ("PR #%d"):format(number)
+  local others = takes_others(s) and not (under and #under == 0)
+  local named = ""
+  if others and under then
+    named = (" (%s)"):format(table.concat(
+      vim.tbl_map(function(pr)
+        return ("#%d%s"):format(pr.number, val(pr.draft) and " draft" or "")
+      end, under),
+      ", "
+    ))
+  end
+  local with = others
+      and ("the %sunder it in %s%s"):format(
+        under and (#under == 1 and "open PR " or #under .. " open PRs ") or "PRs ",
+        stacked(s),
+        named
+      )
+    or nil
   if ready then
+    local what = with and ("PR #%d and %s"):format(number, with) or ("PR #%d"):format(number)
     return ("dev: merge %s?%s"):format(what, why ~= "" and " (" .. why .. ")" or "")
   end
   return ("dev: PR #%d is not ready: %s. Merge %s anyway, as an admin?"):format(
     number,
     why,
-    takes_others(s) and "it and the PRs under it in " .. stacked(s) or "it"
+    with and "it and " .. with or "it"
   )
+end
+
+--- Calls `cb` with the PRs still open under the PR of `node` in its stack, from the bottom; nil
+--- when GitHub did not say.
+local function open_under(node, cb)
+  local root, params = target(node)
+  conn.request(root, "dev/pr/stack", params, function(err, res)
+    local prs = not err and res and val(res.prs)
+    if not prs then
+      return cb(nil)
+    end
+    local under = {}
+    for _, pr in ipairs(prs) do
+      if pr.number == node.link.pr then
+        return cb(under)
+      end
+      if pr.state == "open" then
+        under[#under + 1] = pr
+      end
+    end
+    cb(nil)
+  end, true)
 end
 
 --- The PR of `node` was merged: offers to delete the worktree it is checked out in, unless that
@@ -226,29 +266,42 @@ function M.merge(node)
       ("PR #%d is %s: %s"):format(number, why, why == "a draft" and "mark it ready first (r)" or "nothing to merge")
     )
   end
-  require("dev.pr.util").confirm(M.merge_question(number, s), ready and "merge" or "merge as admin", function()
-    local root, params = target(node)
-    params.confirm, params.admin = true, not ready or nil
-    conn.request(root, "dev/pr/merge", params, function(err, res)
-      if err then
-        local message = err.message or vim.inspect(err)
-        if message:find("unknown method", 1, true) then
-          message = "this daemon cannot merge a PR: update it and :DevRestart"
-        end
-        return notify(message, vim.log.levels.ERROR)
+  local function ask(under)
+    require("dev.pr.util").confirm(M.merge_question(number, s, under), ready and "merge" or "merge as admin", function()
+      M.merge_now(node, ready)
+    end)
+  end
+  if takes_others(s) then
+    open_under(node, ask)
+  else
+    ask()
+  end
+end
+
+--- Merges the PR of `node`, which was confirmed; as an admin unless it is `ready`.
+function M.merge_now(node, ready)
+  local number = node.link.pr
+  local root, params = target(node)
+  params.confirm, params.admin = true, not ready or nil
+  conn.request(root, "dev/pr/merge", params, function(err, res)
+    if err then
+      local message = err.message or vim.inspect(err)
+      if message:find("unknown method", 1, true) then
+        message = "this daemon cannot merge a PR: update it and :DevRestart"
       end
-      local status = val(res.status)
-      if val(res.merged) then
-        notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
-        M.offer_removal(node)
-      elseif status == "queued" then
-        notify(("PR #%d is in the merge queue"):format(number))
-      else
-        notify(("PR #%d: GitHub is still merging it, the tree will tell"):format(number))
-      end
-      M.fetch(node)
-    end, true)
-  end)
+      return notify(message, vim.log.levels.ERROR)
+    end
+    local status = val(res.status)
+    if val(res.merged) then
+      notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
+      M.offer_removal(node)
+    elseif status == "queued" then
+      notify(("PR #%d is in the merge queue"):format(number))
+    else
+      notify(("PR #%d: GitHub is still merging it, the tree will tell"):format(number))
+    end
+    M.fetch(node)
+  end, true)
 end
 
 --- Runs again the jobs of the PR of `node` that failed or were cancelled.

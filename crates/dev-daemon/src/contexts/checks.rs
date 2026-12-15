@@ -342,6 +342,43 @@ pub async fn merge(root: &Path, merge: Merge) -> Result<Value, RpcError> {
     }
 }
 
+/// `dev/pr/stack`: the stack of GitHub's the PR is in: its `number` and its
+/// `prs` from the bottom, each `{number, title, branch, state, draft}`, the
+/// state `open`, `merged` or `closed`. `{}` for a PR of no stack.
+pub async fn stack(root: &Path, of: Of) -> Result<Value, RpcError> {
+    let number = named(root, &of).await?;
+    let repo = of.repo.or_else(|| super::comments::repo_of(root));
+    let gh = Gh::new(root, repo.as_deref());
+    let pr = format!("repos/{{owner}}/{{repo}}/pulls/{number}");
+    let within: Value = gh.json(&["api", &pr, "--jq", ".stack"]).await?;
+    let Some(stack) = within["number"].as_u64() else {
+        return Ok(json!({}));
+    };
+    let whole: Value = gh
+        .json(&["api", &format!("repos/{{owner}}/{{repo}}/stacks/{stack}")])
+        .await?;
+    let prs: Vec<Value> = whole["pull_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|pr| {
+            let state = match pr["state"].as_str() {
+                Some("open") => "open",
+                _ if pr["merged_at"].is_string() => "merged",
+                _ => "closed",
+            };
+            json!({
+                "number": pr["number"],
+                "title": pr["title"],
+                "branch": pr["head"]["ref"],
+                "state": state,
+                "draft": pr["draft"],
+            })
+        })
+        .collect();
+    Ok(json!({ "number": stack, "prs": prs }))
+}
+
 /// The PR `of` names, else that of the root's context or branch, as `gh` takes it.
 async fn named(root: &Path, of: &Of) -> Result<String, RpcError> {
     Ok(match of.number {
