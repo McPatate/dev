@@ -342,6 +342,7 @@ async fn named(root: &Path, of: &Of) -> Result<String, RpcError> {
 const CONVERSATION: &str = "query($owner: String!, $name: String!, $number: Int!) { \
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
     number title body url state isDraft baseRefName headRefName createdAt author { login } \
+    additions deletions changedFiles \
     comments(first: 100) { pageInfo { hasNextPage } \
     nodes { author { login } body createdAt } } \
     reviews(first: 100) { pageInfo { hasNextPage } \
@@ -355,7 +356,8 @@ const CONVERSATION: &str = "query($owner: String!, $name: String!, $number: Int!
 const HUNK: usize = 4;
 
 /// `dev/pr/describe`: what the PR says of itself (its title, its description,
-/// who opened it and where it is on GitHub) and what was said of it, as
+/// who opened it, where it is on GitHub, the lines it adds and deletes and in
+/// how many files) and what was said of it, as
 /// `entries` in the order of time: a `comment`, a `review` with the threads it
 /// opened, or a `thread` of a review that is not listed. `truncated` when
 /// GitHub has more than the first hundred of a sort.
@@ -480,6 +482,9 @@ pub async fn describe(root: &Path, of: Of) -> Result<Value, RpcError> {
         "branch": pr["headRefName"],
         "state": pr["state"],
         "draft": pr["isDraft"],
+        "additions": pr["additions"],
+        "deletions": pr["deletions"],
+        "files": pr["changedFiles"],
         "entries": entries,
         "truncated": truncated,
     }))

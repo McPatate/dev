@@ -3210,6 +3210,7 @@ fn a_pr_is_described_with_what_was_said_of_it_in_the_order_of_time() {
             "number": 1, "title": "Add it", "body": "What it does.", "url": "https://github.com/acme/widget/pull/1",
             "state": "OPEN", "isDraft": false, "baseRefName": "main", "headRefName": "feature",
             "createdAt": "2026-01-01T00:00:00Z", "author": { "login": "alice" },
+            "additions": 12, "deletions": 3, "changedFiles": 2,
             "comments": { "pageInfo": { "hasNextPage": false },
                           "nodes": [said("carol", "2026-01-03T00:00:00Z", "nice")] },
             "reviews": { "pageInfo": { "hasNextPage": false }, "nodes": [
@@ -3230,6 +3231,10 @@ fn a_pr_is_described_with_what_was_said_of_it_in_the_order_of_time() {
     assert_eq!(
         (&pr["title"], &pr["author"], &pr["truncated"]),
         (&json!("Add it"), &json!("alice"), &json!(false))
+    );
+    assert_eq!(
+        (&pr["additions"], &pr["deletions"], &pr["files"]),
+        (&json!(12), &json!(3), &json!(2))
     );
     let entries = pr["entries"].as_array().unwrap();
     let kinds: Vec<(&str, &str)> = entries

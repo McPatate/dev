@@ -42,19 +42,25 @@ local function body_of(text)
   return body == "" and {} or vim.split(body, "\n", { plain = true })
 end
 
+--- The line of the conversation that ends with what the PR adds and deletes.
+local STAT = 3
+local ns = api.nvim_create_namespace("dev.pr.describe")
+
 --- The lines of the conversation of `pr` and what lies on them: `marks[row]` is the thread
 --- whose header row `row` is. A resolved thread is its header alone unless `open[id]`.
 local function conversation(pr, number, open)
   local state = val(pr.draft) and "draft" or tostring(val(pr.state) or ""):lower()
+  local added, deleted = tonumber(val(pr.additions)), tonumber(val(pr.deletions))
   local lines = {
     ("# %s"):format(val(pr.title) or ""),
     "",
-    ("#%s · %s · %s · %s into %s"):format(
+    ("#%s · %s · %s · %s into %s%s"):format(
       val(pr.number) or number,
       state,
       val(pr.author) or "?",
       val(pr.branch) or "?",
-      val(pr.base) or "?"
+      val(pr.base) or "?",
+      added and deleted and (" · +%d/-%d"):format(added, deleted) or ""
     ),
     val(pr.url) or "",
     "",
@@ -145,6 +151,13 @@ function M.describe(node)
       vim.bo[buf].modifiable = true
       api.nvim_buf_set_lines(buf, 0, -1, false, lines)
       vim.bo[buf].modifiable = false
+      -- What the PR adds in green, what it deletes in red.
+      api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+      local from, slash, to = lines[STAT]:match("()%+%d+()/%-%d+()$")
+      if from then
+        api.nvim_buf_set_extmark(buf, ns, STAT - 1, from - 1, { end_col = slash - 1, hl_group = "DevCheckPassed" })
+        api.nvim_buf_set_extmark(buf, ns, STAT - 1, slash, { end_col = to - 1, hl_group = "DevCheckFailed" })
+      end
       return #lines
     end
     local count = render()

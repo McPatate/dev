@@ -730,7 +730,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   local head = {
     "# Add the widget",
     "",
-    "#12 · open · me · feature into main",
+    "#12 · open · me · feature into main · +12/-3",
     "https://github.com/acme/widget/pull/12",
     "",
     "Why it is needed.",
@@ -748,6 +748,10 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   ok(api.nvim_win_get_config(dwin).relative ~= "", "a float")
   local folded = vim.list_extend(vim.deepcopy(head), { "### thread · src/lib.rs:L3-5 · bob · resolved, 2 comments" })
   eq(vim.list_extend(folded, tail), shown())
+  local stat = vim.tbl_map(function(m)
+    return { api.nvim_buf_get_text(dbuf, m[2], m[3], m[2], m[4].end_col, {})[1], m[4].hl_group }
+  end, api.nvim_buf_get_extmarks(dbuf, api.nvim_create_namespace("dev.pr.describe"), 0, -1, { details = true }))
+  eq({ { "+12", "DevCheckPassed" }, { "-3", "DevCheckFailed" } }, stat, "added in green, deleted in red")
   api.nvim_win_set_cursor(dwin, { 13, 0 })
   api.nvim_feedkeys(vim.keycode("<Tab>"), "x", false)
   local open = vim.list_extend(vim.deepcopy(head), {

@@ -392,6 +392,8 @@ handlers["dev/pr/describe"] = function(_, p)
     branch = "feature",
     state = "OPEN",
     draft = false,
+    additions = 12,
+    deletions = 3,
     truncated = false,
     entries = {
       {
