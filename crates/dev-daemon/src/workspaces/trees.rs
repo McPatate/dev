@@ -525,8 +525,8 @@ pub async fn remove(daemon: &Daemon, remove: Remove) -> Result<Value, RpcError> 
 }
 
 /// Whether the branch checked out in the tree at `path` is that of a PR GitHub
-/// merged with the head the tree is at: GitHub has all its commits, whatever
-/// became of the branch there.
+/// merged and that has every commit of the tree, as it is or by its patch:
+/// nothing is lost with the tree, whatever became of the branch there.
 async fn merged_as_is(daemon: &Daemon, path: &Path, status: &contexts::Status) -> bool {
     let (Some(branch), Some(head)) = (&status.branch, &status.head) else {
         return false;
@@ -546,13 +546,31 @@ async fn merged_as_is(daemon: &Daemon, path: &Path, status: &contexts::Status) -
     else {
         return false;
     };
-    match contexts::seen(daemon, &repo, &[number]).await {
-        Ok(found) => {
-            let pr = &found[format!("pr{number}")];
-            pr["state"] == "MERGED" && pr["headRefOid"].as_str() == Some(head)
-        }
-        Err(_) => false,
+    let Ok(found) = contexts::seen(daemon, &repo, &[number]).await else {
+        return false;
+    };
+    let pr = &found[format!("pr{number}")];
+    if pr["state"] != "MERGED" {
+        return false;
     }
+    if pr["headRefOid"].as_str() == Some(head) {
+        return true;
+    }
+    // Rebased on GitHub before it merged, as the PRs of a stack are: the
+    // commits here are the PR's if each one's patch is in it.
+    let git = Repo::at(path);
+    let fetched = format!("refs/dev/pr-head/{number}");
+    let spec = format!("+refs/pull/{number}/head:{fetched}");
+    if git
+        .git(&["fetch", "--no-tags", "origin", &spec], &[])
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    git.git(&["cherry", &fetched, "HEAD"], &[])
+        .await
+        .is_ok_and(|mine| !mine.lines().any(|line| line.starts_with('+')))
 }
 
 /// Why removing the tree at `path` would lose work, if it would.

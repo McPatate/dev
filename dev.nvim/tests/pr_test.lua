@@ -1976,6 +1976,65 @@ test("a PR not in the workspace: asked once whether it joins it", function()
   eq(home, panel.root(), "the conversation stays")
 end)
 
+test("the worktrees of merged PRs are offered for deletion together, and not again once kept", function()
+  local ws = require("dev.workspace")
+  local checks = require("dev.pr.checks")
+  local before = vim.deepcopy(ws.list())
+  local h = base .. "/cleanup"
+  local function tree(name, pr, state, more)
+    local branch = "b" .. pr
+    return vim.tbl_extend("force", {
+      path = h .. "/" .. name,
+      repo = "acme/widget",
+      branch = branch,
+      stack = { { branch = branch, pr = pr, state = state } },
+    }, more or {})
+  end
+  local entry = {
+    name = "cleanup",
+    home = h,
+    kind = "made",
+    sessions = { count = 0 },
+    trees = {
+      { path = h, stack = {} },
+      tree("one", 71, "MERGED"),
+      tree("two", 72, "OPEN"),
+      tree("three", 73, "MERGED"),
+      tree("linked", 74, "MERGED", { linked = true }),
+    },
+  }
+  ws.changed({ workspaces = vim.list_extend(vim.deepcopy(before), { entry }) })
+  local function removed()
+    return vim.tbl_filter(function(p)
+      return vim.startswith(p.path, h)
+    end, received_any("dev/workspace/removeTree"))
+  end
+  checks.offer_cleanup(h)
+  wait(function()
+    local q = last_asked("dev.tree.delete")
+    return q and q.prompt:find("#71", 1, true) ~= nil
+  end, "asked")
+  eq("dev: PRs #71, #73 are merged. Delete their worktrees (one, three)?", last_asked("dev.tree.delete").prompt)
+  eq({ "delete worktrees", "keep" }, last_asked("dev.tree.delete").items)
+  vim.wait(50)
+  eq(0, #removed(), "kept: no answer")
+  local asked_before = #asked
+  checks.offer_cleanup(h)
+  vim.wait(50)
+  eq(asked_before, #asked, "not asked again about those kept")
+  -- One merged since is asked about, alone, and goes on a yes.
+  entry.trees[3] = tree("two", 72, "MERGED")
+  ws.changed({ workspaces = vim.list_extend(vim.deepcopy(before), { entry }) })
+  answers["dev.tree.delete"] = { "delete worktree" }
+  checks.offer_cleanup(h)
+  wait(function()
+    return #removed() == 1
+  end, "deleted once confirmed")
+  eq(h .. "/two", removed()[1].path)
+  ok(last_asked("dev.tree.delete").prompt:find("^dev: PR #72 is merged%. Delete its worktree "), "the one")
+  ws.changed({ workspaces = before })
+end)
+
 test("the trees of one stack of GitHub's stand together in the review tree, from its bottom", function()
   local tree = require("dev.tree")
   local function node(path, source, pr)

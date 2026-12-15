@@ -3316,14 +3316,37 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
         2
     );
 
-    // Merged on GitHub as it is here, its commits are no work to lose.
+    // Merged on GitHub without the commit made here: still kept.
+    let merged = |head: &str| {
+        hub.answer(
+            "graphql",
+            &json!({ "data": { "repository": {
+                "pr1": { "state": "MERGED", "headRefOid": head },
+            } } }),
+        );
+    };
+    merged("1111111111111111111111111111111111111111");
+    let refused = client.error("dev/workspace/removeTree", json!({ "path": tree }));
+    assert!(refused.contains("not pushed"), "{refused}");
+    // Merged with that commit made again there, as GitHub rebases a stack: its
+    // patch is in the PR, and nothing is lost with the tree.
     let head = hub.git(&tree, &["rev-parse", "HEAD"]);
-    hub.answer(
-        "graphql",
-        &json!({ "data": { "repository": {
-            "pr1": { "state": "MERGED", "headRefOid": head.trim() },
-        } } }),
+    hub.git(&tree, &["checkout", "-q", "--detach"]);
+    let again = [
+        "commit",
+        "-q",
+        "--amend",
+        "--no-edit",
+        "--date=2001-01-01T00:00:00Z",
+    ];
+    hub.git(&tree, &again);
+    let base_url = hub.base.to_str().unwrap().to_owned();
+    hub.git(
+        &tree,
+        &["push", "-q", "-f", &base_url, "HEAD:refs/pull/1/head"],
     );
+    hub.git(&tree, &["checkout", "-q", "feature"]);
+    assert_eq!(hub.git(&tree, &["rev-parse", "HEAD"]), head);
     client.call("dev/workspace/removeTree", json!({ "path": tree }));
     assert!(!tree.exists());
 }

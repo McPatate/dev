@@ -596,6 +596,10 @@ local function enter()
   view.open[key] = not now
   if not now then
     review.expand(r.node)
+    -- A PR merged elsewhere leaves its worktree behind: asked about where it is opened.
+    if r.node.source == "pr" and r.node.link.state == "MERGED" then
+      require("dev.pr.checks").offer_cleanup(r.node.home)
+    end
   end
   draw()
 end

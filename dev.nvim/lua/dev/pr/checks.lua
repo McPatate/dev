@@ -216,39 +216,99 @@ local function open_under(node, cb)
   end, true)
 end
 
---- The PR of `node` was merged: offers to delete the worktree it is checked out in, unless that
---- is the workspace's home, a session's or a folder dev did not make. The branch on GitHub is
---- its repository's to delete. What the tree still holds (changes not committed, an agent at
---- work) keeps it, and is said.
-function M.offer_removal(node)
+--- Whether the tree the PR of `node` is checked out in is one to delete once the PR is merged:
+--- not the workspace's home, a session's worktree or a folder dev did not make.
+local function removable(node)
   local t = node.tree
-  if node.root ~= t.path or t.path == node.home or t.linked or type(t.session) == "table" then
+  return node.root == t.path and t.path ~= node.home and not t.linked and type(t.session) ~= "table"
+end
+
+--- The worktrees the user chose to keep, by path: not asked about again in this editor.
+local kept = {}
+
+--- Asks whether to delete the worktrees of `nodes`, whose PRs are merged, and deletes them on a
+--- yes. The branch on GitHub is its repository's to delete. What a tree still holds (changes
+--- not committed, an agent at work) keeps it, and is said.
+local function offer(nodes)
+  if #nodes == 0 then
     return
   end
   local util = require("dev.pr.util")
-  local question = ("dev: PR #%d is merged. Delete its worktree %s?"):format(node.link.pr, util.tilde(t.path))
-  require("dev.permission").select(
-    { "delete worktree", "keep" },
-    { prompt = question, kind = "dev.tree.delete" },
-    function(choice)
-      if choice ~= "delete worktree" then
-        return
+  local one = #nodes == 1
+  local yes = one and "delete worktree" or "delete worktrees"
+  local question = one
+      and ("dev: PR #%d is merged. Delete its worktree %s?"):format(nodes[1].link.pr, util.tilde(nodes[1].tree.path))
+    or ("dev: PRs %s are merged. Delete their worktrees (%s)?"):format(
+      table.concat(
+        vim.tbl_map(function(n)
+          return "#" .. n.link.pr
+        end, nodes),
+        ", "
+      ),
+      table.concat(
+        vim.tbl_map(function(n)
+          return vim.fs.basename(n.tree.path)
+        end, nodes),
+        ", "
+      )
+    )
+  require("dev.permission").select({ yes, "keep" }, { prompt = question, kind = "dev.tree.delete" }, function(choice)
+    if choice ~= yes then
+      for _, n in ipairs(nodes) do
+        kept[n.tree.path] = true
       end
-      local context = require("dev.pr.context")
-      context.request("dev/workspace/removeTree", { path = t.path }, function(err)
+      return
+    end
+    local context = require("dev.pr.context")
+    local gone, left = {}, #nodes
+    for _, n in ipairs(nodes) do
+      local path = n.tree.path
+      context.request("dev/workspace/removeTree", { path = path }, function(err)
         if err then
-          return notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+          notify(err.message or vim.inspect(err), vim.log.levels.WARN)
+        else
+          gone[#gone + 1] = util.tilde(path)
+          -- The editor does not stay in a directory that is gone.
+          local here = context.here()
+          if here == path or conn.under(path, here) then
+            context.switch(n.home, here)
+          end
         end
-        -- The editor does not stay in a directory that is gone.
-        local here = context.here()
-        if here == t.path or conn.under(t.path, here) then
-          context.switch(node.home, here)
+        left = left - 1
+        if left == 0 and #gone > 0 then
+          notify(("deleted the worktree%s %s"):format(#gone == 1 and "" or "s", table.concat(gone, ", ")))
+          require("dev.workspace").load()
         end
-        notify(("deleted the worktree %s"):format(util.tilde(t.path)))
-        require("dev.workspace").load()
       end, true)
     end
-  )
+  end)
+end
+
+--- The PR of `node` was merged: offers to delete the worktree it is checked out in.
+function M.offer_removal(node)
+  offer(removable(node) and { node } or {})
+end
+
+--- Offers to delete the worktrees of the workspace at `home` whose PR is merged, `also` that of
+--- the PR of the node `also`, merged a moment ago; but those the user chose to keep.
+function M.offer_cleanup(home, also)
+  local nodes, seen = {}, {}
+  local function take(node)
+    local path = node.tree.path
+    if removable(node) and not seen[path] and not kept[path] then
+      seen[path] = true
+      nodes[#nodes + 1] = node
+    end
+  end
+  if also then
+    take(also)
+  end
+  for _, node in ipairs(require("dev.review").nodes(home)) do
+    if node.source == "pr" and node.link.pr and node.link.state == "MERGED" then
+      take(node)
+    end
+  end
+  offer(nodes)
 end
 
 --- Merges the PR of `node` once confirmed, the way its repository allows (squashed where it
@@ -365,7 +425,10 @@ function M.merge_now(node, ready)
     local status = val(res.status)
     if val(res.merged) then
       notify(("PR #%d merged (%s)"):format(number, val(res.method) or "merge"))
-      M.offer_removal(node)
+      -- With the PRs of its stack merged with it, known once the workspace is read again.
+      require("dev.workspace").load(function()
+        M.offer_cleanup(node.home, node)
+      end)
       local s = M.of(node)
       if s and s.stack then
         vim.defer_fn(function()
