@@ -1364,6 +1364,31 @@ test("cancel puts the prompts of the waiting sends back in the input, in send or
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, {})
 end)
 
+test("a replay leaves the conversation's window at the end it followed, or where it looked", function()
+  local r = base .. "/replayed"
+  panel.open(r)
+  local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+  local events = { { kind = "turn_started", mode = "raw", note = "go" } }
+  for k = 1, vim.api.nvim_win_get_height(conv) * 3 do
+    events[#events + 1] = { kind = "message", text = "line " .. k .. "\n\n" }
+  end
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  local n = vim.api.nvim_buf_line_count(activity.buf(r))
+  eq(n, vim.fn.line("w$", conv), "at the end")
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  eq(n, vim.fn.line("w$", conv), "still at the end")
+  vim.api.nvim_win_call(conv, function()
+    vim.fn.winrestview({ topline = 5, lnum = 7 })
+  end)
+  activity.rebuild(r, events)
+  vim.cmd.redraw()
+  eq({ 5, 7 }, { vim.fn.line("w0", conv), vim.api.nvim_win_get_cursor(conv)[1] }, "where it looked")
+  panel.close()
+  panel.open(root)
+end)
+
 test("pending prompts stay in view under the streamed output and come back from a replay", function()
   local r = base .. "/pending"
   activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)

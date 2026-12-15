@@ -1894,6 +1894,13 @@ function M.rebuild(key, events)
   end, v.pending)
   -- The events hold them.
   v.chunks = nil
+  -- Emptying the buffer puts its windows at the top: each goes back to the end it followed, or
+  -- to where it looked.
+  local last, current = api.nvim_buf_line_count(v.buf), api.nvim_get_current_win()
+  local looked = {}
+  for _, w in ipairs(vim.fn.win_findbuf(v.buf)) do
+    looked[w] = not following(w, last, current) and api.nvim_win_call(w, vim.fn.winsaveview)
+  end
   -- Trees edited by every line of the replay take seconds to parse again: drop them.
   local parser = vim.treesitter.get_parser(v.buf, "markdown", { error = false })
   if parser then
@@ -1914,6 +1921,17 @@ function M.rebuild(key, events)
     end
     draw_pending(v)
   end)
+  for w, saved in pairs(looked) do
+    if saved then
+      api.nvim_win_call(w, function()
+        vim.fn.winrestview(saved)
+      end)
+    else
+      api.nvim_win_set_cursor(w, { api.nvim_buf_line_count(v.buf), 0 })
+      align(w, true)
+    end
+  end
+  update_follow(v)
   parse_regions(v)
 end
 

@@ -638,6 +638,8 @@ fn a_tree_based_on_a_peer_s_branch_is_told_when_it_moves_and_rebased_onto_it() {
     let identify = |dir: &Path| {
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "user.name", "test"]);
+        // The rebase commits: not signed, whatever the user's own configuration says.
+        git(dir, &["config", "commit.gpgsign", "false"]);
     };
     // The base, on `home`, and a tree of `mac` whose branch is cut from it.
     let base = std::fs::canonicalize(&pair.home.dir).unwrap().join("base");
