@@ -603,7 +603,11 @@ async fn handle(
         "dev/tree/head" => trees::head(parse(params)?).await?,
         "dev/tree/follow" => bases::follow(daemon, parse(params)?)?,
         "dev/tree/rebase" => bases::rebase(daemon, parse(params)?).await?,
-        "dev/host" => json!({ "id": daemon.peers.id }),
+        // `agent`: the ssh agent the daemon's git reaches its remotes with, which an editor
+        // opened over ssh has none of.
+        "dev/host" => {
+            json!({ "id": daemon.peers.id, "agent": std::env::var("SSH_AUTH_SOCK").ok() })
+        }
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,

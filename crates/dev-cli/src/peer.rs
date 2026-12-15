@@ -255,10 +255,21 @@ fn ssh_of(name: &str, url: &str) -> Result<String> {
 
 /// What ssh runs on the peer to open the editor in `dir`: through the shell
 /// the user gets when logging in there, interactive too, as the editor is the
-/// one its startup files put first on the path.
-fn editor_in(dir: &str) -> String {
-    let dir = dir.replace('\'', r"'\''");
-    format!(r#"cd '{dir}' && exec "${{SHELL:-sh}}" -lic 'exec nvim'"#)
+/// one its startup files put first on the path. With `agent`, the ssh agent
+/// of the peer's daemon, git reaches its remotes from that editor as the
+/// daemon does, unless the session has an agent of its own.
+fn editor_in(dir: &str, agent: Option<&str>) -> String {
+    let quoted = |text: &str| text.replace('\'', r"'\''");
+    let agent = agent.map_or_else(String::new, |agent| {
+        format!(
+            r#"{{ [ -n "$SSH_AUTH_SOCK" ] || export SSH_AUTH_SOCK='{}'; }} && "#,
+            quoted(agent)
+        )
+    });
+    format!(
+        r#"cd '{}' && {agent}exec "${{SHELL:-sh}}" -lic 'exec nvim'"#,
+        quoted(dir)
+    )
 }
 
 /// `dev peer open`: the editor of the peer, over ssh, in a workspace of its
@@ -299,8 +310,11 @@ fn open(name: &str, workspace: Option<&str>) -> Result<()> {
         .or(found["home"].as_str())
         .context("the workspace has no directory")?;
     let dest = ssh_of(name, peer["url"].as_str().unwrap_or_default())?;
+    // An older daemon does not say.
+    let host = daemon.request("dev/host", json!({ "host": name })).ok();
+    let agent = host.as_ref().and_then(|host| host["agent"].as_str());
     let error = std::process::Command::new("ssh")
-        .args(["-t", &dest, &editor_in(dir)])
+        .args(["-t", &dest, &editor_in(dir, agent)])
         .exec();
     Err(error).context("cannot run ssh")
 }
@@ -312,8 +326,12 @@ mod tests {
     #[test]
     fn the_editor_opens_in_the_workspace_s_directory() {
         assert_eq!(
-            editor_in("/srv/it's here"),
+            editor_in("/srv/it's here", None),
             r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lic 'exec nvim'"#
+        );
+        assert_eq!(
+            editor_in("/srv", Some("/run/user/1000/gcr/ssh")),
+            r#"cd '/srv' && { [ -n "$SSH_AUTH_SOCK" ] || export SSH_AUTH_SOCK='/run/user/1000/gcr/ssh'; } && exec "${SHELL:-sh}" -lic 'exec nvim'"#
         );
     }
 }
