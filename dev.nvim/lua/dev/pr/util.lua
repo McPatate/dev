@@ -30,6 +30,33 @@ function M.confirm(question, yes, cb)
   end)
 end
 
+--- Closes the float `win` (by `close`, else as a window) once the cursor is in a window that is
+--- no float: left behind, it stays over the text, away from the keys that close it. A float
+--- opened from it (a reply, a question) leaves it open.
+function M.transient(win, close)
+  local group = vim.api.nvim_create_augroup("dev.float." .. win, { clear = true })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        local current = vim.api.nvim_get_current_win()
+        local open = vim.api.nvim_win_is_valid(win)
+        if open and (current == win or vim.api.nvim_win_get_config(current).relative ~= "") then
+          return
+        end
+        pcall(vim.api.nvim_del_augroup_by_id, group)
+        if open then
+          if close then
+            close()
+          else
+            pcall(vim.api.nvim_win_close, win, true)
+          end
+        end
+      end)
+    end,
+  })
+end
+
 --- `path` with the home directory as `~`.
 function M.tilde(path)
   return vim.fn.fnamemodify(path, ":~")

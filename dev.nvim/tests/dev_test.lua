@@ -1522,6 +1522,42 @@ test("a pending prompt stays on screen while the paragraph above it grows and wr
   panel.open(root)
 end)
 
+test("a prompt sent while a tool call's line wraps is on screen at once, and stays", function()
+  for case, rows in pairs({ few = 3, many = 40 }) do
+    local r = base .. "/pending-tool-" .. case
+    activity.apply(r, { kind = "turn_started", mode = "raw", note = "go" }, false)
+    panel.open(r)
+    local conv = vim.fn.win_findbuf(activity.buf(r))[1]
+    local function shown()
+      vim.cmd.redraw()
+      local pos, out = vim.fn.win_screenpos(conv), {}
+      for row = pos[1], pos[1] + vim.api.nvim_win_get_height(conv) - 1 do
+        local chars = {}
+        for col = pos[2], pos[2] + vim.api.nvim_win_get_width(conv) - 1 do
+          chars[#chars + 1] = vim.fn.screenstring(row, col)
+        end
+        out[#out + 1] = table.concat(chars)
+      end
+      return table.concat(out, "\n")
+    end
+    for k = 1, vim.api.nvim_win_get_height(conv) do
+      activity.apply(r, { kind = "message", text = "line " .. k .. "\n\n" }, false)
+    end
+    local title = ("cargo test --workspace "):rep(math.ceil(rows * vim.api.nvim_win_get_width(conv) / 23))
+    activity.apply(r, { kind = "tool_call", id = "t", tool_kind = "execute", title = title, status = "pending" }, true)
+    vim.cmd.redraw()
+    activity.pend(r, "t-1", "waiting for its turn", "raw")
+    ok(shown():find("❯ waiting for its turn", 1, true), case .. ": shown at once:\n" .. shown())
+    activity.apply(r, { kind = "tool_call_update", id = "t", status = "in_progress" }, true)
+    ok(shown():find("❯ waiting for its turn", 1, true), case .. ": while it runs:\n" .. shown())
+    activity.apply(r, { kind = "tool_call_update", id = "t", status = "completed" }, true)
+    ok(shown():find("❯ waiting for its turn", 1, true), case .. ": once it is done:\n" .. shown())
+    activity.unpend(r, "t-1")
+    panel.close()
+  end
+  panel.open(root)
+end)
+
 test("the bar counts the tokens the agent streams and shows how full its context is", function()
   type_and_send("hold")
   wait(working, "turn")

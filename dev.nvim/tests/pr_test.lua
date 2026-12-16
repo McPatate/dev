@@ -949,6 +949,7 @@ test("the conversation float, and a reply", function()
   vim.api.nvim_feedkeys("r", "x", false)
   local editor_lines, win = float_lines()
   ok(win ~= nil and api.nvim_get_current_win() == win, "the editor is focused")
+  eq(false, vim.b.completion, "no completion menu over a comment")
   vim.cmd.stopinsert()
   api.nvim_buf_set_lines(0, 0, -1, false, { "Because the spec says so." })
   vim.cmd.write()
@@ -1326,6 +1327,16 @@ test("submit: what is posted, the summary, the kind, then one confirmation namin
     return notified("review posted: " .. URL .. "#pullrequestreview-1")
   end, "the URL")
   eq({}, read_fake().pending)
+  -- Nothing pending, after a review that was posted: an approval is offered at once.
+  answers["dev.pr.submit"] = { "approve" }
+  answers["dev.confirm"] = { "approve" }
+  vim.cmd("DevPRSubmit")
+  wait(function()
+    return #received(ctx12, "dev/pr/submit") == before + 2
+  end, "the approval")
+  eq({ "approve", "edit the summary", "cancel" }, last_asked("dev.pr.submit").items)
+  eq("Approve acme/widget#12?", last_asked("dev.confirm").prompt)
+  eq({ root = ctx12, event = "APPROVE", confirm = true }, received(ctx12, "dev/pr/submit")[before + 2])
 end)
 
 test("a failed submit says nothing local is lost", function()
@@ -2344,6 +2355,54 @@ test("dev/roots carries the counts of each tree: the workspace list is not asked
   end, "absent: nothing to review")
   vim.wait(100)
   eq(before, #received_any("dev/workspaces"), "no new dev/workspaces")
+end)
+
+test("over ssh, a link of the web is opened through the daemon; anything else as before", function()
+  local before = vim.ui.open
+  local plain = {}
+  vim.ui.open = function(path)
+    plain[#plain + 1] = path
+  end
+  require("dev").open_remotely()
+  vim.ui.open("https://github.com/acme/widget/pull/12")
+  vim.ui.open("/tmp/a file.png")
+  wait(function()
+    return got_any("dev/open", { url = "https://github.com/acme/widget/pull/12" })
+  end, "asked of the daemon")
+  eq({ "/tmp/a file.png" }, plain, "a file is opened here")
+  vim.ui.open = before
+end)
+
+test("a float left for a window of the editor closes; one opened from it leaves it open", function()
+  local util = require("dev.pr.util")
+  local editor_win = api.nvim_get_current_win()
+  local function float()
+    local buf = api.nvim_create_buf(false, true)
+    return api.nvim_open_win(buf, true, { relative = "editor", row = 1, col = 1, width = 10, height = 2 })
+  end
+  local first = float()
+  util.transient(first)
+  local second = float()
+  vim.wait(50)
+  ok(api.nvim_win_is_valid(first), "open under a float opened from it")
+  api.nvim_win_close(second, true)
+  api.nvim_set_current_win(first)
+  vim.wait(50)
+  ok(api.nvim_win_is_valid(first), "and back in it")
+  api.nvim_set_current_win(editor_win)
+  wait(function()
+    return not api.nvim_win_is_valid(first)
+  end, "closed once left")
+  local closed = false
+  local third = float()
+  util.transient(third, function()
+    closed = true
+    api.nvim_win_close(third, true)
+  end)
+  api.nvim_set_current_win(editor_win)
+  wait(function()
+    return closed
+  end, "by its own close")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

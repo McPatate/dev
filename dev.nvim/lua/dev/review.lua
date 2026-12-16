@@ -1945,8 +1945,11 @@ function M.list()
   end)
 end
 
+--- The float of the commit last shown.
+local commit_win
+
 --- Shows commit `o` (`git show --stat --patch`), as far as it touches `path` of `root`, in a
---- float; `q` closes it.
+--- float, in place of the one shown before; `q` or `<Esc>` closes it.
 local function show_commit(root, o, path)
   local sha = tostring(o.sha)
   vim.system({ "git", "show", "--stat", "--patch", sha, "--", path }, { cwd = root, text = true }, function(res)
@@ -1962,7 +1965,10 @@ local function show_commit(root, o, path)
       vim.bo[buf].filetype = "diff"
       local width = math.max(20, math.min(vim.o.columns - 4, 100))
       local height = math.max(1, math.min(#lines, vim.o.lines - 6))
-      api.nvim_open_win(buf, true, {
+      if commit_win and api.nvim_win_is_valid(commit_win) then
+        api.nvim_win_close(commit_win, true)
+      end
+      commit_win = api.nvim_open_win(buf, true, {
         relative = "editor",
         row = math.floor((vim.o.lines - height) / 2) - 1,
         col = math.floor((vim.o.columns - width) / 2),
@@ -1973,7 +1979,10 @@ local function show_commit(root, o, path)
         title = (" %s "):format(prefixed(sha:sub(1, 7) .. " ", o.title, width - 12)),
         title_pos = "center",
       })
-      vim.keymap.set("n", "q", "<Cmd>close<CR>", { buf = buf, nowait = true, desc = "dev: close the commit" })
+      require("dev.pr.util").transient(commit_win)
+      for _, lhs in ipairs({ "q", "<Esc>" }) do
+        vim.keymap.set("n", lhs, "<Cmd>close<CR>", { buf = buf, nowait = true, desc = "dev: close the commit" })
+      end
     end)
   end)
 end

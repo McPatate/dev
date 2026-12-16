@@ -192,6 +192,7 @@ function M.describe(node)
         api.nvim_win_close(win, true)
       end
     end
+    util.transient(win)
     local function map(lhs, fn, desc)
       vim.keymap.set("n", lhs, fn, { buf = buf, nowait = true, desc = "dev: " .. desc })
     end

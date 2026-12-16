@@ -152,6 +152,8 @@ local function make_buf(e)
   vim.bo[buf].swapfile = false
   api.nvim_buf_set_name(buf, ("dev://pr/%s/%s"):format(target.root, target.key))
   vim.bo[buf].filetype = "markdown"
+  -- A comment is prose: no completion menu over it (the convention completion plugins follow).
+  vim.b[buf].completion = false
   local function on(events, fn)
     api.nvim_create_autocmd(events, { buf = buf, callback = fn })
   end

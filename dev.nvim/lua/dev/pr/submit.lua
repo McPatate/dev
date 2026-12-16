@@ -46,7 +46,8 @@ local post
 
 --- Submits the pending review of the current context: shows what it posts, offers to edit its
 --- summary, asks which kind of review, then asks once more naming the repository and the PR;
---- only that answer sends `dev/pr/submit` with `confirm`.
+--- only that answer sends `dev/pr/submit` with `confirm`. With nothing pending there is one
+--- review to post, an approval, offered at once: as often as wanted, after a review of any kind.
 function M.submit(root)
   if not root then
     local c = require("dev.pr.context").current()
@@ -76,8 +77,12 @@ function M.submit(root)
       vim.list_extend(shown, lines)
       shown[#shown + 1] = body and "summary: " .. util.first_line(body, 80) or "no summary"
       util.notify(table.concat(shown, "\n"))
-      select({ "continue", "edit the summary", "cancel" }, "dev: " .. head, "dev.pr.submit", function(choice)
-        if choice == "edit the summary" then
+      local empty = comments + replies == 0 and not body
+      local first = empty and "approve" or "continue"
+      select({ first, "edit the summary", "cancel" }, "dev: " .. head, "dev.pr.submit", function(choice)
+        if choice == "approve" then
+          post(root, repo, number, EVENTS.Approve, true)
+        elseif choice == "edit the summary" then
           editor.open({
             root = root,
             key = "summary",
@@ -94,8 +99,7 @@ function M.submit(root)
             end,
           })
         elseif choice == "continue" then
-          local empty = comments + replies == 0 and not body
-          local kinds = empty and { "Approve", "cancel" } or { "Comment", "Approve", "Request changes", "cancel" }
+          local kinds = { "Comment", "Approve", "Request changes", "cancel" }
           select(kinds, "dev: post it as", "dev.pr.event", function(kind)
             if EVENTS[kind] then
               post(root, repo, number, EVENTS[kind])
@@ -107,8 +111,10 @@ function M.submit(root)
   end)
 end
 
-function post(root, repo, number, event)
-  util.confirm(("Post this review on %s#%d?"):format(repo, number), "post", function()
+function post(root, repo, number, event, bare)
+  local question = bare and ("Approve %s#%d?"):format(repo, number)
+    or ("Post this review on %s#%d?"):format(repo, number)
+  util.confirm(question, bare and "approve" or "post", function()
     util.notify(("posting the review on %s#%d…"):format(repo, number))
     conn.request(root, "dev/pr/submit", { root = root, event = event, confirm = true }, function(err, r)
       if err then

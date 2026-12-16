@@ -738,6 +738,11 @@ function M.show(root, threads, pending)
   }) do
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
+  util.transient(win, function()
+    if view and view.win == win then
+      M.close()
+    end
+  end)
   view = {
     root = root,
     buf = buf,
@@ -950,6 +955,7 @@ local function show_old(old, filetype)
       api.nvim_win_close(win, true)
     end
   end
+  util.transient(win)
   local function on(mode, lhs, fn, desc)
     vim.keymap.set(mode, lhs, fn, { buf = buf, nowait = true, desc = "dev: " .. desc })
   end
