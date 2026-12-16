@@ -3430,9 +3430,15 @@ local function virt_texts()
   return out
 end
 
+--- The text of the review's bar at the top of a window; nil without one, or empty.
 local function review_header()
-  local t = virt_texts()[1]
-  return t and t[2]
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local bar = vim.api.nvim_get_option_value("winbar", { scope = "local", win = win })
+    local text, found = bar:gsub("^%%#DevReviewHeader# ", "")
+    if found == 1 and text ~= "" then
+      return (text:gsub("%%%%", "%%"))
+    end
+  end
 end
 
 local review_file = root .. "/src/a.lua"
@@ -3493,9 +3499,9 @@ test("the review walks the files of the net diff, and the hunks within each", fu
   panel.open(root)
   vim.api.nvim_set_current_win(panel.input_win())
   notifications = {}
-  eq(1, review_step("DevReviewNext", "hunk 1/3 · review 1/3 · you"), "the first file, at its first hunk")
+  eq(1, review_step("DevReviewNext", "hunk 1/3 · you"), "the first file, at its first hunk")
   eq(main_win, vim.api.nvim_get_current_win(), "opened in the editor window, not the panel")
-  eq({ { 0, "hunk 1/3 · review 1/3 · you", "DevReviewHeader", "eol" } }, virt_texts(), "header on the first line")
+  eq({}, virt_texts(), "no text over the code")
   eq({ { 7, true, "l5", "DevReviewDelete" } }, virt_lines(), "the diff of the whole file")
   eq({ root = root }, received("dev/review")[1].params, "review params")
   eq({ root = root, path = "src/a.lua" }, received("dev/reviewFile")[1].params, "file params")
@@ -3504,18 +3510,18 @@ test("the review walks the files of the net diff, and the hunks within each", fu
     messages(),
     "the files it cannot show"
   )
-  eq(8, review_step("DevReviewHunk", "hunk 2/3 · review 1/3"), "deletion: on the line where the text was")
-  local red = "hunk 3/3 · review 1/3 · Claude Code"
+  eq(8, review_step("DevReviewHunk", "hunk 2/3"), "deletion: on the line where the text was")
+  local red = "hunk 3/3 · Claude Code"
   eq(11, review_step("DevReviewHunk", red), "two origins: the latest")
-  eq(1, review_step("DevReviewHunk", "hunk 1/3 · review 1/3 · you"), "round the file")
+  eq(1, review_step("DevReviewHunk", "hunk 1/3 · you"), "round the file")
   eq(11, review_step("DevReviewHunk!", red), "back")
-  eq(1, review_step("DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode"), "added file")
+  eq(1, review_step("DevReviewNext", "hunk 1/1 · OpenCode"), "added file")
   eq(root .. "/src/c.lua", vim.api.nvim_buf_get_name(0), "c.lua")
   eq("lua", vim.bo.filetype, "file type detected")
   notifications = {}
-  review_step("DevReviewHunk", "hunk 1/1 · review 2/3 · OpenCode")
+  review_step("DevReviewHunk", "hunk 1/1 · OpenCode")
   eq({ "dev: review: the only hunk of this file" }, messages(), "said so")
-  eq(1, review_step("DevReviewNext", "hunk 1/1 · review 3/3"), "deleted file")
+  eq(1, review_step("DevReviewNext", "hunk 1/1"), "deleted file")
   eq(root .. "/src/d.lua", vim.api.nvim_buf_get_name(0), "d.lua")
   eq(main_win, vim.api.nvim_get_current_win(), "same editor window")
 
@@ -3523,24 +3529,29 @@ test("the review walks the files of the net diff, and the hunks within each", fu
   vim.cmd("DevReviewNext")
   eq({ "dev: review: end of the files (3 left)" }, messages(), "end of the list")
   eq(nil, review_header(), "header gone")
-  eq(1, review_step("DevReviewNext", "hunk 1/3 · review 1/3 · you"), "then the first again")
+  eq(1, review_step("DevReviewNext", "hunk 1/3 · you"), "then the first again")
   eq(buf, vim.api.nvim_get_current_buf(), "a.lua")
-  review_step("2DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode")
-  review_step("9DevReviewNext", "hunk 1/1 · review 3/3")
-  review_step("DevReviewPrev", "hunk 1/1 · review 2/3 · OpenCode")
+  review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
+  review_step("9DevReviewNext", "hunk 1/1")
+  review_step("DevReviewPrev", "hunk 1/1 · OpenCode")
   eq(1, #received("dev/review"), "fetched once")
 
   -- Lines 1-3 back as they were: that hunk is gone, the hunks of the file are numbered again.
-  review_step("1DevReviewNext", "hunk 1/3 · review 1/3 · you")
+  review_step("1DevReviewNext", "hunk 1/3 · you")
   vim.api.nvim_buf_set_lines(buf, 0, 3, false, {})
-  eq(5, review_step("DevReviewHunk", "hunk 1/2 · review 1/3"), "renumbered")
+  eq(5, review_step("DevReviewHunk", "hunk 1/2"), "renumbered")
   vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "x1", "top1", "top2" })
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
   eq(nil, review_header(), "header gone when the cursor leaves the hunk")
-  review_step("2DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode")
+  local function bar()
+    return vim.api.nvim_get_option_value("winbar", { scope = "local", win = main_win })
+  end
+  eq("%#DevReviewHeader# ", bar(), "its bar stays, empty: the text under it does not move")
+  review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
   vim.api.nvim_win_set_buf(main_win, buf)
   eq(nil, review_header(), "header gone when the buffer is left")
+  eq("", bar(), "and its bar with it")
   ok(#vim.fn.readfile(root .. "/src/c.lua") == 2, "nothing written")
 end)
 
@@ -3560,7 +3571,7 @@ test("the review tree opens with the walk without the cursor, stays closed once 
   vim.api.nvim_set_current_win(main_win)
   review.restart()
   eq(nil, tree_win(), "closed before the walk")
-  review_step("DevReviewNext", "hunk 1/3 · review 1/3 · you")
+  review_step("DevReviewNext", "hunk 1/3 · you")
   local w = tree_win()
   ok(w, "the first <leader>n opens it")
   eq(main_win, vim.api.nvim_get_current_win(), "the cursor stays in the file")
@@ -3570,7 +3581,7 @@ test("the review tree opens with the walk without the cursor, stays closed once 
   end, "the walk in it")
   vim.api.nvim_win_close(w, true)
   vim.wait(20)
-  review_step("DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode")
+  review_step("DevReviewNext", "hunk 1/1 · OpenCode")
   eq(nil, tree_win(), "closed by the user: the walk leaves it closed")
   vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
   w = tree_win()
@@ -3579,7 +3590,7 @@ test("the review tree opens with the walk without the cursor, stays closed once 
   vim.api.nvim_set_current_win(main_win)
   vim.api.nvim_feedkeys(vim.keycode("\\af"), "x", false)
   eq(nil, tree_win(), "<leader>af closes it")
-  review_step("DevReviewPrev", "hunk 1/3 · review 1/3 · you")
+  review_step("DevReviewPrev", "hunk 1/3 · you")
   eq(nil, tree_win(), "toggled closed: stays closed")
 
   -- Landing on a file from the list opens it too, in a new session.
@@ -3589,7 +3600,7 @@ test("the review tree opens with the walk without the cursor, stays closed once 
   selects.review = 2
   vim.cmd("DevReviewList")
   wait(function()
-    return review_header() == "hunk 1/1 · review 2/3 · OpenCode"
+    return review_header() == "hunk 1/1 · OpenCode"
   end, "the file picked")
   ok(tree_win(), "opened by the list")
   eq(main_win, vim.api.nvim_get_current_win(), "the cursor in the file")
@@ -3696,7 +3707,7 @@ test("a PR of a stack whose review checkout was made before the editor started i
 end)
 
 test("the inline diff of a hunk, or of the whole file, toggles", function()
-  review_step("1DevReviewNext", "hunk 1/3 · review 1/3 · you")
+  review_step("1DevReviewNext", "hunk 1/3 · you")
   local buf = vim.api.nvim_get_current_buf()
   local function diff()
     local lines, added = virt_lines("DevReviewDelete"), {}
@@ -3728,7 +3739,7 @@ test("the inline diff of a hunk, or of the whole file, toggles", function()
   vim.api.nvim_win_set_cursor(0, { 12, 0 })
   vim.cmd("DevReviewDiff")
   eq({ {}, { { 10, add }, { 11, add } } }, diff(), "added lines highlighted")
-  review_step("DevReviewHunk", "hunk 1/3 · review 1/3 · you")
+  review_step("DevReviewHunk", "hunk 1/3 · you")
   eq({ {}, {} }, diff(), "moving on drops it")
   vim.cmd("DevReviewDiff!")
   eq(whole, diff(), "the whole file again")
@@ -3945,7 +3956,7 @@ test("<leader>al lists the files by number and goes to the one picked", function
   selects.review = 2
   vim.cmd("DevReviewList")
   wait(function()
-    return review_header() == "hunk 1/1 · review 2/3 · OpenCode"
+    return review_header() == "hunk 1/1 · OpenCode"
   end, "picked")
   eq({
     "  1  src/a.lua  +5 -1  3 hunks  you, Claude Code",
@@ -3974,16 +3985,16 @@ test("<leader>aj puts the cursor on the edit that made the hunk, then on that of
   eq("✓ edit  fix the red line", prompt_line(), "and round again")
   notifications = {}
   vim.api.nvim_set_current_win(main_win)
-  review_step("1DevReviewNext", "hunk 1/3 · review 1/3 · you")
+  review_step("1DevReviewNext", "hunk 1/3 · you")
   vim.api.nvim_feedkeys(vim.keycode("\\aj"), "x", false)
   eq({ "dev: review: this change is your own edit" }, messages(), "the user's own")
   eq(main_win, vim.api.nvim_get_current_win(), "stays")
   notifications = {}
-  review_step("2DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode")
+  review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
   vim.cmd("DevReviewOrigin")
   eq({ "dev: review: turn 99 is no longer in the transcript" }, messages(), "a turn the transcript lost")
   notifications = {}
-  review_step("DevReviewNext", "hunk 1/1 · review 3/3")
+  review_step("DevReviewNext", "hunk 1/1")
   vim.cmd("DevReviewOrigin")
   eq({ "dev: review: no known origin for this change" }, messages(), "a deleted file")
 end)
@@ -4012,7 +4023,7 @@ test("the bar and the statusline say how many files wait, and where the walk is"
   end, "the files back")
   vim.cmd("DevReviewRestart")
   show(review_file)
-  review_step("2DevReviewNext", "hunk 1/1 · review 2/3 · OpenCode")
+  review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
   eq("OpenCode idle · review 2/3", dev.status(), "walking")
   ok(input_bar():find("  review 2/3", 1, true), "walking in the bar: " .. input_bar())
   vim.cmd.edit(root .. "/src/d.lua")
@@ -4050,7 +4061,7 @@ test("<leader>aY approves the hunk under the cursor or the selection, <leader>ay
       files = { { path = "src/a.lua", content = "l1\nl2\nl3\nl4\nl6\nl7\nl8\nl9\nl10\n" } },
     },
   }, approvals(), "before with that hunk applied")
-  eq("hunk 2/2 · review 1/3 · Claude Code", review_header(), "then the next hunk of the file")
+  eq("hunk 2/2 · Claude Code", review_header(), "then the next hunk of the file")
   eq({ 11, 0 }, vim.api.nvim_win_get_cursor(0), "cursor on it")
   wait(function()
     return dev_client.states[root].review == 7
@@ -4063,7 +4074,7 @@ test("<leader>aY approves the hunk under the cursor or the selection, <leader>ay
   eq({ path = "src/a.lua", content = text }, approvals()[2].files[1], "the hunks of the selection")
   eq("n", vim.api.nvim_get_mode().mode, "visual mode ended")
   wait(function()
-    return review_header() == "hunk 1/1 · review 2/3 · OpenCode"
+    return review_header() == "hunk 1/1 · OpenCode"
   end, "the file done: the next one")
   eq(root .. "/src/c.lua", vim.api.nvim_buf_get_name(0), "c.lua")
 
@@ -4073,7 +4084,7 @@ test("<leader>aY approves the hunk under the cursor or the selection, <leader>ay
   end, "file approved")
   eq({ { path = "src/c.lua", content = "c1\nc2\n" } }, approvals()[3].files, "the file's text")
   wait(function()
-    return review_header() == "hunk 1/1 · review 3/3"
+    return review_header() == "hunk 1/1"
   end, "the next file")
   notifications = {}
   vim.cmd("DevReviewApprove")
@@ -4282,7 +4293,7 @@ test("an edit made while several sessions' turns ran names them all", function()
       lines = { { start = 2, count = 1, origin = 0 } },
     },
   }, e_file, after)
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/1 · one of: oak, main")
+  review_step("1DevReviewNext", "hunk 1/1 · one of: oak, main")
   notifications = {}
   vim.cmd("DevReviewOrigin")
   eq({ "dev: review: made while several turns ran, by one of: oak, main" }, messages(), "no transcript to go to")
@@ -4303,7 +4314,7 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
     },
   }
   new_review(files, e_file, first)
-  eq(2, review_step("1DevReviewNext", "hunk 1/1 · review 1/1 · Claude Code"), "fetched with the review")
+  eq(2, review_step("1DevReviewNext", "hunk 1/1 · Claude Code"), "fetched with the review")
   local buf = vim.api.nvim_get_current_buf()
 
   -- The same turn goes on: a new hunk, its last line by a subagent.
@@ -4316,11 +4327,11 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
   eq("E5b", vim.api.nvim_buf_get_lines(buf, 5, 6, false)[1], "buffer reloaded")
   ok(not vim.bo[buf].modified, "not modified")
   local asked = requests("src/e.lua")
-  local by_bison = "hunk 2/2 · review 1/1 · lucky-bison · map the review code"
+  local by_bison = "hunk 2/2 · lucky-bison · map the review code"
   eq(5, review_step("DevReviewHunk", by_bison), "the new hunk: the latest origin, a subagent")
   eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "that file, in a fresh snapshot")
   eq(true, received("dev/reviewFile")[#received("dev/reviewFile")].params.fresh, "fresh")
-  review_step("DevReviewHunk!", "hunk 1/2 · review 1/1 · Claude Code")
+  review_step("DevReviewHunk!", "hunk 1/2 · Claude Code")
   review_step("DevReviewHunk", by_bison)
   eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "once for this text")
   local agent_call = { kind = "tool_call", id = "task-1", tool_name = "Agent", title = "map the review code" }
@@ -4335,8 +4346,8 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
 
   -- The user's own typing is not on disk: nothing to ask.
   vim.api.nvim_buf_set_lines(buf, 3, 3, false, { "mine" })
-  review_step("1DevReviewNext", "hunk 1/3 · review 1/1 · Claude Code")
-  review_step("DevReviewHunk", "hunk 2/3 · review 1/1")
+  review_step("1DevReviewNext", "hunk 1/3 · Claude Code")
+  review_step("DevReviewHunk", "hunk 2/3")
   eq({ asked[1], asked[2] + 1 }, requests("src/e.lua"), "not for a modified buffer")
   vim.cmd("silent edit!")
 
@@ -4351,7 +4362,7 @@ test("a hunk the agent made after the review was fetched gets its origin, the la
   selects.review = 1
   vim.cmd("DevReviewList")
   wait(function()
-    return review_header() == "hunk 1/3 · review 1/1 · lucky-bison · map the review code"
+    return review_header() == "hunk 1/3 · lucky-bison · map the review code"
   end, "picked")
   eq({ "  1  src/e.lua  +4 -2  3 hunks  lucky-bison, Claude Code" }, selects.review_shown, "items")
   eq({ asked[1], asked[2] + 2 }, requests("src/e.lua"), "asked once more")
@@ -4376,12 +4387,12 @@ test("files keep their numbers while walking: approved, reverted and new ones", 
     return root .. ("/src/f%d.lua"):format(i)
   end
   new_review(files, f(1), "a\nB\n")
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/3 · Claude Code")
-  review_step("DevReviewNext", "hunk 1/1 · review 2/3 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/1 · Claude Code")
+  review_step("DevReviewNext", "hunk 1/1 · Claude Code")
   local lists = #received("dev/review")
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
   wait(function()
-    return review_header() == "hunk 1/1 · review 3/3 · Claude Code"
+    return review_header() == "hunk 1/1 · Claude Code"
   end, "approved: the next file")
   -- The files the approval fetches again are those before the edits below.
   wait(function()
@@ -4426,12 +4437,12 @@ test("files keep their numbers while walking: approved, reverted and new ones", 
     return review_header() == "review 1/5 · no longer changed"
   end, "a done one: its place")
   eq(f(1), vim.api.nvim_buf_get_name(0), "f1")
-  review_step("DevReviewNext", "hunk 1/1 · review 3/5 · Claude Code")
-  review_step("DevReviewNext", "hunk 1/1 · review 4/5 · lucky-bison · map the review code")
+  review_step("DevReviewNext", "hunk 1/1 · Claude Code")
+  review_step("DevReviewNext", "hunk 1/1 · lucky-bison · map the review code")
   eq("OpenCode idle · review 4/5 · 1 new", dev.status(), "one new left unseen")
 
   vim.cmd("DevReviewRestart")
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/3 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/1 · Claude Code")
   eq(f(2), vim.api.nvim_buf_get_name(0), "numbered again from the files as they are")
   set_review(0)
 end)
@@ -4488,7 +4499,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
   vim.api.nvim_win_set_cursor(win, { 6, 0 })
   vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   wait(function()
-    return review_header() == "hunk 1/1 · review 3/3 · Claude Code"
+    return review_header() == "hunk 1/1 · Claude Code"
   end, "<CR> goes to the file")
   ok(vim.api.nvim_get_current_win() ~= win, "in an editor window")
   eq(root .. "/top.lua", vim.api.nvim_buf_get_name(0), "that file")
@@ -4501,7 +4512,7 @@ test("the review tree lists the walk's files as a tree, follows the walk, leaves
     end
   end
   eq("   ○ 3 top.lua", marked(), "the current file marked")
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/3 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/1 · Claude Code")
   eq("     ○ 1 f1.lua", marked(), "the tree follows the walk")
   eq(5, vim.api.nvim_win_get_cursor(win)[1], "its cursor too")
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
@@ -4561,7 +4572,7 @@ test("hunks start where git's do, that the daemon attributes", function()
       lines = { { start = 2, count = 1, origin = 0 } },
     },
   }, e_file, after)
-  eq(2, review_step("1DevReviewNext", "hunk 1/1 · review 1/1 · Claude Code"), "git's line")
+  eq(2, review_step("1DevReviewNext", "hunk 1/1 · Claude Code"), "git's line")
 end)
 
 test("the count after approvals is the last one's, whatever order their answers come in", function()
@@ -4748,7 +4759,7 @@ test("the inline diffs of a file reloaded shorter while hidden are computed agai
   set_review(0)
 end)
 
-test("a subagent's task in the header is cut to what fits after the code, at most 60 cells", function()
+test("a subagent's task in the header is cut to what fits in the bar, at most 60 cells", function()
   vim.api.nvim_set_current_win(main_win)
   vim.cmd("only")
   local task = ("a long task that goes on "):rep(6)
@@ -4763,20 +4774,19 @@ test("a subagent's task in the header is cut to what fits after the code, at mos
       lines = { { start = 2, count = 1, origin = 0 } },
     },
   }, e_file, text)
-  local prefix = "hunk 1/1 · review 1/1 · lucky-bison · "
+  local prefix = "hunk 1/1 · lucky-bison · "
   local function task_shown()
     local header = review_header()
     ok(vim.startswith(header, prefix), "header: " .. header)
     return header:sub(#prefix + 1)
   end
   vim.cmd("1DevReviewNext")
-  local info = vim.fn.getwininfo(main_win)[1]
-  local room = info.width - info.textoff - 10 - 1 - vim.api.nvim_strwidth(prefix)
+  local room = vim.api.nvim_win_get_width(main_win) - 2 - vim.api.nvim_strwidth(prefix)
   ok(room > 20 and room < 60, "a window where it matters: " .. room)
-  eq(room, vim.api.nvim_strwidth(task_shown()), "fits after the code")
+  eq(room, vim.api.nvim_strwidth(task_shown()), "fits in the bar")
   ok(vim.endswith(task_shown(), "…"), "cut: " .. task_shown())
   vim.cmd("vsplit")
-  vim.cmd("vertical resize 50")
+  vim.cmd("vertical resize 40")
   vim.cmd("1DevReviewNext")
   eq(20, vim.api.nvim_strwidth(task_shown()), "no shorter than 20 cells")
   vim.cmd("close")
@@ -4880,7 +4890,7 @@ test("the review list is fzf-lua's when it is installed, the file previewed at t
   wait(function()
     return review_header() ~= nil
   end, "jump")
-  eq("hunk 1/2 · review 1/1 · Claude Code", review_header(), "picked")
+  eq("hunk 1/2 · Claude Code", review_header(), "picked")
   eq(main_win, vim.api.nvim_get_current_win(), "in the editor window")
   eq({ 2, 0 }, vim.api.nvim_win_get_cursor(0), "on its first hunk")
   vim.wait(50)
@@ -4924,9 +4934,9 @@ test("a jump fetches the file it goes to and the few after it, not every file fi
   local ahead = review.AHEAD
   review.AHEAD = 1
   review.restart()
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/4 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/1 · Claude Code")
   eq({ "src/g1.lua", "src/g2.lua" }, vim.list_slice(asked(), before + 1), "that file, then one ahead")
-  review_step("DevReviewNext", "hunk 1/1 · review 2/4 · Claude Code")
+  review_step("DevReviewNext", "hunk 1/1 · Claude Code")
   wait(function()
     return #asked() == before + 3
   end, "the next one ahead")
@@ -4937,10 +4947,10 @@ end)
 test("the first <leader>n of a walk goes to file 1, wherever the cursor is", function()
   review.restart()
   vim.cmd.edit(root .. "/src/g3.lua")
-  review_step("DevReviewNext", "hunk 1/1 · review 1/4 · Claude Code")
+  review_step("DevReviewNext", "hunk 1/1 · Claude Code")
   eq(root .. "/src/g1.lua", vim.api.nvim_buf_get_name(0), "file 1")
   vim.cmd.edit(root .. "/src/g3.lua")
-  review_step("DevReviewNext", "hunk 1/1 · review 4/4 · Claude Code")
+  review_step("DevReviewNext", "hunk 1/1 · Claude Code")
   eq(root .. "/src/g4.lua", vim.api.nvim_buf_get_name(0), "once walking, the next file")
   set_review(0)
 end)
@@ -5044,7 +5054,7 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
   -- A new editor session for the tree: it opens with the GitHub walk too.
   require("dev.tree").close()
   package.loaded["dev.tree"] = nil
-  review_step("DevReviewNext", "hunk 1/2 · PR #12 · 1/2 · a1b2c3d fix the parser")
+  review_step("DevReviewNext", "hunk 1/2 · a1b2c3d fix the parser")
   eq(p1, vim.api.nvim_buf_get_name(0), "the PR's first file")
   wait(function()
     return active_line() == " ▾ ● #12 · 0 of 2 viewed"
@@ -5065,7 +5075,7 @@ test("in a PR context the keys walk the agent's changes when it has some, else t
   }
   set_review(2, 1)
   new_review(changes, e_file, after)
-  review_step("1DevReviewNext", "hunk 1/2 · review 1/1 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/2 · Claude Code")
   wait(function()
     return active_line() == " ▾ ● proj · 1 file left"
   end, "the tree follows: " .. tostring(active_line()))
@@ -5127,7 +5137,7 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
       lines = { { start = 2, count = 1, origin = 0 }, { start = 6, count = 1, origin = 0 } },
     },
   }, e_file, after)
-  review_step("1DevReviewNext", "hunk 1/2 · review 1/1 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/2 · Claude Code")
 
   vim.fn.writefile({ "p1", "P2", "p3", "p4", "P5" }, p1)
   vim.fn.writefile({ "n1", "n2" }, p2)
@@ -5152,12 +5162,12 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
   assert(client():request_sync("test/pr", { number = 12, files = files }, 2000))
   pick("pr")
   local pr_reviews = #received("dev/pr/review")
-  review_step("1DevReviewNext", "hunk 1/2 · PR #12 · 1/2 · a1b2c3d fix the parser")
+  review_step("1DevReviewNext", "hunk 1/2 · a1b2c3d fix the parser")
   eq(p1, vim.api.nvim_buf_get_name(0), "p1")
   eq(pr_reviews, #received("dev/pr/review"), "the list asked when switching, once")
   eq({ root = root, path = "src/p1.lua" }, received("dev/pr/reviewFile")[1].params, "file params")
   eq("OpenCode idle · PR #12 · 1/2", dev.status(), "where the walk is")
-  review_step("DevReviewHunk", "hunk 2/2 · PR #12 · 1/2 · you")
+  review_step("DevReviewHunk", "hunk 2/2 · you")
   notifications = {}
   vim.api.nvim_feedkeys(vim.keycode("\\aj"), "x", false)
   eq({ "dev: PR #12: this change is not committed" }, messages(), "the user's own")
@@ -5165,7 +5175,7 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
   -- Viewed: the next file.
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
   wait(function()
-    return review_header() == "hunk 1/1 · PR #12 · 2/2 · 9f8e7d6 add the feature"
+    return review_header() == "hunk 1/1 · 9f8e7d6 add the feature"
   end, "viewed: the next file")
   local viewed = received("dev/pr/approve")
   eq(
@@ -5219,7 +5229,7 @@ test("in a PR context the GitHub walk is a second walk: its own numbers, commits
   eq(nil, review_header(), "the PR's header gone")
   vim.cmd.edit(e_file)
   eq("OpenCode idle · review 1/1", dev.status(), "the changes' walk")
-  review_step("DevReviewHunk", "hunk 2/2 · review 1/1 · Claude Code")
+  review_step("DevReviewHunk", "hunk 2/2 · Claude Code")
   pick("pr")
   vim.cmd.edit(p2)
   eq("OpenCode idle · PR #12 · 2/2", dev.status(), "the PR's walk, where it was")
@@ -5363,7 +5373,7 @@ test("the review tree approves the files of a line or a selection, and takes an 
     return shown()[row("t1.lua")]:find("○", 1, true) ~= nil
   end, "waiting again, under its number: " .. vim.inspect(shown()))
   -- From a walk: <leader>ax on the file.
-  review_step("1DevReviewNext", "hunk 1/1 · review 1/3 · Claude Code")
+  review_step("1DevReviewNext", "hunk 1/1 · Claude Code")
   vim.api.nvim_feedkeys(vim.keycode("\\ay"), "x", false)
   wait(function()
     return #received("dev/approve") == approvals + 2

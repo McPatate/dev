@@ -48,12 +48,15 @@ local pr_left = {}
 --- The root of the review in use in each workspace, by home: a tree's, or a review checkout's.
 local active = {}
 
---- The header shown by the last jump: `{ buf, row, text, autocmds }`; the inline diffs:
+--- The header shown by the last jump, in the bar at the top of its window: `{ buf, row, win, text,
+--- autocmds, quiet? }`, `quiet` once the cursor left what it tells of: the bar stays, empty, for
+--- the text under it not to move; the window that has the bar; the inline diffs:
 --- `{ buf, entry, anchor, above, lines, rows, mark, tick }[]`, `mark` following the hunk's place
 --- in `diff_ns` and `tick` the buffer's when they were made; the buffers whose every hunk shows
 --- its diff, as keys (`true`, or `"walk"` when the walk asked for it); the buffers they were
 --- drawn in.
 local header
+local barred
 local diffs, every = {}, {}
 local drawn = {}
 local diff_ns = api.nvim_create_namespace("dev.review.diff")
@@ -203,13 +206,15 @@ local function draw()
     end
   end
   drawn = {}
-  if header and api.nvim_buf_is_valid(header.buf) then
-    api.nvim_buf_set_extmark(header.buf, ns, header.row - 1, 0, {
-      virt_text = { { header.text, "DevReviewHeader" } },
-      virt_text_pos = "eol",
-      strict = false,
-    })
-    drawn[header.buf] = true
+  local win = header and api.nvim_win_is_valid(header.win) and header.win or nil
+  if barred and barred ~= win and api.nvim_win_is_valid(barred) then
+    pcall(api.nvim_set_option_value, "winbar", "", { scope = "local", win = barred })
+  end
+  barred = win
+  if win then
+    local text = header.quiet and "" or header.text:gsub("%%", "%%%%")
+    -- Refused by a window too low for a bar.
+    pcall(api.nvim_set_option_value, "winbar", "%#DevReviewHeader# " .. text, { scope = "local", win = win })
   end
   -- `strict = false`: a buffer can have lost lines (reloaded after an edit) since its diff was computed.
   for _, d in ipairs(diffs) do
@@ -259,6 +264,14 @@ local function reveal(s)
   end
   if top ~= first then
     vim.fn.winrestview({ topline = top })
+  end
+end
+
+--- Empties the header's bar, which stays: the cursor left what it tells of.
+local function hush_header()
+  if header and not header.quiet then
+    header.quiet = true
+    draw()
   end
 end
 
@@ -746,21 +759,12 @@ local function position()
   return p.fi, start
 end
 
---- The header of entry `e` at the end of line `row` of window `win`, `hunk 2/5 · review 3/12 ·
---- <origin>` (`PR #12 · 3/12 · ...` for a PR): the task or subject of its origin cut to what
---- fits after the code there.
-local function header_text(e, win, row)
-  local slot = review.walk and review.walk.by_path[e.file.path]
+--- The header of entry `e` for the bar of window `win`, `hunk 2/5 · <origin>`: the task or
+--- subject of its origin cut to what fits in the bar. Where the walk is among the files is not
+--- said again: the bar of the panel and the status line tell it.
+local function header_text(e, win)
   local text = ("hunk %d/%d"):format(e.k, #e.file.hunks)
-  if slot then
-    text = ("%s · %s"):format(text, place(review, slot.n))
-  end
-  local info = vim.fn.getwininfo(win)[1]
-  local line = api.nvim_buf_get_lines(api.nvim_win_get_buf(win), row - 1, row, false)[1] or ""
-  local code = api.nvim_win_call(win, function()
-    return vim.fn.strdisplaywidth(line)
-  end)
-  local label = entry_label(e, info.width - info.textoff - code - 1 - api.nvim_strwidth(text .. " · "))
+  local label = entry_label(e, api.nvim_win_get_width(win) - 2 - api.nvim_strwidth(text .. " · "))
   return label and text .. " · " .. label or text
 end
 
@@ -873,11 +877,12 @@ local function jump(i)
     callback = function()
       local row = api.nvim_win_get_cursor(0)[1]
       if row < first or row > last then
-        clear_header()
+        hush_header()
       end
     end,
   })
-  autocmds[2] = api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { buf = buf, callback = clear_header })
+  autocmds[2] = api.nvim_create_autocmd("WinLeave", { buf = buf, callback = hush_header })
+  autocmds[3] = api.nvim_create_autocmd({ "BufLeave", "BufWinLeave" }, { buf = buf, callback = clear_header })
   header =
     { buf = buf, row = anchor, win = win, file = e.file, text = header_text(e, win, anchor), autocmds = autocmds }
   draw()
@@ -1036,11 +1041,12 @@ local function arrive(slot, dir)
     buf = buf,
     callback = function()
       if api.nvim_win_get_cursor(0)[1] ~= 1 then
-        clear_header()
+        hush_header()
       end
     end,
   })
-  autocmds[2] = api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { buf = buf, callback = clear_header })
+  autocmds[2] = api.nvim_create_autocmd("WinLeave", { buf = buf, callback = hush_header })
+  autocmds[3] = api.nvim_create_autocmd({ "BufLeave", "BufWinLeave" }, { buf = buf, callback = clear_header })
   header = { buf = buf, row = 1, win = win, text = text, autocmds = autocmds }
   draw()
   redraw_indicator()
@@ -1499,7 +1505,7 @@ end
 
 --- Writes the header again if it is that of a hunk of `f`, whose origins changed.
 function relabel(f)
-  if not (header and header.file == f and api.nvim_win_is_valid(header.win)) then
+  if not (header and not header.quiet and header.file == f and api.nvim_win_is_valid(header.win)) then
     return
   end
   local e = current_entry()
