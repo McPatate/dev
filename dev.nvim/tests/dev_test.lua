@@ -3548,6 +3548,20 @@ test("the review walks the files of the net diff, and the hunks within each", fu
     return vim.api.nvim_get_option_value("winbar", { scope = "local", win = main_win })
   end
   eq("%#DevReviewHeader# ", bar(), "its bar stays, empty: the text under it does not move")
+  -- Back on a line of a hunk, by the cursor alone: its header shows again, no command asked.
+  vim.cmd("DevReviewHunk")
+  vim.wait(2000, function()
+    return review_header() ~= nil
+  end, 10)
+  local shown, back = review_header(), vim.api.nvim_win_get_cursor(0)[1]
+  ok(shown and shown:match("^hunk %d/%d"), "at a hunk: " .. tostring(shown))
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
+  local other = review_header()
+  ok(other and other:match("^hunk %d/%d") and other ~= shown, "on another hunk, its header: " .. tostring(other))
+  vim.api.nvim_win_set_cursor(0, { back, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
+  eq(shown, review_header(), "the header of the hunk the cursor is on")
   review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
   vim.api.nvim_win_set_buf(main_win, buf)
   eq(nil, review_header(), "header gone when the buffer is left")

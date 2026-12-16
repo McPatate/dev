@@ -883,8 +883,15 @@ local function jump(i)
   })
   autocmds[2] = api.nvim_create_autocmd("WinLeave", { buf = buf, callback = hush_header })
   autocmds[3] = api.nvim_create_autocmd({ "BufLeave", "BufWinLeave" }, { buf = buf, callback = clear_header })
-  header =
-    { buf = buf, row = anchor, win = win, file = e.file, text = header_text(e, win, anchor), autocmds = autocmds }
+  header = {
+    buf = buf,
+    row = anchor,
+    win = win,
+    file = e.file,
+    k = e.k,
+    text = header_text(e, win, anchor),
+    autocmds = autocmds,
+  }
   draw()
   for _, d in ipairs(diffs) do
     if d.entry.file == e.file and d.entry.start == e.start then
@@ -2186,8 +2193,54 @@ end
 --- Reports saves of files under a root whose turn is running to the daemon (`dev/saved`), so
 --- that it can tell the user's edits from the agent's, and fetches a loaded review again after
 --- a save. Never fails a save.
+--- Shows the header of the hunk of the review in use the cursor is on, as a jump to it does;
+--- on every move of the cursor, so what it costs in a buffer that is no file of the review is
+--- one lookup.
+function M.cursor_moved()
+  local buf = api.nvim_get_current_buf()
+  local path = review and review.files and inside(review, buf)
+  local f = path and file_of(review, path)
+  if not (f and f.before) then
+    return
+  end
+  if f.buf ~= buf or f.tick ~= api.nvim_buf_get_changedtick(buf) or not f.hunks then
+    entries_of(review)
+  end
+  local win = api.nvim_get_current_win()
+  local row, count = api.nvim_win_get_cursor(win)[1], api.nvim_buf_line_count(buf)
+  for k, h in ipairs(f.hunks or {}) do
+    local first, last, anchor = span(h, count)
+    if row >= first and row <= last then
+      if header and header.win == win and header.file == f and header.k == k and not header.quiet then
+        return
+      end
+      clear_header()
+      header = {
+        buf = buf,
+        row = anchor,
+        win = win,
+        file = f,
+        k = k,
+        text = header_text({ file = f, hunk = h, k = k }, win),
+        autocmds = {
+          api.nvim_create_autocmd("WinLeave", { buf = buf, callback = hush_header }),
+          api.nvim_create_autocmd({ "BufLeave", "BufWinLeave" }, { buf = buf, callback = clear_header }),
+        },
+      }
+      return draw()
+    end
+  end
+  if header and header.buf == buf and header.file then
+    hush_header()
+  end
+end
+
 function M.setup(group)
   local entered
+  api.nvim_create_autocmd("CursorMoved", {
+    group = group,
+    callback = M.cursor_moved,
+  })
   api.nvim_create_autocmd("BufEnter", {
     group = group,
     callback = function(ev)
