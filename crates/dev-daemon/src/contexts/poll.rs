@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,8 @@ pub struct GitHub {
     watched: Mutex<HashMap<PathBuf, Watched>>,
     list_wake: Notify,
     context_wake: Notify,
+    /// Asked to check the contexts' PRs before they are due.
+    context_now: AtomicBool,
     /// One fetch of the list at a time.
     fetching: tokio::sync::Mutex<()>,
     list_every: Duration,
@@ -111,6 +114,7 @@ impl GitHub {
             watched: Mutex::default(),
             list_wake: Notify::new(),
             context_wake: Notify::new(),
+            context_now: AtomicBool::new(false),
             fetching: tokio::sync::Mutex::const_new(()),
             list_every: every("DEV_PRS_POLL_SECS", 300),
             context_every: every("DEV_PR_POLL_SECS", 60),
@@ -148,7 +152,8 @@ impl GitHub {
 }
 
 /// `dev/prs`: the user's open PRs across GitHub, as last fetched unless
-/// `refresh` or never fetched; `conn` hears of changes from then on.
+/// `refresh` or never fetched; `conn` hears of changes from then on. With
+/// `refresh`, the PRs of the contexts are checked now too, not when due.
 pub async fn prs(
     daemon: &Daemon,
     conn: u64,
@@ -156,6 +161,10 @@ pub async fn prs(
     refresh: bool,
 ) -> Result<Value, RpcError> {
     daemon.github.watch(conn, outbox);
+    if refresh {
+        daemon.github.context_now.store(true, Ordering::Relaxed);
+        daemon.github.context_wake.notify_one();
+    }
     if !refresh && let Some(result) = decorated(daemon) {
         return Ok(result);
     }
@@ -402,9 +411,13 @@ fn subscribed(daemon: &Daemon) -> Vec<(Arc<Root>, Context)> {
     found
 }
 
+/// The least time between two checks of the contexts' PRs that were asked for.
+const ASKED_EVERY: Duration = Duration::from_secs(5);
+
 async fn poll_contexts(daemon: &Daemon) {
     let github = &daemon.github;
     let mut due: Option<Instant> = None;
+    let mut checked: Option<Instant> = None;
     loop {
         if subscribed(daemon).is_empty() {
             due = None;
@@ -413,13 +426,19 @@ async fn poll_contexts(daemon: &Daemon) {
         }
         let at = *due.get_or_insert_with(|| Instant::now() + github.context_every);
         tokio::select! {
-            () = tokio::time::sleep_until(at.into()) => {
-                due = None;
-                for (root, context) in subscribed(daemon) {
-                    check(daemon, &root, &context).await;
+            () = tokio::time::sleep_until(at.into()) => {}
+            () = github.context_wake.notified() => {
+                // Asked again and again, GitHub is not: once in a while.
+                let asked = github.context_now.swap(false, Ordering::Relaxed);
+                if !asked || checked.is_some_and(|at| at.elapsed() < ASKED_EVERY) {
+                    continue;
                 }
             }
-            () = github.context_wake.notified() => {}
+        }
+        due = None;
+        checked = Some(Instant::now());
+        for (root, context) in subscribed(daemon) {
+            check(daemon, &root, &context).await;
         }
     }
 }

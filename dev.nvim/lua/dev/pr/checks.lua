@@ -54,13 +54,21 @@ function M.fetch(node)
   end
   local s = known[node.key] or {}
   known[node.key] = s
+  -- Asked while an answer is on its way, which may be older than the question: asked after it.
   if s.loading then
+    s.again = true
     return
   end
   s.loading = true
   local root, params = target(node)
   conn.request(root, "dev/pr/checks", params, function(err, res)
     s.loading, s.at = false, vim.uv.now()
+    if s.again then
+      s.again = nil
+      vim.schedule(function()
+        M.fetch(node)
+      end)
+    end
     if err or not res then
       s.error = err and err.message or "no answer"
       return
@@ -95,7 +103,7 @@ function M.want(node)
   local s = known[node.key]
   local every = s and s.counts and s.counts.running > 0 and M.EVERY or M.IDLE
   local stale = s and s.at and vim.uv.now() - s.at >= every
-  if not s or stale then
+  if not s or (stale and not s.loading) then
     M.fetch(node)
   end
   return M.of(node)

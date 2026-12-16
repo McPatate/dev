@@ -9,6 +9,8 @@ local api = vim.api
 local M = {}
 
 M.WIDTH = 32
+--- The least time between two reloads asked with the key, in ms.
+M.RELOAD = 2000
 --- The most it widens to, for its longest line to show whole.
 M.MAX_WIDTH = 56
 
@@ -510,6 +512,31 @@ function M.refresh()
   end
 end
 
+--- When GitHub was last asked again by `M.reload`.
+local reloaded
+
+--- Asks again what the tree shows of GitHub and of the trees: the PRs and their state, the
+--- checks of those shown, the threads of the current one, the new commits of those checked
+--- out, which the daemon looks for when the PRs are asked anew. Not twice within `M.RELOAD` ms.
+function M.reload()
+  local now = vim.uv.now()
+  if reloaded and now - reloaded < M.RELOAD then
+    return
+  end
+  reloaded = now
+  local seen, checks = {}, require("dev.pr.checks")
+  for _, r in ipairs(view.rows or {}) do
+    local node = r.node
+    if node and node.source == "pr" and node.link.pr and not seen[node.key] then
+      seen[node.key] = true
+      checks.fetch(node)
+    end
+  end
+  require("dev.pr.context").refresh()
+  require("dev.workspace").load(M.refresh)
+  require("dev.pr.util").notify("asking GitHub again")
+end
+
 --- The files of the lines `first`..`last`, by node: `{ node, paths?, all? }[]`, `all` for a
 --- node's own line (every file of its review).
 local function selected(first, last)
@@ -724,6 +751,7 @@ local function buffer()
     table.sort(keys)
     require("dev.pr.util").notify("keys of the review tree\n" .. table.concat(keys, "\n"))
   end, "show the keys of the review tree")
+  map("n", "<C-r>", M.reload, "ask GitHub again for the PRs, their checks and their new commits")
   map("n", "q", M.close, "close the review tree")
   -- Its window has a jump list of its own, that leads nowhere else.
   map("n", "<C-o>", function()

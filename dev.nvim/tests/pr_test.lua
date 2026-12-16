@@ -2171,6 +2171,43 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   tree.close()
 end)
 
+test("<C-r> in the review tree asks GitHub again, and not at every press", function()
+  local tree = require("dev.tree")
+  if not tree.is_open() then
+    tree.open()
+  end
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function first()
+    return api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+  end
+  local dev = vim.lsp.get_clients({ name = "dev" })[1]
+  local function press()
+    api.nvim_buf_call(buf, function()
+      vim.cmd.normal(vim.keycode("<C-r>"))
+    end)
+  end
+  local every = tree.RELOAD
+  assert(dev:request_sync("test/stack", { number = 38, position = 2, size = 5 }, 2000))
+  press()
+  wait(function()
+    return first() == " ⧉ stack #38 · 1 of 5 here"
+  end, "the checks asked again: " .. first())
+  -- The fake daemon's state is a file its requests each read and write: those of the reload
+  -- are let through before it is changed again.
+  vim.wait(400)
+  assert(dev:request_sync("test/stack", { none = true }, 2000))
+  press()
+  vim.wait(200)
+  eq(" ⧉ stack #38 · 1 of 5 here", first(), "a press right after asks nothing")
+  tree.RELOAD = 0
+  press()
+  wait(function()
+    return first():match("^ ▸ widget") ~= nil
+  end, "asked again once the while has passed: " .. first())
+  tree.RELOAD = every
+  tree.close()
+end)
+
 test("a workspace opened in one tree comes back in the tree the editor exited in", function()
   vim.fn.mkdir(tree_b .. "/src", "p")
   vim.fn.writefile({ "b1", "b2", "b3" }, tree_b .. "/src/b.lua")
