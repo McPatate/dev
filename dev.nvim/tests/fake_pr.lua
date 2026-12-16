@@ -358,7 +358,10 @@ handlers["dev/pr/checks"] = function(s, p)
   }
 end
 
-handlers["dev/pr/sync"] = function(_, p)
+handlers["dev/pr/sync"] = function(s, p)
+  if s.sync_state then
+    return { state = s.sync_state, commits = 2, head = "abc" }
+  end
   if p.force then
     return { state = "reset", mine = 2, backup = "refs/dev/backup/pr-12", head = "abc" }
   end

@@ -1391,8 +1391,35 @@ test("the poller's news: threads drawn anew, a moved head told, the label follow
   )
   wait(function()
     return notified("acme/widget#12: new commits on the PR (head abcdef1); pull them when you want them")
-  end, "the head told")
+  end, "the head told: the tree has commits of its own")
   eq(head, git(ctx12, "rev-parse", "HEAD"), "nothing pulled")
+  -- Nothing in their way, the new commits are taken; with an unsaved buffer of the tree, told.
+  local function moved(to)
+    daemon_says(
+      "dev/context/changed",
+      { root = ctx12, repo = "acme/widget", number = 12, changes = { "head" }, head = to }
+    )
+  end
+  fake = read_fake()
+  fake.sync_state = "forwarded"
+  write_fake()
+  local synced = #received(ctx12, "dev/pr/sync")
+  moved("1111111aaaaaaa")
+  wait(function()
+    return notified("acme/widget#12: took 2 new commits of the PR")
+  end, "taken")
+  eq(synced + 1, #received(ctx12, "dev/pr/sync"))
+  vim.cmd.edit(vim.fn.fnameescape(ctx12 .. "/src/a.lua"))
+  api.nvim_buf_set_lines(0, 0, 0, false, { "-- not written" })
+  moved("2222222bbbbbbb")
+  wait(function()
+    return notified("acme/widget#12: new commits on the PR (head 2222222); pull them when you want them")
+  end, "told, for the buffer that is not written")
+  eq(synced + 1, #received(ctx12, "dev/pr/sync"), "not asked for")
+  vim.cmd("edit!")
+  fake = read_fake()
+  fake.sync_state = nil
+  write_fake()
   daemon_says(
     "dev/context/changed",
     { root = ctx12, repo = "acme/widget", number = 12, changes = { "draft" }, draft = true }

@@ -402,8 +402,36 @@ local function has(list, x)
   return vim.tbl_contains(list or {}, x)
 end
 
+local unsaved
+
+--- Takes the new commits of the PR checked out at `root` when nothing here is in their way: no
+--- unsaved buffer of the tree, no agent at work in its workspace and, which the daemon looks
+--- at, no uncommitted change nor commit of the tree's own. Else `told()`, for the user to pull.
+local function follow(root, label, told)
+  if #unsaved({ root }) > 0 or require("dev.sessions").busy(conn.home(root)) then
+    return told()
+  end
+  conn.request(root, "dev/pr/sync", { root = root }, function(err, res)
+    local state = not err and res and val(res.state)
+    if state == "forwarded" then
+      local n = val(res.commits) or 0
+      util.notify(("%s: took %d new commit%s of the PR"):format(label, n, n == 1 and "" or "s"))
+    elseif state == "reset" then
+      util.notify(
+        ("%s: follows its head on GitHub, rewritten there; what this tree had is kept at %s"):format(
+          label,
+          val(res.backup) or "?"
+        )
+      )
+    elseif state ~= "current" and state ~= "ahead" then
+      return told()
+    end
+    vim.cmd("checktime")
+  end, true)
+end
+
 --- `dev/context/changed`: what the poller saw of the PR of a context the editor is subscribed to.
---- Nothing is pulled: a moved head is only told.
+--- A moved head is pulled when nothing here is in its way, else only told.
 function M.changed(params)
   local root = vim.fs.normalize(params.root)
   local changes = val(params.changes) or {}
@@ -428,12 +456,15 @@ function M.changed(params)
   end
   if has(changes, "head") then
     local head = val(params.head)
-    util.notify(
-      ("%s: new commits on the PR (head %s); pull them when you want them"):format(
-        before or params.repo,
-        head and head:sub(1, 7) or "?"
+    local label = before or params.repo
+    follow(root, label, function()
+      util.notify(
+        ("%s: new commits on the PR (head %s); pull them when you want them"):format(
+          label,
+          head and head:sub(1, 7) or "?"
+        )
       )
-    )
+    end)
   end
   if (has(changes, "state") or has(changes, "draft")) and c and M.label(root) ~= before then
     util.notify(("%s is %s now"):format(before, state_text(c) or "open"))
@@ -477,7 +508,7 @@ function M.session_file(root)
 end
 
 --- The file buffers with unsaved changes, under one of `dirs` when given, as names to show.
-local function unsaved(dirs)
+function unsaved(dirs)
   local names = {}
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
