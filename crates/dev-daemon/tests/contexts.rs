@@ -3145,7 +3145,7 @@ fn stack(tree: &Value) -> Vec<(String, Value)> {
 }
 
 #[test]
-fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
+fn a_pr_added_to_a_workspace_gets_a_tree_of_its_own_and_is_reviewed_there() {
     let hub = Hub::new("ws-stack");
     // #5 builds on #1's `feature`; #6 stands alone on `main`.
     let seed = hub.dir.join("seed");
@@ -3202,20 +3202,33 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
     );
     assert_eq!(created["cwd"], json!(tree));
 
-    // A PR built on the stack joins its tree, whose checkout stays.
+    // A PR built on that tree's branch gets a tree of its own, at its head: the
+    // first one's checkout stays.
     let added = client.call(
         "dev/workspace/addTree",
         json!({ "workspace": "widget work", "repo": "acme/widget", "number": 5 }),
     );
-    assert_eq!(
-        (&added["tree"], &added["attached"]),
-        (&json!(tree), &json!(true))
+    assert_eq!(added["attached"], false, "{added}");
+    let upper = PathBuf::from(added["tree"].as_str().unwrap());
+    assert!(
+        upper.ends_with("data/workspaces/widget-work/widget-2"),
+        "{upper:?}"
     );
+    assert_eq!(hub.git(&upper, &["rev-parse", "HEAD"]).trim(), stacked);
     assert_eq!(
         hub.git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "feature"
     );
-    // Another gets a tree of its own, a second one of the repository.
+    // Asked again, it is the tree it has.
+    let again = client.call(
+        "dev/workspace/addTree",
+        json!({ "workspace": "widget work", "repo": "acme/widget", "number": 5 }),
+    );
+    assert_eq!(
+        (&again["tree"], &again["attached"]),
+        (&json!(upper), &json!(true))
+    );
+    // Another gets a tree of its own too.
     let other = client.call(
         "dev/context/open",
         json!({ "workspace": "widget work", "ref": "acme/widget#6" }),
@@ -3223,7 +3236,7 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
     assert_eq!(other["attached"], false);
     let other = PathBuf::from(other["tree"].as_str().unwrap());
     assert!(
-        other.ends_with("data/workspaces/widget-work/widget-2"),
+        other.ends_with("data/workspaces/widget-work/widget-3"),
         "{other:?}"
     );
     // A branch whose PR the list knows gets it, the list asked for it.
@@ -3242,61 +3255,42 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
         "dev/workspace/addTree",
         json!({ "workspace": "widget work", "repo": "acme/widget", "branch": "branch-7" }),
     );
-    assert!(topic["tree"].as_str().unwrap().ends_with("widget-3"));
+    assert!(topic["tree"].as_str().unwrap().ends_with("widget-4"));
     let workspace = workspace_named(&mut client, "widget work");
-    assert_eq!(workspace["trees"][2]["stack"][0]["pr"], 7);
+    assert_eq!(workspace["trees"][3]["stack"][0]["pr"], 7);
     let prs = client.call("dev/prs", json!({}));
     assert_eq!(prs["prs"][0]["number"], 5);
-    assert_eq!(prs["prs"][0]["tree"], json!(tree));
+    assert_eq!(prs["prs"][0]["tree"], json!(upper));
     assert_eq!(prs["prs"][0]["workspace_name"], "widget work");
     let workspace = workspace_named(&mut client, "widget work");
     let trees = workspace["trees"].as_array().unwrap();
-    assert_eq!(trees.len(), 3);
-    assert_eq!(
-        stack(&trees[0]),
-        [
-            ("feature".to_owned(), json!(1)),
-            ("feature-2".to_owned(), json!(5))
-        ]
-    );
-    assert_eq!(stack(&trees[1]), [("other".to_owned(), json!(6))]);
-    assert_eq!(stack(&trees[2]), [("branch-7".to_owned(), json!(7))]);
+    assert_eq!(trees.len(), 4);
+    assert_eq!(stack(&trees[0]), [("feature".to_owned(), json!(1))]);
+    assert_eq!(stack(&trees[1]), [("feature-2".to_owned(), json!(5))]);
+    assert_eq!(stack(&trees[2]), [("other".to_owned(), json!(6))]);
+    assert_eq!(stack(&trees[3]), [("branch-7".to_owned(), json!(7))]);
     assert_eq!(trees[0]["branch"], "feature");
     // The old wire lists no tree of a workspace whose home is elsewhere.
     let contexts = client.call("dev/contexts", json!({}));
     assert_eq!(contexts["contexts"], json!([]));
 
-    // The PR in the middle of the stack is reviewed at its head, apart.
+    // Each PR is reviewed in the tree that has it checked out.
     let checkout = client.call(
         "dev/pr/checkout",
         json!({ "repo": "acme/widget", "number": 5 }),
     );
-    assert_eq!(checkout["checkout"], true);
-    let at = PathBuf::from(checkout["path"].as_str().unwrap());
-    assert_eq!(at, hub.data.join("checkouts/acme/widget/pr-5"));
-    assert_eq!(hub.git(&at, &["rev-parse", "HEAD"]).trim(), stacked);
-    let review = client.call("dev/pr/review", json!({ "root": at }));
+    assert_eq!(
+        (&checkout["path"], &checkout["checkout"]),
+        (&json!(upper), &json!(false))
+    );
+    let review = client.call("dev/pr/review", json!({ "root": upper }));
     assert_eq!(files(&review), ["A stacked.txt 1"]);
     assert_eq!(review["number"], 5);
-    assert_eq!(
-        hub.git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
-        "feature"
-    );
-    // The workspace says where, for an editor that starts later.
-    let listed = client.call("dev/workspaces", json!({}));
-    let links = listed["workspaces"][0]["trees"][0]["stack"].clone();
-    assert_eq!(links[1]["checkout"], json!(at), "{links}");
-    assert!(links[0].get("checkout").is_none(), "{links}");
-    // Again, the same one; the PR its tree has checked out is reviewed there.
-    let again = client.call("dev/pr/checkout", json!({ "ref": "acme/widget#5" }));
-    assert_eq!(again["path"], json!(at));
     let one = client.call("dev/pr/checkout", json!({ "ref": "acme/widget#1" }));
     assert_eq!(
         (&one["path"], &one["checkout"]),
         (&json!(tree), &json!(false))
     );
-    client.call("dev/pr/release", json!({ "path": at }));
-    assert!(!at.exists());
 
     // A tree with unpushed work is kept.
     std::fs::write(tree.join("local.txt"), "mine\n").unwrap();
@@ -3308,13 +3302,15 @@ fn prs_join_the_stack_of_their_tree_and_are_reviewed_at_their_head() {
     assert!(refused.contains("not pushed"), "{refused}");
     client.call("dev/workspace/removeTree", json!({ "path": other }));
     assert!(!other.exists());
-    assert_eq!(
-        workspace_named(&mut client, "widget work")["trees"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let left = |client: &mut Client| {
+        client.call("dev/workspaces", json!({}));
+        let workspace = workspace_named(client, "widget work");
+        workspace["trees"].as_array().unwrap().len()
+    };
+    assert_eq!(left(&mut client), 3);
+    // A tree deleted by hand is no tree of the workspace any more.
+    std::fs::remove_dir_all(&upper).unwrap();
+    assert_eq!(left(&mut client), 2);
 
     // Merged on GitHub without the commit made here: still kept.
     let merged = |head: &str| {

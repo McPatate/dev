@@ -1,12 +1,11 @@
 //! A named workspace's trees, added and removed by the user, and the review
 //! checkouts of PRs.
 //!
-//! A PR added to a workspace joins the stack of a tree of its repository it
-//! belongs to: one that has its head branch, or its base branch (other than the
-//! default branch), or a branch based on its head; else one whose checked-out
-//! branch (other than the default branch) is its ancestor or descendant. The
-//! tree's checkout is never moved: agents may be working there. Any other PR,
-//! or branch, gets a tree of its own in the workspace's directory.
+//! A PR added to a workspace gets a tree of its own in the workspace's
+//! directory: one line of the workspace is one branch, checked out in one
+//! place. Only a PR whose head branch a tree already has (checked out, or in
+//! the stack its agents built there) is that tree's: git checks a branch out
+//! once, and a tree's checkout is never moved, agents may be working there.
 
 use std::path::{Path, PathBuf};
 
@@ -280,13 +279,31 @@ async fn add_pr(
     repo: &str,
     number: u64,
 ) -> Result<(PathBuf, bool), RpcError> {
-    if let Some(tree) =
-        of_repo(workspace, repo).find(|tree| tree.stack.iter().any(|l| l.pr == Some(number)))
-    {
-        return Ok((tree.path.clone(), true));
+    let held = of_repo(workspace, repo).find_map(|tree| {
+        let link = tree.stack.iter().find(|l| l.pr == Some(number))?;
+        Some((tree.path.clone(), link.branch.clone(), link.auto))
+    });
+    let mut moved = false;
+    if let Some((path, branch, auto)) = held {
+        // Put by hand on a tree that has another branch checked out, as dev
+        // once did for a PR based on that tree's: it gets its own tree now.
+        let elsewhere = !auto && path.is_dir() && current(&path).await.as_ref() != Some(&branch);
+        if !elsewhere {
+            return Ok((path, true));
+        }
+        daemon.workspaces.change(|list| {
+            let tree = list
+                .iter_mut()
+                .find(|w| w.home == workspace.home)
+                .and_then(|w| w.tree_mut(&path));
+            if let Some(tree) = tree {
+                tree.stack.retain(|l| l.pr != Some(number));
+            }
+        });
+        moved = true;
     }
     let pr = contexts::view(daemon, repo, number).await?;
-    if let Some((path, index)) = stack_of(workspace, repo, &pr).await {
+    if !moved && let Some((path, index)) = stack_of(workspace, repo, &pr).await {
         let link = Link {
             branch: pr.head_ref_name.clone(),
             base: Some(pr.base_ref_name.clone()),
@@ -382,76 +399,18 @@ async fn push(daemon: &Daemon, workspace: &Workspace, path: &Path) {
     });
 }
 
-/// The default branch of the repository of the tree at `path`.
-async fn default_branch(path: &Path) -> Option<String> {
-    link::default_branch(path, link::remote(path).await.name.as_deref()).await
-}
-
-/// The tree of `workspace` whose stack PR `pr` of `repo` belongs to, with the
-/// place it takes there. See the module's docs.
+/// The tree of `workspace` that has the head branch of PR `pr` of `repo`,
+/// with the place the PR takes in its stack. See the module's docs.
 async fn stack_of(workspace: &Workspace, repo: &str, pr: &PullRequest) -> Option<(PathBuf, usize)> {
     if pr.is_cross_repository {
         return None;
     }
-    let (head, base) = (&pr.head_ref_name, &pr.base_ref_name);
+    let head = &pr.head_ref_name;
     for tree in of_repo(workspace, repo) {
-        let stack = &tree.stack;
-        if let Some(index) = stack.iter().position(|l| &l.branch == head) {
+        if let Some(index) = tree.stack.iter().position(|l| &l.branch == head) {
             return Some((tree.path.clone(), index));
         }
-        let default = default_branch(&tree.path).await;
-        if Some(base) != default.as_ref()
-            && let Some(index) = stack.iter().position(|l| &l.branch == base)
-        {
-            return Some((tree.path.clone(), index + 1));
-        }
-        if let Some(index) = stack.iter().position(|l| l.base.as_ref() == Some(head)) {
-            return Some((tree.path.clone(), index));
-        }
-    }
-    for tree in of_repo(workspace, repo).filter(|tree| tree.path.is_dir()) {
-        let Some(checked_out) = current(&tree.path).await else {
-            continue;
-        };
-        if Some(&checked_out) == default_branch(&tree.path).await.as_ref() {
-            continue;
-        }
-        let git = Repo::at(&tree.path);
-        let theirs = format!("refs/remotes/origin/{head}");
-        let spec = format!("+refs/heads/{head}:{theirs}");
-        let fetched = git
-            .git(
-                &[
-                    "fetch",
-                    "-q",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "origin",
-                    &spec,
-                ],
-                &[],
-            )
-            .await;
-        if fetched.is_err() {
-            continue;
-        }
-        let ancestor = |a: String, b: String| {
-            let git = &git;
-            async move {
-                git.git(&["merge-base", "--is-ancestor", &a, &b], &[])
-                    .await
-                    .is_ok()
-            }
-        };
-        let at = tree
-            .stack
-            .iter()
-            .position(|l| l.branch == checked_out)
-            .unwrap_or(tree.stack.len());
-        if ancestor(theirs.clone(), "HEAD".to_owned()).await {
-            return Some((tree.path.clone(), at));
-        }
-        if ancestor("HEAD".to_owned(), theirs).await {
+        if tree.path.is_dir() && current(&tree.path).await.as_ref() == Some(head) {
             return Some((tree.path.clone(), tree.stack.len()));
         }
     }

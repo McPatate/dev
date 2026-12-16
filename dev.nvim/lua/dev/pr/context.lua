@@ -912,10 +912,12 @@ function M.open(spec, cb)
       -- A tree of the workspace, made or found: the list says what it is.
       local tree = vim.fs.normalize(r.tree)
       return require("dev.workspace").load(function()
+        -- Where its files are: a tree made for it, or the one that had its branch already.
         util.notify(
-          ("%s %s the workspace %s"):format(
+          ("%s: %s tree %s of %s"):format(
             name,
-            val(r.attached) and "joins a tree of" or "is a tree of",
+            val(r.attached) and "in the" or "new",
+            vim.fs.basename(tree),
             spec.workspace
           )
         )

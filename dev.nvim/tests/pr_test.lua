@@ -2021,16 +2021,16 @@ end)
 test("a PR not in the workspace: asked once whether it joins it", function()
   to_editor()
   answers["dev.pr"] = { "  acme/gadget#15  Draft thing  me  [yours]  [assigned]  [draft]" }
-  answers["dev.pr.add"] = { "yes" }
+  answers["dev.pr.add"] = { "add to demo" }
   vim.cmd("DevPR")
   wait(function()
     return got_any("dev/context/open", { repo = "acme/gadget", number = 15, workspace = "demo" })
   end, "added to the workspace")
-  eq("dev: add acme/gadget#15 to workspace demo? (y/n)", last_asked("dev.pr.add").prompt)
-  eq({ "yes", "no" }, last_asked("dev.pr.add").items)
+  eq("dev: open acme/gadget#15 where?", last_asked("dev.pr.add").prompt)
+  eq({ "add to demo", "new workspace…", "cancel" }, last_asked("dev.pr.add").items)
   wait(function()
-    return notified("acme/gadget#15 is a tree of the workspace demo")
-  end, "said")
+    return notified("acme/gadget#15: new tree gadget of demo")
+  end, "said, with the tree it is in")
   eq(home, panel.root(), "the conversation stays")
 end)
 
@@ -2543,6 +2543,34 @@ test("a float left for a window of the editor closes; one opened from it leaves 
   wait(function()
     return closed
   end, "by its own close")
+end)
+
+test("a PR opened from a workspace can go to a new one, named after its repository", function()
+  to_editor()
+  answers["dev.pr.add"] = { "new workspace…" }
+  inputs = { "" }
+  input_asked = {}
+  picker.pick("acme/gadget#15")
+  wait(function()
+    return #input_asked > 0
+  end, "its name asked")
+  eq("gadget", input_asked[#input_asked].default, "the repository's, unless told another")
+  eq(
+    nil,
+    vim.iter(received_any("dev/workspace/create")):find(function(p)
+      return p.ref == "acme/gadget#15"
+    end),
+    "no name, nothing made"
+  )
+  inputs = { "gadgets" }
+  answers["dev.pr.add"] = { "new workspace…" }
+  answers["dev.workspace.host"] = { "this host" }
+  picker.pick("acme/gadget#15")
+  wait(function()
+    return vim.iter(received_any("dev/workspace/create")):find(function(p)
+      return p.name == "gadgets" and p.ref == "acme/gadget#15"
+    end) ~= nil
+  end, "made with the PR as its first tree")
 end)
 
 for _, c in ipairs(vim.lsp.get_clients()) do

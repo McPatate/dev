@@ -323,22 +323,33 @@ local function go_tree(w, path, link)
   end
 end
 
---- Opens `spec` (a PR or branch); asks once whether it joins the named workspace the editor is
---- in, when it is in one.
+local create_workspace, host_of
+
+--- Opens `spec` (a PR or branch). In a named workspace, asks once where: a tree of that
+--- workspace, or a new workspace made for it, named after its repository unless told another.
 local function open_asking(spec, what)
   local cur = current_named()
   if not cur then
     return context.open(spec)
   end
-  require("dev.permission").select({ "yes", "no" }, {
-    prompt = ("dev: add %s to workspace %s? (y/n)"):format(what, cur.name),
+  local add, new = ("add to %s"):format(cur.name), "new workspace…"
+  require("dev.permission").select({ add, new, "cancel" }, {
+    prompt = ("dev: open %s where?"):format(what),
     kind = "dev.pr.add",
   }, function(choice)
-    if choice == "yes" then
+    if choice == add then
       spec.workspace = cur.name
       context.open(spec)
-    elseif choice == "no" then
-      context.open(spec)
+    elseif choice == new then
+      local repo = spec.repo or (spec.ref or ""):match("^([^#]+)#") or ""
+      input("dev new workspace: name> ", repo:match("[^/]+$"), function(name)
+        if not name then
+          return
+        end
+        host_of(name, function(host)
+          create_workspace(name, host, vim.deepcopy(spec))
+        end)
+      end)
     end
   end)
 end
@@ -349,7 +360,7 @@ end
 
 --- Asks which host a new workspace named `name` is made on when a peer is reachable, then
 --- `cb(host)`: nil for this one.
-local function host_of(name, cb)
+function host_of(name, cb)
   context.request("dev/peers", {}, function(err, res)
     local hosts = { {} }
     for _, p in ipairs(not err and res and val(res.peers) or {}) do
@@ -369,6 +380,36 @@ local function host_of(name, cb)
     }, function(h)
       if h then
         cb(h.name)
+      end
+    end)
+  end, true)
+end
+
+--- Makes the workspace `name` with what `params` gives it (see `dev/workspace/create`), on peer
+--- `host` if given: the editor then goes to it there.
+function create_workspace(name, host, params)
+  params.name, params.host = name, host
+  util.notify(("making the workspace %s%s…"):format(name, host and " on " .. host or ""))
+  context.request("dev/workspace/create", params, function(err, r)
+    if err or not r then
+      return util.notify(
+        ("cannot make the workspace %s: %s"):format(name, err and err.message or "no answer"),
+        vim.log.levels.ERROR
+      )
+    end
+    if host then
+      require("dev.peers").open(("dev://%s%s"):format(host, r.home))
+      return util.notify(
+        ("%s is on %s: `dev peer open %s %s` in a terminal is its editor there"):format(name, host, host, name)
+      )
+    end
+    for _, skip in ipairs(val(r.skipped) or {}) do
+      util.notify(("skipped %s: %s"):format(util.tilde(skip.path), skip.reason), vim.log.levels.WARN)
+    end
+    ws().load(function()
+      local w = ws().get(vim.fs.normalize(r.home))
+      if w then
+        switch_to(M.landing_of(w))
       end
     end)
   end, true)
@@ -409,31 +450,7 @@ function M.make_workspace(name, host)
       return
     end
     local function create(params)
-      params.name, params.host = name, host
-      util.notify(("making the workspace %s%s…"):format(name, host and " on " .. host or ""))
-      context.request("dev/workspace/create", params, function(err, r)
-        if err or not r then
-          return util.notify(
-            ("cannot make the workspace %s: %s"):format(name, err and err.message or "no answer"),
-            vim.log.levels.ERROR
-          )
-        end
-        if host then
-          require("dev.peers").open(("dev://%s%s"):format(host, r.home))
-          return util.notify(
-            ("%s is on %s: `dev peer open %s %s` in a terminal is its editor there"):format(name, host, host, name)
-          )
-        end
-        for _, skip in ipairs(val(r.skipped) or {}) do
-          util.notify(("skipped %s: %s"):format(util.tilde(skip.path), skip.reason), vim.log.levels.WARN)
-        end
-        ws().load(function()
-          local w = ws().get(vim.fs.normalize(r.home))
-          if w then
-            switch_to(M.landing_of(w))
-          end
-        end)
-      end, true)
+      create_workspace(name, host, params)
     end
     if k[1] == "empty" then
       return create({})

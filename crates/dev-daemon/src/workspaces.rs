@@ -574,10 +574,45 @@ pub fn listed(daemon: &Daemon) -> Value {
     json!({ "workspaces": entries })
 }
 
+/// Forgets the trees of the workspaces dev made whose directory is gone from
+/// the workspace's own, deleted by hand or by a git command: a tree that is
+/// nowhere is no line of the workspace. A workspace whose directory is not
+/// there, as on a disk not mounted, is left as it is.
+fn prune(daemon: &Daemon) {
+    let pruned = daemon.workspaces.update(|list| {
+        let mut changed = false;
+        for workspace in list.iter_mut().filter(|w| w.made) {
+            let dir = workspace.dir.clone();
+            if !dir.is_dir() {
+                continue;
+            }
+            let before = workspace.trees.len();
+            workspace
+                .trees
+                .retain(|tree| !tree.path.starts_with(&dir) || tree.path.exists());
+            if workspace.trees.len() != before {
+                tracing::info!(
+                    "forgot {} trees of {} that are gone",
+                    before - workspace.trees.len(),
+                    workspace.name
+                );
+                changed = true;
+            }
+        }
+        changed
+    });
+    if pruned {
+        for workspace in daemon.workspaces.all() {
+            daemon.relayout(&workspace.home);
+        }
+    }
+}
+
 /// `dev/workspaces`: every workspace with its trees, each with the state of its
 /// work tree against its upstream. No network. The heads it finds moved, by a
 /// commit made outside dev, are told as any change of the workspaces is.
 pub async fn list(daemon: &Daemon) -> Result<Value, RpcError> {
+    prune(daemon);
     let paths: Vec<PathBuf> = every(daemon).into_iter().flat_map(|l| l.trees).collect();
     let statuses = futures::future::join_all(paths.iter().map(|path| contexts::status(path))).await;
     for (path, status) in paths.iter().zip(&statuses) {
