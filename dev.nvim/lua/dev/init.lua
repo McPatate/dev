@@ -1162,6 +1162,7 @@ conn.on_roots_changed = function(roots)
       vim.cmd.redrawstatus()
     end
   end
+  require("dev.tree").sessions_moved()
   if restart_waiting and #active(roots) == 0 then
     vim.notify("dev: every agent is idle, restarting the daemon")
     restart_now()

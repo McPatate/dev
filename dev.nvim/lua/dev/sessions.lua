@@ -433,6 +433,7 @@ function M.changed(params)
   -- The settings of a session come with its entry until its agent tells them.
   require("dev.input").hint(M.current(root))
   redraw(root)
+  require("dev.tree").sessions_moved()
 end
 
 --- The subscribe of `key` failed: the session is gone (deleted or renamed while this editor

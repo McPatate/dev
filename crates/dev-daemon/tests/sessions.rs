@@ -96,7 +96,7 @@ fn main_is_as_it_was_for_a_client_that_names_no_session() {
         subscribed["sessions"],
         json!([{
             "name": "main", "id": "main", "agent": "custom", "state": "idle", "turns": 1,
-            "queued": 0, "subagents": [],
+            "queued": 0, "subagents": [], "tree": root,
         }])
     );
     let roots = client.call("dev/roots", json!({}));

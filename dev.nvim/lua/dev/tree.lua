@@ -9,6 +9,8 @@ local api = vim.api
 local M = {}
 
 M.WIDTH = 32
+--- Before the name of a session on the line of the tree its agent works in.
+M.WORKS = "✎"
 --- The least time between two reloads asked with the key, in ms.
 M.RELOAD = 2000
 --- The most it widens to, for its longest line to show whole.
@@ -237,7 +239,8 @@ local function layout(h)
       of_pr[node.root] = true
     end
   end
-  local based = {}
+  local based, manned, at_work = {}, {}, M.sessions_at(h)
+  view.sessions = at_work
   for _, node in ipairs(nodes) do
     local stack = stacks[node]
     pad = ""
@@ -286,6 +289,13 @@ local function layout(h)
       marks[#marks + 1] = { #full, #full + #part[1], part[2] }
       full = full .. part[1]
     end
+    -- The sessions whose agent last acted in the tree, lit while they work: once per tree too.
+    for _, s in ipairs(not manned[node.tree.path] and at_work[node.tree.path] or {}) do
+      local part = (" %s %s"):format(M.WORKS, s.name)
+      marks[#marks + 1] = { #full, #full + #part, s.working and "DevTreeActive" or "DevTreeGone" }
+      full = full .. part
+    end
+    manned[node.tree.path] = true
     add(
       full,
       { node = node },
@@ -407,6 +417,23 @@ local function layout(h)
     end
     ::continue::
   end
+  -- A tree with nothing to review has no line: one for it while a session is in it, for where
+  -- the agents work to show whole.
+  pad = ""
+  local unlisted = vim.tbl_filter(function(path)
+    return not manned[path]
+  end, vim.tbl_keys(at_work))
+  table.sort(unlisted)
+  for _, path in ipairs(unlisted) do
+    local line = "   " .. require("dev.workspace").tree_name(path)
+    local marks = { { 3, #line, "DevTreeGone" } }
+    for _, s in ipairs(at_work[path]) do
+      local part = (" %s %s"):format(M.WORKS, s.name)
+      marks[#marks + 1] = { #line, #line + #part, s.working and "DevTreeActive" or "DevTreeGone" }
+      line = line .. part
+    end
+    add(line, {}, unpack(marks))
+  end
   return lines, rows, hls
 end
 
@@ -509,6 +536,39 @@ function M.refresh()
     draw()
   else
     M.auto()
+  end
+end
+
+--- The sessions of the workspace at `home` by the tree their agent last acted in, as the daemon
+--- tells it: `{ [tree] = { name, working }[] }`.
+function M.sessions_at(home)
+  local sessions, conn = require("dev.sessions"), require("dev.client")
+  local main = vim.iter(conn.roots):find(function(r)
+    return r.root == home
+  end)
+  local out = {}
+  for _, e in ipairs(sessions.list(home)) do
+    local tree = conn.val(e.tree) or (e.name == sessions.MAIN and main and conn.val(main.tree))
+    if tree then
+      local state = sessions.state(sessions.key(home, e.name))
+      -- Main's, not subscribed to, is what the daemon last told of the workspace.
+      local working = sessions.at_work(state) or (e.name == sessions.MAIN and main and sessions.at_work(main.state))
+      out[tree] = out[tree] or {}
+      table.insert(out[tree], { name = e.name, working = working or false })
+    end
+  end
+  return out
+end
+
+--- Redraws the open tree when the sessions it names on its lines are no longer those of
+--- `M.sessions_at`: one went to work in another tree, started or stopped.
+function M.sessions_moved()
+  if not (is_open() and view.home) then
+    return
+  end
+  local now = M.sessions_at(view.home)
+  if not vim.deep_equal(now, view.sessions) then
+    M.refresh()
   end
 end
 

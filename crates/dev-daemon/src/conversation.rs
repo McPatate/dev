@@ -123,6 +123,9 @@ pub struct ConversationState {
     tools: u64,
     /// The tool calls of the turn not completed or failed yet, in the order they started.
     open: Vec<OpenCall>,
+    /// The tree its agent last acted in: a file it changed there, a command
+    /// that names it; where its agent runs, before any tells another.
+    at: Option<PathBuf>,
     /// The last log entry is a run of chunks not stored yet: it is stored once
     /// the run ends, so a kill loses at most that run.
     unstored: bool,
@@ -252,6 +255,46 @@ struct Compaction {
     streamed: bool,
 }
 
+/// Whether a tool call of kind `kind` may change something.
+fn acts(kind: Option<&str>) -> bool {
+    !matches!(
+        kind,
+        Some("read" | "search" | "think" | "fetch" | "switch_mode")
+    )
+}
+
+/// The tree of `layout` a tool call acts in, as its update tells: that of the
+/// files it names, else the one its title, a command's text, names last. None
+/// when it names none: it acts where the one before did.
+fn acted_in(update: &Value, layout: &Layout, cwd: &Path) -> Option<PathBuf> {
+    let located = update["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|location| location["path"].as_str())
+        .find_map(|path| layout.tree_of(&cwd.join(path)));
+    if let Some(tree) = located {
+        return Some(tree.to_owned());
+    }
+    let title = update["title"].as_str()?;
+    // A path goes on with these: `tree-6` is not `tree`.
+    let goes_on = |next: Option<char>| {
+        next.is_some_and(|next| next.is_alphanumeric() || matches!(next, '-' | '_' | '.'))
+    };
+    layout
+        .trees
+        .iter()
+        .filter_map(|tree| {
+            let path = tree.to_str()?;
+            let last = title
+                .rmatch_indices(path)
+                .find(|(at, _)| !goes_on(title[at + path.len()..].chars().next()))?;
+            Some((last.0, tree))
+        })
+        .max_by_key(|(at, tree)| (*at, tree.as_os_str().len()))
+        .map(|(_, tree)| tree.clone())
+}
+
 /// A tool call still pending or in progress.
 struct OpenCall {
     id: String,
@@ -260,6 +303,8 @@ struct OpenCall {
     parent: Option<String>,
     /// Its command has a terminal, which the agent tells the end of.
     terminal: bool,
+    /// It may change something: no read, search, fetch or thought.
+    acts: bool,
 }
 
 /// A command a call left running in the background: the call completed and its
@@ -665,6 +710,24 @@ impl Conversation {
             _ => {}
         }
         let mut changed = state.track(&mut update, background);
+        let acting = match (update["kind"].as_str(), update["id"].as_str()) {
+            (Some("tool_call"), _) => acts(update["tool_kind"].as_str()),
+            (Some("tool_call_update"), Some(id)) => {
+                state.open.iter().any(|call| call.id == id && call.acts)
+            }
+            _ => false,
+        };
+        if acting {
+            let layout = self.layout();
+            let cwd = state.cwd(&layout);
+            let at = acted_in(&update, &layout, &cwd)
+                .or_else(|| state.at.clone())
+                .or_else(|| layout.tree_of(&cwd).map(Path::to_owned));
+            if at != state.at {
+                state.at = at;
+                changed = true;
+            }
+        }
         let (shells, said) = state.follow_shell(&mut update);
         changed |= shells;
         if said {
@@ -1004,12 +1067,7 @@ impl Conversation {
     /// (`last_prompt`), these two cut to a line.
     pub fn status(&self, entry: &mut Value) {
         let state = self.state();
-        let cwd = match (&state.saved.isolated, &state.saved.cwd) {
-            (Some(isolated), _) => isolated.tree.clone(),
-            (None, Some(cwd)) => cwd.clone(),
-            (None, None) => self.layout().cwd,
-        };
-        entry["cwd"] = json!(cwd);
+        entry["cwd"] = json!(state.cwd(&self.layout()));
         if let Some(activity) = state.activity(None) {
             entry["activity"] = short(activity).into();
         }
@@ -2122,6 +2180,9 @@ impl ConversationState {
         if !self.shells.is_empty() {
             summary["shells"] = self.shells().into();
         }
+        if let Some(at) = &self.at {
+            summary["tree"] = json!(at);
+        }
         if self.compacting() {
             summary["compacting"] = true.into();
         }
@@ -2160,6 +2221,15 @@ impl ConversationState {
             entry["since"] = since.into();
         }
         describe_saved(&self.saved, entry);
+    }
+
+    /// Where its agent runs.
+    fn cwd(&self, layout: &Layout) -> PathBuf {
+        match (&self.saved.isolated, &self.saved.cwd) {
+            (Some(isolated), _) => isolated.tree.clone(),
+            (None, Some(cwd)) => cwd.clone(),
+            (None, None) => layout.cwd.clone(),
+        }
     }
 
     /// The name of the current choice of the first option in `category`.
@@ -2337,6 +2407,7 @@ impl ConversationState {
                         title: text("title").unwrap_or_default().to_owned(),
                         parent: parent.map(str::to_owned),
                         terminal: false,
+                        acts: acts(text("tool_kind")),
                     });
                 }
             }
@@ -2544,6 +2615,36 @@ pub fn describe_saved(saved: &Saved, entry: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_call_acts_in_the_tree_it_names() {
+        let trees = ["/w/st", "/w/st-6"].map(PathBuf::from).to_vec();
+        let layout = Layout {
+            home: "/w".into(),
+            cwd: "/w/st".into(),
+            trees,
+            name: None,
+            owned: Vec::new(),
+        };
+        let at = |update: Value| {
+            acted_in(&update, &layout, Path::new("/w/st"))
+                .map(|tree| tree.to_str().unwrap().to_owned())
+        };
+        let edit = json!({ "locations": [{ "path": "/w/st-6/src/a.rs" }], "title": "cd /w/st" });
+        assert_eq!(at(edit).as_deref(), Some("/w/st-6"));
+        let relative = json!({ "locations": [{ "path": "src/a.rs" }] });
+        assert_eq!(at(relative).as_deref(), Some("/w/st"));
+        let command = |title: &str| at(json!({ "title": title }));
+        assert_eq!(command("git -C /w/st-6 status").as_deref(), Some("/w/st-6"));
+        assert_eq!(command("cd /w/st && cargo test").as_deref(), Some("/w/st"));
+        assert_eq!(
+            command("cp /w/st-6/a /w/st/a").as_deref(),
+            Some("/w/st"),
+            "the one named last"
+        );
+        assert_eq!(command("ls /w/st-7 /w/stuff"), None);
+        assert_eq!(command("cargo test"), None);
+    }
 
     fn started(id: &str) -> Value {
         json!({ "kind": "tool_call", "id": id, "tool_name": "Agent", "title": "Explore" })

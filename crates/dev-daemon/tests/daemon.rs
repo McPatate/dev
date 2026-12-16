@@ -567,7 +567,7 @@ fn roots_lists_active_roots() {
         json!({ "roots": [
             {
                 "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1,
-                "subagents": [], "review": 0, "review_files": 0,
+                "subagents": [], "review": 0, "review_files": 0, "tree": root,
             },
         ] })
     );
@@ -580,7 +580,7 @@ fn roots_lists_active_roots() {
     let idle = json!({ "roots": [
         {
             "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
-            "subagents": [], "review": 1, "review_files": 1,
+            "subagents": [], "review": 1, "review_files": 1, "tree": root,
         },
     ] });
     assert_eq!(watcher.call("dev/roots", json!({})), idle);
@@ -2483,7 +2483,7 @@ fn top_shows_what_runs_now() {
         top,
         json!({
             "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 0,
-            "review": 0, "review_files": 0,
+            "review": 0, "review_files": 0, "tree": root,
             // The completed call-0 came after call-1, and the subagent's call is not the main agent's.
             "activity": "Write agent_output.txt",
             "permission": true,

@@ -2208,6 +2208,41 @@ test("<C-r> in the review tree asks GitHub again, and not at every press", funct
   tree.close()
 end)
 
+test("the session at work in a tree is named on the tree's line, lit while it works", function()
+  local tree = require("dev.tree")
+  eq({}, tree.sessions_at(home), "nobody yet")
+  local function roots(state, at)
+    daemon_says("dev/roots", { roots = { { root = home, state = state, turns = 1, queued = 0, tree = at } } })
+  end
+  roots("working", tree_b)
+  wait(function()
+    return tree.sessions_at(home)[tree_b] ~= nil
+  end, "told")
+  eq({ [tree_b] = { { name = "main", working = true } } }, tree.sessions_at(home), "main, in the gadget tree")
+  tree.open()
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function lines_with(mark)
+    return vim.tbl_filter(function(l)
+      return l:find(mark, 1, true) ~= nil
+    end, api.nvim_buf_get_lines(buf, 0, -1, false))
+  end
+  wait(function()
+    return #lines_with("✎ main") == 1
+  end, "named once: " .. vim.inspect(api.nvim_buf_get_lines(buf, 0, -1, false)))
+  ok(lines_with("✎ main")[1]:find("gadget", 1, true), "on its tree's line: " .. lines_with("✎ main")[1])
+  roots("idle", tree_a)
+  wait(function()
+    local l = lines_with("✎ main")[1]
+    return l and l:find("#12", 1, true) ~= nil
+  end, "it follows the agent, to the line of the PR that stands for the widget tree")
+  eq(false, tree.sessions_at(home)[tree_a][1].working, "dimmed once idle")
+  daemon_says("dev/roots", { roots = {} })
+  wait(function()
+    return #lines_with("✎") == 0
+  end, "gone with the session")
+  tree.close()
+end)
+
 test("a workspace opened in one tree comes back in the tree the editor exited in", function()
   vim.fn.mkdir(tree_b .. "/src", "p")
   vim.fn.writefile({ "b1", "b2", "b3" }, tree_b .. "/src/b.lua")
