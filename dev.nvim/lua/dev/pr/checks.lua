@@ -337,6 +337,10 @@ function M.merge(node)
       ("PR #%d is %s: %s"):format(number, why, why == "a draft" and "mark it ready first (r)" or "nothing to merge")
     )
   end
+  -- What an admin's merge would not get past either.
+  if not ready and val(s.merge.admin) == false then
+    return notify(("PR #%d cannot merge from here: %s"):format(number, why), vim.log.levels.WARN)
+  end
   local function ask(under)
     require("dev.pr.util").confirm(M.merge_question(number, s, under), ready and "merge" or "merge as admin", function()
       M.merge_now(node, ready)

@@ -129,6 +129,13 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
             check["name"].as_str().unwrap_or_default().to_owned(),
         )
     });
+    let mut merge = readiness(&pr, &checks, awaiting.len());
+    if merge["why"] == UNTOLD
+        && let Some(why) = workflow_scope(root, repo.as_deref(), &number).await
+    {
+        merge["why"] = why.into();
+        merge["admin"] = false.into();
+    }
     Ok(json!({
         "number": pr["number"].as_u64().or(number.parse().ok()),
         "stack": stack.map(|stack| json!({
@@ -140,7 +147,7 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         "state": pr["state"],
         "review": pr["reviewDecision"],
         "mergeable": pr["mergeable"],
-        "merge": readiness(&pr, &checks, awaiting.len()),
+        "merge": merge,
         "checks": checks,
         "awaiting": awaiting
             .iter()
@@ -202,6 +209,46 @@ pub async fn approve_runs(root: &Path, approve: Approve) -> Result<Value, RpcErr
     Ok(json!({ "runs": runs.len() }))
 }
 
+/// What is said of a PR GitHub blocks without a review or a check in the way.
+const UNTOLD: &str = "a rule of the repository is not met";
+
+/// Why GitHub blocks a PR nothing is seen to block, when it is the login of
+/// `gh`: GitHub lets a token merge changes to workflow files only with the
+/// `workflow` scope, and tells one without it that the PR is blocked, which
+/// its own page, that needs no such scope, does not show. An admin's merge
+/// fails the same way. None when the PR changes no workflow, the login has
+/// the scope, or either could not be read.
+async fn workflow_scope(root: &Path, repo: Option<&str>, number: &str) -> Option<String> {
+    let files = [
+        "pr",
+        "view",
+        number,
+        "--json",
+        "files",
+        "--jq",
+        ".files[].path",
+    ];
+    let (files, user) = tokio::join!(
+        Gh::new(root, repo).text(&files),
+        Gh::new(root, repo).text(&["api", "-i", "user"])
+    );
+    let workflows = files
+        .ok()?
+        .lines()
+        .any(|path| path.starts_with(".github/workflows/"));
+    let user = user.ok()?;
+    let scopes = user.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-oauth-scopes").then_some(value)
+    })?;
+    let scoped = scopes.split(',').any(|scope| scope.trim() == "workflow");
+    (workflows && !scoped).then(|| {
+        "it changes workflow files and the login of gh lacks the workflow scope: \
+         run `gh auth refresh -h github.com -s workflow`"
+            .to_owned()
+    })
+}
+
 /// Whether GitHub would merge the PR now, as its merge button tells it, and
 /// in a few words what stands in the way, or what to know when nothing does.
 fn readiness(pr: &Value, checks: &[Value], awaiting: usize) -> Value {
@@ -248,7 +295,7 @@ fn readiness(pr: &Value, checks: &[Value], awaiting: usize) -> Value {
             why.extend(review.map(str::to_owned));
             why.extend(waiting.map(|checks| format!("checks: {checks}")));
             if why.is_empty() {
-                why.push("a rule of the repository is not met".to_owned());
+                why.push(UNTOLD.to_owned());
             }
             (false, why.join(", "))
         }
