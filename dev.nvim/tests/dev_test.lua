@@ -1273,6 +1273,23 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
   vim.api.nvim_win_set_cursor(win, { #lines(), 0 })
   vim.api.nvim_feedkeys("[[", "x", false)
   eq("❯ steer: also this", lines()[vim.api.nvim_win_get_cursor(win)[1]], "prompt jump reaches it")
+  -- Those that wait go into the turn too, in their order, when sent now with nothing typed.
+  type_and_send("waits one")
+  type_and_send("waits two")
+  wait(function()
+    return #activity.queue(root) == 2
+  end, "two wait")
+  ok(not has_line("❯ waits one")(), "not taken yet")
+  vim.api.nvim_set_current_win(panel.input_win())
+  vim.api.nvim_feedkeys("gs", "x", false)
+  wait(has_line("❯ waits two"), "the prompts that waited, taken: " .. vim.inspect(lines()))
+  local shown = lines()
+  local one, two = vim.fn.index(shown, "❯ waits one"), vim.fn.index(shown, "❯ waits two")
+  ok(one >= 0 and one < two, "in their order: " .. vim.inspect(shown))
+  eq({}, activity.queue(root), "none waits")
+  eq({ "" }, input_lines(), "none came back to the input")
+  eq({}, notifications, "without a word")
+  ok(input_bar():find("is working", 1, true), "still working: " .. input_bar())
   assert(client():request_sync("test/release", {}, 2000))
   wait(function()
     return dev.status() == "OpenCode idle"

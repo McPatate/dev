@@ -18,6 +18,10 @@ M.SPINNER_INTERVAL = 100
 --- history of its root; set by `dev`.
 ---@type fun(key: string, text: string)
 M.on_send = function() end
+--- Sends what waits now; returns how many prompts go. Set by `dev.init`.
+M.on_hasten = function()
+  return 0
+end
 
 --- Display name of the agent `key` sends to; set by `dev`.
 ---@type fun(key: string): string
@@ -399,7 +403,10 @@ local function submit(key, steer)
   local buf = bufs[key]
   local text = text_of(buf)
   if text == "" then
-    vim.notify("dev: nothing to send", vim.log.levels.WARN)
+    -- Nothing typed: sent now, it is what waits that is meant.
+    if not (steer and M.on_hasten(key) > 0) then
+      vim.notify("dev: nothing to send", vim.log.levels.WARN)
+    end
     return
   end
   local err = history.add(sessions.root_of(key), text)
@@ -542,7 +549,10 @@ function M.buf(key)
   for _, lhs in ipairs({ "gs", "<C-CR>" }) do
     vim.keymap.set("n", lhs, function()
       submit(key, true)
-    end, { buf = buf, desc = "dev: send now, into what the agent is doing" })
+    end, {
+      buf = buf,
+      desc = "dev: send now, into what the agent is doing; with nothing typed, the prompts that wait",
+    })
   end
   for lhs, step in pairs({ ["<Up>"] = -1, ["<Down>"] = 1 }) do
     vim.keymap.set("n", lhs, function()

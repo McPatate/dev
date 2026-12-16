@@ -225,11 +225,26 @@ local unsent = {}
 ---@type table<string, table<any, true>>
 local taking = {}
 
+--- The waiting sends taken out of the queue to go into what the agent is doing, by `client_id`.
+---@type table<string, true>
+local hastened = {}
+
+local send
+
 --- Puts the prompt of send `client_id` back in the input box, once; in `main`'s when its
---- session was deleted.
+--- session was deleted. One taken out of the queue to be sent now is sent so instead.
 local function give_back(client_id)
   local s = unsent[client_id]
   unsent[client_id] = nil
+  if s and hastened[client_id] then
+    hastened[client_id] = nil
+    if s.params and sessions.alive(s.key) then
+      local params = vim.deepcopy(s.params)
+      params.steer, params.client_id = true, nil
+      send(s.key, params)
+      return false
+    end
+  end
   if s and s.note then
     input.restore(sessions.alive(s.key) and s.key or sessions.root_of(s.key), s.note, s.seq)
     return true
@@ -240,13 +255,13 @@ end
 --- Sends `params` as a turn; the daemon queues it behind a running turn. The text of a send
 --- that does not get its turn (failed, taken out of the queue, dropped by a cancel) goes back
 --- to the input box; it is in the prompt history either way.
-local function send(key, params)
+function send(key, params)
   sends = sends + 1
   local client_id = ("%d-%d"):format(vim.fn.getpid(), sends)
   params.client_id = client_id
   sessions.params(key, params)
   local seq = activity.pend(key, client_id, params.note, params.raw and "raw" or "sketch")
-  unsent[client_id] = { key = key, note = params.note, seq = seq }
+  unsent[client_id] = { key = key, note = params.note, seq = seq, params = params }
   local function failed(message)
     if message then
       conn.notify_error(message)
@@ -301,12 +316,12 @@ conn.on_update = function(key, u)
   local client_id = conn.val(u.client_id)
   if u.kind == "turn_started" or u.kind == "steered" then
     if client_id then
-      unsent[client_id] = nil
+      unsent[client_id], hastened[client_id] = nil, nil
     end
     for _, m in ipairs(conn.val(u.merged) or {}) do
       local along = conn.val(m.client_id)
       if along then
-        unsent[along] = nil
+        unsent[along], hastened[along] = nil, nil
       end
     end
   elseif u.kind == "unqueued" then
@@ -349,6 +364,23 @@ end
 input.on_send = function(key, text, steer)
   send(key, { note = text, raw = true, steer = steer or nil })
 end
+
+--- Sends the prompts of this editor that wait behind what the agent of `key` is doing into it,
+--- in their order: each is taken out of the queue, then sent as one sent now is. Those another
+--- editor sent stay where they are. Returns how many go.
+function M.hasten(key)
+  local n = 0
+  for _, p in ipairs(activity.queue(key)) do
+    if p.client_id and unsent[p.client_id] then
+      n = n + 1
+      hastened[p.client_id] = true
+      local params = sessions.params(key, { id = p.id })
+      conn.request(params.root, "dev/unqueue", params)
+    end
+  end
+  return n
+end
+input.on_hasten = M.hasten
 
 --- Name of the agent the next send of `key` goes to, as far as known.
 function input.agent_name(key)
