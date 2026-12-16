@@ -31,10 +31,8 @@ branch: work that does not belong to that branch or its PR (an unrelated fix, a 
 PR of its own) goes in a tree of its own, which add_tree makes, never by switching branches or \
 checking another one out in a tree that exists. create_pr pushes such a tree's branch and \
 opens its draft PR, which the user then finds in the workspace.\n\n\
-The user reviews a PR commit by commit and file by file, and what they viewed stays viewed \
-while it does not change. A change to a branch that is pushed goes in a new commit on top, \
-which they see as such; amend or rebuild pushed commits only when asked to, or when the \
-branch must move onto a base that changed, and say so when you did.";
+The user follows what happens to the branches they review. When you rewrite commits that are \
+pushed (amend, rebase, force push), say in your reply which branch and why.";
 
 /// Who the server speaks for.
 struct Caller {

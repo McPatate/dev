@@ -559,13 +559,10 @@ function M.hint_stale(root)
   end
   s.hinted = val(b.head)
   local kind, n = val(b.kind), tonumber(val(b.commits))
-  local what = kind == "rewritten" and "was rewritten on GitHub"
-    or n and ("has %d new commit%s on GitHub"):format(n, n == 1 and "" or "s")
+  local what = kind == "rewritten" and "rewritten on GitHub"
+    or n and ("%d new commit%s on GitHub"):format(n, n == 1 and "" or "s")
     or "moved on GitHub"
-  notify(
-    ("PR #%d %s: this tree is behind it, P in the review tree takes it"):format(node.link.pr, what),
-    vim.log.levels.WARN
-  )
+  notify(("PR #%d: %s, this tree is behind · P takes it"):format(node.link.pr, what), vim.log.levels.WARN)
 end
 
 local views = {}

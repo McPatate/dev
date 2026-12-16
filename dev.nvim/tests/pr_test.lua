@@ -1424,7 +1424,7 @@ test("the poller's news: threads drawn anew, a moved head told, the label follow
   write_fake()
   moved("3333333ccccccc")
   wait(function()
-    return notified("acme/widget#12 was rewritten on GitHub: P in the review tree takes it")
+    return notified("acme/widget#12 rewritten on GitHub · P takes it")
   end, "a rewrite is told, not taken")
   -- The line of a PR says its tree is behind, and how.
   local function behind(b)

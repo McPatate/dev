@@ -425,7 +425,7 @@ local function follow(root, label, told)
     local state = not err and res and val(res.state)
     checks.again(root)
     if state == "rewritten" then
-      return util.notify(("%s was rewritten on GitHub: P in the review tree takes it"):format(label), WARN)
+      return util.notify(("%s rewritten on GitHub · P takes it"):format(label), WARN)
     end
     if state == "forwarded" then
       local n = val(res.commits) or 0
