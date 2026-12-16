@@ -29,6 +29,10 @@ local defaults = {
   --- gets a JSON object on stdin shaped like the one Claude Code gives its `statusLine` command,
   --- with dev's own fields under `dev`.
   statusline = nil,
+  ---@type "winbar"|"statusline" where the header of the review hunk under the cursor shows:
+  --- the bar at the top of its window, or a status line of yours that calls
+  --- `require("dev").hunk()` (lualine: `lualine_x = { function() return require("dev").hunk() end }`).
+  hunk_header = "winbar",
   --- Show the landing page when nvim starts with no file, unless another start screen is set up.
   landing = true,
   --- The sessions strip right of the conversation: `width` a share of the editor's columns
@@ -1265,6 +1269,11 @@ function M.status()
   return changes and ("%s · %s"):format(text, changes) or text
 end
 
+--- The header of the review hunk the cursor is on, for a status line; `""` off one.
+function M.hunk()
+  return review.header() or ""
+end
+
 function M.show_status()
   local root = conn.root()
   local st = conn.states[sessions.current(root)]
@@ -1678,6 +1687,7 @@ function M.setup(opts)
     M.open_remotely()
   end
   panel.opts.height = M.opts.height
+  review.opts.header = M.opts.hunk_header
   agents.opts.width = M.opts.strip.width
   if M.opts.statusline ~= false then
     statusline.opts = {

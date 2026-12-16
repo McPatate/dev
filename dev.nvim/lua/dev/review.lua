@@ -61,6 +61,15 @@ local diffs, every = {}, {}
 local drawn = {}
 local diff_ns = api.nvim_create_namespace("dev.review.diff")
 
+--- `header`: where the header of the hunk under the cursor shows: `winbar`, the bar at the top
+--- of its window, or `statusline`, for a status line that calls `require("dev").hunk()`.
+M.opts = { header = "winbar" }
+
+--- The header of the hunk of the review the cursor is on, `hunk 2/5 · <origin>`; nil off one.
+function M.header()
+  return header and not header.quiet and header.text or nil
+end
+
 function M.highlights()
   local links = {
     DevReviewHeader = "DiagnosticWarn",
@@ -206,7 +215,18 @@ local function draw()
     end
   end
   drawn = {}
-  local win = header and api.nvim_win_is_valid(header.win) and header.win or nil
+  -- Told in the status line instead, by whoever puts `require("dev").hunk()` there.
+  local win = M.opts.header == "winbar" and header and api.nvim_win_is_valid(header.win) and header.win or nil
+  if M.opts.header ~= "winbar" then
+    vim.schedule(function()
+      local lualine = package.loaded["lualine"]
+      if lualine then
+        pcall(lualine.refresh)
+      else
+        vim.cmd.redrawstatus()
+      end
+    end)
+  end
   if barred and barred ~= win and api.nvim_win_is_valid(barred) then
     pcall(api.nvim_set_option_value, "winbar", "", { scope = "local", win = barred })
   end

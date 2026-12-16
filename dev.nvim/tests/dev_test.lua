@@ -3562,6 +3562,17 @@ test("the review walks the files of the net diff, and the hunks within each", fu
   vim.api.nvim_win_set_cursor(0, { back, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
   eq(shown, review_header(), "the header of the hunk the cursor is on")
+  eq(shown, dev.hunk(), "told to a status line too")
+  -- Shown in a status line of the user's, it has no bar of its own.
+  require("dev.review").opts.header = "statusline"
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
+  eq(other, dev.hunk(), "the hunk under the cursor")
+  eq("", bar(), "and no bar")
+  require("dev.review").opts.header = "winbar"
+  vim.api.nvim_win_set_cursor(0, { back, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
+  eq(shown, review_header(), "the bar again")
   review_step("2DevReviewNext", "hunk 1/1 · OpenCode")
   vim.api.nvim_win_set_buf(main_win, buf)
   eq(nil, review_header(), "header gone when the buffer is left")
