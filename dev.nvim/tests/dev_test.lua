@@ -1543,11 +1543,32 @@ test("a prompt sent while a tool call's line wraps is on screen at once, and sta
     for k = 1, vim.api.nvim_win_get_height(conv) do
       activity.apply(r, { kind = "message", text = "line " .. k .. "\n\n" }, false)
     end
+    -- As in a turn at work: calls that are done, folded, above the one that runs.
+    for k = 1, 4 do
+      local id = "done" .. k
+      activity.apply(
+        r,
+        { kind = "tool_call", id = id, tool_kind = "read", title = "read " .. k, status = "pending" },
+        true
+      )
+      activity.apply(r, { kind = "tool_call_update", id = id, status = "completed" }, true)
+    end
     local title = ("cargo test --workspace "):rep(math.ceil(rows * vim.api.nvim_win_get_width(conv) / 23))
     activity.apply(r, { kind = "tool_call", id = "t", tool_kind = "execute", title = title, status = "pending" }, true)
     vim.cmd.redraw()
     activity.pend(r, "t-1", "waiting for its turn", "raw")
     ok(shown():find("❯ waiting for its turn", 1, true), case .. ": shown at once:\n" .. shown())
+    -- With the cursor on it the call's line is shown whole, and wraps: the end stays in view,
+    -- where the line fits in the window with the cursor that is on it.
+    if case == "few" then
+      local back = vim.api.nvim_get_current_win()
+      vim.api.nvim_set_current_win(conv)
+      vim.api.nvim_win_set_cursor(conv, { vim.api.nvim_buf_line_count(activity.buf(r)), 0 })
+      vim.api.nvim_exec_autocmds("CursorMoved", { buffer = activity.buf(r) })
+      ok(#vim.api.nvim_buf_get_lines(activity.buf(r), -2, -1, false)[1] > #title, "whole")
+      ok(shown():find("❯ waiting for its turn", 1, true), case .. ": under the line shown whole:\n" .. shown())
+      vim.api.nvim_set_current_win(back)
+    end
     activity.apply(r, { kind = "tool_call_update", id = "t", status = "in_progress" }, true)
     ok(shown():find("❯ waiting for its turn", 1, true), case .. ": while it runs:\n" .. shown())
     activity.apply(r, { kind = "tool_call_update", id = "t", status = "completed" }, true)

@@ -307,8 +307,18 @@ local function block_fold(v, b)
     end
     count = count + 1
   end
+  -- The prompts that wait are drawn under the last line, which a closed fold would hide with
+  -- them: that line stays out of the fold while some wait.
+  local held = #v.pending > 0 and last == api.nvim_buf_line_count(v.buf)
+  if held then
+    last = last - 1
+    local item = b.items[count]
+    if item and item ~= THOUGHT and mark_row(v, item.mark) >= last then
+      count = count - 1
+    end
+  end
   local f = last >= first and { first, last, b, count }
-  if b.last and count == #b.items then
+  if b.last and count == #b.items and not held then
     b.fold = f
   end
   return f
@@ -616,8 +626,13 @@ local function view(key)
     buf = buf,
     callback = function()
       local view = api.nvim_win_call(0, vim.fn.winsaveview)
+      local shown = v.expanded
       expand(v, tool_at_cursor(v))
       vim.fn.winrestview(view)
+      -- The last line shown whole wraps: what is under it (the prompts that wait) stays in view.
+      if v.expanded ~= shown and api.nvim_win_get_cursor(0)[1] >= api.nvim_buf_line_count(buf) then
+        align(api.nvim_get_current_win(), true)
+      end
       update_follow(v)
     end,
   })
