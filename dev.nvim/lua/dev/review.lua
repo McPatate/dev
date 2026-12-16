@@ -901,6 +901,9 @@ local function jump(i)
     slot.seen = true
     review.walk.unseen = review.walk.unseen - 1
   end
+  if review.source == "pr" then
+    require("dev.pr.checks").hint_stale(review.root)
+  end
   redraw_indicator()
 end
 

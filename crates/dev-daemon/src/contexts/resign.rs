@@ -229,6 +229,7 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
                 repo: slug.clone(),
             },
             force: false,
+            forward: false,
         };
         let mut entry = json!({ "path": tree.path, "branch": branch });
         match checks::sync(daemon, &tree.path, sync).await {

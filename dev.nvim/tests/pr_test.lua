@@ -1417,6 +1417,26 @@ test("the poller's news: threads drawn anew, a moved head told, the label follow
   end, "told, for the buffer that is not written")
   eq(synced + 1, #received(ctx12, "dev/pr/sync"), "not asked for")
   vim.cmd("edit!")
+  -- Only what adds to the tree is taken unasked: a head rewritten there is told, and waits.
+  eq(true, received(ctx12, "dev/pr/sync")[synced + 1].forward, "asked to go forward only")
+  fake = read_fake()
+  fake.sync_state = "rewritten"
+  write_fake()
+  moved("3333333ccccccc")
+  wait(function()
+    return notified("acme/widget#12 was rewritten on GitHub: P in the review tree takes it")
+  end, "a rewrite is told, not taken")
+  -- The line of a PR says its tree is behind, and how.
+  local function behind(b)
+    local counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }
+    return vim.tbl_map(function(part)
+      return part[1]
+    end, require("dev.pr.checks").summary({ counts = counts, behind = b }))
+  end
+  eq({ " ↓2" }, behind({ kind = "forward", commits = 2 }))
+  eq({ " ↓ rewritten" }, behind({ kind = "rewritten" }))
+  eq({ " ↓" }, behind({ kind = "moved" }))
+  eq({}, behind(nil))
   fake = read_fake()
   fake.sync_state = nil
   write_fake()

@@ -3561,6 +3561,10 @@ fn a_pr_s_tree_is_brought_to_the_head_github_has_also_after_a_rebase_there() {
     hub.git(&seed, &["checkout", "-q", "feature"]);
     hub.git(&seed, &["-c", "user.name=Ada", "rebase", "-q", "main"]);
     let pushed = push(&hub);
+    // Asked to go forward only, a head rewritten there is told and not taken.
+    let told = client.call("dev/pr/sync", json!({ "root": root, "forward": true }));
+    assert_eq!(told["state"], "rewritten", "{told}");
+    assert_eq!(head(&hub), was);
     let synced = sync(&mut client, false);
     assert_eq!(
         (&synced["state"], &synced["mine"]),

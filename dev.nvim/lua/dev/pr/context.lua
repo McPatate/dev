@@ -404,15 +404,29 @@ end
 
 local unsaved
 
---- Takes the new commits of the PR checked out at `root` when nothing here is in their way: no
---- unsaved buffer of the tree, no agent at work in its workspace and, which the daemon looks
---- at, no uncommitted change nor commit of the tree's own. Else `told()`, for the user to pull.
+--- Takes the new commits of the PR checked out at `root` when they only add to the tree's and
+--- nothing here is in their way: no unsaved buffer of the tree, no agent at work in it and,
+--- which the daemon looks at, no uncommitted change nor commit of the tree's own. Else `told()`,
+--- for the user to pull; a head rewritten on GitHub is never taken unasked. The tree's line
+--- says it is behind either way.
 local function follow(root, label, told)
-  if #unsaved({ root }) > 0 or require("dev.sessions").busy(conn.home(root)) then
+  local checks = require("dev.pr.checks")
+  -- An agent at work in the tree, or nobody knows where: its files are not moved under it.
+  local home = conn.home(root)
+  local at = require("dev.tree").sessions_at(home)
+  local here = vim.iter(at[root] or {}):any(function(s)
+    return s.working
+  end)
+  if #unsaved({ root }) > 0 or here or (next(at) == nil and require("dev.sessions").busy(home)) then
+    checks.again(root)
     return told()
   end
-  conn.request(root, "dev/pr/sync", { root = root }, function(err, res)
+  conn.request(root, "dev/pr/sync", { root = root, forward = true }, function(err, res)
     local state = not err and res and val(res.state)
+    checks.again(root)
+    if state == "rewritten" then
+      return util.notify(("%s was rewritten on GitHub: P in the review tree takes it"):format(label), WARN)
+    end
     if state == "forwarded" then
       local n = val(res.commits) or 0
       util.notify(("%s: took %d new commit%s of the PR"):format(label, n, n == 1 and "" or "s"))
@@ -427,6 +441,8 @@ local function follow(root, label, told)
       return told()
     end
     vim.cmd("checktime")
+    -- The review is of what the PR is now: its files that changed are to view again.
+    require("dev.review").context_changed(root)
   end, true)
 end
 

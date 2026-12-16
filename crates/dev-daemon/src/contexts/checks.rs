@@ -79,7 +79,7 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         "view",
         &number,
         "--json",
-        "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state,headRefOid,isCrossRepository",
+        "statusCheckRollup,isDraft,reviewDecision,mergeable,mergeStateStatus,state,headRefOid,headRefName,isCrossRepository",
     ];
     let of_stack = ["api", &stacked, "--jq", ".stack"];
     let (pr, stack) = tokio::join!(gh.json::<Value>(&view), gh.json::<Value>(&of_stack));
@@ -136,8 +136,10 @@ pub async fn checks(root: &Path, of: Of) -> Result<Value, RpcError> {
         merge["why"] = why.into();
         merge["admin"] = false.into();
     }
+    let behind = behind(root, &pr).await;
     Ok(json!({
         "number": pr["number"].as_u64().or(number.parse().ok()),
+        "behind": behind,
         "stack": stack.map(|stack| json!({
             "number": stack["number"],
             "position": stack["position"],
@@ -207,6 +209,46 @@ pub async fn approve_runs(root: &Path, approve: Approve) -> Result<Value, RpcErr
         gh.text(&["api", "--method", "POST", &endpoint]).await?;
     }
     Ok(json!({ "runs": runs.len() }))
+}
+
+/// How the tree at `root`, on the branch of the open PR `pr` or detached, is
+/// behind the head GitHub has: `{kind, head, commits?}`, `kind` being `forward`
+/// when its `commits` only add to the tree's, `rewritten` when they replace
+/// some of them, `moved` when they were not fetched yet, which tells neither.
+/// None when the tree has that head, or more, or is no tree of the PR's.
+async fn behind(root: &Path, pr: &Value) -> Option<Value> {
+    let new = pr["headRefOid"]
+        .as_str()
+        .filter(|_| pr["state"] == "OPEN")?;
+    let repo = Repo::open(root).await.ok()?;
+    let git = async |args: &[&str]| repo.git(args, &[]).await.map(|out| out.trim().to_owned());
+    let branch = git(&["branch", "--show-current"]).await.ok()?;
+    if !branch.is_empty() && pr["headRefName"] != branch.as_str() {
+        return None;
+    }
+    let old = git(&["rev-parse", "HEAD"]).await.ok()?;
+    if old == new {
+        return None;
+    }
+    if git(&["cat-file", "-e", &format!("{new}^{{commit}}")])
+        .await
+        .is_err()
+    {
+        return Some(json!({ "kind": "moved", "head": new }));
+    }
+    let ancestor =
+        async |a: &str, b: &str| git(&["merge-base", "--is-ancestor", a, b]).await.is_ok();
+    if ancestor(new, &old).await {
+        return None;
+    }
+    if !ancestor(&old, new).await {
+        return Some(json!({ "kind": "rewritten", "head": new }));
+    }
+    let commits = git(&["rev-list", "--count", &format!("{old}..{new}")])
+        .await
+        .ok()
+        .and_then(|count| count.parse::<u64>().ok());
+    Some(json!({ "kind": "forward", "commits": commits, "head": new }))
 }
 
 /// What is said of a PR GitHub blocks without a review or a check in the way.
@@ -617,12 +659,17 @@ pub struct Sync {
     /// Takes the PR's head though commits of this tree are not in it.
     #[serde(default)]
     pub(super) force: bool,
+    /// Only takes commits that add to the tree's: a head rewritten on GitHub
+    /// is told (`rewritten`) and left for the user to take.
+    #[serde(default)]
+    pub(super) forward: bool,
 }
 
 /// `dev/pr/sync`: brings the tree at `root`, on the PR's branch or detached at
 /// its head, to the head GitHub has, fetched as `refs/pull/N/head` whatever
 /// the branch tracks. `state` tells what was done: `current`, `forwarded`,
-/// `ahead` (nothing to take), `reset` after a rebase or a forced push there,
+/// `ahead` (nothing to take), `reset` after a rebase or a forced push there
+/// (`rewritten`, nothing done, with `forward`),
 /// or `diverged` when `mine` commits of this tree are not in the PR's, by
 /// their patches: those are only left behind with `force`. What a reset
 /// leaves is kept under `backup`. A tree with uncommitted changes is refused.
@@ -705,6 +752,9 @@ pub async fn sync(daemon: &Daemon, root: &Path, sync: Sync) -> Result<Value, Rpc
         take().await?;
         let commits = count(format!("{old}..{new}")).await;
         return Ok(json!({ "state": "forwarded", "commits": commits, "head": new }));
+    }
+    if sync.forward {
+        return Ok(json!({ "state": "rewritten", "head": new }));
     }
     let mine = git(&["cherry", &new, &old])
         .await?

@@ -77,6 +77,7 @@ function M.fetch(node)
     s.draft, s.review, s.merge = val(res.draft), val(res.review), val(res.merge)
     s.awaiting = val(res.awaiting) or {}
     s.stack = val(res.stack)
+    s.behind = val(res.behind)
     s.counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }
     for _, c in ipairs(s.checks) do
       s.counts[c.state] = (s.counts[c.state] or 0) + 1
@@ -119,6 +120,12 @@ function M.summary(s)
   -- Its place in its stack, whose line it stands under.
   if s.stack then
     parts[1] = { (" ⧉ %d/%d"):format(s.stack.position, s.stack.size), "DevTreeGone" }
+  end
+  -- Its tree is not at the head GitHub has: P takes it.
+  if s.behind then
+    local kind, n = val(s.behind.kind), tonumber(val(s.behind.commits))
+    local text = kind == "rewritten" and " ↓ rewritten" or n and (" ↓%d"):format(n) or " ↓"
+    parts[#parts + 1] = { text, "DevCheckRunning" }
   end
   local marked = #parts
   for _, state in ipairs({ "failed", "cancelled", "running" }) do
@@ -521,6 +528,44 @@ function M.brief(root)
     return part[1]
   end, M.summary(s)))
   return text ~= "" and " ·" .. text or ""
+end
+
+--- The node `M.want` takes for the PR of the context at `root`; nil when it has none.
+local function node_of(root)
+  local c = require("dev.pr.context").github(root)
+  if not (c and c.number and c.repo) then
+    return nil
+  end
+  local key = ("pr\0%s#%d"):format(c.repo:lower(), c.number)
+  return { key = key, root = root, repo = c.repo, link = { pr = c.number }, tree = { path = root } }
+end
+
+--- Asks again the checks of the PR checked out at `root`: its head moved, or the tree did.
+function M.again(root)
+  local node = node_of(root)
+  if node then
+    M.fetch(node)
+  end
+end
+
+--- Says, once for each head GitHub has, that the tree at `root` is not at its PR's: what is
+--- reviewed there is no longer what the PR is.
+function M.hint_stale(root)
+  local node = node_of(root)
+  local s = node and M.of(node)
+  local b = s and s.behind
+  if not b or s.hinted == val(b.head) then
+    return
+  end
+  s.hinted = val(b.head)
+  local kind, n = val(b.kind), tonumber(val(b.commits))
+  local what = kind == "rewritten" and "was rewritten on GitHub"
+    or n and ("has %d new commit%s on GitHub"):format(n, n == 1 and "" or "s")
+    or "moved on GitHub"
+  notify(
+    ("PR #%d %s: this tree is behind it, P in the review tree takes it"):format(node.link.pr, what),
+    vim.log.levels.WARN
+  )
 end
 
 local views = {}

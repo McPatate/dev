@@ -267,6 +267,10 @@ function M.sync(node, force)
     if state == "forwarded" or state == "reset" then
       vim.cmd("checktime")
       require("dev.pr.checks").fetch(node)
+      -- The review is of what the PR is now: its files that changed are to view again.
+      if node.root then
+        require("dev.review").context_changed(node.root)
+      end
     end
   end)
 end
