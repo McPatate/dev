@@ -1612,8 +1612,31 @@ local function status_resolver(opt)
 end
 M.status_resolver = status_resolver
 
+--- In an editor reached over ssh, a link of the web is opened where the user is: the daemon
+--- tells the daemons that follow it, and each opens it on its own screen. This host has none
+--- to open it on. Anything else, and any link when no daemon answers, is opened as before.
+function M.open_remotely()
+  local open = vim.ui.open
+  vim.ui.open = function(path, opt)
+    local client = vim.lsp.get_clients({ name = "dev" })[1]
+    if not (client and type(path) == "string" and path:match("^https?://%S+$")) then
+      return open(path, opt)
+    end
+    client:request("dev/open", { url = path }, function(err)
+      if err then
+        vim.notify("dev: " .. (err.message or vim.inspect(err)), vim.log.levels.WARN)
+      else
+        vim.notify("dev: opened where you are: " .. path)
+      end
+    end)
+  end
+end
+
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  if vim.env.SSH_CONNECTION then
+    M.open_remotely()
+  end
   panel.opts.height = M.opts.height
   agents.opts.width = M.opts.strip.width
   if M.opts.statusline ~= false then

@@ -382,6 +382,10 @@ handlers["dev/pr/merge"] = function(s, p)
   return { merged = true, method = "squash" }
 end
 
+handlers["dev/open"] = function()
+  return vim.empty_dict()
+end
+
 handlers["dev/pr/resign"] = function(_, p)
   local branches = { { number = 12, branch = "feature" }, { number = 40, branch = "top" } }
   if not p.confirm then

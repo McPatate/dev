@@ -719,6 +719,16 @@ async fn handle(
             poll::contexts_changed(daemon);
             merged
         }
+        // A link an editor here cannot open: one over ssh has no screen. Told to the
+        // daemons that follow this one, each of which opens it where its user is.
+        "dev/open" => {
+            let url = params["url"].as_str().unwrap_or_default();
+            if !mirror::link(url) {
+                return Err(RpcError::invalid_params("give an http or https url"));
+            }
+            daemon.tell_watchers("dev/open", json!({ "url": url }));
+            json!({})
+        }
         "dev/pr/resign" => {
             let root = github_pr_path(daemon, params).await?;
             let done = contexts::resign::resign(daemon, &root, parse(params)?).await?;

@@ -43,6 +43,11 @@ struct Pair {
 
 impl Pair {
     fn new(tag: &str) -> Self {
+        Self::with_mac_env(tag, &[])
+    }
+
+    /// A pair whose `mac` daemon runs with `env`.
+    fn with_mac_env(tag: &str, env: &[(&str, &str)]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -54,7 +59,7 @@ impl Pair {
             "",
             &[("DEV_REMOTE_BIND", &bind), ("DEV_REMOTE_TOKEN", TOKEN)],
         );
-        let mac = Fixture::new(&format!("{tag}-mac"));
+        let mac = Fixture::with_env(&format!("{tag}-mac"), "", env);
         let (added, out) = dev(
             &mac,
             &[
@@ -738,6 +743,38 @@ fn a_tree_based_on_a_peer_s_branch_is_told_when_it_moves_and_rebased_onto_it() {
         json!({ "workspace": made["home"] }),
     );
     tree_listed(&pair.mac, &child, |tree| tree["origin"]["gone"] == true);
+}
+
+#[test]
+fn a_link_an_editor_on_a_peer_opens_is_opened_where_the_user_is() {
+    let dir = std::env::temp_dir().join(format!("dev-peer-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (opener, opened) = (dir.join("opener"), dir.join("opened"));
+    std::fs::write(
+        &opener,
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\n", opened.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let pair = Pair::with_mac_env("peer-open", &[("DEV_OPEN_CMD", opener.to_str().unwrap())]);
+    pair.linked("connected");
+    let mut home = pair.home.client();
+    for refused in ["file:///etc/passwd", "https://a.example/ b", "-x"] {
+        let error = error(&mut home, "dev/open", json!({ "url": refused }));
+        assert!(error.contains("http"), "{error}");
+    }
+    home.call("dev/open", json!({ "url": "https://example.com/pull/1" }));
+    let started = std::time::Instant::now();
+    while !opened.exists() {
+        assert!(started.elapsed().as_secs() < 10, "not opened");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "https://example.com/pull/1\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

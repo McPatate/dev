@@ -234,6 +234,41 @@ enum Asked {
     Head(PathBuf),
 }
 
+/// Whether `url` is a link of the web: all a peer may have opened here.
+pub fn link(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Opens the link `url`, which an editor on a peer asked for, with what opens
+/// links for the user here (`DEV_OPEN_CMD`, else the system's).
+fn open_link(url: &str) {
+    if !link(url) {
+        return;
+    }
+    let default = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let program = std::env::var("DEV_OPEN_CMD").unwrap_or_else(|_| default.to_owned());
+    let spawned = std::process::Command::new(&program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        // Reaped apart: the opener may outlive the request by long.
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => tracing::warn!("cannot run {program} to open a link: {error}"),
+    }
+}
+
 /// Mirrors under `mirrors` what the peer `name` behind `socket` stores,
 /// delivers the fences kept for it at `fenced`, and asks it what the trees
 /// here are based on there, until the connection closes.
@@ -299,6 +334,9 @@ pub async fn follow(
                     send(socket, requests, "dev/mirror/sessions", json!({}));
                 }
                 moved = message["method"] == "dev/workspaces/changed";
+                if message["method"] == "dev/open" {
+                    open_link(message["params"]["url"].as_str().unwrap_or_default());
+                }
                 match answered {
                     Some(Asked::Host) => {
                         if let Some(id) = message["result"]["id"].as_str() {
