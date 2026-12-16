@@ -385,8 +385,8 @@ handlers["dev/pr/merge"] = function(s, p)
   return { merged = true, method = "squash" }
 end
 
-handlers["dev/open"] = function()
-  return vim.empty_dict()
+handlers["dev/open"] = function(_, p)
+  return { opened = p.url:find("nobody", 1, true) and 0 or 1 }
 end
 
 handlers["dev/pr/resign"] = function(_, p)

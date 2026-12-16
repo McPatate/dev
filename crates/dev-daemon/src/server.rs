@@ -719,15 +719,18 @@ async fn handle(
             poll::contexts_changed(daemon);
             merged
         }
-        // A link an editor here cannot open: one over ssh has no screen. Told to the
-        // daemons that follow this one, each of which opens it where its user is.
+        // A link an editor here cannot open: one over ssh has no screen. Told to what
+        // follows this daemon from the address `from` the user's ssh session comes
+        // from, which opens it there; `opened` is how many were told.
         "dev/open" => {
             let url = params["url"].as_str().unwrap_or_default();
             if !mirror::link(url) {
                 return Err(RpcError::invalid_params("give an http or https url"));
             }
-            daemon.tell_watchers("dev/open", json!({ "url": url }));
-            json!({})
+            let from = params["from"].as_str().and_then(|from| from.parse().ok());
+            let there = daemon.remote.conns_from(from);
+            let opened = daemon.tell_watchers_among(&there, "dev/open", json!({ "url": url }));
+            json!({ "opened": opened })
         }
         "dev/pr/resign" => {
             let root = github_pr_path(daemon, params).await?;

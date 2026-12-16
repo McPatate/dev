@@ -1654,11 +1654,18 @@ function M.open_remotely()
     if not (client and type(path) == "string" and path:match("^https?://%S+$")) then
       return open(path, opt)
     end
-    client:request("dev/open", { url = path }, function(err)
+    -- Where the ssh session comes from: the link opens there, not wherever a daemon follows.
+    local from = (vim.env.SSH_CONNECTION or ""):match("^%S+")
+    client:request("dev/open", { url = path, from = from }, function(err, res)
       if err then
         vim.notify("dev: " .. (err.message or vim.inspect(err)), vim.log.levels.WARN)
-      else
+      elseif (tonumber(res and conn.val(res.opened)) or 0) > 0 then
         vim.notify("dev: opened where you are: " .. path)
+      else
+        vim.notify(
+          ("dev: no dev daemon follows this host from %s, where you are: nothing opened %s"):format(from or "?", path),
+          vim.log.levels.WARN
+        )
       end
     end)
   end

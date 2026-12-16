@@ -354,6 +354,18 @@ impl Daemon {
             .retain(|_, outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok());
     }
 
+    /// Sends the notification `method` to those of `conns` that watch; returns
+    /// how many were told.
+    pub fn tell_watchers_among(&self, conns: &[u64], method: &str, params: Value) -> usize {
+        let frame = wire::frame(&wire::notification(method, params));
+        let watchers = lock(&self.watchers);
+        conns
+            .iter()
+            .filter_map(|conn| watchers.get(conn))
+            .filter(|outbox| outbox.send(Outgoing::Frame(frame.clone())).is_ok())
+            .count()
+    }
+
     /// Sends [`Daemon::summary`] to the watchers each time it changes, a change of
     /// the subagents' tool counts alone aside; never returns.
     pub async fn broadcast_summary(&self) {

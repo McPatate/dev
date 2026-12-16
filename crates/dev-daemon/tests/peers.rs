@@ -763,7 +763,11 @@ fn a_link_an_editor_on_a_peer_opens_is_opened_where_the_user_is() {
         let error = error(&mut home, "dev/open", json!({ "url": refused }));
         assert!(error.contains("http"), "{error}");
     }
-    home.call("dev/open", json!({ "url": "https://example.com/pull/1" }));
+    let told = home.call(
+        "dev/open",
+        json!({ "url": "https://example.com/pull/1", "from": "127.0.0.1" }),
+    );
+    assert_eq!(told["opened"], 1, "{told}");
     let started = std::time::Instant::now();
     while !opened.exists() {
         assert!(started.elapsed().as_secs() < 10, "not opened");

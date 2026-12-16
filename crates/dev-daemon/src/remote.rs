@@ -2,9 +2,9 @@
 //! 256-bit token authentication, live config reload, notifications, and
 //! OS idle-sleep inhibition while turns are active.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -73,7 +73,8 @@ struct State {
     slot: Option<ListenerSlot>,
     next_listener_gen: u64,
     token: String,
-    remote_conns: HashSet<u64>,
+    /// The connections of the remote listener, with the address each came from.
+    remote_conns: HashMap<u64, IpAddr>,
 }
 
 pub struct Remote {
@@ -106,7 +107,7 @@ impl Remote {
                 slot: None,
                 next_listener_gen: 0,
                 token,
-                remote_conns: HashSet::new(),
+                remote_conns: HashMap::new(),
             }),
             binding: tokio::sync::Mutex::default(),
             listener_changed: watch::channel(0).0,
@@ -187,7 +188,7 @@ impl Remote {
     }
 
     pub fn is_remote_conn(&self, conn: u64) -> bool {
-        lock(&self.state).remote_conns.contains(&conn)
+        lock(&self.state).remote_conns.contains_key(&conn)
     }
 
     pub fn always_prevent_sleep(&self) -> bool {
@@ -370,13 +371,41 @@ impl Remote {
         lock(&self.state).token.clone()
     }
 
-    fn register_conn(&self, conn: u64) {
-        lock(&self.state).remote_conns.insert(conn);
+    fn register_conn(&self, conn: u64, from: IpAddr) {
+        lock(&self.state)
+            .remote_conns
+            .insert(conn, from.to_canonical());
     }
 
     fn unregister_conn(&self, conn: u64) {
         lock(&self.state).remote_conns.remove(&conn);
     }
+
+    /// [`those_from`] among the connections of the remote listener.
+    pub fn conns_from(&self, from: Option<IpAddr>) -> Vec<u64> {
+        those_from(&lock(&self.state).remote_conns, from)
+    }
+}
+
+/// The connections of `conns` that came from the address `from`, or every one
+/// when they all came from one address, which then is where the user is,
+/// whatever route led there.
+fn those_from(conns: &HashMap<u64, IpAddr>, from: Option<IpAddr>) -> Vec<u64> {
+    let mut addresses = conns.values();
+    let single = addresses
+        .next()
+        .filter(|first| addresses.all(|other| other == *first))
+        .copied();
+    let Some(wanted) = single.or(from.map(|from| from.to_canonical())) else {
+        return Vec::new();
+    };
+    let mut there: Vec<u64> = conns
+        .iter()
+        .filter(|(_, address)| **address == wanted)
+        .map(|(conn, _)| *conn)
+        .collect();
+    there.sort_unstable();
+    there
 }
 
 fn effective_bind(section: &RemoteSection) -> Option<String> {
@@ -717,7 +746,7 @@ async fn write_http_response(
 async fn handle_http_or_ws(
     daemon: Arc<Daemon>,
     stream: TcpStream,
-    _peer: SocketAddr,
+    peer: SocketAddr,
     auth_rx: watch::Receiver<u64>,
 ) -> io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -778,7 +807,7 @@ async fn handle_http_or_ws(
         );
         write_half.write_all(handshake.as_bytes()).await?;
         write_half.flush().await?;
-        return run_ws_connection(daemon, reader, write_half, auth_rx).await;
+        return run_ws_connection(daemon, reader, write_half, peer.ip(), auth_rx).await;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -972,10 +1001,11 @@ async fn run_ws_connection(
     daemon: Arc<Daemon>,
     mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     mut writer: tokio::net::tcp::OwnedWriteHalf,
+    from: IpAddr,
     mut auth_rx: watch::Receiver<u64>,
 ) -> io::Result<()> {
     let conn = server::next_conn_id();
-    daemon.remote.register_conn(conn);
+    daemon.remote.register_conn(conn, from);
 
     let (outbox, mut rpc_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsOut>();
@@ -1065,4 +1095,27 @@ async fn run_ws_connection(
     daemon.remote.unregister_conn(conn);
     daemon.disconnect(conn);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_goes_to_the_connections_from_the_user_s_address() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let conns = |list: &[(u64, &str)]| -> HashMap<u64, IpAddr> {
+            list.iter().map(|(conn, at)| (*conn, ip(at))).collect()
+        };
+        let mac_and_phone = conns(&[(1, "10.0.0.2"), (2, "10.0.0.3"), (3, "10.0.0.2")]);
+        assert_eq!(those_from(&mac_and_phone, Some(ip("10.0.0.2"))), [1, 3]);
+        assert_eq!(those_from(&mac_and_phone, Some(ip("::ffff:10.0.0.3"))), [2]);
+        assert!(those_from(&mac_and_phone, Some(ip("10.0.0.9"))).is_empty());
+        assert!(those_from(&mac_and_phone, None).is_empty());
+        // One address alone follows: the user's, reached by another route.
+        let mac = conns(&[(1, "10.0.0.2"), (2, "10.0.0.2")]);
+        assert_eq!(those_from(&mac, Some(ip("192.168.1.5"))), [1, 2]);
+        assert_eq!(those_from(&mac, None), [1, 2]);
+        assert!(those_from(&conns(&[]), Some(ip("10.0.0.2"))).is_empty());
+    }
 }

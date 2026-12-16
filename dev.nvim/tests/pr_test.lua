@@ -2434,6 +2434,27 @@ test("over ssh, a link of the web is opened through the daemon; anything else as
     return got_any("dev/open", { url = "https://github.com/acme/widget/pull/12" })
   end, "asked of the daemon")
   eq({ "/tmp/a file.png" }, plain, "a file is opened here")
+  -- The address the ssh session comes from is told, and what the daemon answers is said.
+  local notify, said, ssh = vim.notify, {}, vim.env.SSH_CONNECTION
+  vim.notify = function(msg)
+    said[#said + 1] = msg
+  end
+  vim.env.SSH_CONNECTION = "10.0.0.2 5022 10.0.0.1 22"
+  vim.ui.open("https://example.com/somewhere")
+  vim.ui.open("https://example.com/nobody")
+  wait(function()
+    return #said == 2
+  end, "both answered: " .. vim.inspect(said))
+  table.sort(said)
+  vim.notify, vim.env.SSH_CONNECTION = notify, ssh
+  eq({
+    "dev: no dev daemon follows this host from 10.0.0.2, where you are: nothing opened https://example.com/nobody",
+    "dev: opened where you are: https://example.com/somewhere",
+  }, said, "opened or not, as the daemon says")
+  ok(
+    got_any("dev/open", { url = "https://example.com/somewhere", from = "10.0.0.2" }),
+    "with where the session comes from"
+  )
   vim.ui.open = before
 end)
 
