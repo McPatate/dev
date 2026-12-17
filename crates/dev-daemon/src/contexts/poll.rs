@@ -305,6 +305,7 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
         changed
     };
     let linked = crate::workspaces::link::prs(daemon);
+    crate::workspaces::link::record_bases(daemon).await;
     let settled = crate::workspaces::link::settle(daemon).await;
     let told = (marked || linked || settled) && contexts_changed(daemon);
     let result = decorated(daemon).unwrap_or_default();
@@ -315,7 +316,7 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
 }
 
 /// Keeps in the markers of the contexts of the PRs listed that they are open,
-/// and whether they are drafts; whether that changed any. The contexts whose PR
+/// whether they are drafts and what their base is; whether that changed any. The contexts whose PR
 /// is polled are left to that poll, fresher than GitHub's search.
 fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
     let polled: Vec<PathBuf> = subscribed(daemon)
@@ -336,6 +337,9 @@ fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
         });
         if let Some(pr) = listed {
             marked |= context.saw(Some("OPEN"), pr["draft"].as_bool());
+            if let Some(base) = pr["base"].as_str() {
+                marked |= context.based(base);
+            }
         }
     }
     marked

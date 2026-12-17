@@ -272,8 +272,13 @@ local function layout(h)
     local marks = {
       { 1, at - 1, "DevTreeDir" },
       active and { at, at + #mark - 1, "DevTreeActive" } or false,
-      -- A draft is not up for review yet: dimmed.
-      { at + #mark, #line, (done or draft) and (draft and "DevTreeDraft" or "DevTreeGone") or "DevTreeReview" },
+      -- A draft is not up for review yet: dimmed, as a tree's changes are once none is left. A PR
+      -- that is ready stays lit with all its files viewed: it waits for its reviewers and its merge.
+      {
+        at + #mark,
+        #line,
+        draft and "DevTreeDraft" or (done and node.source ~= "pr") and "DevTreeGone" or "DevTreeReview",
+      },
       { #line, #line + #unresolved, "DevThread" },
       { #line + #unresolved, #full, "DevThreadPending" },
     }

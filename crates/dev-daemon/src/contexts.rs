@@ -325,7 +325,23 @@ impl Context {
 
     /// Keeps in its marker what its PR was seen as; whether that changed it.
     fn saw(&self, state: Option<&str>, draft: Option<bool>) -> bool {
-        if !self.marker.clone().saw(state, draft) {
+        self.keep(|marker| marker.saw(state, draft))
+    }
+
+    /// Takes in the branch GitHub has as the base of its PR, which changes
+    /// when the PR under it in a stack is merged; whether that changed it.
+    fn based(&self, base: &str) -> bool {
+        self.keep(|marker| {
+            let changed = marker.base.as_deref() != Some(base);
+            marker.base = Some(base.to_owned());
+            changed
+        })
+    }
+
+    /// Applies `change` to its marker and writes it, if it changes anything
+    /// in it and in the one on disk; whether it did.
+    fn keep(&self, change: impl Fn(&mut Marker) -> bool) -> bool {
+        if !change(&mut self.marker.clone()) {
             return false;
         }
         // Read again: what was read before may be stale.
@@ -335,7 +351,7 @@ impl Context {
         else {
             return false;
         };
-        if marker.number != self.number || !marker.saw(state, draft) {
+        if marker.number != self.number || !change(&mut marker) {
             return false;
         }
         match marker.write(&self.admin) {

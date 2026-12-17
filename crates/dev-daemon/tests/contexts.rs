@@ -2394,6 +2394,53 @@ fn an_agent_sees_its_workspace_adds_a_tree_for_other_work_and_opens_its_pr() {
 }
 
 #[test]
+fn a_pr_follows_the_base_github_has_for_it() {
+    let hub = Hub::new("ctx-retarget");
+    let mut client = hub.client();
+    let seven = found("acme/widget", 7, "Topic", "me", "2026-12-01T10:00:00Z");
+    hub.answer("search", &search(vec![seven.clone()], vec![], vec![]));
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "branch-7" }),
+    );
+    let tree = PathBuf::from(made["trees"][0]["path"].as_str().unwrap());
+    let link = |client: &mut Client| workspace_named(client, "w")["trees"][0]["stack"][0].clone();
+    let recorded = |branch: &str| {
+        let key = format!("branch.{branch}.gh-merge-base");
+        hub.git(&tree, &["config", "--default", "", "--get", &key])
+            .trim()
+            .to_owned()
+    };
+    client.call("dev/prs", json!({ "refresh": true }));
+    assert_eq!(link(&mut client)["base"], "main");
+    assert_eq!(recorded("branch-7"), "main");
+
+    // The PR under it merged: GitHub retargeted it, and its review is diffed
+    // from its new base.
+    let mut retargeted = seven.clone();
+    retargeted["baseRefName"] = "feature".into();
+    hub.answer("search", &search(vec![retargeted], vec![], vec![]));
+    client.call("dev/prs", json!({ "refresh": true }));
+    assert_eq!(link(&mut client)["base"], "feature");
+    assert_eq!(recorded("branch-7"), "feature");
+
+    // A branch of a PR checked out by hand had no base recorded.
+    hub.git(&tree, &["checkout", "-q", "-b", "branch-5"]);
+    std::fs::write(tree.join("hand.txt"), "by hand\n").unwrap();
+    hub.git(&tree, &["add", "hand.txt"]);
+    hub.git(&tree, &["commit", "-q", "-m", "by hand"]);
+    assert_eq!(recorded("branch-5"), "");
+    let mut five = found("acme/widget", 5, "By hand", "me", "2026-12-02T10:00:00Z");
+    five["baseRefName"] = "branch-7".into();
+    hub.answer("search", &search(vec![five, seven], vec![], vec![]));
+    // The tree is looked at, where the branch is found, then GitHub is asked.
+    workspace_named(&mut client, "w");
+    client.call("dev/prs", json!({ "refresh": true }));
+    let stack = workspace_named(&mut client, "w")["trees"][0]["stack"].clone();
+    assert_eq!(recorded("branch-5"), "branch-7", "{stack}");
+}
+
+#[test]
 fn a_merged_pr_is_told_and_leaves_the_stack_once_its_branch_is_not_checked_out() {
     let hub = Hub::new("ctx-settle");
     let mut client = hub.client();
@@ -3354,11 +3401,13 @@ fn a_pr_added_to_a_workspace_gets_a_tree_of_its_own_and_is_reviewed_there() {
         "{other:?}"
     );
     // A branch whose PR the list knows gets it, the list asked for it.
+    let mut stacked = found("acme/widget", 5, "Stacked", "me", "2026-12-02T10:00:00Z");
+    stacked["baseRefName"] = "feature".into();
     hub.answer(
         "search",
         &search(
             vec![
-                found("acme/widget", 5, "Stacked", "me", "2026-12-02T10:00:00Z"),
+                stacked,
                 found("acme/widget", 7, "Topic", "me", "2026-12-01T10:00:00Z"),
             ],
             vec![],

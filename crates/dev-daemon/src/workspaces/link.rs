@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -548,6 +549,7 @@ pub async fn link(daemon: &Daemon, home: &Path) -> bool {
         kept
     });
     let attached = prs(daemon);
+    record_bases(daemon).await;
     linked || attached
 }
 
@@ -581,14 +583,73 @@ pub fn prs(daemon: &Daemon) -> bool {
                 link.pr = pr["number"].as_u64();
                 link.state = Some("OPEN".to_owned());
                 link.draft = pr["draft"].as_bool();
-                if link.base.is_none() {
-                    link.base = pr["base"].as_str().map(str::to_owned);
+                // GitHub's, over what was recorded: it retargets a PR when the
+                // one under it in a stack is merged.
+                if let Some(base) = pr["base"].as_str() {
+                    link.base = Some(base.to_owned());
                 }
                 changed |= *link != before;
             }
         }
         changed
     })
+}
+
+/// Records in each tree the base of the PR of the branch checked out there,
+/// as `branch.<name>.gh-merge-base`, which the review of that PR is diffed
+/// from: a branch checked out by hand has none, and the one recorded when the
+/// tree was made is wrong once GitHub retargeted the PR. A tree is looked at
+/// again only when its branch or that base changed.
+pub async fn record_bases(daemon: &Daemon) {
+    static RECORDED: LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
+        LazyLock::new(Mutex::default);
+    let recorded = || RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let listed = poll::cached(daemon).unwrap_or_default();
+    for tree in daemon.workspaces.all().iter().flat_map(|w| &w.trees) {
+        let Some(repo) = &tree.repo else {
+            continue;
+        };
+        let Some(branch) = current(&tree.path).await else {
+            continue;
+        };
+        // Of its link, else of the PR of the user's that GitHub lists for a
+        // branch no link was made for yet: another author's may be of a
+        // fork's branch of the same name.
+        let linked = tree
+            .stack
+            .iter()
+            .find(|link| link.branch == branch && link.pr.is_some())
+            .and_then(|link| link.base.clone());
+        let based = linked.or_else(|| {
+            listed
+                .iter()
+                .find(|pr| {
+                    pr["branch"].as_str() == Some(branch.as_str())
+                        && pr["roles"]
+                            .as_array()
+                            .is_some_and(|roles| roles.iter().any(|role| role == "authored"))
+                        && pr["repo"]
+                            .as_str()
+                            .is_some_and(|r| contexts::same_repo(r, repo))
+                })
+                .and_then(|pr| pr["base"].as_str().map(str::to_owned))
+        });
+        let Some(base) = based else {
+            continue;
+        };
+        let now = (branch, base);
+        if recorded().get(&tree.path) == Some(&now) {
+            continue;
+        }
+        let key = format!("branch.{}.gh-merge-base", now.0);
+        let had = git(&tree.path, &["config", "--get", &key]).await;
+        if had.as_deref().map(str::trim) != Some(now.1.as_str())
+            && git(&tree.path, &["config", &key, &now.1]).await.is_none()
+        {
+            continue;
+        }
+        recorded().insert(tree.path.clone(), now);
+    }
 }
 
 /// Learns what became of the stacks' PRs the list of open ones no longer has,
