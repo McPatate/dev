@@ -2129,6 +2129,34 @@ function M.restart()
   notify(("%s: numbered again at the next move"):format(review and name(review) or "review"))
 end
 
+--- The trees at `roots` are no longer of a workspace: what was known of their reviews goes with
+--- them. A tree made later in the directory of one, for another PR, starts with nothing viewed.
+function M.trees_left(roots)
+  for _, root in ipairs(roots) do
+    for _, r in pairs(reviews[root] or {}) do
+      if r.walk then
+        end_walk(r)
+      end
+      r.gone, r.loading = true, false
+      if review == r then
+        clear_header()
+        clear_diff()
+        review = nil
+      end
+    end
+    reviews[root], pr_left[root], no_pr[root], no_pr_for[root], chosen[root] = nil, nil, nil, nil, nil
+    for home, at in pairs(active) do
+      if at == root then
+        active[home] = nil
+      end
+    end
+  end
+  if #roots > 0 then
+    tree_changed()
+    redraw_indicator()
+  end
+end
+
 --- The context at `root` changed what it is (a branch whose PR now exists): its GitHub walk is
 --- asked again.
 function M.context_changed(root)

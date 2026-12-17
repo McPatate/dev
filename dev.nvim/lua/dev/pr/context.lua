@@ -111,6 +111,7 @@ end
 --- that is gone, whoever removed it: each moves to the nearest one above that exists, which for
 --- a tree dev made is its workspace's.
 function M.settle(left)
+  require("dev.review").trees_left(left)
   local gone = vim.tbl_filter(function(dir)
     return not vim.uv.fs_stat(dir)
   end, left)

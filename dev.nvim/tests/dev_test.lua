@@ -5346,6 +5346,12 @@ test("the review tree lists every review, marks the one in use and makes another
     end, rv.node_walk(node).slots),
     "listed as viewed"
   )
+  -- The tree is deleted: one made in its directory later, for another PR, has none of that.
+  rv.trees_left({ root })
+  eq(nil, rv.node_walk(node), "no walk kept")
+  eq(nil, select(2, rv.node_counts(node)), "nor its count of files viewed")
+  pick("changes")
+  pick("pr")
   -- A branch context: its walk is the branch against its base.
   as_context({ path = root, repo = "acme/widget", branch = "feat", base = "main" })
   eq("feat → main", require("dev.pr.context").walk_name(root))
