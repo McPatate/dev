@@ -129,7 +129,19 @@ local function take_all(entries)
     local w = normalize(e, by_home[norm(val(e.home))])
     out[i], fresh[w.home] = w, w
   end
+  local gone = {}
+  for _, w in ipairs(list or {}) do
+    for _, t in ipairs(w.trees) do
+      gone[t.path] = true
+    end
+  end
+  for _, w in ipairs(out) do
+    for _, t in ipairs(w.trees) do
+      gone[t.path] = nil
+    end
+  end
   list, by_home = out, fresh
+  require("dev.pr.context").settle(vim.tbl_keys(gone))
   -- The review checkouts made before this editor started.
   for _, w in ipairs(out) do
     for _, t in ipairs(w.trees) do

@@ -2093,6 +2093,44 @@ test("the worktrees of merged PRs are offered for deletion together, and not aga
   ws.changed({ workspaces = before })
 end)
 
+test("a tree that is gone takes its unchanged buffers with it and the editor out of its directory", function()
+  local ws = require("dev.workspace")
+  local before = vim.deepcopy(ws.list())
+  local was = vim.fn.getcwd(-1, -1)
+  local h = vim.uv.fs_realpath(base) .. "/settle"
+  local gone, kept = h .. "/gone", h .. "/kept"
+  for _, dir in ipairs({ gone, kept }) do
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "x" }, dir .. "/a.txt")
+  end
+  vim.fn.writefile({ "x" }, gone .. "/b.txt")
+  local function tree(path)
+    return { path = path, repo = "acme/widget", branch = vim.fs.basename(path), stack = {} }
+  end
+  local entry =
+    { name = "settle", home = h, kind = "made", sessions = { count = 0 }, trees = { tree(gone), tree(kept) } }
+  ws.changed({ workspaces = vim.list_extend(vim.deepcopy(before), { entry }) })
+  local a, b, k = vim.fn.bufadd(gone .. "/a.txt"), vim.fn.bufadd(gone .. "/b.txt"), vim.fn.bufadd(kept .. "/a.txt")
+  for _, buf in ipairs({ a, b, k }) do
+    vim.fn.bufload(buf)
+    vim.bo[buf].buflisted = true
+  end
+  api.nvim_buf_set_lines(b, 0, -1, false, { "typed" })
+  api.nvim_set_current_dir(gone)
+  vim.fn.delete(gone, "rf")
+  entry.trees = { tree(kept) }
+  ws.changed({ workspaces = vim.list_extend(vim.deepcopy(before), { entry }) })
+  eq(h, vim.uv.cwd(), "in the nearest directory that stands")
+  ok(notified("working directory → "), "said")
+  ok(not api.nvim_buf_is_valid(a), "the unchanged file of the tree is closed")
+  ok(api.nvim_buf_is_valid(b), "what was typed is kept")
+  ok(api.nvim_buf_is_valid(k), "another tree's file stays")
+  api.nvim_buf_delete(b, { force = true })
+  api.nvim_buf_delete(k, { force = true })
+  api.nvim_set_current_dir(was)
+  ws.changed({ workspaces = before })
+end)
+
 test("the trees of one stack of GitHub's stand together in the review tree, from its bottom", function()
   local tree = require("dev.tree")
   local function node(path, source, pr)

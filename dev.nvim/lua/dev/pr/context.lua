@@ -83,6 +83,81 @@ function M.stay()
   here = M.here()
 end
 
+--- The working directory the editor moved to last: once it is deleted, nothing else tells
+--- where it was.
+local moved_to
+api.nvim_create_autocmd("DirChanged", {
+  group = api.nvim_create_augroup("dev.pr.context.cwd", { clear = true }),
+  pattern = "global",
+  callback = function()
+    moved_to = vim.v.event.cwd
+  end,
+})
+
+--- The nearest directory above `dir` that exists.
+local function standing(dir)
+  while dir ~= "" and not vim.uv.fs_stat(dir) do
+    local up = vim.fs.dirname(dir)
+    if up == dir then
+      break
+    end
+    dir = up
+  end
+  return vim.uv.fs_stat(dir) and dir or vim.fs.normalize(vim.uv.os_homedir())
+end
+
+--- The trees `left` are no longer of a workspace. Of those whose directory is gone, the files
+--- open without a change close; and no working directory of the editor stays in a directory
+--- that is gone, whoever removed it: each moves to the nearest one above that exists, which for
+--- a tree dev made is its workspace's.
+function M.settle(left)
+  local gone = vim.tbl_filter(function(dir)
+    return not vim.uv.fs_stat(dir)
+  end, left)
+  if #gone > 0 then
+    for _, buf in ipairs(api.nvim_list_bufs()) do
+      if conn.is_file_buf(buf) and not vim.bo[buf].modified then
+        local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+        for _, dir in ipairs(gone) do
+          if conn.under(dir, name) then
+            pcall(api.nvim_buf_delete, buf, {})
+            break
+          end
+        end
+      end
+    end
+  end
+  local function dead(dir)
+    return dir == "" or not vim.uv.fs_stat(dir)
+  end
+  for _, win in ipairs(api.nvim_list_wins()) do
+    local dir = vim.fn.haslocaldir(win) == 1 and vim.fn.getcwd(win)
+    if dir and dead(dir) then
+      api.nvim_win_call(win, function()
+        vim.cmd.lcd(vim.fn.fnameescape(standing(dir)))
+      end)
+    end
+  end
+  for _, tab in ipairs(api.nvim_list_tabpages()) do
+    local nr = api.nvim_tabpage_get_number(tab)
+    local dir = vim.fn.haslocaldir(-1, nr) == 1 and vim.fn.getcwd(-1, nr)
+    if dir and dead(dir) then
+      api.nvim_win_call(api.nvim_tabpage_get_win(tab), function()
+        vim.cmd.tcd(vim.fn.fnameescape(standing(dir)))
+      end)
+    end
+  end
+  local dir = vim.fn.getcwd(-1, -1)
+  if dead(dir) then
+    local to = standing(dir ~= "" and dir or moved_to or here or "")
+    api.nvim_set_current_dir(to)
+    util.notify(("working directory → %s: the one the editor was in is gone"):format(util.tilde(to)))
+  end
+  if here and dead(here) then
+    here = nil
+  end
+end
+
 --- The entry of `path`, if the daemon listed it.
 function M.get(path)
   return path and (known[path] or extra[path])
