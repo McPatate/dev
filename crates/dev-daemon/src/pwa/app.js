@@ -903,6 +903,23 @@
     return html;
   }
 
+  // The rows of a diff cut where the lines stop following each other: its hunks.
+  function hunksOf(rows) {
+    const hunks = [];
+    let cur = null, o = 0, n = 0;
+    for (const r of rows) {
+      const jump = cur && ((r.oldLine && r.oldLine !== o + 1) || (r.newLine && r.newLine !== n + 1));
+      if (!cur || jump) {
+        cur = [];
+        hunks.push(cur);
+      }
+      cur.push(r);
+      if (r.oldLine) o = r.oldLine;
+      if (r.newLine) n = r.newLine;
+    }
+    return hunks;
+  }
+
   function scrollToBottom(instant) {
     const el = $('transcript');
     el.scrollTo({ top: el.scrollHeight, behavior: instant ? 'auto' : 'smooth' });
@@ -1029,35 +1046,71 @@
     pane.replaceChildren(frag);
   }
 
+  // The rows of the diff of `a` to `b` with 3 lines around each change. What the two share at
+  // their start and end is set aside first, so that a small change in a long file stays cheap.
   function computeSimpleDiff(a, b) {
-    // Fast bounded LCS diff for mobile files; falls back to line-by-line window on huge files.
-    if (a.length * b.length > 400000) {
-      const out = [];
-      for (let i = 0; i < a.length; i++) out.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i] });
-      for (let j = 0; j < b.length; j++) out.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j] });
-      return out;
-    }
-    const n = a.length, m = b.length;
-    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    let head = 0;
+    while (head < a.length && head < b.length && a[head] === b[head]) head++;
+    let tail = 0;
+    while (tail < a.length - head && tail < b.length - head
+      && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    if (head || tail) {
+      const rows = diffMiddle(a.slice(head, a.length - tail), b.slice(head, b.length - tail))
+        .map((r) => ({ ...r, oldLine: r.oldLine && r.oldLine + head, newLine: r.newLine && r.newLine + head }));
+      const before = [], after = [];
+      for (let k = Math.max(0, head - 3); k < head; k++) {
+        before.push({ type: 'ctx', oldLine: k + 1, newLine: k + 1, text: a[k] });
       }
+      for (let k = 0; k < Math.min(3, tail); k++) {
+        const o = a.length - tail + k, n = b.length - tail + k;
+        after.push({ type: 'ctx', oldLine: o + 1, newLine: n + 1, text: a[o] });
+      }
+      return rows.length ? before.concat(rows, after) : [];
     }
+    return diffMiddle(a, b);
+  }
+
+  // Myers' diff: its cost grows with the number of lines that differ, not with the files' size.
+  function diffMiddle(a, b) {
+    const n = a.length, m = b.length, max = n + m;
     const all = [];
-    let i = 0, j = 0;
-    while (i < n && j < m) {
-      if (a[i] === b[j]) {
-        all.push({ type: 'ctx', oldLine: i + 1, newLine: j + 1, text: a[i] });
-        i++; j++;
-      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        all.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i++] });
-      } else {
-        all.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j++] });
+    const whole = () => {
+      for (let i = 0; i < n; i++) all.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i] });
+      for (let j = 0; j < m; j++) all.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j] });
+      return all;
+    };
+    if (!n || !m) return whole();
+    // Past this many differing lines the two are shown whole, one after the other.
+    const limit = Math.min(max, 4000);
+    const v = new Int32Array(2 * limit + 2);
+    const trace = [];
+    let found = -1;
+    for (let d = 0; d <= limit && found < 0; d++) {
+      trace.push(v.slice(limit - d, limit + d + 2));
+      for (let k = -d; k <= d; k += 2) {
+        let x = (k === -d || (k !== d && v[limit + k - 1] < v[limit + k + 1])) ? v[limit + k + 1] : v[limit + k - 1] + 1;
+        let y = x - k;
+        while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+        v[limit + k] = x;
+        if (x >= n && y >= m) { found = d; break; }
       }
     }
-    while (i < n) all.push({ type: 'del', oldLine: i + 1, newLine: null, text: a[i++] });
-    while (j < m) all.push({ type: 'add', oldLine: null, newLine: j + 1, text: b[j++] });
+    if (found < 0) return whole();
+    const back = [];
+    let x = n, y = m;
+    for (let d = found; d > 0; d--) {
+      // `trace[d]` is `v` before step d, its diagonals -d..d+1 at 0..2d+1 (an offset of d).
+      const t = trace[d], at = (k) => t[k + d];
+      const k = x - y;
+      const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+      const pk = down ? k + 1 : k - 1;
+      const px = at(pk), py = px - pk;
+      while (x > px && y > py) { x--; y--; back.push({ type: 'ctx', oldLine: x + 1, newLine: y + 1, text: a[x] }); }
+      if (down) { y--; back.push({ type: 'add', oldLine: null, newLine: y + 1, text: b[y] }); }
+      else { x--; back.push({ type: 'del', oldLine: x + 1, newLine: null, text: a[x] }); }
+    }
+    while (x > 0 && y > 0) { x--; y--; back.push({ type: 'ctx', oldLine: x + 1, newLine: y + 1, text: a[x] }); }
+    for (let i = back.length - 1; i >= 0; i--) all.push(back[i]);
 
     // Keep +/- 3 lines of context around changes
     const keep = new Uint8Array(all.length);
@@ -1132,6 +1185,8 @@
           draft: l.draft,
           // Its review is written in its tree: only the PR checked out there has one.
           own: l.branch === t.branch,
+          // Where its files are read: its tree, else its review checkout once there is one.
+          files: l.branch === t.branch ? qualify(host, t.path) : (l.checkout ? qualify(host, l.checkout) : null),
         });
       }
     }
@@ -1369,6 +1424,7 @@
       if (said.body) add('pr-text', renderMarkdownLite(said.body));
       for (const entry of said.entries || []) renderPrEntry(pr, entry, body, again);
       if (said.truncated) add('muted', 'GitHub has more than is shown here.');
+      body.appendChild(prFiles(pr));
     }
 
     const waiting = pending && (pending.comments || []).length;
@@ -1455,6 +1511,135 @@
       inside.appendChild(row);
     }
     el.append(head, inside);
+  }
+
+  // The files of a PR and their diffs, hunk by hunk, each with a button that quotes it in the
+  // prompt. What was opened stays so while the PR is painted again: `prs.files` by PR.
+  function prFiles(pr) {
+    if (!prs.files) prs.files = new Map();
+    if (!prs.files.has(pr.key)) prs.files.set(pr.key, { open: false, list: null, error: null, shown: new Map() });
+    const st = prs.files.get(pr.key);
+    const el = document.createElement('div');
+    el.className = 'pr-files';
+    const paint = () => {
+      el.innerHTML = '';
+      const head = document.createElement('button');
+      head.className = 'pr-files-head';
+      head.textContent = `${st.open ? '▾' : '▸'} Files${st.list ? ` (${st.list.length})` : ''}`;
+      head.onclick = () => {
+        st.open = !st.open;
+        paint();
+        if (st.open && !st.list) load();
+      };
+      el.appendChild(head);
+      if (!st.open) return;
+      if (st.error) {
+        const e = document.createElement('div');
+        e.className = 'pr-error';
+        e.textContent = st.error;
+        el.appendChild(e);
+        return;
+      }
+      if (!st.list) {
+        const l = document.createElement('div');
+        l.className = 'muted';
+        l.textContent = 'Loading…';
+        el.appendChild(l);
+        return;
+      }
+      if (!st.list.length) {
+        const l = document.createElement('div');
+        l.className = 'muted';
+        l.textContent = 'No file left to look at: all are marked viewed in the editor.';
+        el.appendChild(l);
+      }
+      for (const f of st.list) {
+        const row = document.createElement('button');
+        row.className = 'pr-file';
+        const open = st.shown.has(f.path);
+        row.innerHTML = `<span class="mono">${open ? '▾' : '▸'} ${escapeHtml(f.path)}</span>
+          <span class="muted">${f.status && f.status !== 'modified' ? `${escapeHtml(f.status)} · ` : ''}${f.hunks || 1}h</span>`;
+        row.onclick = async () => {
+          if (st.shown.has(f.path)) {
+            st.shown.delete(f.path);
+            return paint();
+          }
+          st.shown.set(f.path, null);
+          paint();
+          try {
+            st.shown.set(f.path, await rpc('dev/pr/reviewFile', { root: st.root, path: f.path, fresh: false }));
+          } catch (e) {
+            st.shown.set(f.path, { failed: e.message });
+          }
+          if (st.shown.has(f.path)) paint();
+        };
+        el.appendChild(row);
+        if (open) el.appendChild(prFileDiff(pr, f.path, st.shown.get(f.path)));
+      }
+    };
+    const load = async () => {
+      try {
+        if (!st.root) {
+          st.root = pr.files;
+          if (!st.root) {
+            // Not checked out in a tree: its review checkout, made by the daemon when asked.
+            const host = hostOf(pr.root);
+            const res = await rpc('dev/pr/checkout', { repo: pr.repo, number: pr.number, ...(host ? { host } : {}) });
+            st.root = qualify(host, res.path);
+          }
+        }
+        const res = await rpc('dev/pr/review', { root: st.root });
+        st.list = res.files || [];
+        st.error = null;
+      } catch (e) {
+        st.error = e.message;
+      }
+      if (el.isConnected) paint();
+    };
+    paint();
+    if (st.open && !st.list && !st.error) load();
+    return el;
+  }
+
+  function prFileDiff(pr, path, res) {
+    const box = document.createElement('div');
+    box.className = 'pr-diff mono';
+    if (!res) {
+      box.textContent = 'Loading…';
+      return box;
+    }
+    if (res.failed || (res.before === null && res.after === null)) {
+      box.textContent = res.failed || `Not shown: ${res.skipped || 'binary or too large'}.`;
+      return box;
+    }
+    const rows = computeSimpleDiff(res.before ? res.before.split('\n') : [], res.after ? res.after.split('\n') : []);
+    for (const hunk of hunksOf(rows)) {
+      const lines = hunk.map((r) => r.newLine || r.oldLine);
+      const from = lines[0], to = lines[lines.length - 1];
+      const head = document.createElement('div');
+      head.className = 'pr-hunk-head';
+      const where = document.createElement('span');
+      where.className = 'muted';
+      where.textContent = `L${from}-${to}`;
+      const ask = document.createElement('button');
+      ask.className = 'btn compact';
+      ask.textContent = 'Ask';
+      ask.onclick = () => {
+        const text = hunk.map((r) => `${r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' '}${r.text}`).join('\n');
+        quoteIntoPrompt(`[${path} hunk L${from}-${to} · PR #${pr.number}]\n\`\`\`diff\n${text}\n\`\`\`\n`);
+      };
+      head.append(where, ask);
+      box.appendChild(head);
+      for (const r of hunk) {
+        const div = document.createElement('div');
+        div.className = `diff-row ${r.type === 'add' ? 'diff-add' : r.type === 'del' ? 'diff-del' : ''}`;
+        const prefix = r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' ';
+        div.innerHTML = `<span class="diff-ln">${r.newLine || r.oldLine || ''}</span><span>${prefix} ${escapeHtml(r.text)}</span>`;
+        box.appendChild(div);
+      }
+    }
+    if (!box.children.length) box.textContent = 'No difference.';
+    return box;
   }
 
   async function showCheckLog(pr, check, row) {

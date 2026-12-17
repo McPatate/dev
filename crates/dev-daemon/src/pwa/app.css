@@ -657,3 +657,18 @@ html, body {
   flex: 1 1 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border);
   border-radius: 6px; padding: 6px; font: inherit; font-size: 13px;
 }
+
+.pr-files { border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.pr-files-head, .pr-file {
+  display: flex; justify-content: space-between; gap: 8px; width: 100%;
+  background: none; border: 0; color: var(--fg); padding: 6px 4px; text-align: left;
+  font-size: 12px; overflow-wrap: anywhere;
+}
+.pr-files-head { font-weight: 600; }
+.pr-file { border-top: 1px solid var(--border); }
+.pr-diff { overflow-x: auto; font-size: 11px; line-height: 1.45; padding-bottom: 6px; }
+.pr-diff .diff-row { cursor: default; min-width: max-content; }
+.pr-hunk-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  position: sticky; left: 0; padding: 6px 4px 2px; font-family: var(--font-sans);
+}
