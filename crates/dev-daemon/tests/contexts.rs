@@ -603,11 +603,20 @@ fn prs_are_listed_across_github_from_a_cache() {
         "dev/context/open",
         json!({ "ref": "https://github.com/acme/widget/pull/3" }),
     );
+    // Opening a context asks GitHub about its PR, then and from the poll: only
+    // the searches count.
+    let searches = || {
+        hub.asked()
+            .iter()
+            .filter(|asked| asked.contains("authored: search("))
+            .count()
+    };
+    let searched = searches();
     let prs = client.call("dev/prs", json!({}));
     assert_eq!(prs["prs"][2]["context"], three["path"]);
-    assert_eq!(hub.asked().len(), before + 2);
+    assert_eq!(searches(), searched);
     client.call("dev/prs", json!({ "refresh": true }));
-    assert_eq!(hub.asked().len(), before + 3);
+    assert_eq!(searches(), searched + 1);
 }
 
 #[test]

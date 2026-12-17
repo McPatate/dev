@@ -757,8 +757,11 @@ end
 local listens
 local function can_listen()
   if listens == nil then
-    local out = vim.system({ "fzf", "--version" }, { text = true }):wait()
-    local major, minor = (out.stdout or ""):match("^(%d+)%.(%d+)")
+    -- fzf-lua can run another binary than `fzf` (skim): no `fzf` is no socket.
+    local ran, out = pcall(function()
+      return vim.system({ "fzf", "--version" }, { text = true }):wait()
+    end)
+    local major, minor = (ran and out.stdout or ""):match("^(%d+)%.(%d+)")
     major, minor = tonumber(major) or 0, tonumber(minor) or 0
     listens = major > 0 or minor >= 66
   end
