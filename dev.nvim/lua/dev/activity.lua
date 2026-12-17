@@ -1556,6 +1556,9 @@ function draw_pending(v)
         virt[#virt + 1] = { { ("  … %d more lines"):format(#lines - PENDING_LINES), "DevPendingPrompt" } }
       end
     end
+    if #M.queue(v.key) > 0 then
+      virt[#virt + 1] = { { "  ctrl-enter to send now", "DevFooter" } }
+    end
     local row = api.nvim_buf_line_count(v.buf) - 1
     v.pending_mark = api.nvim_buf_set_extmark(v.buf, pending_ns, row, 0, { id = v.pending_mark, virt_lines = virt })
   end

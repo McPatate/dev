@@ -1171,7 +1171,17 @@ local function pending(r)
   end
   eq(1, #marks, "one block of pending prompts")
   local out = {}
-  for _, chunks in ipairs(marks[1][4].virt_lines) do
+  local virt = marks[1][4].virt_lines
+  -- Under those that wait in the daemon's queue: the key that sends them now.
+  local hint = virt[#virt]
+  if hint[1][2] == "DevFooter" then
+    eq("  ctrl-enter to send now", hint[1][1], "the hint under the prompts that wait")
+    ok(#activity.queue(r or root) > 0, "said only while some wait in the queue")
+    table.remove(virt)
+  else
+    eq(0, #activity.queue(r or root), "no hint: none waits in the queue")
+  end
+  for _, chunks in ipairs(virt) do
     eq("DevPendingPrompt", chunks[1][2], "pending prompt highlight")
     out[#out + 1] = table.concat(vim.tbl_map(function(c)
       return c[1]
@@ -1280,15 +1290,24 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
     return #activity.queue(root) == 2
   end, "two wait")
   ok(not has_line("❯ waits one")(), "not taken yet")
+  -- <C-CR> is for those alone: what is typed meanwhile stays in the input.
   vim.api.nvim_set_current_win(panel.input_win())
-  vim.api.nvim_feedkeys("gs", "x", false)
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "not sent yet" })
+  vim.api.nvim_feedkeys(vim.keycode("<C-CR>"), "x", false)
   wait(has_line("❯ waits two"), "the prompts that waited, taken: " .. vim.inspect(lines()))
   local shown = lines()
   local one, two = vim.fn.index(shown, "❯ waits one"), vim.fn.index(shown, "❯ waits two")
   ok(one >= 0 and one < two, "in their order: " .. vim.inspect(shown))
   eq({}, activity.queue(root), "none waits")
-  eq({ "" }, input_lines(), "none came back to the input")
+  eq({ "not sent yet" }, input_lines(), "what was typed is still in the input")
+  ok(not has_line("❯ not sent yet")(), "and was not sent")
   eq({}, notifications, "without a word")
+  -- With none waiting it sends nothing, and says which key sends what is typed.
+  vim.api.nvim_feedkeys(vim.keycode("<C-CR>"), "x", false)
+  eq({ "not sent yet" }, input_lines(), "still there")
+  eq("dev: no prompt waits; gs sends what is typed now", notifications[#notifications].msg)
+  notifications = {}
+  vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "" })
   ok(input_bar():find("is working", 1, true), "still working: " .. input_bar())
   assert(client():request_sync("test/release", {}, 2000))
   wait(function()

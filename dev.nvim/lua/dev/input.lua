@@ -546,13 +546,20 @@ function M.buf(key)
     end,
   })
   vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send; waits while the agent works" })
-  for _, lhs in ipairs({ "gs", "<C-CR>" }) do
-    vim.keymap.set("n", lhs, function()
-      submit(key, true)
-    end, {
-      buf = buf,
-      desc = "dev: send now, into what the agent is doing; with nothing typed, the prompts that wait",
-    })
+  vim.keymap.set("n", "gs", function()
+    submit(key, true)
+  end, {
+    buf = buf,
+    desc = "dev: send now, into what the agent is doing; with nothing typed, the prompts that wait",
+  })
+  -- The prompts that wait alone: what is typed stays in the input, where a key meant for them
+  -- would otherwise send it in their place.
+  for _, mode in ipairs({ "n", "i" }) do
+    vim.keymap.set(mode, "<C-CR>", function()
+      if M.on_hasten(key) == 0 then
+        vim.notify("dev: no prompt waits; gs sends what is typed now", vim.log.levels.WARN)
+      end
+    end, { buf = buf, desc = "dev: send the prompts that wait now, into what the agent is doing" })
   end
   for lhs, step in pairs({ ["<Up>"] = -1, ["<Down>"] = 1 }) do
     vim.keymap.set("n", lhs, function()
