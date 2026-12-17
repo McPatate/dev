@@ -469,17 +469,31 @@ fn sessions_are_renamed_closed_opened_and_deleted_by_the_rules() {
         .collect();
     assert_eq!(stored.len(), 1, "only scratch is left: {stored:?}");
     // Its transcript is archived, under the id it had.
-    let archived: Vec<String> = std::fs::read_dir(fixture.dir.join("archives"))
-        .unwrap()
-        .flatten()
-        .flat_map(|root| std::fs::read_dir(root.path()).unwrap())
-        .flatten()
-        .flat_map(|session| std::fs::read_dir(session.path()).unwrap())
-        .flatten()
-        .map(|entry| entry.file_name().into_string().unwrap())
-        .collect();
+    // It is compressed after the answer: a `.tmp` beside the transcript until then.
+    let archives = || -> Vec<String> {
+        std::fs::read_dir(fixture.dir.join("archives"))
+            .unwrap()
+            .flatten()
+            .flat_map(|root| std::fs::read_dir(root.path()).unwrap())
+            .flatten()
+            .flat_map(|session| std::fs::read_dir(session.path()).unwrap())
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut archived = archives();
+    while (archived.len() != 1 || !archived[0].ends_with(".jsonl.gz"))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        archived = archives();
+    }
     assert_eq!(archived.len(), 1, "{archived:?}");
-    assert!(archived[0].starts_with("transcript-"), "{archived:?}");
+    assert!(
+        archived[0].starts_with("transcript-") && archived[0].ends_with(".jsonl.gz"),
+        "{archived:?}"
+    );
     assert_eq!(local(&mut client)["sessions"], 2);
     let refused = client.call_raw("dev/send", raw(root, "fir", "x"));
     assert!(error(&refused).contains("no session fir"));
