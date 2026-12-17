@@ -19,8 +19,7 @@ local permission_waiters = {}
 local queued = {}
 local next_queue_id = 0
 local queue_id, client_id
--- `early`: `test/release` came before the turn it releases got to its wait.
-local release, early
+local release
 local cancelled = false
 -- How `dev/cancel` reports the sends it drops: "updates" before the failed `dev/send`s,
 -- "errors" after them, or "mixed".
@@ -277,10 +276,6 @@ local function raw_turn(root, params, reply)
       end,
       {
         wait = function(k)
-          if early then
-            early = nil
-            return k()
-          end
           release = k
         end,
       },
@@ -702,13 +697,21 @@ local requests = {
     return vim.empty_dict()
   end,
   ["test/release"] = function()
-    local k = release
-    release = nil
-    if k then
-      vim.schedule(k)
-    else
-      early = true
+    -- A turn that started gets to its wait a few milliseconds later: a release that comes
+    -- first looks again, for a short while.
+    local tries = 0
+    local function go()
+      local k = release
+      release = nil
+      if k then
+        return vim.schedule(k)
+      end
+      tries = tries + 1
+      if tries < 20 then
+        vim.defer_fn(go, 5)
+      end
     end
+    go()
     return vim.empty_dict()
   end,
   ["dev/cancel"] = function(params)
