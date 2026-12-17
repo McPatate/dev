@@ -1411,6 +1411,8 @@ async fn recount(tree: &Tree, repo: &Repo, snapshot: &str) {
     .await;
     match counted {
         Ok(review) => tree.set_review(review),
+        // A tree removed meanwhile has no review left to count.
+        Err(_) if !tree.path.exists() => {}
         Err(error) => tracing::warn!("cannot count the review: {error:#}"),
     }
 }
