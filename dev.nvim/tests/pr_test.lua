@@ -2215,11 +2215,21 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   eq(0, pr_reviews(checkout40), "nothing fetched for #40")
   eq(0, #received_any("dev/pr/checkout"), "nor checked out")
   api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
-  api.nvim_win_set_cursor(0, { 3, 0 })
+  -- By its text: a late answer about the checks may still redraw the tree.
+  local at40
+  wait(function()
+    for i, line in ipairs(shown()) do
+      if line:find("#40", 1, true) then
+        at40 = i
+      end
+    end
+    return at40 ~= nil
+  end, "the line of #40: " .. vim.inspect(shown()))
+  api.nvim_win_set_cursor(0, { at40, 0 })
   api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   wait(function()
     return got_any("dev/pr/checkout", { repo = "acme/widget", number = 40 })
-  end, "checked out for its review")
+  end, "checked out for its review: " .. vim.inspect(shown()))
   wait(function()
     return pr_reviews(checkout40) > 0
   end, "its files asked for, at the checkout")
