@@ -293,14 +293,14 @@ end
 
 --- Whether the tree the PR of `node` is checked out in is one to delete once the PR is merged:
 --- not the workspace's home, a session's worktree, a folder dev did not make, or a tree that
---- holds another PR still open, which would leave the workspace with it.
+--- holds another PR still open, which would leave the workspace with it. The PR of `node` is
+--- merged whatever the tree says of it: after a merge the daemon may not have seen it yet.
 local function removable(node)
   local t = node.tree
-  return node.root == t.path
-    and t.path ~= node.home
-    and not t.linked
-    and type(t.session) ~= "table"
-    and #M.open_in(t) == 0
+  local others = vim.tbl_filter(function(pr)
+    return pr ~= node.link.pr
+  end, M.open_in(t))
+  return node.root == t.path and t.path ~= node.home and not t.linked and type(t.session) ~= "table" and #others == 0
 end
 
 --- The worktrees the user chose to keep, by path: not asked about again in this editor.

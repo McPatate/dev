@@ -906,7 +906,9 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   -- about, and goes when that is the answer.
   eq(nil, last_asked("dev.tree.delete"), "not asked for the home")
   local wt = base .. "/merged-wt"
-  local merged = { root = wt, home = base .. "/merged-home", tree = { path = wt }, link = { pr = 12 } }
+  -- The tree still says the PR is open: the daemon has not asked GitHub since the merge.
+  local stale = { path = wt, stack = { { pr = 12, state = "OPEN" } } }
+  local merged = { root = wt, home = base .. "/merged-home", tree = stale, link = { pr = 12 } }
   checks.offer_removal(merged)
   wait(function()
     return last_asked("dev.tree.delete") ~= nil
