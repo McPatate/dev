@@ -2,6 +2,8 @@
 
 Coding agents in Neovim, organised by workspace instead of by folder.
 
+![dev in Neovim: the review tree with a stack of pull requests, a hunk under review, and the conversation with an agent](docs/screenshot.png)
+
 A workspace holds what one piece of work needs: its repositories, one git worktree per branch, the agent sessions, and the pull requests. You talk to agents, review what they changed and review GitHub pull requests from the same editor, and the agents keep running when the editor is closed.
 
 dev is a daemon (`dev-daemon`), a Neovim plugin (`dev.nvim`), a CLI (`dev`) and a small web app for the phone. It drives any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com): Claude Code, OpenCode, Gemini CLI, GitHub Copilot, Codex, pi, Antigravity.
