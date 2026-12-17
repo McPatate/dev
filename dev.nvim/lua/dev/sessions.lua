@@ -1056,9 +1056,14 @@ function M.pick(root)
     { new = "fork", text = ("+ new session, a fork of %s"):format(from) },
     { new = "fork", isolated = true, text = ("+ new session in its own worktree, a fork of %s"):format(from) },
     { new = "blank", text = "+ new blank session" },
-    { elsewhere = "fork", text = ("+ new session on another host, a fork of %s…"):format(from) },
-    { elsewhere = "blank", text = "+ new blank session on another host…" },
-    { elsewhere = "list", text = "  sessions of this workspace on other hosts…" },
+    -- Said as what it is: the other host gets a workspace of its own, linked to this one, and
+    -- the editor goes there.
+    {
+      elsewhere = "fork",
+      text = ("+ workspace on another host, linked to this one: a session forked from %s…"):format(from),
+    },
+    { elsewhere = "blank", text = "+ workspace on another host, linked to this one: a blank session…" },
+    { elsewhere = "list", text = "  sessions of the workspaces linked to this one on other hosts…" },
     { new = "agent", text = "+ new session with another agent…" },
     { archives = true, text = "  archived conversations, to read or to go on from…" },
   })
