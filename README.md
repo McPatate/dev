@@ -1,11 +1,113 @@
 # dev
 
-A daemon that connects an editor to coding agents: LSP server to the editor, Agent Client Protocol client to agent harnesses, MCP server to those agents.
+Coding agents in Neovim, organised by workspace instead of by folder.
 
-`dev ps` lists the workspaces the daemon has agents on, with their model, effort, mode, the files waiting for review and running subagents; `dev logs [NAME] [-p PATH] [-f]` prints the conversation of the workspace holding the current directory (or `PATH`), a context compaction as one line with the context size before and after, and with `-f` follows it live, without an editor open. `NAME` is `main` (the default: the main agent, each subagent as one line) or a subagent's name, or the start of it, to print only what that subagent did; failing that, the start of a subagent's task. The main agent is `main`, and each subagent gets a short name of two words (`brave-otter`) made from the id of the call that runs it, so `ps`, `top` and `logs` show the same one, also after a daemon restart; of two subagents running at once with the same name, the second gets `-2`. `dev top` shows, refreshed every second, what each workspace's agent and its subagents are doing now: for how long, their tool calls, context use, cost, the agent's CPU and memory, the files waiting for review, and the tool call running. `dev review [-p PATH]` lists the files of the workspace that changed since what was last approved in the editor's review, with their number of hunks.
+A workspace holds what one piece of work needs: its repositories, one git worktree per branch, the agent sessions, and the pull requests. You talk to agents, review what they changed and review GitHub pull requests from the same editor, and the agents keep running when the editor is closed.
 
-The options picked for a workspace's sessions (model, effort, mode, …) are kept per agent, so switching the workspace to another agent neither applies nor loses them. OpenCode, which only knows asking before anything that is not a read, gets one more option from the daemon, `approvals`: `all` answers every permission request with allow.
+dev is a daemon (`dev-daemon`), a Neovim plugin (`dev.nvim`), a CLI (`dev`) and a small web app for the phone. It drives any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com): Claude Code, OpenCode, Gemini CLI, GitHub Copilot, Codex, pi, Antigravity.
 
-An agent that sits idle with no editor subscribed to its workspace is stopped after 10 minutes (`DEV_IDLE_STOP_SECS` sets the delay in seconds, `0` never stops it); the next prompt resumes its session.
+It is built by one person for their own work, mostly with agents. Expect rough edges and changes without notice.
 
-A pull request opens as a context of its own, a git worktree under `.dev/` (which the daemon makes git ignore in every repository it works in). There its review conversations show at their lines, and what you write (comments, replies, a summary) stays on your machine, kept across restarts, until you submit it as one review; nothing goes to GitHub, through `gh`, without your confirmation. Removing a context also stops its agent and deletes what the daemon stored for it, unless a turn is running there or a review is not submitted.
+## What it does
+
+- **Sessions**: several agents side by side in a workspace, each with its conversation, model, effort and permission mode. Prompts typed while an agent works are queued, never lost.
+- **Review of agent changes**: what an agent changed since you last approved, walked hunk by hunk in the real files, with your LSP and your keys.
+- **Pull requests**: a PR opens in a worktree of its own. Threads and comments show at their lines, CI and merge state show in the review tree, and you approve, merge (a stack with what is under it) and clean up from there. Nothing goes to GitHub without your confirmation.
+- **Several machines**: the same daemon runs on another machine of yours (an always-on box at home), and the editor or the phone follows the agents there.
+- **A CLI**: `dev ps`, `dev top`, `dev logs -f`, `dev review` show what the agents do without an editor.
+
+## Requirements
+
+- Linux (x86_64, aarch64) or macOS (Apple Silicon)
+- Neovim 0.12 or later; only the latest release is supported
+- git 2.45 or later
+- [`gh`](https://cli.github.com), logged in, for everything about pull requests
+- at least one agent, installed and logged in by you. dev has no login of its own: it starts the agent you already use. For Claude Code that is `claude-agent-acp`; for Codex, `codex-acp`; OpenCode, Gemini CLI, Copilot and Antigravity speak the protocol themselves.
+
+## Install
+
+```sh
+curl -fsSL https://github.com/McPatate/dev/releases/latest/download/install.sh | sh
+```
+
+This puts the binaries in `~/.local/bin` and the plugin in `~/.local/share/dev/dev.nvim`, all of one version. `~/.local/bin` must be on your `PATH`. Run it again to update; `DEV_VERSION=v0.1.0` picks a release.
+
+Then tell your plugin manager where the plugin is. With [lazy.nvim](https://github.com/folke/lazy.nvim):
+
+```lua
+{
+  dir = "~/.local/share/dev/dev.nvim",
+  name = "dev.nvim",
+  main = "dev",
+  lazy = false,
+  opts = {},
+}
+```
+
+The daemon starts with the editor and stays up after it. After an update, `:DevRestart` starts the new one (it stops the agents at work), then restart Neovim.
+
+### From source
+
+```sh
+git clone https://github.com/McPatate/dev && cd dev
+cargo build --release
+```
+
+Put `target/release` on your `PATH` (or link `dev`, `dev-daemon`, `dev-ls`, `dev-archive` and `pi-acp` from it into a directory that is), and point the plugin spec at the `dev.nvim` directory of the checkout.
+
+## First steps
+
+Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with [which-key](https://github.com/folke/which-key.nvim) the prefix lists them.
+
+| key | what |
+| --- | --- |
+| `<leader>aa` | ask: opens the prompt, with the selection or the hunk under the cursor attached |
+| `<leader>aA` | switch agent |
+| `<leader>am` `<leader>ae` `<leader>aM` | model, effort, permission mode |
+| `<leader>an` `<leader>ab` | new session, list of sessions |
+| `<leader>ap` | answer a permission request |
+| `<leader>ac` | cancel what the agent is doing |
+| `<leader>al` | files the agent changed, to review |
+| `<leader>ah` `<leader>aH` | next and previous hunk to review |
+| `<leader>ay` `<leader>aY` | approve the file, the hunk |
+| `<leader>af` | the review tree: every tree of the workspace, its PR, CI and what is left to review |
+| `<leader>aP` | pick a workspace or a pull request |
+| `<leader>at` | what every agent and subagent does now |
+
+`:DevSessionNew`, `:DevPR`, `:DevPRSubmit`, `:DevPeer`, `:DevPlugins` and the other `:Dev…` commands cover the rest.
+
+## Plugins that make it better
+
+None is required. dev uses what it finds.
+
+- [fzf-lua](https://github.com/ibhagwan/fzf-lua): the pickers (pull requests, sessions, files) with previews and live reload
+- [which-key.nvim](https://github.com/folke/which-key.nvim): labels the `<leader>a` keys
+- [lualine.nvim](https://github.com/nvim-lualine/lualine.nvim): with `opts = { hunk_header = "statusline" }`, the review hunk under the cursor shows in your status line:
+
+  ```lua
+  lualine_c = { "filename", function() return require("dev").hunk() end }
+  ```
+
+- [lazygit](https://github.com/jesseduffield/lazygit): dev works in plain git worktrees, so any git tool shows the same state and you can always step in by hand
+
+## Configuration
+
+Options of the plugin are documented at the top of `dev.nvim/lua/dev/init.lua`. The daemon reads `~/.config/dev/config.toml` and `DEV_*` environment variables; `dev --help` lists them.
+
+Workspaces, clones and worktrees live under `~/.local/share/dev`, conversations and state under `~/.local/state/dev`.
+
+## Other machines and the phone
+
+`dev remote enable` opens the daemon to your other devices, protected by a token, and prints a QR code for the phone's web app. `dev peer add NAME URL` on another machine makes its workspaces reachable from the editor (`:DevPeer`), and `dev peer open NAME` opens Neovim there over ssh.
+
+## Security
+
+dev runs agents with your permissions on your machine and acts on GitHub with your `gh` login. The remote listener speaks plain HTTP with a bearer token: use it on a network you trust or behind a VPN such as WireGuard, never on the open internet. Reports of problems are welcome as issues.
+
+## Contributing
+
+dev is a personal tool. Issues are welcome, with what you did and what you saw. A pull request is read as a detailed issue report: the fix is usually rewritten rather than merged.
+
+## Licence
+
+[Apache-2.0](LICENSE)
