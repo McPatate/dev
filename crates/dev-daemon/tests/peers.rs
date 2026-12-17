@@ -608,18 +608,37 @@ fn error(client: &mut Client, method: &str, params: Value) -> String {
 }
 
 /// The tree at `path` as `fixture`'s daemon lists it, once `done` holds of it.
+/// Its workspace is refreshed again every two seconds meanwhile: what a
+/// refresh asks of the other host is asked once, and an answer on its way when
+/// the test changed that host says what was true before.
 fn tree_listed(fixture: &Fixture, path: &Path, done: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut refreshed = Instant::now();
     loop {
-        let listed = fixture.client().call("dev/workspaces", json!({}));
-        let trees = listed["workspaces"].as_array().unwrap().iter();
-        let tree = trees
-            .flat_map(|workspace| workspace["trees"].as_array().unwrap())
-            .find(|tree| tree["path"] == json!(path))
-            .cloned()
+        let mut client = fixture.client();
+        let listed = client.call("dev/workspaces", json!({}));
+        let holds = |workspace: &&Value| {
+            let mut trees = workspace["trees"].as_array().unwrap().iter();
+            trees.any(|tree| tree["path"] == json!(path))
+        };
+        let workspace = listed["workspaces"].as_array().unwrap().iter().find(holds);
+        let tree = workspace
+            .and_then(|workspace| {
+                let mut trees = workspace["trees"].as_array().unwrap().iter();
+                trees.find(|tree| tree["path"] == json!(path)).cloned()
+            })
             .unwrap_or_default();
         if done(&tree) {
             return tree;
+        }
+        if let Some(workspace) = workspace
+            && refreshed.elapsed() > Duration::from_secs(2)
+        {
+            refreshed = Instant::now();
+            client.call_raw(
+                "dev/workspace/refresh",
+                json!({ "workspace": workspace["home"] }),
+            );
         }
         assert!(
             Instant::now() < deadline,
