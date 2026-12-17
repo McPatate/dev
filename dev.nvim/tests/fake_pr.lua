@@ -468,6 +468,13 @@ handlers["dev/pr/describe"] = function(_, p)
   }
 end
 
+handlers["dev/pr/say"] = function(_, p)
+  if p.confirm ~= true then
+    return nil, "a comment is posted on GitHub: ask the user, then send confirm: true"
+  end
+  return { url = "https://github.com/acme/widget/pull/" .. p.number .. "#issuecomment-1" }
+end
+
 handlers["dev/pr/close"] = function(_, p)
   if not p.confirm then
     return nil, "send confirm: true"

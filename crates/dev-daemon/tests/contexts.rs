@@ -1920,6 +1920,37 @@ fn a_pending_review_is_kept_until_submitted() {
 }
 
 #[test]
+fn a_comment_goes_to_the_conversation_of_a_pr_once_confirmed() {
+    let hub = Hub::new("pr-say");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    let asked = hub.asked().len();
+    let error = client.error("dev/pr/say", json!({ "root": root, "body": "Thanks" }));
+    assert_eq!(
+        error,
+        "a comment is posted on GitHub: ask the user, then send confirm: true"
+    );
+    client.error(
+        "dev/pr/say",
+        json!({ "root": root, "body": " \n", "confirm": true }),
+    );
+    assert_eq!(hub.asked().len(), asked);
+    let url = "https://github.com/acme/widget/pull/1#issuecomment-5";
+    hub.answer("draft", &json!({ "html_url": url }));
+    let said = client.call(
+        "dev/pr/say",
+        json!({ "root": root, "body": " Thanks!\n", "confirm": true }),
+    );
+    assert_eq!(said, json!({ "url": url }));
+    assert_eq!(
+        hub.asked().last().unwrap(),
+        "api --method POST repos/{owner}/{repo}/issues/1/comments --input -"
+    );
+    assert_eq!(hub.inputs().last().unwrap(), &json!({ "body": "Thanks!" }));
+}
+
+#[test]
 fn threads_are_resolved_on_confirmation() {
     let hub = Hub::new("pr-resolve");
     let mut client = hub.client();

@@ -210,6 +210,12 @@ function M.describe(node)
         vim.ui.open(pr.url)
       end
     end, "open the PR in the browser")
+    map("c", function()
+      M.say(node, function()
+        close()
+        M.describe(node)
+      end)
+    end, "comment on the PR's conversation")
     map("<Tab>", function()
       on_thread("<Tab> opens or folds a thread", function(t)
         if not val(t.resolved) then
@@ -232,6 +238,42 @@ function M.describe(node)
       end)
     end, "go to the thread on the line, its conversation open")
   end)
+end
+
+--- Opens the editor for a comment on the conversation of the PR of `node`: the one of its page
+--- on GitHub, which belongs to no line and to no review. Saved, it is posted once confirmed;
+--- `done()` then, if given.
+function M.say(node, done)
+  local root, params = target(node)
+  local number = node.link.pr
+  require("dev.pr.editor").open({
+    root = root,
+    key = ("say:%s#%s"):format(node.repo or "", number),
+    title = ("comment on PR #%s"):format(number),
+    send = function(body, sent)
+      local question = { prompt = ("dev: post this comment on PR #%s?"):format(number), kind = "dev.confirm" }
+      require("dev.permission").select({ "post", "cancel" }, question, function(choice)
+        if choice ~= "post" then
+          return sent("not posted")
+        end
+        local with = vim.tbl_extend("force", params, { body = body, confirm = true })
+        conn.request(root, "dev/pr/say", with, function(err)
+          if err then
+            local message = err.message or vim.inspect(err)
+            if message:find("unknown method", 1, true) then
+              message = "this daemon cannot comment on a PR: update it and :DevRestart"
+            end
+            return sent(message)
+          end
+          sent()
+          util.notify(("commented on PR #%s"):format(number))
+          if done then
+            done()
+          end
+        end, true)
+      end)
+    end,
+  })
 end
 
 --- Brings the tree the PR of `node` is checked out in to the head GitHub has, as after a push

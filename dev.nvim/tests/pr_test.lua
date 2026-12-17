@@ -798,6 +798,29 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     end
   end
   api.nvim_set_current_win(twin)
+  -- c writes a comment on the PR's conversation: posted once confirmed, kept when it is not.
+  api.nvim_feedkeys("c", "x", false)
+  local cwin = api.nvim_get_current_win()
+  ok(cwin ~= twin and api.nvim_win_get_config(cwin).relative ~= "", "the comment editor")
+  vim.cmd.stopinsert()
+  api.nvim_buf_set_lines(0, 0, -1, false, { "Thanks for the report!" })
+  answers["dev.confirm"] = { "cancel" }
+  vim.cmd.write()
+  vim.wait(100)
+  eq("dev: post this comment on PR #12?", last_asked("dev.confirm").prompt)
+  eq(0, #received_any("dev/pr/say"), "nothing without a yes")
+  ok(api.nvim_win_is_valid(cwin), "the text stays in its editor")
+  answers["dev.confirm"] = { "post" }
+  vim.cmd.write()
+  wait(function()
+    return #received_any("dev/pr/say") == 1
+  end, "posted")
+  local said = received_any("dev/pr/say")[1]
+  eq({ 12, "Thanks for the report!", true }, { said.number, said.body, said.confirm })
+  wait(function()
+    return notified("commented on PR #12") and not api.nvim_win_is_valid(cwin)
+  end, "said, and the editor closed")
+  api.nvim_set_current_win(twin)
   api.nvim_win_set_cursor(twin, { 2, 0 })
   api.nvim_feedkeys("gr", "x", false)
   wait(function()

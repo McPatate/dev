@@ -653,6 +653,38 @@ pub async fn close(root: &Path, close: Close) -> Result<Value, RpcError> {
 }
 
 #[derive(Deserialize)]
+pub struct Say {
+    #[serde(flatten)]
+    of: Of,
+    body: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `dev/pr/say`: adds a comment to the PR's conversation, the one of its page
+/// and not of a line of its diff: `{url}`. Without `confirm`, nothing.
+pub async fn say(root: &Path, say: Say) -> Result<Value, RpcError> {
+    if !say.confirm {
+        return Err(RpcError::new(
+            "a comment is posted on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    if say.body.trim().is_empty() {
+        return Err(RpcError::invalid_params("the comment is empty"));
+    }
+    let number = named(root, &say.of).await?;
+    let repo = say.of.repo.or_else(|| super::comments::repo_of(root));
+    let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
+    let posted: Value = Gh::new(root, repo.as_deref())
+        .send(
+            &["api", "--method", "POST", &endpoint, "--input", "-"],
+            &json!({ "body": say.body.trim() }),
+        )
+        .await?;
+    Ok(json!({ "url": posted["html_url"] }))
+}
+
+#[derive(Deserialize)]
 pub struct Sync {
     #[serde(flatten)]
     pub(super) of: Of,
