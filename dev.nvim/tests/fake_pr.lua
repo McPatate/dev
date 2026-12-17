@@ -26,6 +26,23 @@ local function save(s)
   assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
 end
 
+-- The fake of each root is a process of its own, and the test writes the file too: what reads
+-- it to write it back holds this lock meanwhile, or a change made in between would be lost.
+local function lock()
+  local dir = vim.env.DEV_FAKE_PR .. ".lock"
+  for _ = 1, 5000 do
+    if vim.uv.fs_mkdir(dir, 448) then
+      return
+    end
+    vim.uv.sleep(1)
+  end
+  -- Left by a fake that was killed: taken over.
+end
+
+local function unlock()
+  vim.uv.fs_rmdir(vim.env.DEV_FAKE_PR .. ".lock")
+end
+
 local function find(list, fn)
   for i, x in ipairs(list or {}) do
     if fn(x) then
@@ -628,8 +645,7 @@ return function(requests, notify)
         end
         return vim.empty_dict()
       end
-      local s = load()
-      if not s then
+      if not vim.env.DEV_FAKE_PR then
         if method == "dev/contexts" then
           return { contexts = {} }
         elseif method == "dev/workspaces" then
@@ -637,8 +653,25 @@ return function(requests, notify)
         end
         return nil, "no fake GitHub here"
       end
-      local result, err = fn(s, params, notify)
-      save(s)
+      lock()
+      local s = load()
+      if not s then
+        unlock()
+        if method == "dev/contexts" then
+          return { contexts = {} }
+        elseif method == "dev/workspaces" then
+          return nil, "unknown method dev/workspaces"
+        end
+        return nil, "no fake GitHub here"
+      end
+      local ran, result, err = pcall(fn, s, params, notify)
+      if ran then
+        save(s)
+      end
+      unlock()
+      if not ran then
+        error(result, 0)
+      end
       return result, err
     end
   end
@@ -655,9 +688,11 @@ return function(requests, notify)
   end
   -- PR 12 is in the stack `{ number, position, size }` from then on; in none without a number.
   requests["test/stack"] = function(params)
+    lock()
     local s = load()
     s.stack = params.number and params or nil
     save(s)
+    unlock()
     return vim.empty_dict()
   end
   -- Sends `{ method, params }` to the editor, as the daemon's poller would.

@@ -291,12 +291,28 @@ local fake = {
   sweep = { removed = {}, kept = {} },
 }
 
+-- The lock of tests/fake_pr.lua: the fakes write the file too.
+local function lock_fake()
+  for _ = 1, 5000 do
+    if vim.uv.fs_mkdir(vim.env.DEV_FAKE_PR .. ".lock", 448) then
+      return
+    end
+    vim.uv.sleep(1)
+  end
+end
+
+local function unlock_fake()
+  vim.uv.fs_rmdir(vim.env.DEV_FAKE_PR .. ".lock")
+end
+
 local function write_fake()
+  lock_fake()
   local tmp = vim.env.DEV_FAKE_PR .. ".test"
   local f = assert(io.open(tmp, "w"))
   f:write(vim.json.encode(fake))
   f:close()
   assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
+  unlock_fake()
 end
 
 local function read_fake()
@@ -1894,6 +1910,7 @@ local ws = require("dev.workspace")
 
 --- Changes the fake's state as the daemon keeps it, with `fn`.
 local function update_fake(fn)
+  lock_fake()
   local f = read_fake()
   fn(f)
   local tmp = vim.env.DEV_FAKE_PR .. ".test"
@@ -1901,6 +1918,7 @@ local function update_fake(fn)
   h:write(vim.json.encode(f))
   h:close()
   assert(os.rename(tmp, vim.env.DEV_FAKE_PR))
+  unlock_fake()
 end
 
 local function ws_loaded()

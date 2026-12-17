@@ -1338,7 +1338,20 @@ async fn drop_context(clone: &Repo, path: &Path, marker: &Marker, force: bool) -
         args.push("--force");
     }
     args.push(target);
-    clone.git(&args, &[]).await?;
+    if let Err(error) = clone.git(&args, &[]).await {
+        // A git command still at work for this worktree (a snapshot, a count)
+        // wrote in its administrative directory while git deleted it: the work
+        // tree is gone by then, and a prune takes what is left.
+        if !format!("{error:#}").contains("Directory not empty") {
+            return Err(error);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if path.exists() {
+            clone.git(&args, &[]).await?;
+        } else {
+            clone.git(&["worktree", "prune"], &[]).await?;
+        }
+    }
     marker.undo(clone).await;
     // The daemon's own refs of that worktree, which a new one of that name would inherit.
     if dev_refs != "refs/dev/" {
