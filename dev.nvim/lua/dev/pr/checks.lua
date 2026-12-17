@@ -231,6 +231,55 @@ local function open_under(node, cb)
   end, true)
 end
 
+--- The PR to add next to a workspace that holds those of the set `here`, from the stack `prs`
+--- (from its bottom): the first open one above `number` that is not there, else the first open
+--- one under it.
+function M.next_of(prs, number, here)
+  local at
+  for i, pr in ipairs(prs) do
+    if pr.number == number then
+      at = i
+    end
+  end
+  local function missing(from, to)
+    for i = from, to do
+      if prs[i].state == "open" and not here[prs[i].number] then
+        return prs[i]
+      end
+    end
+  end
+  return at and (missing(at + 1, #prs) or missing(1, at - 1))
+end
+
+--- Adds to the workspace of `node` the next PR of the stack of GitHub's its PR is in.
+function M.add_next(node)
+  local util = require("dev.pr.util")
+  local w = require("dev.workspace").get(node.home)
+  if not (w and require("dev.workspace").named(w)) then
+    return util.notify("the next PR of a stack is added to a workspace: this tree is in none")
+  end
+  local root, params = target(node)
+  conn.request(root, "dev/pr/stack", params, function(err, res)
+    local prs = not err and res and val(res.prs)
+    if not prs then
+      return util.notify(
+        ("PR #%d is in no stack on GitHub%s"):format(node.link.pr, err and ": " .. (err.message or "") or "")
+      )
+    end
+    local here = {}
+    for _, n in ipairs(require("dev.review").nodes(node.home)) do
+      if n.link and n.link.pr and n.repo == node.repo then
+        here[n.link.pr] = true
+      end
+    end
+    local pr = M.next_of(prs, node.link.pr, here)
+    if not pr then
+      return util.notify(("every open PR of the stack of #%d is in %s"):format(node.link.pr, w.name))
+    end
+    require("dev.pr.context").open({ ref = ("%s#%d"):format(node.repo, pr.number), workspace = w.name })
+  end, true)
+end
+
 --- The numbers of the PRs still open among those the tree `t` holds.
 function M.open_in(t)
   local open = {}

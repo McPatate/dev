@@ -2137,6 +2137,19 @@ test("a tree that is gone takes its unchanged buffers with it and the editor out
   ws.changed({ workspaces = before })
 end)
 
+test("the next PR of a stack to add: the first open one above that is not there, else one under", function()
+  local next_of = require("dev.pr.checks").next_of
+  local function pr(number, state)
+    return { number = number, state = state or "open" }
+  end
+  local prs = { pr(1, "merged"), pr(2), pr(3), pr(4), pr(5, "closed"), pr(6) }
+  eq(4, next_of(prs, 3, { [3] = true }).number, "the one above")
+  eq(6, next_of(prs, 3, { [3] = true, [4] = true }).number, "past one closed")
+  eq(2, next_of(prs, 3, { [3] = true, [4] = true, [6] = true }).number, "then under it")
+  eq(nil, next_of(prs, 3, { [2] = true, [3] = true, [4] = true, [6] = true }), "all there")
+  eq(nil, next_of(prs, 9, {}), "a PR that is not of the stack")
+end)
+
 test("the trees of one stack of GitHub's stand together in the review tree, from its bottom", function()
   local tree = require("dev.tree")
   local function node(path, source, pr)
