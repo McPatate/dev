@@ -931,10 +931,15 @@
     try {
       const curSession = state.sessions.find((s) => s.name === state.activeSession);
       const tree = curSession && curSession.isolated && curSession.isolated.tree;
-      const treeRoot = qualify(hostOf(state.activeRoot), tree) || state.activeRoot;
-      state.selectedReviewTree = treeRoot;
-      const rev = await rpc('dev/review', { root: treeRoot });
-      state.reviewFiles = rev.files || [];
+      // A session with a tree of its own is reviewed there; else every tree of the workspace,
+      // whose home is often no git tree itself.
+      const host = hostOf(state.activeRoot);
+      const ws = state.workspaces.find((w) => w.home === state.activeRoot);
+      const own = qualify(host, tree);
+      const roots = own ? [own] : ((ws && ws.trees) || []).map((t) => qualify(host, t.path));
+      if (!roots.length) roots.push(state.activeRoot);
+      const answers = await Promise.all(roots.map((root) => rpc('dev/review', { root }).catch(() => null)));
+      state.reviewFiles = answers.flatMap((rev, i) => ((rev && rev.files) || []).map((f) => ({ ...f, tree: roots[i] })));
       const pill = $('review-count');
       if (state.reviewFiles.length > 0) {
         pill.textContent = String(state.reviewFiles.length);
@@ -957,20 +962,32 @@
       $('review-diff').innerHTML = '<div class="empty-state">All clean — nothing waiting for review.</div>';
       return;
     }
+    const several = new Set(state.reviewFiles.map((f) => f.tree)).size > 1;
+    let shown = null;
     for (const f of state.reviewFiles) {
+      if (several && f.tree !== shown) {
+        shown = f.tree;
+        const head = document.createElement('div');
+        head.className = 'muted';
+        head.style.padding = '8px 8px 2px';
+        head.textContent = basename(f.tree);
+        list.appendChild(head);
+      }
       const btn = document.createElement('button');
-      btn.className = `nav-item${state.selectedReviewFile === f.path ? ' active' : ''}`;
+      const active = state.selectedReviewFile === f.path && state.selectedReviewTree === f.tree;
+      btn.className = `nav-item${active ? ' active' : ''}`;
       btn.innerHTML = `
         <span class="nav-item-title mono">${escapeHtml(f.path)}</span>
         <span class="nav-item-meta">${f.hunks || 1}h</span>
       `;
-      btn.onclick = () => openReviewFile(f.path);
+      btn.onclick = () => openReviewFile(f.path, f.tree);
       list.appendChild(btn);
     }
   }
 
-  async function openReviewFile(path) {
+  async function openReviewFile(path, tree) {
     state.selectedReviewFile = path;
+    state.selectedReviewTree = tree;
     renderReviewList();
     try {
       const res = await rpc('dev/reviewFile', {
