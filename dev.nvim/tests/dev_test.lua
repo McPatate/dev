@@ -1364,9 +1364,18 @@ test("cancel puts the prompts of the waiting sends back in the input, in send or
     vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "mine" })
     notifications = {}
     vim.cmd("DevCancel")
-    wait(function()
+    if not vim.wait(5000, function()
       return not working()
-    end, "cancelled " .. order)
+    end, 10) then
+      local state = client():request_sync("test/state", {}, 2000)
+      fail(
+        ("timed out waiting for cancelled %s: the fake daemon %s, the session %s"):format(
+          order,
+          vim.inspect(state and state.result),
+          vim.inspect(dev_client.states[root].session)
+        )
+      )
+    end
     push({ kind = "unqueued", id = 100 + i, client_id = "other-" .. i })
     local expected = { "one", "", "two", "lines", "", "three", "", "the note of a sketch", "", "theirs", "", "mine" }
     wait(function()

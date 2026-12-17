@@ -286,13 +286,16 @@ fn raw_sends_steer_a_running_turn() {
     );
     let permission = client.permission();
     // Without `steer`, it waits for the turn's end.
-    client.send(
+    let after = client.send(
         "dev/send",
         json!({ "root": root, "raw": true, "note": "after it" }),
     );
     let waiting = client.update(|u| u["kind"] == "queued");
     assert_eq!(waiting["note"], "after it");
-    client.call("dev/unqueue", json!({ "root": root, "id": waiting["id"] }));
+    // Either response may come first.
+    let unqueue = client.send("dev/unqueue", json!({ "root": root, "id": waiting["id"] }));
+    assert_eq!(client.response(unqueue)["result"], json!({}));
+    assert!(client.response(after)["error"].is_object());
     let steer = client.send(
         "dev/send",
         json!({ "root": root, "raw": true, "steer": true, "note": "also this" }),

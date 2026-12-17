@@ -738,6 +738,10 @@ local requests = {
     end
     return vim.empty_dict()
   end,
+  -- What a test that timed out shows of the turn it waited for.
+  ["test/state"] = function()
+    return { busy = busy, held = release ~= nil, queued = #queued, cancelled = cancelled }
+  end,
   ["test/cancel_order"] = function(params)
     cancel_order = params.order
     return vim.empty_dict()
