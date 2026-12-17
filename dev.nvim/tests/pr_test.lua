@@ -2217,6 +2217,16 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   ok(shown()[2]:find("^ ▸ #12 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its checks: " .. shown()[2])
   eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
   ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
+  -- gx on a PR's line: the PR on GitHub.
+  local opened, open = {}, vim.ui.open
+  vim.ui.open = function(url)
+    opened[#opened + 1] = url
+  end
+  api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
+  api.nvim_win_set_cursor(0, { 2, 0 })
+  api.nvim_feedkeys("gx", "x", false)
+  vim.ui.open = open
+  eq({ "https://github.com/acme/widget/pull/12" }, opened, "the PR of the line")
   -- A PR of a stack of GitHub's: its tree stands in under the stack's line.
   local dev = vim.lsp.get_clients({ name = "dev" })[1]
   local pr12 = vim.iter(require("dev.review").nodes(home)):find(function(n)

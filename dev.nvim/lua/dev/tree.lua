@@ -796,10 +796,16 @@ local function buffer()
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url
+    local node = row and row.node
+    if not (url and url ~= "") and node and node.source == "pr" and node.link.pr and node.repo then
+      url = ("https://github.com/%s/pull/%d"):format(node.repo, node.link.pr)
+    end
     if url and url ~= "" then
       vim.ui.open(url)
+    else
+      require("dev.pr.util").notify("gx opens a PR or a check in the browser: put the cursor on one")
     end
-  end, "open the check on the line in the browser")
+  end, "open the PR or the check on the line in the browser")
   map("n", "?", function()
     local found, wk = pcall(require, "which-key")
     if found and type(wk) == "table" and wk.show then
