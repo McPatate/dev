@@ -7678,7 +7678,17 @@ test("a session on another host works there in a tree of its own, on a new branc
   local head = received("dev/tree/head")
   eq({ path = root, bundle = true }, head[#head].params, "what the tree here has, with what GitHub lacks")
   local made = received("dev/workspace/create")
-  eq({ host = "home", name = "proj" }, made[#made].params, "its workspace there, by the same name")
+  eq(
+    { host = "home", name = "proj", of = { host = "feedbeef", home = root, name = "proj" } },
+    made[#made].params,
+    "its workspace there, made for the one here"
+  )
+  local linked = received("dev/workspace/satellite")
+  eq(
+    { workspace = "proj", satellite = { host = "feedbeef", home = "/srv/proj" } },
+    linked[#linked].params,
+    "the one here is told where its sessions there are"
+  )
   local added = received("dev/workspace/addTree")
   eq({
     host = "home",
@@ -7709,8 +7719,12 @@ test("a session on another host works there in a tree of its own, on a new branc
   vim.cmd("DevPeer!")
   vim.ui.input = ui_input
 
-  -- The sessions that run there, in its workspace of the same name.
-  local theirs = { { name = "proj", home = "/srv/proj", trees = {} } }
+  -- The sessions that run there, in the workspace made for this one: a workspace of that host
+  -- that only has its name is another one.
+  local theirs = {
+    { name = "proj", home = "/srv/other", trees = {} },
+    { name = "proj-2", home = "/srv/proj", trees = {}, of = { host = "feedbeef", home = root, name = "proj" } },
+  }
   assert(client():request_sync("test/workspaces", { here = here, home = theirs }, 2000))
   local ui_select, offered = vim.ui.select, nil
   vim.ui.select = function(items, opts, cb)

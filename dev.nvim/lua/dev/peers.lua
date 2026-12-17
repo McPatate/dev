@@ -438,15 +438,16 @@ function M.sessions(root)
     local _, path = M.parse(root)
     path = path or root
     ask(from, "dev/workspaces", {}, function(listed)
-      local name
+      local name, mine
       for _, w in ipairs(val(listed.workspaces) or {}) do
         if w.home == path then
-          name = val(w.name)
+          name, mine = val(w.name), w
         end
       end
       if not name then
         return notify("the sessions of other hosts are those of a named workspace: this is none", vim.log.levels.WARN)
       end
+      local of = val(mine.of)
       local items, waiting = {}, #hosts
       local function done()
         waiting = waiting - 1
@@ -475,13 +476,7 @@ function M.sessions(root)
         end)
       end
       for _, dest in ipairs(hosts) do
-        ask(dest.host, "dev/workspaces", {}, function(theirs)
-          local home
-          for _, w in ipairs(val(theirs.workspaces) or {}) do
-            if val(w.name) == name then
-              home = w.home
-            end
-          end
+        M.linked(from, path, of, dest.host, function(home)
           if not home then
             return done()
           end
@@ -494,6 +489,34 @@ function M.sessions(root)
           end, true)
         end)
       end
+    end)
+  end)
+end
+
+--- The home, on the host `there` (nil for this one), of the workspace that goes with the one at
+--- `path` of the host `from`, whose `of` says which workspace it holds sessions for, if any: the
+--- one made there for it, the one it was made for, or another made for the same one. `cb(home?)`.
+--- Workspaces go together by that link, never by their names.
+function M.linked(from, path, of, there, cb)
+  local function id_of(host, k)
+    conn.request(M.local_root(), "dev/host", { host = host }, function(err, res)
+      k(not err and res and val(res.id) or nil)
+    end, true)
+  end
+  id_of(from, function(mine)
+    id_of(there, function(theirs)
+      conn.request(M.local_root(), "dev/workspaces", { host = there }, function(err, res)
+        for _, w in ipairs(not err and res and val(res.workspaces) or {}) do
+          local wof = val(w.of)
+          local made_for_it = wof and mine and wof.host == mine and wof.home == path
+          local it_was_made_for = of and theirs and of.host == theirs and of.home == w.home
+          local same_origin = of and wof and of.host == wof.host and of.home == wof.home
+          if made_for_it or it_was_made_for or same_origin then
+            return cb(w.home)
+          end
+        end
+        cb(nil)
+      end, true)
     end)
   end)
 end
@@ -546,10 +569,10 @@ function M.elsewhere(root, opts)
               if branch == "" then
                 return
               end
-              local function made_workspace()
+              local function made_workspace(theirs)
                 notify(("making the tree of %s on %s…"):format(branch, dest.label))
                 local add = {
-                  workspace = workspace.name,
+                  workspace = theirs,
                   repo = tree.repo,
                   branch = branch,
                   base = base,
@@ -621,13 +644,23 @@ function M.elsewhere(root, opts)
                   end)
                 end)
               end
-              ask(dest.host, "dev/workspaces", {}, function(theirs)
-                for _, w in ipairs(val(theirs.workspaces) or {}) do
-                  if w.name == workspace.name then
-                    return made_workspace()
-                  end
-                end
-                ask(dest.host, "dev/workspace/create", { name = workspace.name }, made_workspace)
+              -- Its workspace there is this one's own: found by where this one is, never by
+              -- its name, which a workspace of that host may have for something else.
+              ask(from, "dev/host", {}, function(mine)
+                local of = { host = mine.id, home = path, name = workspace.name }
+                ask(dest.host, "dev/workspace/create", { name = workspace.name, of = of }, function(made)
+                  ask(dest.host, "dev/host", {}, function(their)
+                    local satellite = { host = their.id, home = val(made.home) }
+                    ask(
+                      from,
+                      "dev/workspace/satellite",
+                      { workspace = workspace.name, satellite = satellite },
+                      function()
+                        made_workspace(val(made.name))
+                      end
+                    )
+                  end)
+                end)
               end)
             end)
           end)

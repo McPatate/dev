@@ -141,6 +141,8 @@ async fn named(daemon: &Daemon, home: &Path) -> Workspace {
         trees,
         created: now(),
         children: false,
+        of: None,
+        satellites: Vec::new(),
     };
     tracing::info!(
         "adopted {} as the workspace {} to hold a session's worktree",

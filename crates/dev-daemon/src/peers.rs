@@ -354,6 +354,7 @@ fn list(state: &State) -> Value {
             };
             json!({
                 "name": name,
+                "id": peer.id,
                 "url": peer.url,
                 "prefer": peer.prefer,
                 "state": link,

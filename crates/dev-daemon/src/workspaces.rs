@@ -56,6 +56,29 @@ pub struct Workspace {
     /// its trees, those that appear later too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub children: bool,
+    /// The workspace of another host this one holds sessions for: it is that
+    /// workspace's, found by it and never by its own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<Of>,
+    /// The workspaces of other hosts that hold sessions for this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub satellites: Vec<Satellite>,
+}
+
+/// A workspace of another host, as that host names it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Of {
+    /// The id of its host's daemon (`dev/host`).
+    pub host: String,
+    /// Its home there.
+    pub home: String,
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Satellite {
+    pub host: String,
+    pub home: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -466,6 +489,12 @@ fn named(daemon: &Daemon, workspace: &Workspace, checkouts: &[contexts::Context]
     if !workspace.home.is_dir() {
         entry["missing"] = true.into();
     }
+    if let Some(of) = &workspace.of {
+        entry["of"] = json!(of);
+    }
+    if !workspace.satellites.is_empty() {
+        entry["satellites"] = json!(workspace.satellites);
+    }
     Listed {
         entry,
         trees: workspace.trees.iter().map(|t| t.path.clone()).collect(),
@@ -682,6 +711,39 @@ pub struct Create {
     /// A first tree, as `dev/workspace/addTree` takes it.
     #[serde(flatten)]
     tree: trees::Add,
+    /// The workspace of another host it holds sessions for. The one made for
+    /// it before is answered again, and a name taken here gets a number.
+    of: Option<Of>,
+}
+
+#[derive(Deserialize)]
+pub struct AddSatellite {
+    workspace: String,
+    /// Not at the top of the params, where `host` names the peer to ask.
+    satellite: Satellite,
+}
+
+/// `dev/workspace/satellite`: the named workspace has sessions in the workspace
+/// `satellite`, made for it at `home` of the host `host`.
+pub fn satellite(daemon: &Daemon, add: AddSatellite) -> Result<Value, RpcError> {
+    let found = daemon
+        .workspaces
+        .find(&add.workspace)
+        .ok_or_else(|| RpcError::new(format!("there is no workspace {}", add.workspace)))?;
+    let added = daemon.workspaces.update(|list| {
+        let Some(workspace) = list.iter_mut().find(|w| w.home == found.home) else {
+            return false;
+        };
+        if workspace.satellites.contains(&add.satellite) {
+            return false;
+        }
+        workspace.satellites.push(add.satellite.clone());
+        true
+    });
+    if added {
+        changed(daemon);
+    }
+    Ok(json!({}))
 }
 
 /// `dev/workspace/create`: a named workspace, with a home of dev's own (and a
@@ -691,9 +753,30 @@ pub async fn create(
     outbox: &crate::state::Outbox,
     create: Create,
 ) -> Result<Value, RpcError> {
-    let name = create.name.trim().to_owned();
+    let mut name = create.name.trim().to_owned();
     if let Some(why) = invalid_name(&name) {
         return Err(RpcError::invalid_params(format!("{name:?}: {why}")));
+    }
+    if let Some(of) = &create.of {
+        if create.adopt.is_some() {
+            return Err(RpcError::invalid_params(
+                "a workspace for one of another host is dev's own: no folder to adopt",
+            ));
+        }
+        let all = daemon.workspaces.all();
+        if let Some(made) = all.iter().find(|w| {
+            w.of.as_ref()
+                .is_some_and(|other| other.host == of.host && other.home == of.home)
+        }) {
+            return Ok(json!({ "name": made.name, "home": made.home, "kind": "made", "of": of }));
+        }
+        name = (1..)
+            .map(|n| match n {
+                1 => name.clone(),
+                n => format!("{name}-{n}"),
+            })
+            .find(|free| all.iter().all(|w| &w.name != free))
+            .expect("some name is free");
     }
     if daemon.workspaces.find(&name).is_some() {
         return Err(RpcError::new(format!(
@@ -777,6 +860,8 @@ pub async fn create(
                 trees,
                 created: now(),
                 children: create.adopt_children,
+                of: None,
+                satellites: Vec::new(),
             }
         }
         None => {
@@ -793,6 +878,8 @@ pub async fn create(
                 trees: Vec::new(),
                 created: now(),
                 children: false,
+                of: create.of.clone(),
+                satellites: Vec::new(),
             }
         }
     };
@@ -877,6 +964,8 @@ pub async fn rename(daemon: &Daemon, rename: Rename) -> Result<Value, RpcError> 
                     trees,
                     created: now(),
                     children: false,
+                    of: None,
+                    satellites: Vec::new(),
                 });
             });
             home

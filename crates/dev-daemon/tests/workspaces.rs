@@ -103,6 +103,60 @@ fn chunks(notifications: &[Value]) -> String {
 }
 
 #[test]
+fn a_workspace_for_one_of_another_host_is_found_by_it_and_not_by_its_name() {
+    let fixture = Fixture::new("ws-satellite");
+    let mut client = fixture.client();
+    // A workspace of this host that happens to have the name.
+    let own = client.call("dev/workspace/create", json!({ "name": "gadget" }));
+    let of = json!({ "host": "host-b", "home": "/srv/ws/gadget", "name": "gadget" });
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "gadget", "of": of }),
+    );
+    assert_eq!(
+        made["name"], "gadget-2",
+        "the name taken here gets a number"
+    );
+    assert_ne!(made["home"], own["home"]);
+    assert_eq!(made["of"], of);
+    // Asked for again, whatever it is called there now: the same one.
+    let again = client.call(
+        "dev/workspace/create",
+        json!({ "name": "renamed", "of": { "host": "host-b", "home": "/srv/ws/gadget", "name": "renamed" } }),
+    );
+    assert_eq!(again["name"], "gadget-2");
+    assert_eq!(again["home"], made["home"]);
+    // That of another host is another one.
+    let other = client.call(
+        "dev/workspace/create",
+        json!({ "name": "gadget", "of": { "host": "host-c", "home": "/srv/ws/gadget", "name": "gadget" } }),
+    );
+    assert_eq!(other["name"], "gadget-3");
+
+    // The workspace it is for is told where its sessions on other hosts are, once.
+    let satellite =
+        json!({ "workspace": "gadget", "satellite": { "host": "host-d", "home": "/data/gadget" } });
+    client.call("dev/workspace/satellite", satellite.clone());
+    client.call("dev/workspace/satellite", satellite);
+    let all = client.call("dev/workspaces", json!({}));
+    let by_name = |name: &str| {
+        all["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        by_name("gadget")["satellites"],
+        json!([{ "host": "host-d", "home": "/data/gadget" }])
+    );
+    assert!(by_name("gadget").get("of").is_none());
+    assert_eq!(by_name("gadget-2")["of"], of);
+}
+
+#[test]
 fn a_session_edits_two_trees_of_two_repositories_in_one_turn() {
     let fixture = Fixture::with_agent("ws-two", " --dirs --resume");
     let mut watcher = fixture.client();

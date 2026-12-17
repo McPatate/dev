@@ -588,6 +588,7 @@ async fn handle(
         "dev/lsp/stop" => daemon.lsp.stop(conn, &parse(params)?),
         "dev/workspaces" => workspaces::list(daemon).await?,
         "dev/workspace/create" => workspaces::create(daemon, outbox, parse(params)?).await?,
+        "dev/workspace/satellite" => workspaces::satellite(daemon, parse(params)?)?,
         "dev/workspace/rename" => workspaces::rename(daemon, parse(params)?).await?,
         "dev/workspace/delete" => workspaces::delete(daemon, parse(params)?).await?,
         "dev/workspace/addTree" => {

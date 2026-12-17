@@ -151,6 +151,10 @@ handlers["dev/workspaces"] = function(s)
   return { workspaces = s.workspaces }
 end
 
+handlers["dev/workspace/satellite"] = function()
+  return vim.empty_dict()
+end
+
 handlers["dev/workspace/create"] = function(s, p, notify)
   if workspace(s, p.name) then
     return nil, ("a workspace is named %s already"):format(p.name)
@@ -620,6 +624,9 @@ return function(requests, notify)
     end,
     ["dev/workspace/create"] = function(params)
       return { name = params.name, home = "/srv/" .. params.name }
+    end,
+    ["dev/workspace/satellite"] = function()
+      return vim.empty_dict()
     end,
     ["dev/workspace/addTree"] = function(params)
       local home = "/srv/" .. params.workspace
