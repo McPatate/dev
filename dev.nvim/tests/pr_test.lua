@@ -2196,17 +2196,23 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   end)
   assert(dev:request_sync("test/stack", { number = 38, position = 2, size = 5 }, 2000))
   require("dev.pr.checks").fetch(pr12)
-  wait(function()
-    return shown()[1] == " ⧉ stack #38 · 1 of 5 here"
-  end, "the stack's line: " .. vim.inspect(shown()))
-  ok(shown()[2]:match("^   ▸ widget · %d files? left$"), "its tree, under it: " .. shown()[2])
+  -- Together: the tree is drawn again as each answer comes.
+  local function wait_shown(what, cond)
+    local ok_ = vim.wait(5000, function()
+      return cond(shown())
+    end, 10)
+    assert(ok_, { msg = ("timed out waiting for %s: %s"):format(what, vim.inspect(shown())) })
+  end
+  wait_shown("the stack's line, its tree under it", function(l)
+    return l[1] == " ⧉ stack #38 · 1 of 5 here" and (l[2] or ""):match("^   ▸ widget · %d files? left$") ~= nil
+  end)
   ok(shown()[3]:find("^   ▸ #12 ⧉ 2/5 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its place: " .. shown()[3])
   ok(shown()[5]:find("^ ▸ .*gadget"), "tree B, of no stack, stays out: " .. shown()[5])
   assert(dev:request_sync("test/stack", { none = true }, 2000))
   require("dev.pr.checks").fetch(pr12)
-  wait(function()
-    return shown()[1]:match("^ ▸ widget") ~= nil
-  end, "as it was without the stack: " .. vim.inspect(shown()))
+  wait_shown("as it was without the stack", function(l)
+    return l[1]:match("^ ▸ widget") ~= nil and (l[2] or ""):find("#12", 1, true) ~= nil
+  end)
   local function pr_reviews(root)
     return #vim.tbl_filter(function(p)
       return p.root == root
