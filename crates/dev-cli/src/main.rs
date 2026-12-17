@@ -49,6 +49,7 @@ usage: dev ps
        dev peer add NAME URL [--prefer] [--ssh DEST]
        dev peer remove NAME
        dev peer open NAME [WORKSPACE]
+       dev --version
 
 commands:
   ps      list the workspaces dev-daemon has sessions for (by name, or by
@@ -143,6 +144,13 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        let _ = writeln!(io::stdout(), "dev {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let command = match parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(message) => {

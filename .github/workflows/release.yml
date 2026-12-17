@@ -1,0 +1,81 @@
+name: release
+
+# A tag `vX.Y.Z` that matches the version of the workspace builds every part of
+# dev at that version and publishes them as one release. Run by hand, it only
+# builds the archives and keeps them with the run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }} && rustup default 1.100.0
+      - name: the tag is the version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, version $version"; exit 1; }
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: archive
+        run: |
+          name="dev-${{ matrix.target }}"
+          mkdir -p "$name/bin"
+          for bin in dev dev-daemon dev-ls dev-archive pi-acp; do
+            cp "target/${{ matrix.target }}/release/$bin" "$name/bin/"
+          done
+          cp -R dev.nvim "$name/dev.nvim"
+          rm -rf "$name/dev.nvim/tests"
+          cp LICENSE README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      - name: the installer installs it
+        run: |
+          mkdir served && cp dev-*.tar.gz* served/
+          DEV_BIN_DIR="$RUNNER_TEMP/bin" DEV_PLUGIN_DIR="$RUNNER_TEMP/dev.nvim" DEV_INSTALL_FROM="file://$PWD/served" sh install.sh
+          "$RUNNER_TEMP/bin/dev" --version
+          test -f "$RUNNER_TEMP/dev.nvim/lua/dev/init.lua"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dev-${{ matrix.target }}
+          path: dev-${{ matrix.target }}.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* install.sh --title "$GITHUB_REF_NAME" --generate-notes
