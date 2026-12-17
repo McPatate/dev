@@ -1843,6 +1843,80 @@ fn a_pending_review_is_kept_until_submitted() {
         hub.inputs().last().unwrap(),
         &json!({ "commit_id": head, "event": "APPROVE" })
     );
+
+    // One comment or one reply goes out on its own, once confirmed; the rest
+    // of the pending review stays.
+    let stays = comment(&mut client, json!({ "path": "lib.txt", "line": 2 }));
+    let line = comment(
+        &mut client,
+        json!({ "path": "feature.txt", "line": 2, "start_line": 1 }),
+    );
+    let reply = client.call(
+        "dev/pr/reply",
+        json!({ "root": root, "thread": "T1", "body": "Now" }),
+    );
+    let asked = hub.asked().len();
+    let error = client.error(
+        "dev/pr/send",
+        json!({ "root": root, "id": line["result"]["id"] }),
+    );
+    assert_eq!(
+        error,
+        "sending posts the comment on GitHub: ask the user, then send confirm: true"
+    );
+    assert_eq!(hub.asked().len(), asked);
+    hub.answer(
+        "draft",
+        &json!({ "html_url": "https://github.com/acme/widget/pull/1#discussion_r5" }),
+    );
+    let inputs = hub.inputs().len();
+    let sent = client.call(
+        "dev/pr/send",
+        json!({ "root": root, "id": line["result"]["id"], "confirm": true }),
+    );
+    assert_eq!(
+        sent,
+        json!({ "url": "https://github.com/acme/widget/pull/1#discussion_r5" })
+    );
+    assert_eq!(
+        hub.asked()[asked],
+        "api --method POST repos/{owner}/{repo}/pulls/1/comments --input -"
+    );
+    assert_eq!(
+        hub.inputs()[inputs],
+        json!({
+            "commit_id": head, "path": "feature.txt", "line": 2, "side": "RIGHT",
+            "start_line": 1, "start_side": "RIGHT", "body": "Why?",
+        })
+    );
+    hub.answer(
+        "replies",
+        &json!({ "data": { "addPullRequestReviewThreadReply": { "comment": { "url": "https://github.com/acme/widget/pull/1#discussion_r6" } } } }),
+    );
+    let inputs = hub.inputs().len();
+    let sent = client.call(
+        "dev/pr/send",
+        json!({ "root": root, "id": reply["id"], "confirm": true }),
+    );
+    assert_eq!(
+        sent,
+        json!({ "url": "https://github.com/acme/widget/pull/1#discussion_r6" })
+    );
+    assert_eq!(
+        hub.inputs()[inputs]["variables"],
+        json!({ "thread": "T1", "body": "Now" })
+    );
+    let left = client.call("dev/pr/pending", json!({ "root": root }));
+    assert_eq!(left["comments"].as_array().unwrap().len(), 1, "{left}");
+    assert_eq!(left["comments"][0]["id"], stays["result"]["id"]);
+    // What GitHub refuses stays pending.
+    hub.fail("draft", "gh: Unprocessable Entity (HTTP 422)");
+    let error = client.error(
+        "dev/pr/send",
+        json!({ "root": root, "id": stays["result"]["id"], "confirm": true }),
+    );
+    assert!(error.starts_with("nothing was posted: "), "{error}");
+    assert_eq!(client.call("dev/pr/pending", json!({ "root": root })), left);
 }
 
 #[test]

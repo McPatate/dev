@@ -508,19 +508,46 @@ local function saved(root)
   end)
 end
 
+--- Posts the pending comment `id` of `root` on GitHub now, on its own, and shows the threads as
+--- they are then; `done(err_message?)`.
+local function send_now(root, id, done)
+  conn.request(root, "dev/pr/send", { root = root, id = id, confirm = true }, function(err)
+    if err then
+      -- It is in the pending review: nothing typed is lost.
+      M.reload_pending(root)
+      return done((err.message or vim.inspect(err)) .. " · it stays in the pending review")
+    end
+    done()
+    util.notify("comment sent")
+    M.reload_pending(root)
+    M.fetch(root, true)
+  end, true)
+end
+
+--- What a request that put a comment in the pending review does next: `done`, then says how
+--- many wait, or sends the comment at once when `now`.
+local function after(root, done, now)
+  return function(err, res)
+    if err then
+      return done(err.message or vim.inspect(err))
+    end
+    if now and res and res.id then
+      return send_now(root, res.id, done)
+    end
+    done()
+    saved(root)
+  end
+end
+
 --- Saves a reply to thread `t` of `root` in the pending review.
 local function reply_target(root, t)
   return {
     root = root,
     key = "reply:" .. t.id,
     title = "reply to " .. where(t),
-    send = function(body, done)
-      conn.request(root, "dev/pr/reply", { root = root, thread = t.id, body = body }, function(err)
-        done(err and (err.message or vim.inspect(err)))
-        if not err then
-          saved(root)
-        end
-      end, true)
+    now = "reply",
+    send = function(body, done, now)
+      conn.request(root, "dev/pr/reply", { root = root, thread = t.id, body = body }, after(root, done, now), true)
     end,
   }
 end
@@ -531,12 +558,10 @@ local function edit_target(root, c)
     key = "edit:" .. c.id,
     title = "your pending comment on " .. where(c),
     text = c.body,
-    send = function(body, done)
+    now = c.in_reply_to and "reply" or "comment",
+    send = function(body, done, now)
       conn.request(root, "dev/pr/edit", { root = root, id = c.id, body = body }, function(err)
-        done(err and (err.message or vim.inspect(err)))
-        if not err then
-          saved(root)
-        end
+        after(root, done, now)(err, { id = c.id })
       end, true)
     end,
   }
@@ -600,7 +625,7 @@ local function contents(v)
       end
       for _, c in ipairs(replies(v.root, id)) do
         lines[#lines + 1] = ""
-        pending_lines(c, t, ("**%s** · pending · e edit · d discard"):format(s.viewer or "you"))
+        pending_lines(c, t, ("**%s** · pending · e edit · d discard · S send now"):format(s.viewer or "you"))
       end
       regions[#regions + 1] = { first = first, last = #lines, thread = t }
     end
@@ -813,6 +838,23 @@ function M.show(root, threads, pending)
       util.notify("d discards a pending comment of yours: put the cursor on one")
     end
   end, "discard the pending comment")
+  map("S", function()
+    local c = region().pending
+    if not c then
+      return util.notify("S sends a pending comment of yours now: put the cursor on one")
+    end
+    local question = ("dev: post your pending %s on %s on GitHub now, on its own?"):format(
+      c.in_reply_to and "reply" or "comment",
+      where(c)
+    )
+    util.confirm(question, "send now", function()
+      send_now(root, c.id, function(err)
+        if err then
+          util.notify(err, vim.log.levels.ERROR)
+        end
+      end)
+    end)
+  end, "send the pending comment now, outside the review")
   return view
 end
 
@@ -885,14 +927,10 @@ function M.comment(first, last, suggest)
       title = ("%s on %s:%s"):format(what, path, lines),
       text = text,
       cursor = cursor,
-      send = function(body, done)
+      now = what,
+      send = function(body, done, now)
         local params = { root = root, path = path, line = line, start_line = start, side = "RIGHT", body = body }
-        conn.request(root, "dev/pr/comment", params, function(err)
-          done(err and (err.message or vim.inspect(err)))
-          if not err then
-            saved(root)
-          end
-        end, true)
+        conn.request(root, "dev/pr/comment", params, after(root, done, now), true)
       end,
     })
   end)
@@ -908,14 +946,10 @@ local function comment_old(old, first, last)
     root = old.root,
     key = ("comment:%s:old:%s"):format(old.path, lines),
     title = ("comment on %s:%s, deleted"):format(old.path, lines),
-    send = function(body, done)
+    now = "comment",
+    send = function(body, done, now)
       local params = { root = old.root, path = old.path, line = line, start_line = start, side = "LEFT", body = body }
-      conn.request(old.root, "dev/pr/comment", params, function(err)
-        done(err and (err.message or vim.inspect(err)))
-        if not err then
-          saved(old.root)
-        end
-      end, true)
+      conn.request(old.root, "dev/pr/comment", params, after(old.root, done, now), true)
     end,
   })
 end

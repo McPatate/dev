@@ -666,6 +666,92 @@ pub async fn submit(
     Ok(json!({ "url": url }))
 }
 
+/// `dev/pr/send`: posts the pending comment or reply `id` now, on its own and
+/// not as part of a review, then forgets it and fetches the threads again. The
+/// rest of the pending review stays. Without `confirm`, nothing.
+pub async fn send(root: &Path, dir: &Path, id: &str, confirm: bool) -> Result<Value, RpcError> {
+    if !confirm {
+        return Err(RpcError::new(
+            "sending posts the comment on GitHub: ask the user, then send confirm: true",
+        ));
+    }
+    let _submitting = Submitting::start(root)?;
+    let pending = load(dir)?;
+    let comment = pending.comments[pending.get(id)?].clone();
+    let repo = repo(root).await?;
+    let (number, head) = tokio::join!(
+        pr_number(root),
+        repo.git(&["rev-parse", "--verify", "HEAD^{commit}"], &[])
+    );
+    let number = number?;
+    let head = head?.trim().to_owned();
+    if let Some(other) = pending.number
+        && other != number
+    {
+        return Err(RpcError::new(format!(
+            "the pending review is for PR #{other}, not #{number}: nothing was posted"
+        )));
+    }
+    let name = repo_of(root);
+    let gh = Gh::new(root, name.as_deref());
+    let nothing = |error: RpcError| RpcError::new(format!("nothing was posted: {}", error.message));
+    let url = match &comment.in_reply_to {
+        Some(thread) => {
+            let mutation = json!({
+                "query": "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { url } } }",
+                "variables": { "thread": thread, "body": comment.body },
+            });
+            let answer: Value = gh
+                .send(&["api", "graphql", "--input", "-"], &mutation)
+                .await
+                .map_err(nothing)?;
+            answer["data"]["addPullRequestReviewThreadReply"]["comment"]["url"].clone()
+        }
+        None => {
+            let mut posted = json!({
+                "commit_id": head,
+                "path": comment.path,
+                "body": comment.body,
+                "line": comment.line,
+                "side": comment.side,
+            });
+            if let Some(start) = comment.start_line {
+                posted["start_line"] = start.into();
+                posted["start_side"] = json!(comment.side);
+            }
+            let comments = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
+            let answer: Value = gh
+                .send(
+                    &["api", "--method", "POST", &comments, "--input", "-"],
+                    &posted,
+                )
+                .await
+                .map_err(nothing)?;
+            answer["html_url"].clone()
+        }
+    };
+    let cleared = update(dir, |kept| {
+        kept.comments.retain(|other| *other != comment);
+        if kept.comments.is_empty() {
+            kept.number = None;
+        }
+        Ok(())
+    });
+    if let Err(error) = cleared {
+        return Err(RpcError::new(format!(
+            "the comment was posted, but it stays pending here: {}",
+            error.message
+        )));
+    }
+    if let Err(error) = refetch(root, number).await {
+        tracing::warn!(
+            "cannot fetch the threads of PR #{number} again: {}",
+            error.message
+        );
+    }
+    Ok(json!({ "url": url }))
+}
+
 /// Posts `pending` as one review of commit `head` of PR `number`; returns its URL.
 async fn post(
     root: &Path,

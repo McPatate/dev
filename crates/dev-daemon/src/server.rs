@@ -182,6 +182,13 @@ struct Reply {
 }
 
 #[derive(Deserialize)]
+struct SendComment {
+    id: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
 struct EditComment {
     id: String,
     body: Option<String>,
@@ -697,6 +704,11 @@ async fn handle(
             let root = github_pr_path(daemon, params).await?;
             let Submit { event, confirm } = parse(params)?;
             comments::submit(&root, &daemon.stored(&root), event, confirm).await?
+        }
+        "dev/pr/send" => {
+            let root = github_pr_path(daemon, params).await?;
+            let SendComment { id, confirm } = parse(params)?;
+            comments::send(&root, &daemon.stored(&root), &id, confirm).await?
         }
         "dev/pr/ready" => {
             let Ready {

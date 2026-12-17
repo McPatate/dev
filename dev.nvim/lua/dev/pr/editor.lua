@@ -98,6 +98,8 @@ local function footer(e, text)
 end
 
 local HINT = "s or :w saves · q closes, keeping the text"
+--- For a target that can also go to GitHub at once (`now`).
+local HINT_NOW = "s or :w saves in the review · S sends it now · q closes, keeping the text"
 
 --- Ends editor `e`: its draft, buffer and window go.
 local function finish(e)
@@ -117,7 +119,8 @@ local function finish(e)
   end
 end
 
-local function save(e)
+--- Saves the text of `e`; with `now`, it is also posted on GitHub at once, on its own.
+local function save(e, now)
   if e.sending then
     return
   end
@@ -129,7 +132,7 @@ local function save(e)
   e.sending = true
   -- What is sent is what gets dropped once saved.
   vim.bo[e.buf].modifiable = false
-  footer(e, "saving…")
+  footer(e, now and "sending…" or "saving…")
   e.target.send(body, function(err)
     e.sending = false
     if api.nvim_buf_is_valid(e.buf) then
@@ -141,7 +144,7 @@ local function save(e)
       return
     end
     finish(e)
-  end)
+  end, now)
 end
 
 local function make_buf(e)
@@ -178,14 +181,26 @@ local function make_buf(e)
   vim.keymap.set("n", "s", function()
     save(e)
   end, { buf = buf, desc = "dev: save the comment" })
+  vim.keymap.set("n", "S", function()
+    if not e.target.now then
+      return footer(e, "this text only goes out with the review: s saves it")
+    end
+    if vim.trim(text_of(e.buf)) == "" then
+      return footer(e, "nothing to send: the text is empty")
+    end
+    util.confirm(("dev: post this %s on GitHub now, on its own?"):format(e.target.now), "send now", function()
+      save(e, true)
+    end)
+  end, { buf = buf, desc = "dev: send the comment now, outside the review" })
   vim.keymap.set("n", "q", function()
     pcall(api.nvim_win_close, 0, false)
   end, { buf = buf, desc = "dev: close, keeping the text" })
   return buf
 end
 
---- Opens the comment editor of `target`: `{ root, key, title, text?, cursor?, empty?, send(body,
---- done) }`. `key` names what is written (the same key brings the same text back, after the
+--- Opens the comment editor of `target`: `{ root, key, title, text?, cursor?, empty?, now?,
+--- send(body, done, now) }`. `now` ("comment", "reply") says the text can also be posted on GitHub
+--- at once, which `S` asks for: `send` then gets `now` true. `key` names what is written (the same key brings the same text back, after the
 --- window was closed or the editor restarted), `text` is the text to start from without a
 --- draft, `cursor` the place to put the cursor at in a new window, `empty` allows saving an
 --- empty text, and `send` saves the text, calling `done(err_message?)`; the editor goes once it
@@ -220,7 +235,7 @@ function M.open(target)
     title = " " .. target.title .. " ",
     title_pos = "center",
   })
-  footer(e, e.status or HINT)
+  footer(e, e.status or (e.target.now and HINT_NOW or HINT))
   for name, value in pairs({
     wrap = true,
     linebreak = true,

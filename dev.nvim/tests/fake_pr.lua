@@ -543,6 +543,18 @@ handlers["dev/pr/discard"] = function(s, p)
   return vim.empty_dict()
 end
 
+handlers["dev/pr/send"] = function(s, p)
+  if p.confirm ~= true then
+    return nil, "sending posts the comment on GitHub: ask the user, then send confirm: true"
+  end
+  local _, i = pending(s, p.id)
+  if not i then
+    return nil, "there is no pending comment " .. p.id
+  end
+  table.remove(s.pending, i)
+  return { url = s.url .. "#discussion_r1" }
+end
+
 handlers["dev/pr/body"] = function(s, p)
   s.body = p.body ~= "" and p.body or nil
   return vim.empty_dict()
