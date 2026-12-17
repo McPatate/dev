@@ -255,7 +255,8 @@ fn ssh_of(name: &str, url: &str) -> Result<String> {
 
 /// What ssh runs on the peer to open the editor in `dir`: through the shell
 /// the user gets when logging in there, interactive too, as the editor is the
-/// one its startup files put first on the path. With `agent`, the ssh agent
+/// one its startup files put first on the path. What those files print is
+/// dropped: it would stay on the screen once the editor is left. With `agent`, the ssh agent
 /// of the peer's daemon, git reaches its remotes from that editor as the
 /// daemon does, unless the session has an agent of its own.
 fn editor_in(dir: &str, agent: Option<&str>) -> String {
@@ -267,7 +268,7 @@ fn editor_in(dir: &str, agent: Option<&str>) -> String {
         )
     });
     format!(
-        r#"cd '{}' && {agent}exec "${{SHELL:-sh}}" -lic 'exec nvim'"#,
+        r#"cd '{}' && {agent}exec "${{SHELL:-sh}}" -lic 'exec nvim </dev/tty >/dev/tty 2>&1' >/dev/null 2>&1"#,
         quoted(dir)
     )
 }
@@ -314,7 +315,7 @@ fn open(name: &str, workspace: Option<&str>) -> Result<()> {
     let host = daemon.request("dev/host", json!({ "host": name })).ok();
     let agent = host.as_ref().and_then(|host| host["agent"].as_str());
     let error = std::process::Command::new("ssh")
-        .args(["-t", &dest, &editor_in(dir, agent)])
+        .args(["-qt", &dest, &editor_in(dir, agent)])
         .exec();
     Err(error).context("cannot run ssh")
 }
@@ -327,11 +328,11 @@ mod tests {
     fn the_editor_opens_in_the_workspace_s_directory() {
         assert_eq!(
             editor_in("/srv/it's here", None),
-            r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lic 'exec nvim'"#
+            r#"cd '/srv/it'\''s here' && exec "${SHELL:-sh}" -lic 'exec nvim </dev/tty >/dev/tty 2>&1' >/dev/null 2>&1"#
         );
         assert_eq!(
             editor_in("/srv", Some("/run/user/1000/gcr/ssh")),
-            r#"cd '/srv' && { [ -n "$SSH_AUTH_SOCK" ] || export SSH_AUTH_SOCK='/run/user/1000/gcr/ssh'; } && exec "${SHELL:-sh}" -lic 'exec nvim'"#
+            r#"cd '/srv' && { [ -n "$SSH_AUTH_SOCK" ] || export SSH_AUTH_SOCK='/run/user/1000/gcr/ssh'; } && exec "${SHELL:-sh}" -lic 'exec nvim </dev/tty >/dev/tty 2>&1' >/dev/null 2>&1"#
         );
     }
 }
