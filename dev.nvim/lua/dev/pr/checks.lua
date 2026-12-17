@@ -231,11 +231,27 @@ local function open_under(node, cb)
   end, true)
 end
 
+--- The numbers of the PRs still open among those the tree `t` holds.
+function M.open_in(t)
+  local open = {}
+  for _, l in ipairs(t.stack or {}) do
+    if l.pr and l.state == "OPEN" then
+      open[#open + 1] = l.pr
+    end
+  end
+  return open
+end
+
 --- Whether the tree the PR of `node` is checked out in is one to delete once the PR is merged:
---- not the workspace's home, a session's worktree or a folder dev did not make.
+--- not the workspace's home, a session's worktree, a folder dev did not make, or a tree that
+--- holds another PR still open, which would leave the workspace with it.
 local function removable(node)
   local t = node.tree
-  return node.root == t.path and t.path ~= node.home and not t.linked and type(t.session) ~= "table"
+  return node.root == t.path
+    and t.path ~= node.home
+    and not t.linked
+    and type(t.session) ~= "table"
+    and #M.open_in(t) == 0
 end
 
 --- The worktrees the user chose to keep, by path: not asked about again in this editor.

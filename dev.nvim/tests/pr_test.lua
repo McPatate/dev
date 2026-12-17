@@ -867,12 +867,18 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   eq(0, #received_any("dev/workspace/removeTree"), "kept unless asked for")
   checks.offer_removal(vim.tbl_extend("force", merged, { tree = { path = wt, session = { id = "1" } } }))
   checks.offer_removal(vim.tbl_extend("force", merged, { tree = { path = wt, linked = true } }))
+  local holds = { path = wt, stack = { { pr = 12, state = "MERGED" }, { pr = 13, state = "OPEN" } } }
+  checks.offer_removal(vim.tbl_extend("force", merged, { tree = holds }))
   answers["dev.tree.delete"] = { "delete worktree" }
   checks.offer_removal(merged)
   wait(function()
     return got_any("dev/workspace/removeTree", { path = wt })
   end, "deleted once confirmed")
-  eq(1, #received_any("dev/workspace/removeTree"), "a session's worktree and a linked folder are left alone")
+  eq(
+    1,
+    #received_any("dev/workspace/removeTree"),
+    "a session's worktree, a linked folder and a tree with a PR still open are left alone"
+  )
   wait(function()
     return line_of("   ◆ ready to merge") ~= nil
   end, "the light, once GitHub would merge: " .. vim.inspect(tree_lines()))

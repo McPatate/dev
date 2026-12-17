@@ -623,6 +623,14 @@ local function remove_tree(w, t)
   local question = t.linked
       and ("dev: unlink the tree %s from %s? It stays on disk as it is"):format(util.tilde(t.path), w.name)
     or ("dev: remove the tree %s from %s? It goes from disk if dev made it"):format(util.tilde(t.path), w.name)
+  local open = require("dev.pr.checks").open_in(t)
+  if #open > 0 then
+    question = ("%s. %s still open there and leave%s the workspace with it"):format(
+      question,
+      #open == 1 and ("PR #%d is"):format(open[1]) or ("PRs #%s are"):format(table.concat(open, ", #")),
+      #open == 1 and "s" or ""
+    )
+  end
   util.confirm(question, "remove", function()
     forcing("dev/workspace/removeTree", { path = t.path }, util.tilde(t.path), "its work", function()
       leave({ t.path })
