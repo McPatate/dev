@@ -612,28 +612,32 @@ pub async fn record_bases(daemon: &Daemon) {
         let Some(branch) = current(&tree.path).await else {
             continue;
         };
-        // Of its link, else of the PR of the user's that GitHub lists for a
-        // branch no link was made for yet: another author's may be of a
-        // fork's branch of the same name.
+        // Only what GitHub lists is recorded, never what a link or a marker
+        // still holds from before: the PR of the branch's link, else the PR
+        // of the user's for a branch no link was made for yet (another
+        // author's may be of a fork's branch of the same name).
         let linked = tree
             .stack
             .iter()
-            .find(|link| link.branch == branch && link.pr.is_some())
-            .and_then(|link| link.base.clone());
-        let based = linked.or_else(|| {
-            listed
-                .iter()
-                .find(|pr| {
-                    pr["branch"].as_str() == Some(branch.as_str())
-                        && pr["roles"]
-                            .as_array()
-                            .is_some_and(|roles| roles.iter().any(|role| role == "authored"))
-                        && pr["repo"]
-                            .as_str()
-                            .is_some_and(|r| contexts::same_repo(r, repo))
-                })
-                .and_then(|pr| pr["base"].as_str().map(str::to_owned))
-        });
+            .find(|link| link.branch == branch)
+            .and_then(|link| link.pr);
+        let based = listed
+            .iter()
+            .find(|pr| {
+                let same = match linked {
+                    Some(number) => pr["number"].as_u64() == Some(number),
+                    None => {
+                        pr["branch"].as_str() == Some(branch.as_str())
+                            && pr["roles"]
+                                .as_array()
+                                .is_some_and(|roles| roles.iter().any(|role| role == "authored"))
+                    }
+                };
+                same && pr["repo"]
+                    .as_str()
+                    .is_some_and(|r| contexts::same_repo(r, repo))
+            })
+            .and_then(|pr| pr["base"].as_str().map(str::to_owned));
         let Some(base) = based else {
             continue;
         };

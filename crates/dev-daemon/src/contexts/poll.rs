@@ -316,8 +316,9 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
 }
 
 /// Keeps in the markers of the contexts of the PRs listed that they are open,
-/// whether they are drafts and what their base is; whether that changed any. The contexts whose PR
-/// is polled are left to that poll, fresher than GitHub's search.
+/// whether they are drafts and what their base is; whether that changed any.
+/// The state of the contexts whose PR is polled is left to that poll, fresher
+/// than GitHub's search.
 fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
     let polled: Vec<PathBuf> = subscribed(daemon)
         .into_iter()
@@ -325,9 +326,6 @@ fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
         .collect();
     let mut marked = false;
     for context in scan(&daemon.data) {
-        if polled.contains(&context.path) {
-            continue;
-        }
         let listed = prs.iter().find(|pr| {
             pr["repo"]
                 .as_str()
@@ -335,11 +333,16 @@ fn saw_listed(daemon: &Daemon, prs: &[Value]) -> bool {
                 && context.number.is_some()
                 && context.number == pr["number"].as_u64()
         });
-        if let Some(pr) = listed {
+        let Some(pr) = listed else {
+            continue;
+        };
+        // Its base is taken for a polled one too: that poll says it only
+        // when the PR changed since it last asked.
+        if let Some(base) = pr["base"].as_str() {
+            marked |= context.based(base);
+        }
+        if !polled.contains(&context.path) {
             marked |= context.saw(Some("OPEN"), pr["draft"].as_bool());
-            if let Some(base) = pr["base"].as_str() {
-                marked |= context.based(base);
-            }
         }
     }
     marked

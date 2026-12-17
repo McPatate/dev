@@ -2404,6 +2404,9 @@ fn a_pr_follows_the_base_github_has_for_it() {
         json!({ "name": "w", "repo": "acme/widget", "branch": "branch-7" }),
     );
     let tree = PathBuf::from(made["trees"][0]["path"].as_str().unwrap());
+    // With an editor on the workspace, as when a PR is reviewed: its PR is
+    // polled apart, which says its base only when the PR changed.
+    client.call("dev/subscribe", json!({ "root": made["home"] }));
     let link = |client: &mut Client| workspace_named(client, "w")["trees"][0]["stack"][0].clone();
     let recorded = |branch: &str| {
         let key = format!("branch.{branch}.gh-merge-base");
@@ -2422,6 +2425,10 @@ fn a_pr_follows_the_base_github_has_for_it() {
     hub.answer("search", &search(vec![retargeted], vec![], vec![]));
     client.call("dev/prs", json!({ "refresh": true }));
     assert_eq!(link(&mut client)["base"], "feature");
+    assert_eq!(recorded("branch-7"), "feature");
+    // And stays so once the workspace is listed again.
+    assert_eq!(link(&mut client)["base"], "feature");
+    client.call("dev/prs", json!({}));
     assert_eq!(recorded("branch-7"), "feature");
 
     // A branch of a PR checked out by hand had no base recorded.
