@@ -596,8 +596,16 @@ test("the layout is kept as the editor exits and comes back when its workspace i
   edit(ctx12 .. "/src/a.lua")
   api.nvim_win_set_cursor(0, { 7, 0 })
   ok(panel.is_open(), "the panel is open")
+  -- A file of another tree, open from the review tree, that is deleted before the editor is back.
+  local dead = vim.uv.fs_realpath(base) .. "/dead-tree"
+  vim.fn.mkdir(dead, "p")
+  vim.fn.writefile({ "x" }, dead .. "/gone.lua")
+  local other = vim.fn.bufadd(dead .. "/gone.lua")
+  vim.fn.bufload(other)
+  vim.bo[other].buflisted = true
   context.keep()
   ok(not panel.is_open(), "closed for the session")
+  vim.fn.delete(dead, "rf")
   local f = assert(io.open(context.session_file(ctx12)))
   local session = f:read("*a")
   f:close()
@@ -609,6 +617,8 @@ test("the layout is kept as the editor exits and comes back when its workspace i
   context.switch(ctx12)
   eq(ctx12 .. "/src/a.lua", api.nvim_buf_get_name(0))
   ok(vim.bo.filetype == "lua", "read as any file: its filetype is set")
+  ok(session:find("dead-tree/gone.lua", 1, true), "the session named the file of the other tree")
+  eq(0, vim.fn.buflisted(dead .. "/gone.lua"), "a file whose tree is gone does not come back")
   eq(7, api.nvim_win_get_cursor(0)[1])
   wait(function()
     return panel.is_open()

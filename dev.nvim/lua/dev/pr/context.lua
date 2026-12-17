@@ -636,6 +636,23 @@ local function save_session(root)
   return ok, err
 end
 
+--- A session names every file that was open, those of other trees too: the ones whose directory
+--- is gone since (a tree deleted) are closed, as `M.settle` does for an editor that was there.
+local function drop_dead()
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if
+      conn.is_file_buf(buf)
+      and not vim.bo[buf].modified
+      and not require("dev.files").is(api.nvim_buf_get_name(buf))
+    then
+      local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+      if not vim.uv.fs_stat(vim.fs.dirname(name)) then
+        pcall(api.nvim_buf_delete, buf, {})
+      end
+    end
+  end
+end
+
 --- Closes what a session must not keep: the panel, the review tree, the floats, the arguments.
 local function bare()
   require("dev.panel").close()
@@ -749,6 +766,7 @@ function M.switch(target, from)
     end
     -- The session's own `cd` may have been an older path of the directory.
     vim.cmd.cd(vim.fn.fnameescape(target))
+    drop_dead()
   end
   -- Nothing was open there: its page, as where the editor starts.
   if not restored and require("dev").opts.landing then
@@ -942,6 +960,7 @@ function M.resume()
     util.notify("the session of " .. util.tilde(dir) .. " did not load fully: " .. err, WARN)
   end
   vim.cmd.cd(vim.fn.fnameescape(dir))
+  drop_dead()
   -- A session saved when the editor went to another tree says nothing of the panel: it shows.
   local decoded, left = pcall(vim.json.decode, vim.g.dev_left or '{"panel":true}')
   vim.g.dev_left = nil
