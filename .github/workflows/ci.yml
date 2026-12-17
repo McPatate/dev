@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NVIM_VERSION: v0.12.6
+  STYLUA_VERSION: v2.5.2
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy && rustup default 1.100.0
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: git --version
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  nvim:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            nvim: nvim-linux-x86_64
+            stylua: stylua-linux-x86_64
+          - os: macos-latest
+            nvim: nvim-macos-arm64
+            stylua: stylua-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: install neovim and stylua
+        run: |
+          mkdir -p "$HOME/tools/bin"
+          gh release download "$NVIM_VERSION" -R neovim/neovim -p "${{ matrix.nvim }}.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/${{ matrix.nvim }}.tar.gz" -C "$HOME/tools"
+          gh release download "$STYLUA_VERSION" -R JohnnyMorganz/StyLua -p "${{ matrix.stylua }}.zip" -D "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/${{ matrix.stylua }}.zip" -d "$HOME/tools/bin"
+          chmod +x "$HOME/tools/bin/stylua"
+          echo "$HOME/tools/${{ matrix.nvim }}/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/bin" >> "$GITHUB_PATH"
+      - run: stylua --check lua tests
+        working-directory: dev.nvim
+      - run: nvim --headless -u NONE -l tests/dev_test.lua
+        working-directory: dev.nvim
+      - run: nvim --headless -u NONE -l tests/pr_test.lua
+        working-directory: dev.nvim
