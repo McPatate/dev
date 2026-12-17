@@ -27,6 +27,8 @@ const USAGE: &str = "\
 usage: dev ps
        dev top
        dev logs [NAME] [-p PATH] [-f|--follow]
+       dev logs --archive [SESSION] [-p PATH]
+       dev archives
        dev review [-p PATH]
        dev mcp
        dev plugins [-r|--refresh]
@@ -68,7 +70,15 @@ commands:
           subagent's, of main, or SESSION/SUBAGENT). The workspace is the
           one of the nearest ancestor holding .git of the current directory,
           or of PATH with -p/--project: a git tree of a named workspace stands
-          for that workspace. With -f, keep printing updates as they arrive
+          for that workspace. With -f, keep printing updates as they arrive.
+          With --archive, print what a session left in the archives instead,
+          the end of it when it is long: SESSION and PATH as archives lists
+          them, of a workspace that may be gone
+  archives list what the sessions left in the archives, the latest first:
+          when, the session (main, else the id it had, with its name when
+          it is still there), the workspace and its first prompt. A
+          conversation is archived when its session or workspace is deleted,
+          when it is reset, and at each compaction
   review  list the files of a git tree (found as for logs) that changed
           since the changes last approved, with their status and number of
           hunks
@@ -133,7 +143,9 @@ enum Command {
         name: Option<String>,
         project: Option<PathBuf>,
         follow: bool,
+        archive: bool,
     },
+    Archives,
     Review {
         project: Option<PathBuf>,
     },
@@ -165,8 +177,16 @@ fn main() -> ExitCode {
         Command::Logs {
             name,
             project,
+            archive: true,
+            ..
+        } => archived(name, project),
+        Command::Logs {
+            name,
+            project,
             follow,
+            archive: false,
         } => logs(name, project, follow),
+        Command::Archives => archives(),
         Command::Review { project } => review(project),
         Command::Mcp => mcp::serve(),
         Command::Plugins(command) => plugins::run(command),
@@ -227,18 +247,20 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     match command.to_str() {
         Some("help") => Ok(Command::Help),
-        Some(name @ ("ps" | "top" | "mcp")) => match rest.first() {
+        Some(name @ ("ps" | "top" | "mcp" | "archives")) => match rest.first() {
             Some(extra) => Err(format!("unexpected argument {}", extra.display())),
             None if name == "ps" => Ok(Command::Ps),
+            None if name == "archives" => Ok(Command::Archives),
             None if name == "mcp" => Ok(Command::Mcp),
             None => Ok(Command::Top),
         },
         Some("logs") => {
-            let (mut name, mut project, mut follow) = (None, None, false);
+            let (mut name, mut project, mut follow, mut archive) = (None, None, false, false);
             let mut rest = rest.into_iter();
             while let Some(arg) = rest.next() {
                 match arg.to_str() {
                     Some("-f" | "--follow") => follow = true,
+                    Some("--archive") => archive = true,
                     Some("-p" | "--project") => match rest.next() {
                         Some(path) => project = Some(PathBuf::from(path)),
                         None => return Err("-p needs a PATH".into()),
@@ -250,10 +272,14 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     _ => return Err(format!("unexpected argument {}", arg.display())),
                 }
             }
+            if archive && follow {
+                return Err("an archive does not grow: -f and --archive do not go together".into());
+            }
             Ok(Command::Logs {
                 name,
                 project,
                 follow,
+                archive,
             })
         }
         Some("plugins") => plugins::parse(rest).map(Command::Plugins),
@@ -355,6 +381,9 @@ fn origin(session: &Value) -> String {
     let origin = &session["origin"];
     match (origin["how"].as_str(), origin["from"].as_str()) {
         (Some("blank"), _) => "session, blank".into(),
+        (_, Some(from)) if origin["archive"] == true => {
+            format!("session, from the archive of {from}")
+        }
         (_, Some(from)) => format!("session, forked from {from}"),
         _ => "session".into(),
     }
@@ -719,6 +748,96 @@ fn logs(name: Option<String>, project: Option<PathBuf>, follow: bool) -> Result<
         }
         out.flush()?;
     }
+}
+
+/// `dev logs --archive`: what the session `session` of the workspace at
+/// `project`, which may be gone, left in the archives.
+fn archived(session: Option<String>, project: Option<PathBuf>) -> Result<()> {
+    let root = match project {
+        Some(path) => workspace_root(&path).unwrap_or(path),
+        None => workspace_root(Path::new("."))?,
+    };
+    let Some(root_str) = root.to_str() else {
+        bail!("{} is not valid UTF-8", root.display());
+    };
+    let read = Daemon::connect()?.request(
+        "dev/archive/read",
+        json!({ "root": root_str, "session": session }),
+    )?;
+    let events = read["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut subagents = Subagents::default();
+    for event in events {
+        subagents.track(event);
+    }
+    if read["earlier"] == true {
+        let _ = writeln!(
+            io::stderr(),
+            "dev: the end of a longer conversation: dev-archive restore gets all of it"
+        );
+    }
+    let stdout = io::stdout();
+    let color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let mut out = Renderer::new(stdout.lock(), color, root.clone(), View::Main, subagents);
+    for event in events {
+        out.update(event, false)?;
+    }
+    out.finish()?;
+    Ok(())
+}
+
+/// `20261217T191045Z` as `2026-12-17 19:10`.
+fn stamped(stamp: &str) -> String {
+    match (
+        stamp.get(..4),
+        stamp.get(4..6),
+        stamp.get(6..8),
+        stamp.get(9..11),
+        stamp.get(11..13),
+    ) {
+        (Some(year), Some(month), Some(day), Some(hour), Some(minute)) => {
+            format!("{year}-{month}-{day} {hour}:{minute}")
+        }
+        _ => stamp.to_owned(),
+    }
+}
+
+/// `dev archives`.
+fn archives() -> Result<()> {
+    const TITLE: usize = 60;
+    let listed = Daemon::connect()?.request("dev/archives", json!({}))?;
+    let archives = listed["archives"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = io::stdout().lock();
+    if archives.is_empty() {
+        writeln!(out, "no archives")?;
+        return Ok(());
+    }
+    let rows: Vec<[String; 4]> = archives
+        .iter()
+        .map(|archive| {
+            let mut session = field(&archive["session"]);
+            match archive["live"].as_str() {
+                Some(name) if name != session => session.push_str(&format!(" ({name})")),
+                _ => {}
+            }
+            let title = archive["title"].as_str().unwrap_or("");
+            let mut title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if title.chars().count() > TITLE {
+                title = title.chars().take(TITLE - 1).collect();
+                title.push('…');
+            }
+            [
+                stamped(archive["last"].as_str().unwrap_or("")),
+                session,
+                field(&archive["root"]),
+                title,
+            ]
+        })
+        .collect();
+    for line in aligned(&rows) {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// The session and the subagent `dev logs NAME` is about, `sessions` being

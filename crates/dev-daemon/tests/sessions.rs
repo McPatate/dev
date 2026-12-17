@@ -500,6 +500,95 @@ fn sessions_are_renamed_closed_opened_and_deleted_by_the_rules() {
 }
 
 #[test]
+fn an_archived_conversation_is_listed_read_and_gone_on_from() {
+    let fixture = Fixture::with_agent("s-archive", " --no-steering");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let oak = create(&mut client, root, json!({ "mode": "blank", "name": "oak" }));
+    let id = oak["id"].as_str().unwrap().to_owned();
+    turn(&fixture, "oak", "look at the parser");
+    let delete = json!({ "root": root, "session": "oak", "confirm": true });
+    assert_eq!(client.call("dev/session/delete", delete), json!({}));
+    // Main had two conversations, the first one reset.
+    turn(&fixture, "main", "the first conversation");
+    client.call("dev/reset", json!({ "root": root }));
+    turn(&fixture, "main", "the second conversation");
+    client.call("dev/reset", json!({ "root": root }));
+
+    let listed = client.call("dev/archives", json!({}));
+    let listed = listed["archives"].as_array().unwrap();
+    let of = |session: &str| {
+        listed
+            .iter()
+            .find(|archive| archive["session"] == session)
+            .unwrap_or_else(|| panic!("no archive of {session}: {listed:?}"))
+    };
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(of(&id)["root"], root);
+    assert_eq!(of(&id)["title"], "look at the parser");
+    assert_eq!(of(&id)["files"], 1);
+    assert!(of(&id).get("live").is_none(), "{listed:?}");
+    assert_eq!(of("main")["title"], "the first conversation");
+    assert_eq!(of("main")["files"], 2);
+    assert_eq!(of("main")["live"], "main");
+
+    let read = client.call("dev/archive/read", json!({ "root": root, "session": id }));
+    let prompts = |read: &Value| -> Vec<String> {
+        read["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|update| update["kind"] == "turn_started")
+            .map(|update| update["note"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(prompts(&read), ["look at the parser"]);
+    assert_eq!(read["earlier"], false);
+    let read = client.call("dev/archive/read", json!({ "root": root }));
+    assert_eq!(
+        prompts(&read),
+        ["the first conversation", "the second conversation"]
+    );
+    let none = client.call_raw("dev/archive/read", json!({ "root": root, "session": "9" }));
+    assert!(error(&none).contains("hold no conversation"), "{none}");
+    let outside = json!({ "root": root, "session": "../main" });
+    assert!(error(&client.call_raw("dev/archive/read", outside)).contains("hold no conversation"));
+
+    // A new session goes on from the one that was deleted.
+    let elm = create(
+        &mut client,
+        root,
+        json!({ "mode": "archive", "from": root, "source": id, "name": "elm" }),
+    );
+    assert_eq!(elm["origin"]["archive"], true, "{elm}");
+    assert_eq!(elm["origin"]["from"], id);
+    let prompt = echoed_prompt(&turn(&fixture, "elm", "go on"));
+    assert!(
+        prompt.starts_with(
+            "<conversation_so_far>\nThis conversation goes on from an earlier one of this user"
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("User: look at the parser"), "{prompt}");
+    assert!(
+        prompt.ends_with("</conversation_so_far>\n\ngo on"),
+        "{prompt}"
+    );
+    // From main's archives, the latest conversation alone.
+    let fir = create(
+        &mut client,
+        root,
+        json!({ "mode": "archive", "from": root, "name": "fir" }),
+    );
+    assert_eq!(fir["origin"]["from"], "main");
+    let prompt = echoed_prompt(&turn(&fixture, "fir", "go on"));
+    assert!(prompt.contains("User: the second conversation"), "{prompt}");
+    assert!(!prompt.contains("the first conversation"), "{prompt}");
+    let none = json!({ "root": root, "mode": "archive", "from": root, "source": "9" });
+    assert!(error(&client.call_raw("dev/session/create", none)).contains("hold no conversation"));
+}
+
+#[test]
 fn edits_say_which_session_made_them() {
     let fixture = Fixture::new("s-attrib");
     let root = fixture.root();

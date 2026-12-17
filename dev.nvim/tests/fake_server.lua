@@ -891,6 +891,42 @@ local function session_requests()
     end
   end
   return {
+    ["dev/archives"] = function()
+      return {
+        archives = {
+          {
+            root = "/gone/project",
+            session = "3",
+            files = 1,
+            bytes = 120,
+            first = "20261217T191045Z",
+            last = "20261217T191045Z",
+            title = "look at\nthe parser",
+          },
+          {
+            root = "/gone/project",
+            session = "main",
+            live = "main",
+            files = 2,
+            bytes = 240,
+            first = "20261209T041354Z",
+            last = "20261216T182519Z",
+          },
+        },
+      }
+    end,
+    ["dev/archive/read"] = function(params)
+      return {
+        root = params.root,
+        session = params.session,
+        earlier = params.session == "main",
+        events = {
+          { kind = "turn_started", mode = "raw", note = "look at the parser", turn = 1, seq = 1 },
+          { kind = "message", text = "It parses.", turn = 1, seq = 2 },
+          { kind = "turn_ended", stop_reason = "end_turn", turn = 1, seq = 3 },
+        },
+      }
+    end,
     ["dev/session/list"] = function(params)
       return { root = params.root, sessions = session_list() }
     end,
@@ -930,7 +966,14 @@ local function session_requests()
         }
       end
       others[#others + 1] = o
-      if params.mode ~= "blank" then
+      if params.mode == "archive" then
+        origin.archive, origin.root = true, params.from
+        session_update(params.root, o, {
+          kind = "note",
+          text = ("goes on from %s of %s, read back from its archive"):format(from, params.from),
+          fork = origin,
+        })
+      elseif params.mode ~= "blank" then
         session_update(params.root, o, {
           kind = "note",
           text = ("forked from %s: its conversation goes ahead of the first prompt, ~10 tokens"):format(from),
@@ -1226,7 +1269,8 @@ local function handle(msg)
     return
   end
   local session = sessions_on and type(msg.params) == "table" and msg.params.session
-  if session and session ~= "main" then
+  -- An archive's session is one that is gone.
+  if session and session ~= "main" and msg.method ~= "dev/archive/read" then
     local o = other(session)
     if not o then
       return respond_error(msg.id, ("there is no session %s in %s"):format(session, msg.params.root))

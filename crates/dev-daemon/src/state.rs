@@ -252,6 +252,17 @@ impl Daemon {
         store::session_count(&store::dir(&self.sessions, path))
     }
 
+    /// What every session left in the archives.
+    pub fn archives(&self) -> Vec<store::Archive> {
+        store::archives(&self.sessions)
+    }
+
+    /// The end of what the session `session` of `root` left in the archives:
+    /// see [`store::archived`].
+    pub fn archived(&self, root: &Path, session: &str, limit: usize) -> store::Archived {
+        store::archived(&self.sessions, root, session, limit)
+    }
+
     /// The directories of what the roots at or under `dir` stored.
     pub fn stored_under(&self, dir: &Path) -> Vec<PathBuf> {
         store::dirs_under(&self.sessions, dir)

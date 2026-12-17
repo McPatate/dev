@@ -14,9 +14,9 @@
 //! daemon finds when it starts.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -636,27 +636,12 @@ impl Store {
         while lines < ARCHIVED_LINES
             && let Some(name) = archives.next()
         {
-            let plain = dir.join(name);
-            let compressed = !plain.exists();
-            let path = if compressed {
-                dir.join(format!("{name}.gz"))
-            } else {
-                plain
+            let Ok((mut updates, plain)) = read_archive_file(&dir, name) else {
+                continue;
             };
-            let bytes = File::open(&path).and_then(|file| {
-                let mut bytes = Vec::new();
-                if compressed {
-                    GzDecoder::new(file).read_to_end(&mut bytes)?;
-                } else {
-                    BufReader::new(file).read_to_end(&mut bytes)?;
-                }
-                Ok(bytes)
-            });
-            let Ok(bytes) = bytes else { continue };
-            if !compressed {
-                compress(path);
+            if plain {
+                compress(dir.join(name));
             }
-            let mut updates = parse(&bytes);
             if let Some(before) = before {
                 updates.retain(|update| update["seq"].as_u64().is_some_and(|seq| seq < before));
             }
@@ -801,6 +786,194 @@ fn parse(bytes: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// The updates of the archive `name` (its name short of `.gz`) in `dir`, and
+/// whether it is not compressed: being compressed, or left so by a kill.
+fn read_archive_file(dir: &Path, name: &str) -> io::Result<(Vec<Value>, bool)> {
+    let plain = dir.join(name);
+    let mut bytes = Vec::new();
+    let compressed = !plain.exists();
+    if compressed {
+        GzDecoder::new(File::open(dir.join(format!("{name}.gz")))?).read_to_end(&mut bytes)?;
+    } else {
+        File::open(&plain)?.read_to_end(&mut bytes)?;
+    }
+    Ok((parse(&bytes), !compressed))
+}
+
+/// What a session left in the archives: the conversations it had, one after
+/// the other.
+#[derive(Serialize)]
+pub struct Archive {
+    pub root: PathBuf,
+    /// `main`, else the session's id.
+    pub session: String,
+    /// The session is still there, under this name: its archives hold what
+    /// came before its last compaction or reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    pub files: usize,
+    pub bytes: u64,
+    /// When its first and its latest archive were made, as [`stamp`] writes.
+    pub first: String,
+    pub last: String,
+    /// The first prompt its first archive holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The archives in `dir`, by name short of `.gz`, oldest first, with their
+/// sizes.
+fn archive_files(dir: &Path) -> Vec<(String, u64)> {
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let name = name.strip_suffix(".gz").unwrap_or(&name);
+        if name.starts_with(ARCHIVE) && name.ends_with(".jsonl") {
+            let bytes = entry.metadata().map_or(0, |meta| meta.len());
+            files.insert(name.to_owned(), bytes);
+        }
+    }
+    files.into_iter().collect()
+}
+
+/// The first prompt among the first lines of the archive `name` in `dir`.
+fn first_prompt(dir: &Path, name: &str) -> Option<String> {
+    const LINES: usize = 2000;
+    let plain = dir.join(name);
+    let reader: Box<dyn Read> = if plain.exists() {
+        Box::new(File::open(plain).ok()?)
+    } else {
+        Box::new(GzDecoder::new(
+            File::open(dir.join(format!("{name}.gz"))).ok()?,
+        ))
+    };
+    BufReader::new(reader)
+        .split(b'\n')
+        .take(LINES)
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
+        .find(|update| update["kind"] == "turn_started" && update["parent"].is_null())
+        .and_then(|update| update["note"].as_str().map(str::to_owned))
+}
+
+/// When the archive `name` was made, as its name tells.
+fn made(name: &str) -> String {
+    let stamped = name.strip_prefix(ARCHIVE).unwrap_or(name);
+    stamped.split('-').next().unwrap_or(stamped).to_owned()
+}
+
+/// What every session left in the archives next to `sessions`, the latest
+/// first.
+pub fn archives(sessions: &Path) -> Vec<Archive> {
+    let Some(state) = sessions.parent() else {
+        return Vec::new();
+    };
+    let roots = fs::read_dir(state.join(ARCHIVES))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut found = Vec::new();
+    for root in roots {
+        let stored = sessions.join(root.file_name());
+        for session in fs::read_dir(root.path()).into_iter().flatten().flatten() {
+            let Ok(name) = session.file_name().into_string() else {
+                continue;
+            };
+            let files = archive_files(&session.path());
+            let (Some((first, _)), Some((last, _))) = (files.first(), files.last()) else {
+                continue;
+            };
+            let main = name == dev_socket::MAIN_SESSION;
+            let meta = if main {
+                stored.join(META)
+            } else {
+                stored.join(SESSIONS).join(&name).join(META)
+            };
+            let live = fs::read(meta)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+                .map(|meta| match meta.saved.name {
+                    Some(name) if !main => name,
+                    _ => dev_socket::MAIN_SESSION.to_owned(),
+                });
+            found.push(Archive {
+                root: unescape(&root.file_name()),
+                live,
+                bytes: files.iter().map(|(_, bytes)| bytes).sum(),
+                first: made(first),
+                last: made(last),
+                title: first_prompt(&session.path(), first),
+                files: files.len(),
+                session: name,
+            });
+        }
+    }
+    found.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.root.cmp(&b.root)));
+    found
+}
+
+/// What [`archived`] read.
+#[derive(Default)]
+pub struct Archived {
+    /// The updates, oldest first.
+    pub updates: Vec<Value>,
+    /// Where the latest conversation starts among them: what comes before
+    /// is of conversations that were reset, or of a root deleted since.
+    pub latest: usize,
+    /// Older archives were left unread.
+    pub more: bool,
+}
+
+/// The end of what the session `session` (`main` or an id) of `root` left in
+/// the archives next to `sessions`: whole archives from the latest, until
+/// they hold `limit` updates.
+///
+/// An archive made by a rotation is followed by one that starts with its
+/// end, which is left out of the first; one that is not ends a conversation.
+pub fn archived(sessions: &Path, root: &Path, session: &str, limit: usize) -> Archived {
+    let main = session == dev_socket::MAIN_SESSION;
+    if !root.is_absolute() || !(main || session.parse::<u64>().is_ok()) {
+        return Archived::default();
+    }
+    let Some(state) = sessions.parent() else {
+        return Archived::default();
+    };
+    let dir = state.join(ARCHIVES).join(escape(root)).join(session);
+    let files = archive_files(&dir);
+    let mut files = files.iter().rev();
+    let mut read: Vec<Vec<Value>> = Vec::new();
+    let mut lines = 0;
+    // How many of the archives read are of the latest conversation.
+    let mut of_latest = None;
+    while lines < limit
+        && let Some((name, _)) = files.next()
+    {
+        let Ok((mut updates, _)) = read_archive_file(&dir, name) else {
+            continue;
+        };
+        if let Some(next) = read.last().and_then(|next: &Vec<Value>| next.first()) {
+            match updates.iter().position(|update| update == next) {
+                Some(at) => updates.truncate(at),
+                None => {
+                    of_latest.get_or_insert(read.len());
+                }
+            }
+        }
+        lines += updates.len();
+        read.push(updates);
+    }
+    let latest = of_latest.map_or(0, |of_latest| {
+        read[of_latest..].iter().map(Vec::len).sum::<usize>()
+    });
+    Archived {
+        updates: read.into_iter().rev().flatten().collect(),
+        latest,
+        more: files.next().is_some(),
+    }
+}
+
 /// Compresses the archive at `path` into `<path>.gz` on a thread of its own,
 /// then deletes it.
 fn compress(path: PathBuf) {
@@ -902,6 +1075,22 @@ fn escape(root: &Path) -> OsString {
     OsString::from_vec(name)
 }
 
+/// The root [`escape`] named `name` for.
+fn unescape(name: &OsStr) -> PathBuf {
+    let mut bytes = name.as_bytes();
+    let mut root = Vec::new();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        let (decoded, rest) = match bytes {
+            [b'%', b'2', b'F', rest @ ..] => (b'/', rest),
+            [b'%', b'2', b'5', rest @ ..] => (b'%', rest),
+            _ => (byte, rest),
+        };
+        root.push(decoded);
+        bytes = rest;
+    }
+    PathBuf::from(OsString::from_vec(root))
+}
+
 /// The roots with a directory under `sessions`, whether their main session
 /// stored anything or only others did: each with whether the main one did.
 pub fn kept(sessions: &Path) -> Vec<(PathBuf, bool)> {
@@ -912,20 +1101,8 @@ pub fn kept(sessions: &Path) -> Vec<(PathBuf, bool)> {
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .map(|entry| {
-            let name = entry.file_name();
-            let mut bytes = name.as_bytes();
-            let mut root = Vec::new();
-            while let Some((&byte, rest)) = bytes.split_first() {
-                let (decoded, rest) = match bytes {
-                    [b'%', b'2', b'F', rest @ ..] => (b'/', rest),
-                    [b'%', b'2', b'5', rest @ ..] => (b'%', rest),
-                    _ => (byte, rest),
-                };
-                root.push(decoded);
-                bytes = rest;
-            }
             let main = entry.path().join(META).exists();
-            (PathBuf::from(OsString::from_vec(root)), main)
+            (unescape(&entry.file_name()), main)
         })
         .collect();
     kept.sort();

@@ -52,6 +52,12 @@ function M.key(root, name)
   return key
 end
 
+--- A conversation key of `root` that is no session's: of a conversation shown from elsewhere.
+function M.detached(root)
+  made = made + 1
+  return ("%s\t%d"):format(root, made)
+end
+
 --- The root and session name of conversation key `key`; no name for a deleted session's.
 function M.split(key)
   local i = info[key]
@@ -1054,6 +1060,7 @@ function M.pick(root)
     { elsewhere = "blank", text = "+ new blank session on another host…" },
     { elsewhere = "list", text = "  sessions of this workspace on other hosts…" },
     { new = "agent", text = "+ new session with another agent…" },
+    { archives = true, text = "  archived conversations, to read or to go on from…" },
   })
   if M.several(root) then
     items[#items + 1] = { manage = true, text = "  rename, close, isolate, land or retire a session…" }
@@ -1073,6 +1080,8 @@ function M.pick(root)
       require("dev.peers").sessions(root)
     elseif item.elsewhere then
       require("dev.peers").elsewhere(root, { blank = item.elsewhere == "blank" })
+    elseif item.archives then
+      require("dev.archives").pick(root)
     elseif item.new == "agent" then
       M.new_with_agent(root)
     elseif item.new then

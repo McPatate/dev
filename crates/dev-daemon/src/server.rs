@@ -490,6 +490,8 @@ async fn handle(
             let root = workspace(daemon, params)?;
             sessions::create(daemon, &root, parse(params)?).await?
         }
+        "dev/archives" => sessions::archives(daemon),
+        "dev/archive/read" => sessions::archive(daemon, parse(params)?)?,
         "dev/session/handover" => {
             let (root, conversation) = conversation(daemon, params)?;
             sessions::handover(daemon, &root, &conversation)?

@@ -129,6 +129,9 @@ pub struct Rendered {
     taken: Option<String>,
     /// The handover is to a session of another host this one is moved to.
     moved: bool,
+    /// The handover is to a session that goes on from this one, read back
+    /// from the archives.
+    revived: bool,
 }
 
 /// Renders the main agent's `log` entries after `seq`, for an agent that saw
@@ -241,6 +244,7 @@ pub fn render<'a>(
         fork: None,
         taken: None,
         moved: false,
+        revived: false,
     })
 }
 
@@ -268,6 +272,14 @@ impl Rendered {
     pub fn moved(mut self, from: &str) -> Self {
         self.fork = Some(from.to_owned());
         self.moved = true;
+        self
+    }
+
+    /// It goes to a new session that goes on from the conversation `from`,
+    /// read back from the archives.
+    pub fn revived(mut self, from: &str) -> Self {
+        self.fork = Some(from.to_owned());
+        self.revived = true;
         self
     }
 
@@ -363,6 +375,16 @@ impl Rendered {
                  this host unless it was pushed and fetched here: check the state of the files \
                  here before building on it. It is not a request by itself: the user's prompt \
                  follows it."
+            );
+            forked.as_str()
+        } else if let (Some(from), true) = (&self.fork, self.revived) {
+            forked = format!(
+                "This conversation goes on from an earlier one of this user, {from}, which \
+                 ended and was read back from its archive. Here is that conversation, for \
+                 context: the user's prompts, the agents' replies and their tool calls, one \
+                 line each and without their output. The files, branches and directories it \
+                 names may have changed or be gone since: check their state before building on \
+                 it. It is not a request by itself: the user's prompt follows it."
             );
             forked.as_str()
         } else if let Some(from) = &self.fork {

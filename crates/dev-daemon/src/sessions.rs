@@ -2,6 +2,8 @@
 //! and deleted by the user. A session forked from another goes on from that
 //! one's conversation: forked by the agent itself when it can, else with that
 //! conversation rendered ahead of its first prompt (see [`crate::handover`]).
+//! One made from the archives goes on the same way from a conversation whose
+//! session, or whose whole workspace, is gone.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +32,8 @@ enum Mode {
     Blank,
     /// From a session of a peer, as far as it is mirrored here.
     Takeover,
+    /// From a conversation of the archives.
+    Archive,
 }
 
 #[derive(Deserialize)]
@@ -46,8 +50,20 @@ pub struct Create {
     /// The tree its worktree is made from, for an isolated one.
     tree: Option<String>,
     /// For a takeover: the peer, and the root on it of the session `source`.
+    /// For one from the archives: the root of the session `source` there.
     peer: Option<String>,
     from: Option<PathBuf>,
+}
+
+/// The updates an archived conversation is read back with at most, whole
+/// archives at a time.
+const ARCHIVED: usize = 4000;
+
+#[derive(Deserialize)]
+pub struct ReadArchive {
+    root: PathBuf,
+    /// `main`, else the id the session had.
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,7 +148,7 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
     let origin = if create.isolated {
         let source = match create.mode {
             Mode::Fork => root.session(create.source.as_deref())?,
-            Mode::Blank | Mode::Takeover => root.main().clone(),
+            Mode::Blank | Mode::Takeover | Mode::Archive => root.main().clone(),
         };
         Some(isolation::origin(root, &source, create.tree.as_deref())?)
     } else {
@@ -157,6 +173,7 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
         }
         Mode::Fork => fork(daemon, root, create, origin.as_deref()).await?,
         Mode::Takeover => takeover(daemon, root, create, origin.as_deref()).await?,
+        Mode::Archive => revive(daemon, root, create, origin.as_deref()).await?,
     };
     let event =
         json!({ "kind": "created", "session": conversation.name(), "id": conversation.id() });
@@ -497,6 +514,84 @@ pub fn superseded(root: &Root, conversation: &Arc<Conversation>, by: &str, seq: 
         json!({ "kind": "closed", "session": conversation.name(), "id": conversation.id() });
     root.tell_sessions(Some(event));
     true
+}
+
+/// A session that goes on from what the session `source` of the root `from`
+/// left in the archives, a root that may be gone: the latest of its
+/// conversations goes ahead of the first prompt, as a fork's does.
+async fn revive(
+    daemon: &Daemon,
+    root: &Arc<Root>,
+    create: Create,
+    origin: Option<&Path>,
+) -> Result<Arc<Conversation>, RpcError> {
+    let Some(from) = &create.from else {
+        return Err(RpcError::invalid_params(
+            "a session from the archives names, as from, the root of the archived one",
+        ));
+    };
+    let session = create.source.as_deref().unwrap_or(MAIN_SESSION);
+    let archived = daemon.archived(from, session, ARCHIVED);
+    let updates = &archived.updates[archived.latest..];
+    let of = format!("{session} of {}", from.display());
+    let rendered = handover::render(updates.iter(), 0, |id| turn::name(daemon, id))
+        .ok_or_else(|| RpcError::new(format!("the archives hold no conversation of {of}")))?;
+    let last = updates
+        .iter()
+        .rev()
+        .find_map(|update| update["agent"].as_str());
+    let agent = create.agent.clone().or_else(|| {
+        last.filter(|agent| {
+            let spec = daemon.registry.get(agent);
+            spec.is_some_and(|spec| registry::is_available(&spec.command[0]))
+        })
+        .map(str::to_owned)
+    });
+    let saved = Saved {
+        agent,
+        preferences: root.main().state().saved.preferences.clone(),
+        ..Saved::default()
+    };
+    let conversation = root.create(create.name.as_deref(), saved)?;
+    if let Some(origin) = origin {
+        isolate_new(daemon, root, &conversation, origin).await?;
+    }
+    let handover = rendered.revived(&of).bounded(handover::budget());
+    let mut how = handover.estimate();
+    how["from"] = session.into();
+    how["root"] = json!(from);
+    how["archive"] = true.into();
+    let text = format!(
+        "goes on from {of}, read back from its archive: that conversation goes ahead of the \
+         first prompt, ~{} tokens",
+        handover.tokens()
+    );
+    seed(&conversation, how, text, Some(handover.text));
+    Ok(conversation)
+}
+
+/// `dev/archives`: what every session left in the archives, the latest first.
+pub fn archives(daemon: &Daemon) -> Value {
+    json!({ "archives": daemon.archives() })
+}
+
+/// `dev/archive/read`: the end of what a session left in the archives, as
+/// the updates of a replay; `earlier` when older archives were left unread.
+pub fn archive(daemon: &Daemon, read: ReadArchive) -> Result<Value, RpcError> {
+    let session = read.session.as_deref().unwrap_or(MAIN_SESSION);
+    let archived = daemon.archived(&read.root, session, ARCHIVED);
+    if archived.updates.is_empty() {
+        return Err(RpcError::new(format!(
+            "the archives hold no conversation of {session} of {}",
+            read.root.display()
+        )));
+    }
+    Ok(json!({
+        "root": read.root,
+        "session": session,
+        "events": archived.updates,
+        "earlier": archived.more,
+    }))
 }
 
 /// Records how `conversation` was forked, with the `seed` its first prompt

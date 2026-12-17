@@ -6932,6 +6932,68 @@ test("sessions: rules: the daemon's always-allow told apart, its notes collapsed
   selects.confirm = nil
 end)
 
+test("sessions: :DevArchives lists the archives; one is read in an editor window, or gone on from", function()
+  local picked = { action = 1 }
+  selects.session = function(items, opts)
+    if opts.kind == "dev.session.archive" then
+      picked.list = vim.tbl_map(opts.format_item, items)
+      return items[1]
+    end
+    picked.prompt, picked.actions = opts.prompt, vim.tbl_map(opts.format_item, items)
+    return items[picked.action]
+  end
+  local w = editor_win()
+  vim.api.nvim_set_current_win(w)
+  local before = vim.api.nvim_get_current_buf()
+  vim.cmd("DevArchives")
+  wait(function()
+    return vim.b.dev_archive
+  end, "the archive shown")
+  eq({
+    "2026-12-17 19:10  3 of /gone/project  look at the parser",
+    "2026-12-16 18:25  main of /gone/project  ",
+  }, picked.list, "when, the session, its workspace, its first prompt")
+  eq("3 of /gone/project> ", picked.prompt, "the archive in the prompt")
+  eq("read it", picked.actions[1], "to read")
+  ok(picked.actions[2]:match("^go on from it in a new session of ") ~= nil, "or to go on: " .. picked.actions[2])
+  local buf = vim.api.nvim_get_current_buf()
+  eq(w, vim.api.nvim_get_current_win(), "in the editor window")
+  eq("dev://archive/gone/project#3", vim.api.nvim_buf_get_name(buf), "named after what it shows")
+  local shown = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  ok(vim.tbl_contains(shown, "It parses."), "the conversation: " .. vim.inspect(shown))
+  ok(shown[1]:match("look at the parser") ~= nil, "from its first prompt: " .. shown[1])
+  eq(false, vim.bo[buf].modifiable, "read only")
+  eq({ root = "/gone/project", session = "3" }, sreceived("dev/archive/read")[1].params, "read by where it was")
+  vim.api.nvim_feedkeys("q", "mx", false)
+  wait(function()
+    return not vim.api.nvim_buf_is_valid(buf)
+  end, "q closes it")
+  eq(before, vim.api.nvim_win_get_buf(w), "the window is back on its buffer")
+
+  picked.action = 2
+  local creates = #sreceived("dev/session/create")
+  local shown_before = panel.key()
+  vim.cmd("DevArchives")
+  wait(function()
+    return #sreceived("dev/session/create") == creates + 1 and panel.key() ~= shown_before
+  end, "a session made and shown")
+  local sent = sreceived("dev/session/create")
+  eq(
+    { root = sroot, mode = "archive", from = "/gone/project", source = "3" },
+    sent[#sent].params,
+    "from the archive, in this workspace"
+  )
+  local name = sessions.name_of(panel.key())
+  wait(function()
+    return vim.tbl_contains(conv_lines(name), "· goes on from 3 of /gone/project, read back from its archive")
+  end, "the note of where it comes from: " .. vim.inspect(conv_lines(name)))
+  selects.session = nil
+  srequest("dev/session/delete", { session = name, confirm = true })
+  wait(function()
+    return panel.key() ~= key_of(name)
+  end, "the session deleted")
+end)
+
 test("sessions: an older daemon without sessions works as before, with main alone", function()
   local oroot = base .. "/old"
   vim.fn.mkdir(oroot .. "/.git", "p")

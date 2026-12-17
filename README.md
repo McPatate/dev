@@ -78,6 +78,8 @@ Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with 
 
 `:DevSessionNew`, `:DevPR`, `:DevPRSubmit`, `:DevPeer`, `:DevPlugins` and the other `:Dev…` commands cover the rest.
 
+A conversation is never deleted: when its session or its workspace goes, it is archived. `:DevArchives` lists the archives, to read one or to start a new session that goes on from it; `dev archives` and `dev logs --archive` do the reading in a terminal.
+
 ## Plugins that make it better
 
 None is required. dev uses what it finds.
