@@ -131,6 +131,106 @@ end
 --- said of it in the order of time, the threads a review opened under it. `<CR>` on a
 --- thread goes to its line with its conversation open, `<Tab>` opens or folds it (a resolved
 --- one starts folded), `gx` opens the PR in the browser, `q` closes.
+--- The lines of the stack `stack` (`dev/pr/stack`'s answer), bottom first: its place, its number,
+--- its title and its branch for each PR, the ones in `here` (by number) marked, and what is not
+--- an open PR up for review said after it. Returns the lines and, by line, the PR.
+local function stack_lines(stack, here)
+  local prs = val(stack.prs) or {}
+  local lines = { ("Stack #%s · %d PRs · on %s"):format(stack.number, #prs, val(stack.base) or "?"), "" }
+  local at, digits = {}, #tostring(#prs)
+  local wide = 0
+  for _, pr in ipairs(prs) do
+    wide = math.max(wide, #tostring(pr.number))
+  end
+  for i, pr in ipairs(prs) do
+    local said = pr.state ~= "open" and pr.state or (val(pr.draft) and "draft" or nil)
+    lines[#lines + 1] = ("%s %" .. digits .. "d  #%-" .. wide .. "s  %s%s"):format(
+      here[pr.number] and "●" or " ",
+      i,
+      pr.number,
+      val(pr.title) or "",
+      said and ("  · " .. said) or ""
+    )
+    at[#lines] = pr
+    lines[#lines + 1] = ("%s  %s"):format((" "):rep(digits + wide + 5), val(pr.branch) or "")
+    at[#lines] = pr
+  end
+  return lines, at
+end
+
+--- Shows the stack of GitHub's the PR of `node` is in: every PR of it from the bottom, with its
+--- title and its branch, those of the workspace marked. `gx` opens the one under the cursor.
+function M.stack(node)
+  ask(node, "dev/pr/stack", nil, function(stack)
+    if not val(stack.prs) then
+      return util.notify(("PR #%d is in no stack on GitHub"):format(node.link.pr))
+    end
+    local here = {}
+    for _, n in ipairs(require("dev.review").nodes(node.home)) do
+      if n.link and n.link.pr and n.repo == node.repo then
+        here[n.link.pr] = true
+      end
+    end
+    local lines, at = stack_lines(stack, here)
+    local buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].buftype, vim.bo[buf].bufhidden, vim.bo[buf].swapfile = "nofile", "wipe", false
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_col = #lines[1], hl_group = "Title" })
+    local width = 0
+    for row, line in ipairs(lines) do
+      width = math.max(width, vim.fn.strdisplaywidth(line))
+      local pr = at[row]
+      -- The branch under each PR, and a PR that is not up for review, dimmed.
+      if pr and (line:match("^%s+%S+$") or pr.state ~= "open" or val(pr.draft)) then
+        api.nvim_buf_set_extmark(buf, ns, row - 1, 0, { end_col = #line, hl_group = "Comment" })
+      end
+    end
+    width = math.min(width + 2, vim.o.columns - 8)
+    local height = math.max(1, math.min(#lines, vim.o.lines - 6))
+    local win = api.nvim_open_win(buf, true, {
+      relative = "editor",
+      row = math.floor((vim.o.lines - height) / 2) - 1,
+      col = math.floor((vim.o.columns - width) / 2),
+      width = width,
+      height = height,
+      border = vim.o.winborder == "" and "rounded" or nil,
+      title = (" stack #%s "):format(stack.number),
+      title_pos = "center",
+    })
+    for option, value in pairs({
+      wrap = false,
+      number = false,
+      relativenumber = false,
+      signcolumn = "no",
+      cursorline = true,
+    }) do
+      api.nvim_set_option_value(option, value, { scope = "local", win = win })
+    end
+    -- On the PR the stack was asked from.
+    for row, pr in pairs(at) do
+      if pr.number == node.link.pr and lines[row]:find("#" .. pr.number, 1, true) then
+        api.nvim_win_set_cursor(win, { row, 0 })
+      end
+    end
+    util.transient(win)
+    local function close()
+      if api.nvim_win_is_valid(win) then
+        api.nvim_win_close(win, true)
+      end
+    end
+    for _, lhs in ipairs({ "q", "<Esc>" }) do
+      vim.keymap.set("n", lhs, close, { buf = buf, nowait = true, desc = "dev: close" })
+    end
+    vim.keymap.set("n", "gx", function()
+      local pr = at[api.nvim_win_get_cursor(win)[1]]
+      if pr and node.repo then
+        vim.ui.open(("https://github.com/%s/pull/%s"):format(node.repo, pr.number))
+      end
+    end, { buf = buf, nowait = true, desc = "dev: open the PR of the line in the browser" })
+  end)
+end
+
 function M.describe(node)
   local root = target(node)
   ask(node, "dev/pr/describe", nil, function(pr)

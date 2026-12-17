@@ -758,9 +758,33 @@ local function buffer()
   on_pr("+", "adds the next PR of a PR's stack to the workspace", function(node)
     require("dev.pr.checks").add_next(node)
   end, "add to the workspace the next PR of the stack of the PR on the line: the first above it that is not there")
-  on_pr("K", "shows what a PR says of itself", function(node)
+  map("n", "K", function()
+    local at = api.nvim_win_get_cursor(0)[1]
+    local row = view.rows and view.rows[at]
+    local function pr_of(r)
+      return r and r.node and r.node.source == "pr" and r.node.link.pr and r.node or nil
+    end
+    if row and row.stack then
+      -- A stack's line: asked through the first of its PRs under it.
+      for below = at + 1, #view.rows do
+        local node = pr_of(view.rows[below])
+        if node then
+          return require("dev.pr.actions").stack(node)
+        end
+        if view.rows[below].stack then
+          break
+        end
+      end
+      return require("dev.pr.util").notify("no PR of this stack is in the workspace")
+    end
+    local node = pr_of(row)
+    if not node then
+      return require("dev.pr.util").notify(
+        "K shows what a PR says of itself, or the PRs of a stack: put the cursor on one"
+      )
+    end
     require("dev.pr.actions").describe(node)
-  end, "show the title and description of the PR on the line")
+  end, "show the title and description of the PR on the line; on a stack's line, the PRs of the stack")
   on_pr("c", "comments on a PR's conversation", function(node)
     require("dev.pr.actions").say(node)
   end, "write a comment on the conversation of the PR on the line, posted once confirmed")

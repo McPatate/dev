@@ -2287,6 +2287,44 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   end)
   ok(shown()[3]:find("^   ▸ #12 ⧉ 2/5 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its place: " .. shown()[3])
   ok(shown()[5]:find("^ ▸ .*gadget"), "tree B, of no stack, stays out: " .. shown()[5])
+  -- K on the stack's line: every PR of the stack, those of the workspace marked.
+  assert(dev:request_sync("test/stack", {
+    number = 38,
+    position = 2,
+    size = 3,
+    prs = {
+      { number = 11, title = "Lay the ground", branch = "ground", state = "merged", draft = false },
+      { number = 12, title = "Build on it", branch = "feature", state = "open", draft = false },
+      { number = 40, title = "Finish", branch = "finish", state = "open", draft = true },
+    },
+  }, 2000))
+  local tree_win = vim.fn.win_findbuf(buf)[1]
+  api.nvim_set_current_win(tree_win)
+  api.nvim_win_set_cursor(tree_win, { 1, 0 })
+  api.nvim_feedkeys("K", "x", false)
+  wait(function()
+    return api.nvim_win_get_config(0).relative ~= ""
+  end, "the stack shown")
+  eq({
+    "Stack #38 · 3 PRs · on main",
+    "",
+    "  1  #11  Lay the ground  · merged",
+    "          ground",
+    "● 2  #12  Build on it",
+    "          feature",
+    "● 3  #40  Finish  · draft",
+    "          finish",
+  }, api.nvim_buf_get_lines(0, 0, -1, false), "from the bottom, with titles and branches")
+  eq(5, api.nvim_win_get_cursor(0)[1], "on the PR it was asked from")
+  local opened_from_stack, open_ = {}, vim.ui.open
+  vim.ui.open = function(url)
+    opened_from_stack[#opened_from_stack + 1] = url
+  end
+  api.nvim_feedkeys("gx", "x", false)
+  vim.ui.open = open_
+  eq({ "https://github.com/acme/widget/pull/12" }, opened_from_stack, "gx opens the PR of the line")
+  api.nvim_feedkeys("q", "x", false)
+  eq(tree_win, api.nvim_get_current_win(), "q closes it")
   assert(dev:request_sync("test/stack", { none = true }, 2000))
   require("dev.pr.checks").fetch(pr12)
   wait_shown("as it was without the stack", function(l)

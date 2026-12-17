@@ -709,6 +709,14 @@ return function(requests, notify)
     unlock()
     return vim.empty_dict()
   end
+  -- The whole stack, when `test/stack` gave its `prs`.
+  requests["dev/pr/stack"] = function()
+    local stack = load().stack
+    if not (stack and stack.prs) then
+      return vim.empty_dict()
+    end
+    return { number = stack.number, base = "main", prs = stack.prs }
+  end
   -- Sends `{ method, params }` to the editor, as the daemon's poller would.
   requests["test/notify"] = function(params)
     notify(params.method, params.params)
