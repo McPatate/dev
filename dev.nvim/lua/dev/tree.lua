@@ -244,6 +244,8 @@ local function layout(h)
     end
   end
   local based, manned, at_work = {}, {}, M.sessions_at(h)
+  -- The reviews shown open with their files still to come.
+  local awaited = {}
   view.sessions = at_work
   for _, node in ipairs(nodes) do
     local stack = stacks[node]
@@ -416,7 +418,10 @@ local function layout(h)
       end
     elseif open then
       add("   …", { node = node }, { 0, nil, "DevTreeGone" })
-      -- Open by default (the review in use): its files are asked for once.
+      awaited[node.key] = true
+      -- Open by default (the review in use): its files are asked for once, for as long as it
+      -- waits for them. One that failed and comes back later, or another tree made where one
+      -- was, is asked for again.
       if not view.asked[node.key] then
         view.asked[node.key] = true
         vim.schedule(function()
@@ -425,6 +430,11 @@ local function layout(h)
       end
     end
     ::continue::
+  end
+  for key in pairs(view.asked) do
+    if not awaited[key] then
+      view.asked[key] = nil
+    end
   end
   -- A tree with nothing to review has no line: one for it while a session is in it, for where
   -- the agents work to show whole.
