@@ -680,7 +680,10 @@ local function save_session(root)
   vim.fn.mkdir(vim.fs.dirname(file), "p")
   local options = vim.o.sessionoptions
   vim.o.sessionoptions = M.SESSION_OPTIONS
-  local ok, err = pcall(vim.cmd.mksession, { vim.fn.fnameescape(file), bang = true })
+  -- With the files of the workspace's other trees, which are out of the buffer list meanwhile.
+  local ok, err = pcall(require("dev.tabs").with_all, function()
+    vim.cmd.mksession({ vim.fn.fnameescape(file), bang = true })
+  end)
   vim.o.sessionoptions = options
   return ok, err
 end
@@ -816,6 +819,7 @@ function M.switch(target, from)
     -- The session's own `cd` may have been an older path of the directory.
     vim.cmd.cd(vim.fn.fnameescape(target))
     drop_dead()
+    require("dev.tabs").follow()
   end
   -- Nothing was open there: its page, as where the editor starts.
   if not restored and require("dev").opts.landing then
@@ -1010,6 +1014,7 @@ function M.resume()
   end
   vim.cmd.cd(vim.fn.fnameescape(dir))
   drop_dead()
+  require("dev.tabs").follow()
   -- A session saved when the editor went to another tree says nothing of the panel: it shows.
   local decoded, left = pcall(vim.json.decode, vim.g.dev_left or '{"panel":true}')
   vim.g.dev_left = nil

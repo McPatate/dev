@@ -2554,6 +2554,57 @@ test("a workspace opened in one tree comes back in the tree the editor exited in
   context.switch(tree_a)
 end)
 
+test("the files listed are those of the tree the editor is in; the others come back with their tree", function()
+  local tabs = require("dev.tabs")
+  local was = vim.fn.getcwd(-1, -1)
+  vim.fn.mkdir(tree_a .. "/src", "p")
+  vim.fn.mkdir(tree_b .. "/src", "p")
+  local files = { tree_a .. "/src/one.lua", tree_a .. "/src/kept.lua", tree_b .. "/src/two.lua", home .. "/notes.md" }
+  local bufs = {}
+  for i, file in ipairs(files) do
+    vim.fn.writefile({ "x" }, file)
+    bufs[i] = vim.fn.bufadd(file)
+    vim.bo[bufs[i]].buflisted = true
+  end
+  local one, kept, two, notes = unpack(bufs)
+  local function listed()
+    return vim.tbl_map(function(buf)
+      return vim.bo[buf].buflisted
+    end, bufs)
+  end
+  -- A file with unsaved changes stays in sight wherever the editor is.
+  vim.fn.bufload(kept)
+  api.nvim_buf_set_lines(kept, 0, -1, false, { "typed" })
+  vim.cmd.cd(vim.fn.fnameescape(tree_b))
+  wait(function()
+    return not vim.bo[one].buflisted
+  end, "the other tree's file out of the list")
+  eq({ false, true, true, true }, listed(), "tree B's, what is unsaved, and what is of no tree")
+  ok(api.nvim_buf_is_valid(one), "still open")
+  -- A session keeps them all.
+  local seen
+  tabs.with_all(function()
+    seen = listed()
+  end)
+  eq({ true, true, true, true }, seen, "all listed for a session to keep")
+  eq({ false, true, true, true }, listed(), "and out again after")
+  vim.cmd.cd(vim.fn.fnameescape(tree_a))
+  wait(function()
+    return vim.bo[one].buflisted and not vim.bo[two].buflisted
+  end, "back with its tree, the other's out: " .. vim.inspect(listed()))
+  -- In no tree, every file is listed.
+  vim.cmd.cd(vim.fn.fnameescape(home))
+  wait(function()
+    return vim.bo[two].buflisted
+  end, "all listed at the workspace's home")
+  eq({ true, true, true, true }, listed())
+  for i, buf in ipairs(bufs) do
+    api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(files[i])
+  end
+  vim.cmd.cd(vim.fn.fnameescape(was))
+end)
+
 test("lines quoted from a tree with a PR name it above their place", function()
   local quoted = tree_a .. "/quoted.lua"
   vim.fn.mkdir(tree_a, "p")

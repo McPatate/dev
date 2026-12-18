@@ -161,6 +161,8 @@ local function take_all(entries)
     end
   end
   publish()
+  -- The trees are known, or no longer the same: the files listed are those of the one in use.
+  require("dev.tabs").follow()
   require("dev.input").refresh()
   vim.cmd.redrawstatus()
   local tree = package.loaded["dev.tree"]

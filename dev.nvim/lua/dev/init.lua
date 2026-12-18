@@ -1744,6 +1744,7 @@ end
 
 function M.setup(opts)
   M.opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  require("dev.tabs")
   if vim.env.SSH_CONNECTION then
     M.open_remotely()
   end
