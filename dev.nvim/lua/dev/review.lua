@@ -238,7 +238,8 @@ local function draw()
   end
   -- `strict = false`: a buffer can have lost lines (reloaded after an edit) since its diff was computed.
   for _, d in ipairs(diffs) do
-    if api.nvim_buf_is_valid(d.buf) then
+    -- A buffer that shows its whole diff (see `dev.diff`) has this hunk in it already.
+    if api.nvim_buf_is_valid(d.buf) and not require("dev.diff").on(d.buf) then
       if #d.lines > 0 then
         api.nvim_buf_set_extmark(d.buf, ns, d.anchor - 1, 0, {
           virt_lines = d.lines,
@@ -814,6 +815,11 @@ local function make_diff(entry)
     mark = mark,
     tick = tick,
   }
+end
+
+--- Draws the inline diffs again: a buffer started or stopped showing its whole diff.
+function M.redraw()
+  draw()
 end
 
 --- Brings the inline diffs up to date with the review and the buffers as they are now: every

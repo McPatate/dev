@@ -238,6 +238,33 @@ pub async fn review(root: &Path, repo: &Repo) -> Result<Value, RpcError> {
     Ok(result)
 }
 
+/// `dev/pr/baseFile`: `path` as it is at the merge base of the branch checked
+/// out, which the whole diff of the file is made against, whatever was marked
+/// viewed: `base`, null for a file the branch adds; `skipped` says why a file
+/// too large or not text has none.
+pub async fn base_file(repo: &Repo, path: &str) -> Result<Value, RpcError> {
+    let path = changes::relative(path)?;
+    let base = merge_base(repo).await?;
+    let name = format!("{base}:{}{path}", repo.prefix());
+    let checked = repo
+        .git_stdin(
+            &["cat-file", "--batch-check"],
+            format!("{name}\n").as_bytes(),
+        )
+        .await?;
+    let [id, "blob", size] = checked.trim().split(' ').collect::<Vec<_>>()[..] else {
+        return Ok(json!({ "base": null }));
+    };
+    if size.parse::<u64>().is_ok_and(|size| size > changes::LARGE) {
+        return Ok(json!({ "base": null, "skipped": "large" }));
+    }
+    let bytes = repo.git_bytes(&["cat-file", "blob", id]).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => json!({ "base": text }),
+        Err(_) => json!({ "base": null, "skipped": "binary" }),
+    })
+}
+
 /// `dev/pr/reviewFile`: `path` in the viewed state and in the snapshot of the last
 /// `dev/pr/review` (taking one if there was none, or a new one if `fresh`, which
 /// later ones then read), with the PR's commits that last touched the lines that

@@ -4658,7 +4658,59 @@ test("the count after approvals is the last one's, whatever order their answers 
   vim.cmd("silent edit!")
 end)
 
-test("<leader>aD toggles the inline diffs of every hunk of the file, which follow its changes", function()
+test("<leader>aD toggles the whole diff of the file against its base, which follows what is typed", function()
+  vim.api.nvim_set_current_win(main_win)
+  local path = root .. "/src/whole.lua"
+  vim.fn.writefile({ "w1", "W2", "w3", "w5" }, path)
+  assert(client():request_sync("test/base", { path = "src/whole.lua", base = "w1\nw2\nw3\nw4\nw5\n" }, 2000))
+  vim.cmd.edit(path)
+  local buf = vim.api.nvim_get_current_buf()
+  local dns = vim.api.nvim_create_namespace("dev.diff")
+  -- `{ row, "add" }` for a line that is new, `{ row, above, { removed lines } }` for what went.
+  local function marks()
+    local out = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, dns, 0, -1, { details = true })) do
+      local d = m[4]
+      if d.line_hl_group then
+        out[#out + 1] = { m[2] + 1, "add" }
+      else
+        local gone = vim.tbl_map(function(l)
+          return vim.trim(l[1][1])
+        end, d.virt_lines)
+        out[#out + 1] = { m[2] + 1, d.virt_lines_above or false, gone }
+      end
+    end
+    return out
+  end
+  local whole = { { 2, "add" }, { 2, true, { "w2" } }, { 3, false, { "w4" } } }
+  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  wait(function()
+    return vim.deep_equal(whole, marks())
+  end, "the whole diff, viewed or not: " .. vim.inspect(marks()))
+  eq({ root = root, path = "src/whole.lua" }, received("dev/pr/baseFile")[1].params)
+  -- It follows what is typed, without asking again.
+  vim.api.nvim_buf_set_lines(buf, 1, 2, false, { "w2" })
+  wait(function()
+    return vim.deep_equal({ { 3, false, { "w4" } } }, marks())
+  end, "the line put back is no change: " .. vim.inspect(marks()))
+  eq(1, #received("dev/pr/baseFile"))
+  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  eq({}, marks(), "off")
+  vim.cmd("edit!")
+  -- A file the branch adds is all new.
+  vim.fn.writefile({ "n1" }, root .. "/src/added.lua")
+  vim.cmd.edit(root .. "/src/added.lua")
+  buf = vim.api.nvim_get_current_buf()
+  vim.cmd("DevDiff")
+  wait(function()
+    return vim.deep_equal({ { 1, "add" } }, marks())
+  end, "all of it: " .. vim.inspect(marks()))
+  vim.cmd("DevDiff")
+  eq({}, marks(), "off")
+  vim.cmd.edit(main)
+end)
+
+test(":DevReviewDiff! toggles the inline diffs of every hunk of the file, which follow its changes", function()
   vim.api.nvim_set_current_win(main_win)
   local after = "e1\nE2\ne3\ne4\ne6\nE7\n"
   new_review({
@@ -4688,7 +4740,7 @@ test("<leader>aD toggles the inline diffs of every hunk of the file, which follo
   end
   local all = { { { 1, "e2" }, { 4, "e5" } }, { 1, 5 } }
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  vim.cmd("DevReviewDiff!")
   eq(all, diffs(), "every hunk's")
   vim.api.nvim_win_set_cursor(0, { 6, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
@@ -4696,12 +4748,12 @@ test("<leader>aD toggles the inline diffs of every hunk of the file, which follo
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   vim.api.nvim_feedkeys(vim.keycode("\\ad"), "x", false)
   eq({ { { 4, "e5" } }, { 5 } }, diffs(), "<leader>ad hides that one")
-  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  vim.cmd("DevReviewDiff!")
   eq(all, diffs(), "one was hidden: all of them again")
-  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  vim.cmd("DevReviewDiff!")
   eq({ {}, {} }, diffs(), "all shown: all hidden")
 
-  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  vim.cmd("DevReviewDiff!")
   vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "x0" })
   vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
   eq({ { { 2, "e2" }, { 5, "e5" } }, { 0, 2, 6 } }, diffs(), "after a change, with the new hunk")
@@ -4786,7 +4838,7 @@ test("the inline diffs of a file reloaded shorter while hidden are computed agai
     return out
   end
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  vim.api.nvim_feedkeys(vim.keycode("\\aD"), "x", false)
+  vim.cmd("DevReviewDiff!")
   eq({ { 7, "a8" } }, deleted(), "the diff of the whole file")
   show(b)
   vim.fn.writefile({ "a1", "A8" }, a)

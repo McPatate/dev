@@ -644,6 +644,11 @@ async fn handle(
             let root = pr_path(daemon, params)?;
             pr::review(&root, &pr_repo(&root).await?).await?
         }
+        "dev/pr/baseFile" => {
+            let root = pr_path(daemon, params)?;
+            let ReviewFile { path, .. } = parse(params)?;
+            pr::base_file(&pr_repo(&root).await?, &path).await?
+        }
         "dev/pr/reviewFile" => {
             let root = pr_path(daemon, params)?;
             let ReviewFile { path, fresh } = parse(params)?;

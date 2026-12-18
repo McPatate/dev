@@ -359,6 +359,7 @@ local function review_files()
   }
 end
 local reviewed = review_files()
+local bases = {}
 
 local function hunks_of(f)
   local before, after = f.before == vim.NIL and "" or f.before, f.after == vim.NIL and "" or f.after
@@ -569,6 +570,14 @@ local requests = {
       return nil, p.error
     end
     return file(p.files, params)
+  end,
+  -- The file at the base of its review, as `test/base` set it: nil for one the branch adds.
+  ["dev/pr/baseFile"] = function(params)
+    return { base = bases[params.path] or vim.NIL }
+  end,
+  ["test/base"] = function(params)
+    bases[params.path] = params.base
+    return {}
   end,
   ["dev/pr/approve"] = function(params)
     return approve(pr_of(params.root).files, params)

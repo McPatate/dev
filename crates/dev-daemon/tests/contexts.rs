@@ -1259,6 +1259,12 @@ fn the_pr_review_shows_what_was_not_viewed() {
         json!({ "root": root, "files": [{ "path": "feature.txt", "content": "f1\nf2\n" }] }),
     );
     assert_eq!(left, json!({ "hunks": 2, "files": 1 }));
+    // Viewed or not, a file is still had as it is at the base, for its whole diff.
+    let base = |client: &mut Client, path: &str| {
+        client.call("dev/pr/baseFile", json!({ "root": root, "path": path }))
+    };
+    assert_eq!(base(&mut client, "lib.txt"), json!({ "base": LIB }));
+    assert_eq!(base(&mut client, "feature.txt"), json!({ "base": null }));
     let review = client.call("dev/pr/review", json!({ "root": root }));
     assert_eq!(files(&review), ["M lib.txt 2"]);
     assert_eq!(review["viewed"], json!(["feature.txt"]));
