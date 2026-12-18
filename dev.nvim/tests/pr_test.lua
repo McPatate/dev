@@ -665,7 +665,7 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   tree.open()
   local tbuf = vim.fn.bufnr("dev://review-tree")
   wait(function()
-    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1 ◇ merge"
+    return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1"
   end, "the threads and the checks on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
   -- Open, the PR lists its checks: those that failed or run, the others behind one line.
   local twin = vim.fn.win_findbuf(tbuf)[1]
@@ -871,6 +871,16 @@ test("dots on the lines with threads and pending comments, the old side mapped",
     end, checks.summary(in_stack)),
     "on the PR's line"
   )
+  -- What its reviewers decided is said; that it cannot merge yet is not.
+  local function marks(review, ready)
+    local s = vim.tbl_extend("force", in_stack, { stack = false, review = review, merge = { ready = ready, why = "" } })
+    return vim.tbl_map(function(p)
+      return p[1]
+    end, checks.summary(s))
+  end
+  eq({ " ✓ 3", " approved", " ◆ merge" }, marks("APPROVED", true))
+  eq({ " ✓ 3", " changes requested" }, marks("CHANGES_REQUESTED", false))
+  eq({ " ✓ 3" }, marks("REVIEW_REQUIRED", false))
   eq("◆ ready to merge", (checks.merge_line(in_stack)))
   eq("dev: merge PR #12 and the PRs under it in stack #38, 2 of 5?", checks.merge_question(12, in_stack))
   eq(
@@ -1362,6 +1372,7 @@ end)
 
 test("submit: what is posted, the summary, the kind, then one confirmation naming the PR", function()
   local before = #received(ctx12, "dev/pr/submit")
+  local asked = #received_any("dev/pr/checks")
   -- Dismissed at the first step.
   answers["dev.pr.submit"] = { "cancel" }
   vim.cmd("DevPRSubmit")
@@ -1412,6 +1423,9 @@ test("submit: what is posted, the summary, the kind, then one confirmation namin
     return notified("review posted: " .. URL .. "#pullrequestreview-1")
   end, "the URL")
   eq({}, read_fake().pending)
+  wait(function()
+    return #received_any("dev/pr/checks") > asked
+  end, "the PR's line in the review tree is asked for again")
   -- Nothing pending, after a review that was posted: an approval is offered at once.
   answers["dev.pr.submit"] = { "approve" }
   answers["dev.confirm"] = { "approve" }

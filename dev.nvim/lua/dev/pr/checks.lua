@@ -139,10 +139,16 @@ function M.summary(s)
   if #parts == marked and s.counts.passed > 0 then
     parts[#parts + 1] = { (" %s %d"):format(M.MARKS.passed[1], s.counts.passed), M.MARKS.passed[2] }
   end
-  -- As GitHub's merge button: lit when it would merge, dark until then; gone once it is over.
   local over = s.merge and (val(s.merge.why) == "merged" or val(s.merge.why) == "closed")
-  if s.merge and not over then
-    parts[#parts + 1] = val(s.merge.ready) and { " ◆ merge", "DevCheckPassed" } or { " ◇ merge", "DevTreeGone" }
+  -- What its reviewers decided, while it is open.
+  if not over and s.review == "APPROVED" then
+    parts[#parts + 1] = { " approved", "DevCheckPassed" }
+  elseif not over and s.review == "CHANGES_REQUESTED" then
+    parts[#parts + 1] = { " changes requested", "DevCheckFailed" }
+  end
+  -- As GitHub's merge button once it is lit: said only when it would merge.
+  if s.merge and not over and val(s.merge.ready) then
+    parts[#parts + 1] = { " ◆ merge", "DevCheckPassed" }
   end
   return parts
 end

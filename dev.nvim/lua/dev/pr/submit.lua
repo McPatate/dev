@@ -125,6 +125,12 @@ function post(root, repo, number, event, bare)
       end
       util.notify("review posted: " .. tostring(val(r and r.url) or ""))
       threads.fetch(root, false)
+      -- What the review changes of the PR's line in the review tree: approved, ready to merge.
+      for _, node in ipairs(require("dev.review").nodes(conn.home(root))) do
+        if node.source == "pr" and node.link.pr == number and node.repo == repo then
+          require("dev.pr.checks").fetch(node)
+        end
+      end
     end, true)
   end)
 end
