@@ -461,7 +461,7 @@ local remote_files = { ["notes.md"] = "# notes\n\nfirst\n", ["src/main.rs"] = "f
 local requests = {
   -- One peer, `home`, with one workspace.
   ["dev/peers"] = function()
-    return { peers = { { name = "home", url = "ws://home:7420", prefer = true, state = "connected" } } }
+    return { peers = { { name = "home", id = "c0ffee", url = "ws://home:7420", prefer = true, state = "connected" } } }
   end,
   -- What the peer's sessions mirrored here are: one, of an unreachable peer.
   ["dev/mirror/kept"] = function()

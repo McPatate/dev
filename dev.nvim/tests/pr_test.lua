@@ -2605,6 +2605,83 @@ test("the files listed are those of the tree the editor is in; the others come b
   vim.cmd.cd(vim.fn.fnameescape(was))
 end)
 
+test("the trees a workspace has on another host are listed under it, and say how to get there", function()
+  local hosts = require("dev.hosts")
+  -- The fake lists one set of workspaces for every host: the workspace's trees there are its own.
+  update_fake(function(f)
+    f.workspaces[1].satellites = { { host = "c0ffee", home = home } }
+  end)
+  ws_loaded()
+  local tree = require("dev.tree")
+  tree.open()
+  local buf = vim.fn.bufnr("dev://review-tree")
+  local function shown()
+    return api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  local at
+  wait(function()
+    at = nil
+    for i, line in ipairs(shown()) do
+      if line == " ⇄ home" then
+        at = i
+      end
+    end
+    return at ~= nil
+  end, "the host: " .. vim.inspect(shown()))
+  eq({ "   #12 · stack1", "   gadget · main" }, { shown()[at + 1], shown()[at + 2] }, "its trees, by PR or by name")
+  local group = hosts.of(home)[1]
+  eq({ "home", "c0ffee", "demo", home }, { group.host, group.id, group.workspace, group.home })
+  -- From an editor of this host; from one run here over ssh by the machine the trees are on; and
+  -- from a machine this host does not know.
+  local ssh = vim.env.SSH_CONNECTION
+  local function way(from)
+    vim.env.SSH_CONNECTION = from
+    local got
+    hosts.way(group, function(why, command)
+      got = { why, command }
+    end)
+    wait(function()
+      return got ~= nil
+    end, "the way")
+    return got
+  end
+  eq({ "it is on home: from a terminal of this host, run", "dev peer open home demo" }, way(nil))
+  eq({
+    "it is on home, the machine you are on: leave this editor, then run there",
+    ("cd '%s' && nvim"):format(home),
+  }, way("home 50022 10.0.0.1 22"))
+  eq("dev peer open home demo", way("10.9.9.9 50022 10.0.0.1 22")[2], "as this host names it")
+  vim.env.SSH_CONNECTION = ssh
+  -- <CR> on a tree of another host: the command in a float, `c` copies it.
+  api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
+  api.nvim_win_set_cursor(0, { at + 1, 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  wait(function()
+    return api.nvim_win_get_config(0).relative ~= ""
+  end, "the float")
+  local float = api.nvim_buf_get_lines(0, 0, -1, false)
+  eq("#12 is not on this host", float[1])
+  ok(float[4]:find("dev peer open home demo", 1, true) or float[4]:find("nvim", 1, true), float[4])
+  vim.fn.setreg('"', "")
+  api.nvim_feedkeys("c", "x", false)
+  eq(vim.trim(float[4]), vim.fn.getreg('"'), "copied")
+  ok(api.nvim_win_get_config(0).relative == "", "and closed")
+  -- A host that is not reached has no tree to show.
+  update_fake(function(f)
+    f.workspaces[1].satellites = { { host = "unknown", home = home } }
+  end)
+  ws_loaded()
+  hosts.refresh(home, tree.refresh)
+  wait(function()
+    return not vim.tbl_contains(shown(), " ⇄ home")
+  end, "gone with its host: " .. vim.inspect(shown()))
+  update_fake(function(f)
+    f.workspaces[1].satellites = nil
+  end)
+  ws_loaded()
+  tree.close()
+end)
+
 test("lines quoted from a tree with a PR name it above their place", function()
   local quoted = tree_a .. "/quoted.lua"
   vim.fn.mkdir(tree_a, "p")

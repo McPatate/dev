@@ -453,6 +453,24 @@ local function layout(h)
     end
     add(line, {}, unpack(marks))
   end
+  -- The trees the workspace has on other hosts, under their host: not to be opened from here.
+  for _, g in ipairs(require("dev.hosts").of(h)) do
+    add((" ⇄ %s"):format(g.host), { host = g }, { 1, nil, "DevTreeGone" })
+    for _, t in ipairs(g.trees) do
+      local val = require("dev.client").val
+      local branch, link = val(t.branch), nil
+      for _, l in ipairs(val(t.stack) or {}) do
+        if val(l.pr) and l.branch == branch then
+          link = l
+        end
+      end
+      local name = link and ("#%d%s"):format(link.pr, val(link.draft) and " draft" or "") or vim.fs.basename(t.path)
+      local line = branch and ("   %s · %s"):format(name, branch) or ("   " .. name)
+      local foreign =
+        { host = g, name = link and ("#%d"):format(link.pr) or name, repo = val(t.repo), pr = link and link.pr }
+      add(line, { foreign = foreign }, { 0, nil, "DevTreeGone" })
+    end
+  end
   return lines, rows, hls
 end
 
@@ -540,6 +558,9 @@ local function draw(focus)
         reveal(node.key, w.slots[n].path)
       end
     end
+  end
+  if view.home then
+    require("dev.hosts").refresh_if_old(view.home, M.refresh)
   end
   local lines, rows, hls = layout(view.home)
   view.rows = rows
@@ -666,6 +687,9 @@ function M.reload()
     end
   end
   require("dev.pr.context").refresh()
+  if view.home then
+    require("dev.hosts").refresh(view.home, M.refresh)
+  end
   require("dev.workspace").load(M.refresh)
   require("dev.pr.util").notify("asking GitHub again")
 end
@@ -724,6 +748,9 @@ end
 --- Goes to the file on the cursor line, or opens or closes the review or directory there.
 local function enter()
   local r = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+  if r and r.foreign then
+    return require("dev.hosts").show(r.foreign.host, r.foreign.name)
+  end
   if not (r and r.node) then
     return
   end
@@ -911,6 +938,10 @@ local function buffer()
     local node = row and row.node
     if not (url and url ~= "") and node and node.source == "pr" and node.link.pr and node.repo then
       url = ("https://github.com/%s/pull/%d"):format(node.repo, node.link.pr)
+    end
+    local foreign = row and row.foreign
+    if foreign and foreign.pr and foreign.repo then
+      url = ("https://github.com/%s/pull/%d"):format(foreign.repo, foreign.pr)
     end
     if url and url ~= "" then
       vim.ui.open(url)
