@@ -235,28 +235,38 @@ local hastened = {}
 
 local send
 
---- The waiting sends still to go into what the agent is doing, by conversation key, in their
---- order: each leaves the queue once the one before it reached the agent. And the sends that
---- carry one there, by `client_id`, with the key whose next one waits for it.
-local hastening, carrying = {}, {}
+--- The waiting sends taken out of the queue to go, as one prompt, into what the agent of a
+--- conversation is doing, by its key: `{ order, notes, left }`, `order` their `client_id`s as
+--- they waited, `notes` the text of each once it is out of the queue, `left` how many are not.
+local hastening = {}
 
---- How long the next waiting send waits for the one before it to reach the agent, in ms.
-M.HASTEN_WAIT = 3000
-
---- Takes the next waiting send of `key` out of the queue, to be sent now.
-local function hasten_next(key)
-  local p = table.remove(hastening[key] or {}, 1)
-  if not p then
-    hastening[key] = nil
+--- Send `client_id` of `key` is out of the queue, with `note` when it is to go: once they all
+--- are, they go as one prompt, in the order they waited in.
+local function hasten_took(key, client_id, note)
+  local h = hastening[key]
+  if not h then
     return
   end
-  local params = sessions.params(key, { id = p.id })
-  conn.request(params.root, "dev/unqueue", params, function(err)
-    -- Not in the queue any more: its turn started meanwhile.
-    if err then
-      hasten_next(key)
-    end
-  end, true)
+  h.notes[client_id] = note
+  h.left = h.left - 1
+  if h.left > 0 then
+    return
+  end
+  hastening[key] = nil
+  local notes = {}
+  for _, id in ipairs(h.order) do
+    notes[#notes + 1] = h.notes[id]
+  end
+  if #notes == 0 then
+    return
+  end
+  local text = table.concat(notes, "\n\n")
+  if sessions.alive(key) then
+    send(key, { note = text, raw = true, steer = true })
+  else
+    -- Its session was deleted meanwhile: what was typed is not lost.
+    input.restore(sessions.root_of(key), text)
+  end
 end
 
 --- Puts the prompt of send `client_id` back in the input box, once; in `main`'s when its
@@ -266,21 +276,8 @@ local function give_back(client_id)
   unsent[client_id] = nil
   if s and hastened[client_id] then
     hastened[client_id] = nil
-    if s.params and sessions.alive(s.key) then
-      local params = vim.deepcopy(s.params)
-      params.steer, params.client_id = true, nil
-      local sent = send(s.key, params)
-      -- The next one goes once this one reached the agent, or did not in a while.
-      carrying[sent] = s.key
-      vim.defer_fn(function()
-        if carrying[sent] then
-          carrying[sent] = nil
-          hasten_next(s.key)
-        end
-      end, M.HASTEN_WAIT)
-      return false
-    end
-    hasten_next(s.key)
+    hasten_took(s.key, client_id, s.note)
+    return false
   end
   if s and s.note then
     input.restore(sessions.alive(s.key) and s.key or sessions.root_of(s.key), s.note, s.seq)
@@ -299,13 +296,6 @@ function send(key, params)
   sessions.params(key, params)
   local seq = activity.pend(key, client_id, params.note, params.raw and "raw" or "sketch")
   unsent[client_id] = { key = key, note = params.note, seq = seq, params = params }
-  local function arrived()
-    local waits = carrying[client_id]
-    carrying[client_id] = nil
-    if waits then
-      hasten_next(waits)
-    end
-  end
   local function failed(message)
     if message then
       conn.notify_error(message)
@@ -314,7 +304,6 @@ function send(key, params)
     if give_back(client_id) then
       vim.notify("dev: your prompt is back in the input box")
     end
-    arrived()
   end
   resolve_agent(key, function(agent)
     params.agent = agent
@@ -323,7 +312,7 @@ function send(key, params)
       if not err then
         unsent[client_id] = nil
         activity.unpend(key, client_id)
-        return arrived()
+        return
       end
       local message = err.message or vim.inspect(err)
       if message:find(UNQUEUED, 1, true) then
@@ -334,7 +323,6 @@ function send(key, params)
       end
     end, true)
   end, failed)
-  return client_id
 end
 
 --- Puts the prompts of the sends of `root` (of every root when nil) that the agent did not take
@@ -363,11 +351,6 @@ conn.on_update = function(key, u)
   if u.kind == "turn_started" or u.kind == "steered" then
     if client_id then
       unsent[client_id], hastened[client_id] = nil, nil
-      local waits = carrying[client_id]
-      carrying[client_id] = nil
-      if waits then
-        hasten_next(waits)
-      end
     end
     for _, m in ipairs(conn.val(u.merged) or {}) do
       local along = conn.val(m.client_id)
@@ -417,10 +400,12 @@ input.on_send = function(key, text, steer)
 end
 
 --- Sends the prompts of this editor that wait behind what the agent of `key` is doing into it,
---- in their order, one after the other: each is taken out of the queue, then sent as one sent
---- now is, and the next once that one reached the agent. Those another
---- editor sent stay where they are. Returns how many go.
+--- as one prompt, in their order: they are taken out of the queue, then sent together as one
+--- sent now is. Those another editor sent stay where they are. Returns how many go.
 function M.hasten(key)
+  if hastening[key] then
+    return hastening[key].left
+  end
   local going = {}
   for _, p in ipairs(activity.queue(key)) do
     if p.client_id and unsent[p.client_id] and not hastened[p.client_id] then
@@ -428,10 +413,25 @@ function M.hasten(key)
       going[#going + 1] = p
     end
   end
-  local busy = hastening[key] ~= nil
-  hastening[key] = vim.list_extend(hastening[key] or {}, going)
-  if not busy then
-    hasten_next(key)
+  if #going == 0 then
+    return 0
+  end
+  hastening[key] = {
+    order = vim.tbl_map(function(p)
+      return p.client_id
+    end, going),
+    notes = {},
+    left = #going,
+  }
+  for _, p in ipairs(going) do
+    local params = sessions.params(key, { id = p.id })
+    conn.request(params.root, "dev/unqueue", params, function(err)
+      -- Not in the queue any more: its turn started meanwhile, without the others.
+      if err and hastened[p.client_id] then
+        hastened[p.client_id] = nil
+        hasten_took(key, p.client_id, nil)
+      end
+    end, true)
   end
   return #going
 end

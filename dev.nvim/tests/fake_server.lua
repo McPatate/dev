@@ -1307,8 +1307,8 @@ local function handle(msg)
     if params.note == "nothing" then
       return respond_error(msg.id, "nothing to send")
     end
-    -- A raw prompt sent with `steer` goes into the running turn, as the daemon takes it.
-    if busy and params.raw and params.steer then
+    -- A raw prompt sent with `steer` goes into the running turn when nothing is queued.
+    if busy and params.raw and params.steer and #queued == 0 then
       update(params.root, { kind = "steered", note = params.note, client_id = params.client_id })
       return respond(msg.id, { steered = true })
     end

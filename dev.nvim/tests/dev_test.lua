@@ -1294,10 +1294,18 @@ test("a prompt steered into the running turn is shown as a prompt and the turn g
   vim.api.nvim_set_current_win(panel.input_win())
   vim.api.nvim_buf_set_lines(input.buf(root), 0, -1, false, { "not sent yet" })
   vim.api.nvim_feedkeys(vim.keycode("<C-CR>"), "x", false)
-  wait(has_line("❯ waits two"), "the prompts that waited, taken: " .. vim.inspect(lines()))
+  wait(has_line("❯ waits one"), "the prompts that waited, taken")
+  -- As one prompt, in the order they waited in.
   local shown = lines()
-  local one, two = vim.fn.index(shown, "❯ waits one"), vim.fn.index(shown, "❯ waits two")
-  ok(one >= 0 and one < two, "in their order: " .. vim.inspect(shown))
+  local one = vim.fn.index(shown, "❯ waits one")
+  eq(
+    { "❯ waits one", "", "  waits two" },
+    vim.list_slice(shown, one + 1, one + 3),
+    "one prompt: " .. vim.inspect(shown)
+  )
+  eq(1, #vim.tbl_filter(function(p)
+    return p.params.steer and p.params.note == "waits one\n\nwaits two"
+  end, received("dev/send")), "sent once")
   eq({}, activity.queue(root), "none waits")
   eq({ "not sent yet" }, input_lines(), "what was typed is still in the input")
   ok(not has_line("❯ not sent yet")(), "and was not sent")
