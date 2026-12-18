@@ -7832,9 +7832,19 @@ test("a session on another host works there in a tree of its own, on a new branc
     return dev_client.pinned == remote and last:find("runs on home", 1, true) ~= nil
   end
 
+  -- Where its branch starts is asked: the default branch of each repository, then the trees.
+  local pick_session, start = selects.session, 2
+  selects.session = function(items, opts)
+    return opts.kind == "dev.session.tree" and items[start] or nil
+  end
   notifications = {}
   require("dev.peers").elsewhere(root, { blank = true })
   wait(ran, "a blank one: " .. vim.inspect(messages()))
+  eq(
+    { "o/r  its default branch, as GitHub has it", vim.fs.basename(root) .. "  feat/x" },
+    selects.session_shown.items,
+    "the starts offered"
+  )
   eq("dev: new branch on home, from feat/x: ", asked.prompt)
   local head = received("dev/tree/head")
   eq({ path = root, bundle = true }, head[#head].params, "what the tree here has, with what GitHub lacks")
@@ -7878,7 +7888,24 @@ test("a session on another host works there in a tree of its own, on a new branc
   ok(vim.startswith(params.seed, "SEED\n\n[This session is a fork"), "where it works is told: " .. params.seed)
   ok(params.seed:find("feat/x-home", 1, true), "its branch: " .. params.seed)
   vim.cmd("DevPeer!")
+
+  -- From the default branch of the repository: GitHub's, nothing of this host goes along.
+  start = 1
+  notifications = {}
+  require("dev.peers").elsewhere(root, { blank = true })
+  wait(ran, "from the default branch: " .. vim.inspect(messages()))
+  eq("dev: new branch on home, from main: ", asked.prompt)
+  head = received("dev/tree/head")
+  eq({ path = root, bundle = false }, head[#head].params, "no bundle asked")
+  added = received("dev/workspace/addTree")
+  eq(
+    { host = "home", workspace = "proj", repo = "o/r", branch = "main-home", base = "main" },
+    added[#added].params,
+    "its branch starts at main as GitHub has it and targets it"
+  )
+  vim.cmd("DevPeer!")
   vim.ui.input = ui_input
+  selects.session = pick_session
 
   -- The sessions that run there, in the workspace made for this one: a workspace of that host
   -- that only has its name is another one.

@@ -93,7 +93,8 @@ const BUNDLE_LIMIT: usize = 64 << 20;
 
 /// `dev/tree/head`: what the tree at `path` has checked out, or the `branch`
 /// asked of its repository, for a tree of another host to start from it or
-/// follow it: `{repo?, branch?, head, ahead}`, `ahead` the commits of `head`
+/// follow it: `{repo?, branch?, default?, head, ahead}`, `default` the default
+/// branch of its repository when its clone knows it, `ahead` the commits of `head`
 /// that no remote-tracking ref has, as far as this host knows. With `bundle`,
 /// those commits as a git bundle in base64 when there are any, under the name
 /// `HEAD`, or `refs/heads/<branch>` for a branch asked. With `since`, also
@@ -134,6 +135,9 @@ pub async fn head(head: Head) -> Result<Value, RpcError> {
     });
     if !branch.is_empty() {
         told["branch"] = branch.into();
+    }
+    if let Ok(default) = contexts::clone::default_branch(&repo).await {
+        told["default"] = default.into();
     }
     // A commit this host does not have leads nowhere here.
     let since = match &head.since {

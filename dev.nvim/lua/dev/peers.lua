@@ -553,9 +553,20 @@ function M.elsewhere(root, opts)
         if #trees == 0 then
           return notify("the workspace has no tree of a GitHub repository to start from", vim.log.levels.WARN)
         end
-        local function from_tree(tree)
-          ask(from, "dev/tree/head", { path = tree.path, bundle = true }, function(head)
+        -- From what `tree` has checked out, or with `upstream` from the default branch of its
+        -- repository as GitHub has it: nothing of this host goes along then.
+        local function from_tree(tree, upstream)
+          ask(from, "dev/tree/head", { path = tree.path, bundle = not upstream }, function(head)
             local base = val(head.branch)
+            if upstream then
+              base = val(head.default)
+              if not base then
+                return notify(
+                  ("%s does not know the default branch of %s"):format(tree.path, tree.repo),
+                  vim.log.levels.WARN
+                )
+              end
+            end
             if not base then
               return notify(
                 ("%s is on no branch: nothing for the new branch to target"):format(tree.path),
@@ -571,17 +582,16 @@ function M.elsewhere(root, opts)
               end
               local function made_workspace(theirs)
                 notify(("making the tree of %s on %s…"):format(branch, dest.label))
-                local add = {
-                  workspace = theirs,
-                  repo = tree.repo,
-                  branch = branch,
-                  base = base,
-                  start = head.head,
-                  bundle = val(head.bundle),
-                }
-                -- Its base, as this host names it: the other one follows it from there.
+                local add = { workspace = theirs, repo = tree.repo, branch = branch, base = base }
+                if not upstream then
+                  add.start, add.bundle = head.head, val(head.bundle)
+                end
+                -- Its base, as this host names it: the other one follows it from there. The
+                -- default branch is followed on GitHub.
                 ask(from, "dev/host", {}, function(host)
-                  add.from = { host = host.id, tree = tree.path, branch = base }
+                  if not upstream then
+                    add.from = { host = host.id, tree = tree.path, branch = base }
+                  end
                   ask(dest.host, "dev/workspace/addTree", add, function(added)
                     local home = val(added.workspace)
                     local there = dest.host and ("dev://%s%s"):format(dest.host, home) or home
@@ -665,20 +675,31 @@ function M.elsewhere(root, opts)
             end)
           end)
         end
-        if #trees == 1 then
-          return from_tree(trees[1])
+        -- The default branch of each repository first, then what each tree has checked out.
+        local starts, listed_repo = {}, {}
+        for _, t in ipairs(trees) do
+          if not listed_repo[t.repo] then
+            listed_repo[t.repo] = true
+            starts[#starts + 1] = { tree = t, default = true }
+          end
         end
-        sessions.choose(trees, {
+        for _, t in ipairs(trees) do
+          starts[#starts + 1] = { tree = t }
+        end
+        sessions.choose(starts, {
           prompt = "dev: start its branch from> ",
           kind = "dev.session.tree",
-          format_item = function(t)
-            local branch = val(t.branch)
-            local name = vim.fs.basename(t.path)
+          format_item = function(s)
+            if s.default then
+              return ("%s  its default branch, as GitHub has it"):format(s.tree.repo)
+            end
+            local branch = val(s.tree.branch)
+            local name = vim.fs.basename(s.tree.path)
             return branch and ("%s  %s"):format(name, branch) or name
           end,
-        }, function(t)
-          if t then
-            from_tree(t)
+        }, function(s)
+          if s then
+            from_tree(s.tree, s.default)
           end
         end)
       end)

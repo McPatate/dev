@@ -510,7 +510,7 @@ local requests = {
   end,
   -- A tree two commits ahead of what GitHub has.
   ["dev/tree/head"] = function()
-    return { head = ("a"):rep(40), ahead = 2, branch = "feat/x", repo = "o/r", bundle = "QlVORExF" }
+    return { head = ("a"):rep(40), ahead = 2, branch = "feat/x", default = "main", repo = "o/r", bundle = "QlVORExF" }
   end,
   ["dev/host"] = function()
     return { id = "feedbeef" }

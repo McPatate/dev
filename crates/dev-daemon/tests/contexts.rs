@@ -3014,6 +3014,10 @@ fn a_new_branch_starts_at_a_commit_of_another_host_that_came_in_a_bundle() {
     assert_eq!(head["branch"], "main");
     assert_eq!(head["ahead"], 1);
     assert_eq!(head["head"], hub.git(&there, &["rev-parse", "HEAD"]).trim());
+    assert_eq!(
+        head["default"], "main",
+        "the default branch of its repository"
+    );
     let same = hub.dir.join("same");
     hub.git(&hub.dir, &["clone", "-q", base, same.to_str().unwrap()]);
     let pushed = client.call("dev/tree/head", json!({ "path": same, "bundle": true }));
