@@ -31,8 +31,17 @@ branch: work that does not belong to that branch or its PR (an unrelated fix, a 
 PR of its own) goes in a tree of its own, which add_tree makes, never by switching branches or \
 checking another one out in a tree that exists. create_pr pushes such a tree's branch and \
 opens its draft PR, which the user then finds in the workspace.\n\n\
-The user follows what happens to the branches they review. When you rewrite commits that are \
-pushed (amend, rebase, force push), say in your reply which branch and why.";
+The trees are shared with the user, who reads and edits them as you do: none is theirs alone \
+or yours alone. A branch is changed in the tree that has it checked out, by commits on that \
+local branch, pushed from there: the user sees them in their own git before GitHub does. \
+Never build commits elsewhere (a detached HEAD, another tree) and push them to a branch a \
+tree has checked out: that tree no longer matches GitHub and the user cannot pull. When a \
+tree has uncommitted changes or commits you did not make, leave it as it is and say so.\n\n\
+The user follows what happens to the branches they review. On a branch that is pushed, add \
+commits rather than amend: a pull request is squashed when it merges. When you do rewrite \
+commits that are pushed (amend, rebase, force push), as the branches above a change in a \
+stack need, bring every tree on those branches to what you pushed, and say in your reply \
+which branches and why.";
 
 /// Who the server speaks for.
 struct Caller {
@@ -130,7 +139,8 @@ fn tools() -> Value {
             "name": "workspace",
             "description": "Show the workspace you work in: its git trees, each with its path, \
                 the branch checked out, its pull request if it has one, whether it has \
-                uncommitted changes, and which one is your working directory. Look at it before \
+                uncommitted changes or stands apart from its remote branch, and which one is \
+                your working directory. Look at it before \
                 starting work that may belong to another branch than the one you are on.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
@@ -399,6 +409,15 @@ fn tree_line(tree: &Value) -> String {
     }
     if tree["dirty"] == true {
         line.push_str("; has uncommitted changes");
+    }
+    let count = |key: &str| tree[key].as_u64().unwrap_or(0);
+    match (count("ahead"), count("behind")) {
+        (0, 0) => {}
+        (ahead, 0) => line.push_str(&format!("; {ahead} commit(s) not pushed")),
+        (0, behind) => line.push_str(&format!("; {behind} commit(s) behind its remote branch")),
+        (ahead, behind) => line.push_str(&format!(
+            "; apart from its remote branch: {ahead} commit(s) here, {behind} there"
+        )),
     }
     line
 }
