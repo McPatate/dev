@@ -1,12 +1,20 @@
 name: release
 
-# A tag `vX.Y.Z` that matches the version of the workspace builds every part of
-# dev at that version and publishes them as one release. Run by hand, it only
-# builds the archives and keeps them with the run.
+# Run by hand with a version, on the commit whose workspace is at that version:
+# builds every part of dev, then publishes them as one release, which tags that
+# commit `vX.Y.Z`. No tag is made when a build fails. Run from a branch made
+# from a tag, it releases a fix of that version. A tag `vX.Y.Z` pushed by hand
+# does the same. Run by hand without a version, it only builds the archives and
+# keeps them with the run.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, as in Cargo.toml (0.1.0). Empty: only build."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -30,11 +38,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }} && rustup default 1.100.0
-      - name: the tag is the version
-        if: github.ref_type == 'tag'
+      - name: the release is the version
+        if: github.ref_type == 'tag' || inputs.version != ''
+        env:
+          ASKED: ${{ inputs.version }}
         run: |
           version="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, version $version"; exit 1; }
+          wanted="${ASKED:-${GITHUB_REF_NAME#v}}"
+          test "$version" = "$wanted" || { echo "asked for $wanted, the workspace is at $version"; exit 1; }
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: archive
         run: |
@@ -65,7 +76,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.version != ''
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -78,4 +89,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* install.sh --title "$GITHUB_REF_NAME" --generate-notes
+      # Creates the tag at the commit that was built, when it is not the one that started the run.
+      - env:
+          ASKED: ${{ inputs.version }}
+        run: |
+          tag="${ASKED:+v$ASKED}"
+          tag="${tag:-$GITHUB_REF_NAME}"
+          gh release create "$tag" dist/* install.sh --target "$GITHUB_SHA" --title "$tag" --generate-notes
