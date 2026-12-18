@@ -109,6 +109,9 @@ pub struct ConversationState {
     usage: Option<Value>,
     /// The session's options as the latest `config` update lists them.
     config: Option<Vec<Value>>,
+    /// The agent whose options [`ConversationState::seed_config`] took, while
+    /// it has run no agent of its own.
+    seeded: Option<String>,
     /// The slash commands as the latest `commands` update lists them.
     commands: Option<Vec<Value>>,
     /// The session's latest compaction.
@@ -1978,16 +1981,29 @@ impl ConversationState {
     }
 
     /// Without options of its own (its agent has not run yet), takes those
-    /// its agent, else `default`, last listed in any session, with the values
-    /// the user picked for this one.
-    pub fn seed_config(&mut self, default: Option<&str>) {
-        if self.config.is_some() {
-            return;
-        }
-        let Some(agent) = self.agent().or(default).map(str::to_owned) else {
+    /// its agent last listed in any session, with the values the user picked
+    /// for this one. With no agent yet, that is the one a client says it will
+    /// send to (`wanted`), else the one taken before, else `default`: the
+    /// options shown are those of the agent the first prompt goes to.
+    pub fn seed_config(&mut self, wanted: Option<&str>, default: Option<&str>) {
+        let agent = self
+            .agent()
+            .or(wanted)
+            .or(self.seeded.as_deref())
+            .or(default)
+            .map(str::to_owned);
+        let Some(agent) = agent else {
             return;
         };
+        if self.config.is_some() && self.seeded.as_ref().is_none_or(|seeded| *seeded == agent) {
+            return;
+        }
         let Some(mut options) = crate::options::of(&agent) else {
+            // Those of another agent say nothing of this one.
+            if self.seeded.is_some() {
+                self.config = None;
+                self.seeded = Some(agent);
+            }
             return;
         };
         if let Some(picked) = self.saved.preferences.get(&agent) {
@@ -2005,6 +2021,13 @@ impl ConversationState {
         }
         // Not stored, nor told: a directory only looked at keeps no conversation.
         self.config = Some(options);
+        self.seeded = Some(agent);
+    }
+
+    /// The agent its options are of while it has none: see
+    /// [`ConversationState::seed_config`].
+    pub fn seeded(&self) -> Option<&str> {
+        self.seeded.as_deref()
     }
 
     /// Broadcasts a `config` update and keeps its options as the latest, unless
@@ -2018,6 +2041,7 @@ impl ConversationState {
             json!({ "kind": "config", "options": options.clone() }),
         );
         self.config = Some(options);
+        self.seeded = None;
         self.save();
         true
     }

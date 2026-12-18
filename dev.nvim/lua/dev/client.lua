@@ -26,6 +26,11 @@ M.on_switch = function() end
 ---@type fun(entry: table)
 M.on_roots = function() end
 
+--- The agent a prompt of a session that has none yet goes to, if the user chose one; set by
+--- `dev`. Told to the daemon, for the options it lists to be that agent's.
+---@type fun(): string?
+M.wanted_agent = function() end
+
 --- Called with the whole list of each `dev/roots` notification, after `on_roots`; set by `dev`.
 ---@type fun(roots: table[])
 M.on_roots_changed = function() end
@@ -278,6 +283,7 @@ function M.subscribe(key, done)
   local params = sessions.params(key, {})
   -- By its id when known: renamed while this editor did not hear it, it is still the same.
   params.session = name ~= sessions.MAIN and sessions.id(key) or params.session
+  params.agent = M.wanted_agent()
   M.request(root, "dev/subscribe", params, function(err, result)
     if err or not result then
       if name == sessions.MAIN then

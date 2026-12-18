@@ -682,6 +682,11 @@ test("resubscribing rebuilds the view from the replayed events, the answers unde
   end
   local live = folds()
   dev_client.subscribe(root)
+  -- The agent the user chose is told: a session with none yet lists that one's options.
+  wait(function()
+    local subscribed = received("dev/subscribe")
+    return subscribed[#subscribed].params.agent == "opencode"
+  end, "the agent told with the subscription")
   wait(function()
     return #received("dev/subscribe") == 2 and #lines() == #turn1 - 1
   end, "rebuild")
@@ -2129,7 +2134,12 @@ test("the model and effort pickers set the session's config options", function()
   wait(function()
     return #received("dev/setConfig") == 1
   end, "dev/setConfig")
-  eq({ root = root, id = "model", value = "opus" }, received("dev/setConfig")[1].params, "set the model")
+  -- With the agent the user chose, for a session that has none yet.
+  eq(
+    { root = root, id = "model", value = "opus", agent = "opencode" },
+    received("dev/setConfig")[1].params,
+    "set the model"
+  )
   wait(function()
     return input_hint() == "ask OpenCode · Opus · Medium · s send · ↑ history · q close"
   end, "new model in the hint")
@@ -2153,7 +2163,11 @@ test("the model and effort pickers set the session's config options", function()
   wait(function()
     return #received("dev/setConfig") == 3
   end, "dev/setConfig effort")
-  eq({ root = root, id = "thinking", value = "low" }, received("dev/setConfig")[3].params, "set the effort")
+  eq(
+    { root = root, id = "thinking", value = "low", agent = "opencode" },
+    received("dev/setConfig")[3].params,
+    "set the effort"
+  )
 
   push(
     { kind = "config", options = { { id = "model", value = "gone", options = { { value = "gone", name = "Gone" } } } } },
@@ -2268,7 +2282,7 @@ test("the mode and approvals pickers, the mode in the hint", function()
     return sent[#sent].params.id == "approvals"
   end, "dev/setConfig approvals")
   local sent = received("dev/setConfig")
-  eq({ root = root, id = "approvals", value = "all" }, sent[#sent].params, "accept all")
+  eq({ root = root, id = "approvals", value = "all", agent = "opencode" }, sent[#sent].params, "accept all")
   selects.config = nil
   assert(client():request_sync("test/session", vim.empty_dict(), 2000))
   dev_client.subscribe(root)
@@ -6300,7 +6314,7 @@ test("sessions: a context with only main looks as before, the strip listing main
   wait(function()
     return #sreceived("dev/subscribe") == 1
   end, "subscribed")
-  eq({ root = sroot }, sreceived("dev/subscribe")[1].params, "main subscribed to without a session")
+  eq({ root = sroot, agent = "opencode" }, sreceived("dev/subscribe")[1].params, "main subscribed to without a session")
   wait(function()
     return sessions.supported(sroot) == true
   end, "sessions told")

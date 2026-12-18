@@ -294,6 +294,14 @@ fn conversation(
     Ok((root, conversation))
 }
 
+/// The agent a client says its next prompt goes to (`agent`), for a session
+/// that has none yet, when the daemon knows it.
+fn wanted_agent<'a>(daemon: &Daemon, params: &'a Value) -> Option<&'a str> {
+    params["agent"]
+        .as_str()
+        .filter(|agent| daemon.registry.get(agent).is_some())
+}
+
 /// The git tree the `root` of the params names, for the change sets and
 /// their review, with its work tree.
 async fn tree(daemon: &Daemon, params: &Value) -> Result<(Arc<Tree>, Repo), RpcError> {
@@ -433,7 +441,7 @@ async fn handle(
             let review = counted.then(|| daemon.review_of(&layout));
             conversation
                 .state()
-                .seed_config(daemon.registry.default_id());
+                .seed_config(wanted_agent(daemon, params), daemon.registry.default_id());
             root.subscribe(&conversation, conn, outbox, id, review);
             daemon.github.subscribed();
             return Ok(None);
@@ -461,7 +469,8 @@ async fn handle(
         "dev/setConfig" => {
             let (_, root) = conversation(daemon, params)?;
             let SetConfig { id, value } = parse(params)?;
-            root.state().seed_config(daemon.registry.default_id());
+            root.state()
+                .seed_config(wanted_agent(daemon, params), daemon.registry.default_id());
             session::set_config(daemon, &root, id, value).await?;
             json!({})
         }

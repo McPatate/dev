@@ -645,6 +645,7 @@ pub async fn set_config(
         let state = root.state();
         let agent = state
             .agent()
+            .or(state.seeded())
             .or_else(|| daemon.registry.default_id())
             .ok_or_else(|| RpcError::new("no agent available on the daemon's PATH"))?
             .to_owned();

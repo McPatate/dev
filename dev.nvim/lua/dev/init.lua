@@ -132,6 +132,10 @@ local function current_agent(key)
   return st and st.agent
 end
 
+conn.wanted_agent = function()
+  return picked or M.opts.agent or saved_agent()
+end
+
 --- Calls `cb(agent_id_or_nil)` with the agent to send to; asks once if nothing was chosen yet
 --- and several agents are available. Calls `dismissed()` instead if the user dismisses that
 --- question.
@@ -667,7 +671,7 @@ local function pick_config(id, category, label, missing)
     if not choice or choice.value == option.value then
       return
     end
-    local params = sessions.params(key, { id = option.id, value = choice.value })
+    local params = sessions.params(key, { id = option.id, value = choice.value, agent = conn.wanted_agent() })
     conn.request(params.root, "dev/setConfig", params, function(err)
       if not err then
         option.value = choice.value

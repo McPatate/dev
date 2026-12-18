@@ -237,6 +237,23 @@ fn a_session_not_started_has_the_options_its_agent_listed_elsewhere() {
         config => config.clone(),
     };
     assert_eq!(config[0]["value"], "opus", "{subscribed}");
+
+    // They are those of the agent the client says its first prompt goes to: one that listed
+    // none anywhere has none to show, and an agent the daemon does not know is not heard.
+    create(&mut client, root, json!({ "mode": "blank", "name": "elm" }));
+    let config_of = |client: &mut Client, agent: &str| {
+        let subscribed = client.call(
+            "dev/subscribe",
+            json!({ "root": root, "session": "elm", "agent": agent }),
+        );
+        match &subscribed["session"]["config"] {
+            Value::Null => subscribed["config"].clone(),
+            config => config.clone(),
+        }
+    };
+    assert_eq!(config_of(&mut client, "nope")[0]["id"], "model");
+    assert_eq!(config_of(&mut client, "opencode"), Value::Null);
+    assert_eq!(config_of(&mut client, "custom")[0]["id"], "model");
 }
 
 #[test]
