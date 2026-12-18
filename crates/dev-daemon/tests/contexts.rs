@@ -2448,6 +2448,38 @@ fn a_pr_follows_the_base_github_has_for_it() {
 }
 
 #[test]
+fn a_pr_merged_from_here_is_merged_at_once_though_the_search_still_lists_it() {
+    let hub = Hub::new("ctx-merged-now");
+    let mut client = hub.client();
+    let seven = found("acme/widget", 7, "Topic", "me", "2026-12-01T10:00:00Z");
+    hub.answer("search", &search(vec![seven], vec![], vec![]));
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "branch-7" }),
+    );
+    let root = made["trees"][0]["path"].as_str().unwrap().to_owned();
+    let state =
+        |client: &mut Client| workspace_named(client, "w")["trees"][0]["stack"][0]["state"].clone();
+    assert_ne!(state(&mut client), "MERGED");
+
+    std::fs::write(hub.answers.join("ready.json"), "").unwrap();
+    let settings = json!({ "allow_squash_merge": true, "allow_rebase_merge": true });
+    std::fs::write(hub.answers.join("settings.json"), settings.to_string()).unwrap();
+    let merged =
+        json!({ "data": { "repository": { "pr7": { "state": "MERGED", "isDraft": false } } } });
+    hub.answer("graphql", &merged);
+    let done = client.call(
+        "dev/pr/merge",
+        json!({ "root": root, "number": 7, "repo": "acme/widget", "confirm": true }),
+    );
+    assert_eq!(done["merged"], true);
+    assert_eq!(state(&mut client), "MERGED");
+    // The search goes on listing it for a while: it stays merged.
+    client.call("dev/prs", json!({ "refresh": true }));
+    assert_eq!(state(&mut client), "MERGED");
+}
+
+#[test]
 fn a_merged_pr_is_told_and_leaves_the_stack_once_its_branch_is_not_checked_out() {
     let hub = Hub::new("ctx-settle");
     let mut client = hub.client();

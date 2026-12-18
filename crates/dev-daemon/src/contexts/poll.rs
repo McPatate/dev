@@ -64,6 +64,10 @@ struct List {
     fetched: u64,
     /// When a fetch last started, which paces the next.
     tried: Option<Instant>,
+    /// The PRs (repository in lower case, number) GitHub said are merged
+    /// while its search, which lags by some seconds, still lists them as
+    /// open: left out of `prs` until it no longer does.
+    merged: Vec<(String, u64)>,
 }
 
 /// What the last checks of a context's PR saw.
@@ -176,6 +180,50 @@ pub async fn prs(
 pub async fn learn(daemon: &Daemon) {
     if let Err(error) = fetch(daemon).await {
         tracing::debug!("the PR list was not fetched: {}", error.message);
+    }
+}
+
+/// A PR of `repo` (the one of `root` when not given) was merged a moment ago,
+/// maybe with those under it in its stack: asks GitHub, by number, for the
+/// state of the PRs of that repository the workspaces hold, and what is
+/// merged is so here at once, whatever the search of open PRs still says.
+/// One query.
+pub async fn merged(daemon: &Daemon, root: &Path, repo: Option<&str>) {
+    let Some(repo) = repo
+        .map(str::to_owned)
+        .or_else(|| super::comments::repo_of(root))
+    else {
+        return;
+    };
+    let repo = repo.as_str();
+    let mut numbers: Vec<u64> = daemon
+        .workspaces
+        .all()
+        .iter()
+        .flat_map(|workspace| workspace.trees.iter())
+        .filter(|tree| tree.repo.as_deref().is_some_and(|r| same_repo(r, repo)))
+        .flat_map(|tree| tree.stack.iter())
+        .filter(|link| link.state.as_deref() != Some("MERGED"))
+        .filter_map(|link| link.pr)
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.is_empty() {
+        return;
+    }
+    let seen = match super::seen(daemon, repo, &numbers).await {
+        Ok(seen) => seen,
+        Err(error) => {
+            tracing::debug!("the PRs of {repo} were not asked for: {}", error.message);
+            return;
+        }
+    };
+    let mut list = lock(&daemon.github.list);
+    for number in numbers {
+        let key = (repo.to_lowercase(), number);
+        if seen[format!("pr{number}")]["state"] == "MERGED" && !list.merged.contains(&key) {
+            list.merged.push(key);
+        }
     }
 }
 
@@ -295,6 +343,18 @@ async fn fetch(daemon: &Daemon) -> Result<Value, RpcError> {
             pr["number"].as_u64(),
         )
     });
+    {
+        let mut list = lock(&github.list);
+        let is = |pr: &Value, (repo, number): &(String, u64)| {
+            pr["number"].as_u64() == Some(*number)
+                && pr["repo"]
+                    .as_str()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        };
+        list.merged
+            .retain(|merged| prs.iter().any(|pr| is(pr, merged)));
+        prs.retain(|pr| !list.merged.iter().any(|merged| is(pr, merged)));
+    }
     let marked = saw_listed(daemon, &prs);
     let changed = {
         let mut list = lock(&github.list);
