@@ -10,7 +10,7 @@ local M = {}
 
 --- How often the checks of a PR are asked again while some run, and a job that runs, in ms;
 --- and how often the checks when none runs: a push starts them again.
-M.EVERY, M.FOLLOW, M.IDLE = 30000, 5000, 120000
+M.EVERY, M.FOLLOW, M.IDLE = 15000, 5000, 60000
 
 --- How long after a merge in a stack its commits are looked at, in ms: GitHub rebases the
 --- branches left in it a moment after the merge.

@@ -667,6 +667,17 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   wait(function()
     return api.nvim_buf_get_lines(tbuf, 0, -1, false)[2] == " ▸ #12 ● 3 ●+ 1 ✗ 1 ◌ 1"
   end, "the threads and the checks on the PR's line: " .. vim.inspect(api.nvim_buf_get_lines(tbuf, 0, -1, false)))
+  -- The mark of the checks that run turns.
+  local spin = api.nvim_create_namespace("dev.tree.spin")
+  local function frame()
+    local m = api.nvim_buf_get_extmarks(tbuf, spin, 0, -1, { details = true })[1]
+    return m and m[4].virt_text[1][1]
+  end
+  local first = frame()
+  ok(vim.tbl_contains(tree.SPIN, first), "over the mark: " .. tostring(first))
+  wait(function()
+    return frame() ~= first
+  end, "the next frame")
   -- Open, the PR lists its checks: those that failed or run, the others behind one line.
   local twin = vim.fn.win_findbuf(tbuf)[1]
   api.nvim_set_current_win(twin)

@@ -13,6 +13,10 @@ M.WIDTH = 32
 M.WORKS = "✎"
 --- The least time between two reloads asked with the key, in ms.
 M.RELOAD = 2000
+
+--- How long after it asked GitHub again as the editor got the focus it does so anew, in ms.
+M.FOCUS = 10000
+local focused
 --- The most it widens to, for its longest line to show whole.
 M.MAX_WIDTH = 56
 
@@ -462,6 +466,59 @@ end
 
 --- Draws the tree; with `focus`, puts the cursor on the file the walk is at, also when the user
 --- is in the tree.
+--- The running mark of the checks turns while the tree shows one: its frames, how long each
+--- stays in ms, and the timer that draws them over the mark, which stops with the last one.
+M.SPIN, M.SPIN_EVERY = { "◜", "◝", "◞", "◟" }, 120
+local spin_ns = api.nvim_create_namespace("dev.tree.spin")
+local spinner, frame = nil, 1
+
+local function stop_spin()
+  if spinner then
+    spinner:stop()
+    spinner:close()
+    spinner = nil
+  end
+  if view.buf and api.nvim_buf_is_valid(view.buf) then
+    api.nvim_buf_clear_namespace(view.buf, spin_ns, 0, -1)
+  end
+end
+
+--- Turns the running marks of `lines`, those of the tree as drawn.
+local function spin(lines)
+  local running = require("dev.pr.checks").MARKS.running[1]
+  local spots = {}
+  for i, line in ipairs(lines) do
+    local col = line:find(running, 1, true)
+    if col then
+      spots[#spots + 1] = { i - 1, col - 1 }
+    end
+  end
+  if #spots == 0 then
+    return stop_spin()
+  end
+  local function turn()
+    local buf = view.buf
+    if not (buf and api.nvim_buf_is_valid(buf) and is_open()) then
+      return stop_spin()
+    end
+    api.nvim_buf_clear_namespace(buf, spin_ns, 0, -1)
+    for _, at in ipairs(spots) do
+      pcall(api.nvim_buf_set_extmark, buf, spin_ns, at[1], at[2], {
+        virt_text = { { M.SPIN[frame], "DevCheckRunning" } },
+        virt_text_pos = "overlay",
+      })
+    end
+    frame = frame % #M.SPIN + 1
+  end
+  if spinner then
+    spinner:stop()
+  else
+    spinner = assert(vim.uv.new_timer())
+  end
+  turn()
+  spinner:start(M.SPIN_EVERY, M.SPIN_EVERY, vim.schedule_wrap(turn))
+end
+
 local function draw(focus)
   local buf = view.buf
   view.home = home()
@@ -500,6 +557,7 @@ local function draw(focus)
   for _, h in ipairs(hls) do
     api.nvim_buf_set_extmark(buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
   end
+  spin(lines)
   -- The cursor follows the walk, unless the user is in the tree.
   if n ~= view.n or focus then
     view.n = n
@@ -960,6 +1018,26 @@ function open(focus)
   vim.w[win].dev_tree = true
   panel.own(win)
   view.win = win
+  -- Back in the editor, often from GitHub: what the tree shows of it is asked again, quietly.
+  api.nvim_create_autocmd("FocusGained", {
+    group = api.nvim_create_augroup("dev.tree.focus", { clear = true }),
+    callback = function()
+      local now = vim.uv.now()
+      if not is_open() or (focused and now - focused < M.FOCUS) then
+        return
+      end
+      focused = now
+      local seen, checks = {}, require("dev.pr.checks")
+      for _, r in ipairs(view.rows or {}) do
+        local node = r.node
+        if node and node.source == "pr" and node.link.pr and not seen[node.key] then
+          seen[node.key] = true
+          checks.fetch(node)
+        end
+      end
+      require("dev.pr.context").fetch_prs(true)
+    end,
+  })
   api.nvim_create_autocmd("WinClosed", {
     pattern = tostring(win),
     once = true,
