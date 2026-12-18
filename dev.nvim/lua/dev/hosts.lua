@@ -192,9 +192,9 @@ function M.show(g, what)
       pcall(vim.fn.setreg, "+", command)
       close()
       require("dev.pr.util").notify("copied: " .. command)
-    end, { buffer = buf, nowait = true, desc = "dev: copy the command" })
+    end, { buf = buf, nowait = true, desc = "dev: copy the command" })
     for _, lhs in ipairs({ "q", "<Esc>" }) do
-      vim.keymap.set("n", lhs, close, { buffer = buf, nowait = true, desc = "dev: close" })
+      vim.keymap.set("n", lhs, close, { buf = buf, nowait = true, desc = "dev: close" })
     end
     require("dev.pr.util").transient(win, close)
   end)
