@@ -190,6 +190,9 @@ fn a_session_not_started_has_the_options_its_agent_listed_elsewhere() {
     let mut client = fixture.client();
     create(&mut client, root, json!({ "mode": "blank", "name": "oak" }));
     let params = json!({ "root": root, "session": "oak" });
+    // It starts with the agent of the workspace's conversation.
+    let listed = sessions(&mut client, root);
+    assert_eq!(session(&listed, "oak")["agent"], "custom");
     let subscribed = client.call("dev/subscribe", params.clone());
     let config = match &subscribed["session"]["config"] {
         Value::Null => subscribed["config"].clone(),
@@ -238,18 +241,11 @@ fn a_session_not_started_has_the_options_its_agent_listed_elsewhere() {
     };
     assert_eq!(config[0]["value"], "opus", "{subscribed}");
 
-    // They are those of the agent the client says its first prompt goes to: one that listed
-    // none anywhere has none to show, and an agent the daemon does not know is not heard.
-    create(&mut client, root, json!({ "mode": "blank", "name": "elm" }));
+    // Where no agent ran yet, they are those of the agent the client says its first prompt
+    // goes to: one that listed none anywhere has none to show, and an agent the daemon does
+    // not know is not heard.
     let config_of = |client: &mut Client, agent: &str| {
-        let subscribed = client.call(
-            "dev/subscribe",
-            json!({ "root": root, "session": "elm", "agent": agent }),
-        );
-        match &subscribed["session"]["config"] {
-            Value::Null => subscribed["config"].clone(),
-            config => config.clone(),
-        }
+        client.call("dev/subscribe", json!({ "root": other, "agent": agent }))["config"].clone()
     };
     assert_eq!(config_of(&mut client, "nope")[0]["id"], "model");
     assert_eq!(config_of(&mut client, "opencode"), Value::Null);

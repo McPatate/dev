@@ -159,8 +159,13 @@ pub async fn create(daemon: &Daemon, root: &Arc<Root>, create: Create) -> Result
             if create.source.is_some() {
                 return Err(RpcError::invalid_params("a blank session has no source"));
             }
+            // Without one asked for, the agent of the workspace's conversation, as its
+            // preferences are: a session made beside it goes on with what is in use there.
+            let agent = create
+                .agent
+                .or_else(|| root.main().state().agent().map(str::to_owned));
             let saved = Saved {
-                agent: create.agent,
+                agent,
                 origin: Some(json!({ "how": "blank" })),
                 preferences: root.main().state().saved.preferences.clone(),
                 ..Saved::default()
