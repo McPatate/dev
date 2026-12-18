@@ -480,6 +480,37 @@ end
 
 local unsaved
 
+--- How long the PRs rewritten on GitHub are gathered before they are said, in one message: a
+--- stack rebased there rewrites each of its PRs at once.
+M.REWRITTEN_WITHIN = 1000
+local rewrites, rewrites_due = {}, false
+
+--- Says that the PR `label` was rewritten on GitHub, with the others rewritten with it.
+local function rewritten(label)
+  if not vim.tbl_contains(rewrites, label) then
+    rewrites[#rewrites + 1] = label
+  end
+  if rewrites_due then
+    return
+  end
+  rewrites_due = true
+  vim.defer_fn(function()
+    local labels = rewrites
+    rewrites, rewrites_due = {}, false
+    table.sort(labels)
+    -- The repository is named once when it is the same.
+    local repo = labels[1]:match("^(.-)#")
+    for i = 2, #labels do
+      if repo and labels[i]:sub(1, #repo + 1) == repo .. "#" then
+        labels[i] = labels[i]:sub(#repo + 1)
+      end
+    end
+    local text = #labels == 1 and ("%s rewritten on GitHub · P takes it"):format(labels[1])
+      or ("%d PRs rewritten on GitHub (%s) · P on each takes it"):format(#labels, table.concat(labels, ", "))
+    util.notify(text, WARN)
+  end, M.REWRITTEN_WITHIN)
+end
+
 --- Takes the new commits of the PR checked out at `root` when they only add to the tree's and
 --- nothing here is in their way: no unsaved buffer of the tree, no agent at work in it and,
 --- which the daemon looks at, no uncommitted change nor commit of the tree's own. Else `told()`,
@@ -501,7 +532,7 @@ local function follow(root, label, told)
     local state = not err and res and val(res.state)
     checks.again(root)
     if state == "rewritten" then
-      return util.notify(("%s rewritten on GitHub · P takes it"):format(label), WARN)
+      return rewritten(label)
     end
     if state == "forwarded" then
       local n = val(res.commits) or 0
