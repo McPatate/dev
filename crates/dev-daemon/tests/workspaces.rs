@@ -500,6 +500,45 @@ fn an_adopted_folder_keeps_its_conversation_and_the_old_wire() {
 }
 
 #[test]
+fn a_turn_at_work_in_one_tree_keeps_that_tree_alone() {
+    let fixture = Fixture::with_agent("ws-at-work", " --dirs --resume");
+    let mut client = fixture.client();
+    let created = client.call("dev/workspace/create", json!({ "name": "w" }));
+    let home = PathBuf::from(created["home"].as_str().unwrap());
+    let alpha = clone_at(&home, "alpha");
+    let beta = clone_at(&home, "beta");
+    // Their one commit is on their remote: nothing of theirs is lost with them.
+    for tree in [&alpha, &beta] {
+        git(tree, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+    client.call("dev/workspace/refresh", json!({ "workspace": "w" }));
+    // The agent writes a file of alpha as it was, then waits: alpha has nothing to lose.
+    let note = format!("[edit {}] alpha\\n\n[ask]", alpha.join("README").display());
+    let send = client.send(
+        "dev/send",
+        json!({ "root": home, "raw": true, "note": note }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    let ask = client.permission();
+
+    client.call("dev/workspace/removeTree", json!({ "path": beta }));
+    assert_eq!(
+        tree_paths(&listed(&mut client, &home)),
+        [alpha.to_str().unwrap()]
+    );
+    let refused = client.call_raw("dev/workspace/removeTree", json!({ "path": alpha }));
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("an agent turn is at work in it"),
+        "{message}"
+    );
+
+    client.allow(&ask);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+}
+
+#[test]
 fn trees_carry_a_github_repo_only_when_their_remote_is_on_github() {
     let mut fixture = Fixture::new("ws-remotes");
     let mut watcher = fixture.client();

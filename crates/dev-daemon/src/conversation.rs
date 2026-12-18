@@ -2187,6 +2187,11 @@ impl ConversationState {
         self.busy
     }
 
+    /// The tree its agent acted in last, in a workspace of several.
+    pub fn at(&self) -> Option<&Path> {
+        self.at.as_deref()
+    }
+
     /// Whether it has an agent, a turn, a waiting send or a retained event.
     pub fn active(&self) -> bool {
         self.agent().is_some() || self.busy || !self.queue.is_empty() || !self.log.is_empty()

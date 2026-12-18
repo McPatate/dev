@@ -315,6 +315,23 @@ impl Root {
             .collect()
     }
 
+    /// Whether an agent turn that may change the tree `tree` is at work
+    /// there: in a workspace of several trees, the one its session acted in
+    /// last. A turn at work in another tree does not keep this one.
+    pub fn at_work_in(&self, tree: &Path) -> bool {
+        let layout = self.layout();
+        let several = layout.trees.len() > 1;
+        let conversations = self.conversations();
+        conversations
+            .iter()
+            .filter(|conversation| layout.records(tree, &conversation.id()))
+            .any(|conversation| {
+                let state = conversation.state();
+                state.running.is_some()
+                    && (!several || state.at().is_some_and(|at| at.starts_with(tree)))
+            })
+    }
+
     /// Whether a turn runs in one of its sessions.
     pub fn busy(&self) -> bool {
         let conversations = self.conversations();

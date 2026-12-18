@@ -173,6 +173,14 @@ impl Daemon {
         root.map(|root| root.running_for(path)).unwrap_or_default()
     }
 
+    /// Whether an agent turn is at work in the tree at `path`: see
+    /// [`Root::at_work_in`].
+    pub fn at_work_in(&self, path: &Path) -> bool {
+        let home = self.home(path);
+        let root = lock(&self.roots).get(&home).cloned();
+        root.is_some_and(|root| root.at_work_in(path))
+    }
+
     /// The conversations of the workspace whose home is `home`, if loaded.
     pub fn loaded(&self, home: &Path) -> Option<Arc<Root>> {
         lock(&self.roots).get(home).cloned()
@@ -268,14 +276,19 @@ impl Daemon {
         store::dirs_under(&self.sessions, dir)
     }
 
-    /// A root at or under `dir`, or with a tree there, where a turn runs, if any.
+    /// A root at or under `dir` where a turn runs, or one with a tree there
+    /// that a turn is at work in (see [`Root::at_work_in`]), if any.
     pub fn running_under(&self, dir: &Path) -> Option<PathBuf> {
         self.roots()
             .into_iter()
             .find(|root| {
-                let there = root.path.starts_with(dir)
-                    || root.layout().trees.iter().any(|tree| tree.starts_with(dir));
-                there && root.busy()
+                if root.path.starts_with(dir) {
+                    return root.busy();
+                }
+                let trees = root.layout().trees;
+                trees
+                    .iter()
+                    .any(|tree| tree.starts_with(dir) && root.at_work_in(tree))
             })
             .map(|root| root.path.clone())
     }

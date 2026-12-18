@@ -547,8 +547,8 @@ pub async fn unsafe_to_remove(daemon: &Daemon, path: &Path) -> Option<String> {
         }
         Err(error) => return Some(format!("{error:#}")),
     }
-    if !daemon.running_in(path).is_empty() {
-        return Some("an agent turn is running in its workspace".to_owned());
+    if daemon.at_work_in(path) {
+        return Some("an agent turn is at work in it".to_owned());
     }
     contexts::held(daemon, path)
 }
