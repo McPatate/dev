@@ -746,8 +746,8 @@ local function enter()
   view.open[key] = not now
   if not now then
     review.expand(r.node)
-    -- A PR merged elsewhere leaves its worktree behind: asked about where it is opened.
-    if r.node.source == "pr" and r.node.link.state == "MERGED" then
+    -- A PR merged or closed elsewhere leaves its worktree behind: asked about where it is opened.
+    if r.node.source == "pr" and (r.node.link.state == "MERGED" or r.node.link.state == "CLOSED") then
       require("dev.pr.checks").offer_cleanup(r.node.home)
     end
   end
@@ -883,6 +883,18 @@ local function buffer()
     end
     require("dev.workspace").rebase(tree)
   end, "rebase the tree on the line onto the branch it was cut from on another host")
+  map("n", "D", function()
+    local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
+    local node = row and row.node
+    local w = node and require("dev.workspace").get(node.home)
+    if not (w and node.tree and node.root == node.tree.path) then
+      return require("dev.pr.util").notify("D deletes a worktree: put the cursor on the line of one")
+    end
+    if node.tree.path == node.home then
+      return require("dev.pr.util").notify("this is the workspace's own folder: nothing to delete here")
+    end
+    require("dev.pr.picker").remove_tree(w, node.tree)
+  end, "delete the worktree of the line from the workspace and from disk, once confirmed")
   map("n", "gx", function()
     local row = view.rows and view.rows[api.nvim_win_get_cursor(0)[1]]
     local url = row and row.check and row.check.url

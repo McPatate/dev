@@ -107,24 +107,36 @@ local function standing(dir)
 end
 
 --- The trees `left` are no longer of a workspace. Of those whose directory is gone, the files
---- open without a change close; and no working directory of the editor stays in a directory
+--- open without a change close, as do those under the directories `within` (the workspaces'
+--- homes, the review checkouts) whose own directory is gone; and no working directory of the editor stays in a directory
 --- that is gone, whoever removed it: each moves to the nearest one above that exists, which for
 --- a tree dev made is its workspace's.
-function M.settle(left)
+function M.settle(left, within)
   require("dev.review").trees_left(left)
   local gone = vim.tbl_filter(function(dir)
     return not vim.uv.fs_stat(dir)
   end, left)
-  if #gone > 0 then
-    for _, buf in ipairs(api.nvim_list_bufs()) do
-      if conn.is_file_buf(buf) and not vim.bo[buf].modified then
-        local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
-        for _, dir in ipairs(gone) do
-          if conn.under(dir, name) then
-            pcall(api.nvim_buf_delete, buf, {})
-            break
-          end
-        end
+  local function under(dirs, name)
+    return vim.iter(dirs):any(function(dir)
+      return conn.under(dir, name)
+    end)
+  end
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if
+      conn.is_file_buf(buf)
+      and not vim.bo[buf].modified
+      and not require("dev.files").is(api.nvim_buf_get_name(buf))
+    then
+      local name = vim.fs.normalize(api.nvim_buf_get_name(buf))
+      -- Also what went without the workspaces saying so: a review checkout, a tree deleted by
+      -- hand or by an agent. A file being made in a directory that is not there yet is told
+      -- apart: its buffer is loaded and empty.
+      local made = api.nvim_buf_is_loaded(buf)
+        and api.nvim_buf_line_count(buf) == 1
+        and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+      local orphan = within and not made and under(within, name) and not vim.uv.fs_stat(vim.fs.dirname(name))
+      if under(gone, name) or orphan then
+        pcall(api.nvim_buf_delete, buf, {})
       end
     end
   end

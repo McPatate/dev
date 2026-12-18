@@ -2169,7 +2169,7 @@ test("the worktrees of merged PRs are offered for deletion together, and not aga
       { path = h, stack = {} },
       tree("one", 71, "MERGED"),
       tree("two", 72, "OPEN"),
-      tree("three", 73, "MERGED"),
+      tree("three", 73, "CLOSED"),
       tree("linked", 74, "MERGED", { linked = true }),
     },
   }
@@ -2184,7 +2184,10 @@ test("the worktrees of merged PRs are offered for deletion together, and not aga
     local q = last_asked("dev.tree.delete")
     return q and q.prompt:find("#71", 1, true) ~= nil
   end, "asked")
-  eq("dev: PRs #71, #73 are merged. Delete their worktrees (one, three)?", last_asked("dev.tree.delete").prompt)
+  eq(
+    "dev: PRs #71, #73 are merged or closed. Delete their worktrees (one, three)?",
+    last_asked("dev.tree.delete").prompt
+  )
   eq({ "delete worktrees", "keep" }, last_asked("dev.tree.delete").items)
   vim.wait(50)
   eq(0, #removed(), "kept: no answer")
@@ -2202,6 +2205,15 @@ test("the worktrees of merged PRs are offered for deletion together, and not aga
   end, "deleted once confirmed")
   eq(h .. "/two", removed()[1].path)
   ok(last_asked("dev.tree.delete").prompt:find("^dev: PR #72 is merged%. Delete its worktree "), "the one")
+  -- Any worktree goes when asked for, as `D` on its line in the review tree does.
+  answers["dev.confirm"] = { "remove" }
+  require("dev.pr.picker").remove_tree(entry, entry.trees[2])
+  wait(function()
+    return vim.iter(removed()):any(function(p)
+      return p.path == h .. "/one"
+    end)
+  end, "removed once confirmed")
+  ok(last_asked("dev.confirm").prompt:find("^dev: remove the tree .*one from cleanup%?"), "the question")
   ws.changed({ workspaces = before })
 end)
 
@@ -2228,6 +2240,16 @@ test("a tree that is gone takes its unchanged buffers with it and the editor out
     vim.bo[buf].buflisted = true
   end
   api.nvim_buf_set_lines(b, 0, -1, false, { "typed" })
+  -- A directory of the workspace that is no tree of it, as a checkout made for a review.
+  local aside = h .. "/aside"
+  vim.fn.mkdir(aside, "p")
+  vim.fn.writefile({ "x" }, aside .. "/c.txt")
+  local c = vim.fn.bufadd(aside .. "/c.txt")
+  vim.fn.bufload(c)
+  -- A file being made in a directory that is not there yet is no such file.
+  local fresh = vim.fn.bufadd(kept .. "/new/d.txt")
+  vim.fn.bufload(fresh)
+  vim.fn.delete(aside, "rf")
   api.nvim_set_current_dir(gone)
   vim.fn.delete(gone, "rf")
   entry.trees = { tree(kept) }
@@ -2237,6 +2259,9 @@ test("a tree that is gone takes its unchanged buffers with it and the editor out
   ok(not api.nvim_buf_is_valid(a), "the unchanged file of the tree is closed")
   ok(api.nvim_buf_is_valid(b), "what was typed is kept")
   ok(api.nvim_buf_is_valid(k), "another tree's file stays")
+  ok(not api.nvim_buf_is_valid(c) or not vim.bo[c].buflisted, "a file whose directory went with no tree closes too")
+  ok(api.nvim_buf_is_valid(fresh), "a file being made stays")
+  api.nvim_buf_delete(fresh, { force = true })
   api.nvim_buf_delete(b, { force = true })
   api.nvim_buf_delete(k, { force = true })
   api.nvim_set_current_dir(was)

@@ -618,6 +618,7 @@ local function delete(w)
   end)
 end
 
+--- Removes the tree `t` from the workspace `w` once confirmed: from disk too when dev made it.
 local function remove_tree(w, t)
   -- A clone linked where it was stays on disk: only the link goes.
   local question = t.linked
@@ -633,12 +634,21 @@ local function remove_tree(w, t)
   end
   util.confirm(question, "remove", function()
     forcing("dev/workspace/removeTree", { path = t.path }, util.tilde(t.path), "its work", function()
-      leave({ t.path })
+      -- The editor stays in the workspace when it was in the tree.
+      local here = context.here()
+      if (here == t.path or conn.under(t.path, here)) and w.home ~= t.path and vim.uv.fs_stat(w.home) then
+        context.switch(w.home, here)
+      else
+        leave({ t.path })
+      end
+      context.settle({ t.path })
       util.notify(("%s the tree %s from %s"):format(t.linked and "unlinked" or "removed", util.tilde(t.path), w.name))
       ws().load()
     end)
   end)
 end
+
+M.remove_tree = remove_tree
 
 --- Asks which workspace to change, then what to do with it: rename, delete, remove a tree.
 function M.manage()

@@ -140,8 +140,15 @@ local function take_all(entries)
       gone[t.path] = nil
     end
   end
+  local within = vim.tbl_keys(checkouts)
+  for _, w in ipairs(list or {}) do
+    within[#within + 1] = w.home
+  end
+  for _, w in ipairs(out) do
+    within[#within + 1] = w.home
+  end
   list, by_home = out, fresh
-  require("dev.pr.context").settle(vim.tbl_keys(gone))
+  require("dev.pr.context").settle(vim.tbl_keys(gone), within)
   -- The review checkouts made before this editor started.
   for _, w in ipairs(out) do
     for _, t in ipairs(w.trees) do

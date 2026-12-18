@@ -322,15 +322,24 @@ local function offer(nodes)
   local util = require("dev.pr.util")
   local one = #nodes == 1
   local yes = one and "delete worktree" or "delete worktrees"
+  -- Closed without a merge, what it had is on GitHub still, as its branch.
+  local closed = vim.iter(nodes):any(function(n)
+    return n.link.state == "CLOSED"
+  end)
+  local merged = vim.iter(nodes):any(function(n)
+    return n.link.state ~= "CLOSED"
+  end)
+  local over = closed and merged and "merged or closed" or closed and "closed" or "merged"
   local question = one
-      and ("dev: PR #%d is merged. Delete its worktree %s?"):format(nodes[1].link.pr, util.tilde(nodes[1].tree.path))
-    or ("dev: PRs %s are merged. Delete their worktrees (%s)?"):format(
+      and ("dev: PR #%d is %s. Delete its worktree %s?"):format(nodes[1].link.pr, over, util.tilde(nodes[1].tree.path))
+    or ("dev: PRs %s are %s. Delete their worktrees (%s)?"):format(
       table.concat(
         vim.tbl_map(function(n)
           return "#" .. n.link.pr
         end, nodes),
         ", "
       ),
+      over,
       table.concat(
         vim.tbl_map(function(n)
           return vim.fs.basename(n.tree.path)
@@ -354,6 +363,7 @@ local function offer(nodes)
           notify(err.message or vim.inspect(err), vim.log.levels.WARN)
         else
           gone[#gone + 1] = util.tilde(path)
+          context.settle({ path })
           -- The editor does not stay in a directory that is gone.
           local here = context.here()
           if here == path or conn.under(path, here) then
@@ -375,7 +385,7 @@ function M.offer_removal(node)
   offer(removable(node) and { node } or {})
 end
 
---- Offers to delete the worktrees of the workspace at `home` whose PR is merged, `also` that of
+--- Offers to delete the worktrees of the workspace at `home` whose PR is merged or closed, `also` that of
 --- the PR of the node `also`, merged a moment ago; but those the user chose to keep.
 function M.offer_cleanup(home, also)
   local nodes, seen = {}, {}
@@ -390,7 +400,7 @@ function M.offer_cleanup(home, also)
     take(also)
   end
   for _, node in ipairs(require("dev.review").nodes(home)) do
-    if node.source == "pr" and node.link.pr and node.link.state == "MERGED" then
+    if node.source == "pr" and node.link.pr and (node.link.state == "MERGED" or node.link.state == "CLOSED") then
       take(node)
     end
   end
