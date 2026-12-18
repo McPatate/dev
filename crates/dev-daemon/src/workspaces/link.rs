@@ -329,6 +329,16 @@ impl Ground<'_> {
             .is_none_or(|count| count.trim() != "0")
     }
 
+    /// Whether `branch`, checked out nowhere, belongs to this tree: it builds
+    /// on a link of `stack`, or what is checked out here builds on it.
+    async fn of_this_tree(&self, stack: &[Link], branch: &str) -> bool {
+        below(self.path, stack, branch).await.is_some()
+            || Repo::at(self.path)
+                .git(&["merge-base", "--is-ancestor", branch, "HEAD"], &[])
+                .await
+                .is_ok()
+    }
+
     /// Where `branch` stands against `stack`: on its topmost link it builds on,
     /// else on the default branch if it shares its history; `checked_out`
     /// makes it work even when it is related to neither.
@@ -440,7 +450,9 @@ struct Seen {
 }
 
 /// Looks at the tree `tree` again: its remote, and its branches made since.
-async fn look(tree: &TreeMeta) -> Seen {
+/// `shared` are the branches several trees of the workspace took as theirs
+/// before they were told apart: this one drops those that are not.
+async fn look(tree: &TreeMeta, shared: &[String]) -> Seen {
     let path = &tree.path;
     let context = contexts::of(path).filter(|c| &c.path == path);
     let found = remote(path).await;
@@ -457,6 +469,25 @@ async fn look(tree: &TreeMeta) -> Seen {
         .filter(|link| mine && link.pr.is_none() && Some(link.branch.as_str()) == ground.default)
         .map(|link| link.branch.clone())
         .collect();
+    let mut dropped = dropped;
+    let head = current(path).await;
+    for link in &tree.stack {
+        let theirs = link.auto
+            && link.pr.is_none()
+            && shared.contains(&link.branch)
+            && head.as_ref() != Some(&link.branch);
+        if theirs {
+            let rest: Vec<Link> = tree
+                .stack
+                .iter()
+                .filter(|other| !shared.contains(&other.branch))
+                .cloned()
+                .collect();
+            if !ground.of_this_tree(&rest, &link.branch).await {
+                dropped.push(link.branch.clone());
+            }
+        }
+    }
     let stack: Vec<Link> = tree
         .stack
         .iter()
@@ -464,17 +495,26 @@ async fn look(tree: &TreeMeta) -> Seen {
         .cloned()
         .collect();
     let all = branches(path).await;
-    let fresh: Vec<&String> = all.iter().filter(|b| !tree.known.contains(b)).collect();
+    // The branch checked out is looked at even when known: one left aside as
+    // another tree's may be checked out here since.
+    let fresh: Vec<&String> = all
+        .iter()
+        .filter(|b| !tree.known.contains(b) || head.as_ref() == Some(*b))
+        .collect();
     let mut joined = Vec::new();
     let mut pending = Vec::new();
     if !fresh.is_empty() {
-        let head = current(path).await;
         let elsewhere = checked_out_elsewhere(path).await;
         for branch in fresh {
             if stack.iter().any(|link| &link.branch == branch) || elsewhere.contains(branch) {
                 continue;
             }
             let checked_out = head.as_ref() == Some(branch);
+            // The trees of a workspace share their repository's branches: one
+            // made from another tree, or fetched there, is not this tree's.
+            if !checked_out && !ground.of_this_tree(&stack, branch).await {
+                continue;
+            }
             match ground.standing(&stack, branch, checked_out).await {
                 Standing::Work(base) => joined.push(Link::branch(branch, base, true)),
                 Standing::Empty => pending.push(branch.clone()),
@@ -511,9 +551,27 @@ pub async fn link(daemon: &Daemon, home: &Path) -> bool {
             }
         }
     }
+    let loose = |tree: &TreeMeta| -> Vec<String> {
+        let links = tree.stack.iter();
+        links
+            .filter(|link| link.auto && link.pr.is_none())
+            .map(|link| link.branch.clone())
+            .collect()
+    };
+    let mut shared: Vec<String> = Vec::new();
+    for (index, tree) in workspace.trees.iter().enumerate() {
+        for branch in loose(tree) {
+            let again = workspace.trees[index + 1..]
+                .iter()
+                .any(|other| other.repo == tree.repo && loose(other).contains(&branch));
+            if again && !shared.contains(&branch) {
+                shared.push(branch);
+            }
+        }
+    }
     let mut seen = Vec::new();
     for tree in workspace.trees.iter().filter(|tree| tree.path.is_dir()) {
-        seen.push(look(tree).await);
+        seen.push(look(tree, &shared).await);
     }
     let mut linked = !found.is_empty();
     daemon.workspaces.update(|list| {

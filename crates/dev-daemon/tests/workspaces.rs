@@ -311,6 +311,10 @@ fn a_tree_added_later_moves_no_running_agent_and_new_branches_join_stacks() {
         &alpha,
         &["commit", "-q", "--allow-empty", "-m", "unrelated"],
     );
+    // Nor one with work of its own that nothing here builds on: fetched to
+    // look at, or another tree's.
+    git(&alpha, &["checkout", "-q", "-f", "-b", "fetched", "main"]);
+    git(&alpha, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
     git(&alpha, &["checkout", "-q", "-f", "feat"]);
     let (_, _) = client.turn(json!({ "root": root, "raw": true, "note": "branch" }));
     let workspace = listed(&mut client, &home);
