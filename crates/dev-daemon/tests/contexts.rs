@@ -2589,6 +2589,20 @@ fn the_files_viewed_follow_github_s_ticks_and_set_them() {
     client.call("dev/pr/approve", json!({ "root": root, "all": true }));
     wait_for(&hub, "markFileAsViewed", 1);
     assert_eq!(ticks(&hub, "unmarkFileAsViewed"), 1);
+
+    // Changed and pushed since it was viewed here, it is not viewed for a tick
+    // GitHub has not dropped yet: the tick goes.
+    std::fs::write(one.join(&file), "changed since it was viewed\n").unwrap();
+    hub.commit(&one, "Me", "changed since");
+    let head = hub.git(&one, &["rev-parse", "HEAD"]);
+    hub.answer("viewed-files", &github("VIEWED", &head));
+    let stale = client.call("dev/pr/viewed", json!({ "root": root }));
+    assert_eq!(
+        stale,
+        json!({ "synced": true, "marked": 0, "unmarked": 1, "pulled": 0 })
+    );
+    let review = client.call("dev/pr/review", json!({ "root": root }));
+    assert!(!review["viewed"].as_array().unwrap().contains(&json!(file)));
 }
 
 #[test]

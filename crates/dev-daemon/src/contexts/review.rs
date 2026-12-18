@@ -571,8 +571,9 @@ async fn tick(gh: Gh<'_>, id: &str, mark: &[String], unmark: &[String]) -> Resul
 
 /// `dev/pr/viewed`: brings the viewed state of the PR at `root` and the ticks
 /// of its files on GitHub together. A file is ticked there once all of it is
-/// viewed here. With `pull`, what is ticked there is viewed here too, and what
-/// is viewed here is ticked there; else `files` (all of them when `None`) are
+/// viewed here. With `pull`, what is ticked there is viewed here too, unless
+/// it was viewed here before it changed, which unticks it there, and what is
+/// viewed here is ticked there; else `files` (all of them when `None`) are
 /// ticked or unticked as they are here. Nothing when the checkout is not at
 /// the head GitHub has: the two would not speak of the same files.
 pub async fn sync(
@@ -608,6 +609,14 @@ pub async fn sync(
             .map(|path| format!("{}{path}", repo.prefix()))
             .collect()
     });
+    // The files viewed here at an earlier content: what changed in them since
+    // was not seen, whatever GitHub's tick says, which it drops only some
+    // seconds after a push.
+    let seen_before: HashSet<String> = raw(repo, &base, &tree)
+        .await?
+        .into_iter()
+        .map(|edit| edit.path)
+        .collect();
     let (mut mark, mut unmark, mut pulled) = (Vec::new(), Vec::new(), Vec::new());
     for edit in changed {
         let Some(&there) = ticked.get(&edit.path) else {
@@ -622,7 +631,7 @@ pub async fn sync(
         }
         match (viewed_here, there) {
             (true, false) => mark.push(edit.path),
-            (false, true) if pull => pulled.push(edit),
+            (false, true) if pull && !seen_before.contains(&edit.path) => pulled.push(edit),
             (false, true) => unmark.push(edit.path),
             _ => {}
         }
