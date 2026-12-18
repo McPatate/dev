@@ -924,8 +924,20 @@ fn tell(
     }
     for tree in &layout.trees {
         note.push_str(&format!("- {}", tree.display()));
-        if let Some(repo) = named.as_ref().and_then(|w| w.tree(tree)?.repo.clone()) {
+        let meta = named.as_ref().and_then(|w| w.tree(tree));
+        if let Some(repo) = meta.and_then(|meta| meta.repo.clone()) {
             note.push_str(&format!(" ({repo})"));
+        }
+        let held: Vec<String> = meta
+            .into_iter()
+            .flat_map(|meta| meta.stack.iter())
+            .map(|link| match link.pr {
+                Some(number) => format!("{} (PR #{number})", link.branch),
+                None => link.branch.clone(),
+            })
+            .collect();
+        if !held.is_empty() {
+            note.push_str(&format!("; holds {}", held.join(", ")));
         }
         let files: Vec<String> = INSTRUCTIONS_FILES
             .iter()
@@ -952,7 +964,7 @@ fn tell(
         ));
     }
     note.push_str(&format!(
-        "Before working in a tree, read its instructions. A repository you clone for this work goes in {}.\n</workspace>",
+        "Before working in a tree, read its instructions. The trees of one repository share its branches, and the user sees each tree's in their review: make no local branch that is not work of yours for a tree (to read a pull request that has no tree, fetch its head and use FETCH_HEAD). A repository you clone for this work goes in {}.\n</workspace>",
         layout.home.display()
     ));
     (format!("{note}\n\n{prompt}"), Some(layout.trees))
