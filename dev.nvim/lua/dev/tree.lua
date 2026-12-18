@@ -468,7 +468,7 @@ end
 --- is in the tree.
 --- The running mark of the checks turns while the tree shows one: its frames, how long each
 --- stays in ms, and the timer that draws them over the mark, which stops with the last one.
-M.SPIN, M.SPIN_EVERY = { "◜", "◝", "◞", "◟" }, 120
+M.SPIN, M.SPIN_EVERY = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, 80
 local spin_ns = api.nvim_create_namespace("dev.tree.spin")
 local spinner, frame = nil, 1
 
