@@ -662,6 +662,9 @@ test("dots on the lines with threads and pending comments, the old side mapped",
   -- The review tree counts them: on the PR's line, and on each file's once listed.
   eq({ open = 3, pending = 1, by_path = { ["src/a.lua"] = { open = 3, pending = 1 } } }, threads.counts(ctx12))
   local tree = require("dev.tree")
+  -- The fake has no GitHub diff for the PR: its files were asked for and refused before. The
+  -- context changing, they are asked for again, and the tree is not left waiting for them.
+  require("dev.review").context_changed(ctx12)
   tree.open()
   local tbuf = vim.fn.bufnr("dev://review-tree")
   wait(function()
@@ -2316,7 +2319,13 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   wait(function()
     return #shown() >= 4
   end, "the reviews: " .. vim.inspect(shown()))
-  ok(shown()[1]:match("^ ▸ widget · %d files? left$"), "tree A's changes: " .. shown()[1])
+  -- Tree A has a file left and tree B none: its review is the one in use, shown open. Closed
+  -- here, each review is one line.
+  ok(shown()[1]:match("^ ▾ ● widget · %d files? left$"), "tree A's changes, in use: " .. shown()[1])
+  api.nvim_set_current_win(vim.fn.win_findbuf(buf)[1])
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  ok(shown()[1]:match("^ ▸ ● widget · %d files? left$"), "closed: " .. shown()[1])
   ok(shown()[2]:find("^ ▸ #12 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its checks: " .. shown()[2])
   eq(" ▸ #40 draft · not checked out", shown()[3], "the PR above it")
   ok(shown()[4]:find("gadget", 1, true), "tree B: " .. shown()[4])
@@ -2345,7 +2354,8 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
     assert(ok_, { msg = ("timed out waiting for %s: %s"):format(what, vim.inspect(shown())) })
   end
   wait_shown("the stack's line, its tree under it", function(l)
-    return l[1] == " ⧉ stack #38 · 1 of 5 here" and (l[2] or ""):match("^   ▸ widget · %d files? left$") ~= nil
+    return l[1] == " ⧉ stack #38 · 1 of 5 here"
+      and (l[2] or ""):match("^   ▸ ● widget · %d files? left$") ~= nil
   end)
   ok(shown()[3]:find("^   ▸ #12 ⧉ 2/5 ✗ 1 ◌ 1 .+ merge$"), "its PR, with its place: " .. shown()[3])
   ok(shown()[5]:find("^ ▸ .*gadget"), "tree B, of no stack, stays out: " .. shown()[5])
@@ -2390,7 +2400,7 @@ test("the review tree lists every review of the workspace; a PR's files are fetc
   assert(dev:request_sync("test/stack", { none = true }, 2000))
   require("dev.pr.checks").fetch(pr12)
   wait_shown("as it was without the stack", function(l)
-    return l[1]:match("^ ▸ widget") ~= nil and (l[2] or ""):find("#12", 1, true) ~= nil
+    return l[1]:match("^ ▸ ● widget") ~= nil and (l[2] or ""):find("#12", 1, true) ~= nil
   end)
   local function pr_reviews(root)
     return #vim.tbl_filter(function(p)
@@ -2474,7 +2484,7 @@ test("<C-r> in the review tree asks GitHub again, and not at every press", funct
   tree.RELOAD = 0
   press()
   wait(function()
-    return first():match("^ ▸ widget") ~= nil
+    return first():match("^ ▸ ● widget") ~= nil
   end, "asked again once the while has passed: " .. first())
   tree.RELOAD = every
   tree.close()
@@ -2483,8 +2493,11 @@ end)
 test("the session at work in a tree is named on the tree's line, lit while it works", function()
   local tree = require("dev.tree")
   eq({}, tree.sessions_at(home), "nobody yet")
+  -- With what waits for review in the workspace, as its list has it.
   local function roots(state, at)
-    daemon_says("dev/roots", { roots = { { root = home, state = state, turns = 1, queued = 0, tree = at } } })
+    local entry = { root = home, state = state, turns = 1, queued = 0, tree = at, review = 2, review_files = 1 }
+    entry.trees = { { path = tree_a, review = 2, review_files = 1 } }
+    daemon_says("dev/roots", { roots = { entry } })
   end
   roots("working", tree_b)
   wait(function()
@@ -2505,10 +2518,10 @@ test("the session at work in a tree is named on the tree's line, lit while it wo
   roots("idle", tree_a)
   wait(function()
     local l = lines_with("✎ main")[1]
-    return l and l:find("#12", 1, true) ~= nil
-  end, "it follows the agent, to the line of the PR that stands for the widget tree")
+    return l and l:find("widget", 1, true) ~= nil
+  end, "it follows the agent, to the first line of the widget tree")
   eq(false, tree.sessions_at(home)[tree_a][1].working, "dimmed once idle")
-  daemon_says("dev/roots", { roots = {} })
+  roots("idle", nil)
   wait(function()
     return #lines_with("✎") == 0
   end, "gone with the session")
@@ -2726,6 +2739,13 @@ test("dev/roots carries the counts of each tree: the workspace list is not asked
   end, "absent: nothing to review")
   vim.wait(100)
   eq(before, #received_any("dev/workspaces"), "no new dev/workspaces")
+  -- As the list of the workspaces has them, for what comes after.
+  local entry = { root = home, state = "idle", turns = 0, queued = 0, review = 2, review_files = 1 }
+  entry.trees = { { path = tree_a, review = 2, review_files = 1 } }
+  daemon_says("dev/roots", { roots = { entry } })
+  wait(function()
+    return ws.tree_review(tree_a) == 2
+  end, "the counts of the list again")
 end)
 
 test("over ssh, a link of the web is opened through the daemon; anything else as before", function()
@@ -2734,6 +2754,9 @@ test("over ssh, a link of the web is opened through the daemon; anything else as
   vim.ui.open = function(path)
     plain[#plain + 1] = path
   end
+  -- Where the test runs from is not its matter: it may be an ssh session itself.
+  local ssh = vim.env.SSH_CONNECTION
+  vim.env.SSH_CONNECTION = nil
   require("dev").open_remotely()
   vim.ui.open("https://github.com/acme/widget/pull/12")
   vim.ui.open("/tmp/a file.png")
@@ -2742,7 +2765,7 @@ test("over ssh, a link of the web is opened through the daemon; anything else as
   end, "asked of the daemon")
   eq({ "/tmp/a file.png" }, plain, "a file is opened here")
   -- The address the ssh session comes from is told, and what the daemon answers is said.
-  local notify, said, ssh = vim.notify, {}, vim.env.SSH_CONNECTION
+  local notify, said = vim.notify, {}
   vim.notify = function(msg)
     said[#said + 1] = msg
   end

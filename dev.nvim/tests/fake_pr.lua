@@ -700,6 +700,25 @@ return function(requests, notify)
     notify("dev/contexts/changed", { contexts = out })
     return vim.empty_dict()
   end
+  -- As the daemon's, the roots told first are the workspaces that hold something to review, with
+  -- the counts their list gives: an editor takes a workspace left out as one with nothing left.
+  requests["dev/watch"] = function()
+    local roots = {}
+    for _, w in ipairs((load() or {}).workspaces or {}) do
+      local trees, hunks, files = {}, 0, 0
+      for _, t in ipairs(w.trees or {}) do
+        local r, f = tonumber(t.review) or 0, tonumber(t.review_files) or 0
+        if r > 0 then
+          trees[#trees + 1] = { path = t.path, review = r, review_files = f }
+          hunks, files = hunks + r, files + f
+        end
+      end
+      if hunks > 0 then
+        roots[#roots + 1] = { root = w.home, state = "idle", review = hunks, review_files = files, trees = trees }
+      end
+    end
+    return { roots = roots }
+  end
   -- PR 12 is in the stack `{ number, position, size }` from then on; in none without a number.
   requests["test/stack"] = function(params)
     lock()

@@ -21,6 +21,8 @@ local next_queue_id = 0
 local queue_id, client_id
 local release
 local cancelled = false
+-- A cancel came while the turn it stops was on its way to its wait: it is taken there.
+local cancelling = false
 -- How `dev/cancel` reports the sends it drops: "updates" before the failed `dev/send`s,
 -- "errors" after them, or "mixed".
 local cancel_order = "updates"
@@ -276,6 +278,10 @@ local function raw_turn(root, params, reply)
       end,
       {
         wait = function(k)
+          if cancelling then
+            cancelling, cancelled = false, true
+            return vim.schedule(k)
+          end
           release = k
         end,
       },
@@ -744,6 +750,8 @@ local requests = {
     if k then
       cancelled = true
       vim.schedule(k)
+    elseif busy then
+      cancelling = true
     end
     return vim.empty_dict()
   end,
@@ -1215,6 +1223,11 @@ local function session_turn(msg, o)
   if params.note == "hold" then
     steps[#steps + 1] = {
       wait = function(k)
+        -- Cancelled or released on its way here.
+        if o.early then
+          o.early = nil
+          return vim.schedule(k)
+        end
         o.release = k
       end,
     }
@@ -1241,7 +1254,7 @@ local function session_turn(msg, o)
     }
   end
   steps[#steps + 1] = function()
-    o.busy, o.since = false, nil
+    o.busy, o.since, o.early = false, nil, nil
     o.turns = o.turns + 1
     session_update(root, o, { kind = "turn_ended", stop_reason = "end_turn" })
     sessions_changed(root)
@@ -1257,7 +1270,7 @@ local function start_turn(msg)
   client_id = params.client_id
   local turn = params.raw and raw_turn or sketch_turn
   turn(params.root, params, function()
-    busy = false
+    busy, cancelling = false, false
     respond(msg.id, { stop_reason = "end_turn" })
     local next = table.remove(queued, 1)
     if next then
@@ -1291,6 +1304,8 @@ local function handle(msg)
       o.release = nil
       if k then
         vim.schedule(k)
+      elseif o.busy then
+        o.early = true
       end
       return respond(msg.id, vim.empty_dict())
     elseif msg.method == "dev/permissionReply" then

@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -48,17 +47,27 @@ impl Pair {
 
     /// A pair whose `mac` daemon runs with `env`.
     fn with_mac_env(tag: &str, env: &[(&str, &str)]) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let bind = format!("127.0.0.1:{port}");
-        let home = Fixture::with_env(
+        // The port is the one `home` got for itself: one picked here and let go for it to take
+        // can go to the `home` of another test meanwhile, whose `mac` then links to this one.
+        let mut home = Fixture::with_env(
             &format!("{tag}-home"),
             "",
-            &[("DEV_REMOTE_BIND", &bind), ("DEV_REMOTE_TOKEN", TOKEN)],
+            &[
+                ("DEV_REMOTE_BIND", "127.0.0.1:0"),
+                ("DEV_REMOTE_TOKEN", TOKEN),
+            ],
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let bind = loop {
+            let status = home.client().call("dev/remote/status", json!({}));
+            if let Some(listening) = status["listening"].as_str() {
+                break listening.to_owned();
+            }
+            assert!(Instant::now() < deadline, "home never listened: {status}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Started again, it listens where its peer knows it.
+        home.env[0].1.clone_from(&bind);
         let mac = Fixture::with_env(&format!("{tag}-mac"), "", env);
         let (added, out) = dev(
             &mac,
@@ -778,6 +787,16 @@ fn a_link_an_editor_on_a_peer_opens_is_opened_where_the_user_is() {
     let pair = Pair::with_mac_env("peer-open", &[("DEV_OPEN_CMD", opener.to_str().unwrap())]);
     pair.linked("connected");
     let mut home = pair.home.client();
+    // One connection follows `home`: a link that was made twice has let go of the first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = home.call("dev/remote/status", json!({}));
+        if status["connected_clients"] == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "more than one link: {status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for refused in ["file:///etc/passwd", "https://a.example/ b", "-x"] {
         let error = error(&mut home, "dev/open", json!({ "url": refused }));
         assert!(error.contains("http"), "{error}");
