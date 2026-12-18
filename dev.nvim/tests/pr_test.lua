@@ -1500,7 +1500,7 @@ test("the poller's news: threads drawn anew, a moved head told, the label follow
     { root = ctx12, repo = "acme/widget", number = 12, changes = { "head" }, head = "abcdef1234567" }
   )
   wait(function()
-    return notified("acme/widget#12: new commits on the PR (head abcdef1); pull them when you want them")
+    return notified("acme/widget#12 rewritten on GitHub, with commits here that were not pushed · P takes it")
   end, "the head told: the tree has commits of its own")
   eq(head, git(ctx12, "rev-parse", "HEAD"), "nothing pulled")
   -- Nothing in their way, the new commits are taken; with an unsaved buffer of the tree, told.
@@ -1527,15 +1527,15 @@ test("the poller's news: threads drawn anew, a moved head told, the label follow
   end, "told, for the buffer that is not written")
   eq(synced + 1, #received(ctx12, "dev/pr/sync"), "not asked for")
   vim.cmd("edit!")
-  -- Only what adds to the tree is taken unasked: a head rewritten there is told, and waits.
-  eq(true, received(ctx12, "dev/pr/sync")[synced + 1].forward, "asked to go forward only")
+  -- A head rewritten there is taken as well, unless the tree has commits never pushed: told then.
+  eq(nil, received(ctx12, "dev/pr/sync")[synced + 1].forward, "a rewrite may be taken")
   fake = read_fake()
-  fake.sync_state = "rewritten"
+  fake.sync_state = "diverged"
   write_fake()
   moved("3333333ccccccc")
   wait(function()
-    return notified("acme/widget#12 rewritten on GitHub · P takes it")
-  end, "a rewrite is told, not taken")
+    return notified("acme/widget#12 rewritten on GitHub, with commits here that were not pushed · P takes it")
+  end, "a rewrite over commits of the tree's own is told, not taken")
   -- The line of a PR says its tree is behind, and how.
   local function behind(b)
     local counts = { failed = 0, cancelled = 0, running = 0, passed = 0, skipped = 0 }

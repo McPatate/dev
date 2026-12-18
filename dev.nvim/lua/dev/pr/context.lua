@@ -505,17 +505,21 @@ local function rewritten(label)
         labels[i] = labels[i]:sub(#repo + 1)
       end
     end
-    local text = #labels == 1 and ("%s rewritten on GitHub · P takes it"):format(labels[1])
-      or ("%d PRs rewritten on GitHub (%s) · P on each takes it"):format(#labels, table.concat(labels, ", "))
+    local text = #labels == 1
+        and ("%s rewritten on GitHub, with commits here that were not pushed · P takes it"):format(labels[1])
+      or ("%d PRs rewritten on GitHub, with commits here that were not pushed (%s) · P on each takes it"):format(
+        #labels,
+        table.concat(labels, ", ")
+      )
     util.notify(text, WARN)
   end, M.REWRITTEN_WITHIN)
 end
 
 --- Takes the new commits of the PR checked out at `root` when they only add to the tree's and
 --- nothing here is in their way: no unsaved buffer of the tree, no agent at work in it and,
---- which the daemon looks at, no uncommitted change nor commit of the tree's own. Else `told()`,
---- for the user to pull; a head rewritten on GitHub is never taken unasked. The tree's line
---- says it is behind either way.
+--- which the daemon looks at, no uncommitted change nor commit of the tree's own. A head
+--- rewritten on GitHub is taken too when all the tree has was pushed before, what it had kept
+--- under a ref. Else `told()`, for the user to pull. The tree's line says it is behind either way.
 local function follow(root, label, told)
   local checks = require("dev.pr.checks")
   -- An agent at work in the tree, or nobody knows where: its files are not moved under it.
@@ -528,10 +532,11 @@ local function follow(root, label, told)
     checks.again(root)
     return told()
   end
-  conn.request(root, "dev/pr/sync", { root = root, forward = true }, function(err, res)
+  conn.request(root, "dev/pr/sync", { root = root }, function(err, res)
     local state = not err and res and val(res.state)
     checks.again(root)
-    if state == "rewritten" then
+    -- Rewritten there, with commits here that were never pushed: the user's to take.
+    if state == "diverged" then
       return rewritten(label)
     end
     if state == "forwarded" then

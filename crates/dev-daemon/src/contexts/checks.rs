@@ -703,7 +703,8 @@ pub struct Sync {
 /// `ahead` (nothing to take), `reset` after a rebase or a forced push there
 /// (`rewritten`, nothing done, with `forward`),
 /// or `diverged` when `mine` commits of this tree are not in the PR's, by
-/// their patches: those are only left behind with `force`. What a reset
+/// their patches, and were never pushed: those are only left behind with
+/// `force`. What a reset
 /// leaves is kept under `backup`. A tree with uncommitted changes is refused.
 pub async fn sync(daemon: &Daemon, root: &Path, sync: Sync) -> Result<Value, RpcError> {
     let number = named(root, &sync.of).await?;
@@ -731,13 +732,28 @@ pub async fn sync(daemon: &Daemon, root: &Path, sync: Sync) -> Result<Value, Rpc
     let remote = super::base_remote(&repo).await?.name;
     let fetched = format!("refs/dev/pr-head/{number}");
     let spec = format!("+refs/pull/{number}/head:{fetched}");
-    git(&["fetch", "--no-tags", &remote, &spec]).await?;
-    let (old, new) = (
-        git(&["rev-parse", "HEAD"]).await?,
-        git(&["rev-parse", &fetched]).await?,
-    );
     let ancestor =
         async |a: &str, b: &str| git(&["merge-base", "--is-ancestor", a, b]).await.is_ok();
+    let old = git(&["rev-parse", "HEAD"]).await?;
+    // What the tree has was pushed already when a head the PR had, or one its
+    // branch tracked, holds it: it is then no work of the tree's own, though a
+    // head amended since no longer has its patch.
+    let mut heads = git(&["rev-parse", "-q", "--verify", &fetched])
+        .await
+        .map(|head| vec![head])
+        .unwrap_or_default();
+    if let Ok(tracked) = git(&["rev-list", "-g", "-n", "50", "@{upstream}"]).await {
+        heads.extend(tracked.lines().map(str::to_owned));
+    }
+    let mut pushed = false;
+    for head in &heads {
+        if ancestor(&old, head).await {
+            pushed = true;
+            break;
+        }
+    }
+    git(&["fetch", "--no-tags", &remote, &spec]).await?;
+    let new = git(&["rev-parse", &fetched]).await?;
     let count = async |range: String| {
         let counted = git(&["rev-list", "--count", &range]).await;
         counted
@@ -788,11 +804,14 @@ pub async fn sync(daemon: &Daemon, root: &Path, sync: Sync) -> Result<Value, Rpc
     if sync.forward {
         return Ok(json!({ "state": "rewritten", "head": new }));
     }
-    let mine = git(&["cherry", &new, &old])
-        .await?
-        .lines()
-        .filter(|line| line.starts_with('+'))
-        .count();
+    let mine = match pushed {
+        true => 0,
+        false => git(&["cherry", &new, &old])
+            .await?
+            .lines()
+            .filter(|line| line.starts_with('+'))
+            .count(),
+    };
     if mine > 0 && !sync.force {
         return Ok(json!({ "state": "diverged", "mine": mine, "head": new }));
     }
