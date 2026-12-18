@@ -130,6 +130,7 @@ fn dev_mcp_answers_the_handshake_and_lists_its_tools() {
             "list_sessions",
             "workspace",
             "add_tree",
+            "restack",
             "create_pr",
             "send_message"
         ]
@@ -195,7 +196,7 @@ fn agents_get_dev_mcp_and_list_their_sessions_through_it() {
         ]
     );
     assert!(
-        text.contains("MCP_TOOLS:list_sessions,workspace,add_tree,create_pr,send_message"),
+        text.contains("MCP_TOOLS:list_sessions,workspace,add_tree,restack,create_pr,send_message"),
         "{text}"
     );
     let listed = mcp_answer(&turn, "list_sessions");

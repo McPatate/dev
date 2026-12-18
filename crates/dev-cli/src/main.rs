@@ -5,6 +5,7 @@ mod peer;
 mod plugins;
 mod remote;
 mod render;
+mod stack;
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, IsTerminal, Write};
@@ -51,6 +52,7 @@ usage: dev ps
        dev peer add NAME URL [--prefer] [--ssh DEST]
        dev peer remove NAME
        dev peer open NAME [WORKSPACE]
+       dev stack restack [TREE]
        dev --version
 
 commands:
@@ -153,6 +155,7 @@ enum Command {
     Plugins(plugins::Plugins),
     Remote(remote::RemoteCmd),
     Peer(peer::Peer),
+    Stack(stack::Stack),
 }
 
 fn main() -> ExitCode {
@@ -192,6 +195,7 @@ fn main() -> ExitCode {
         Command::Plugins(command) => plugins::run(command),
         Command::Remote(command) => remote::run(command),
         Command::Peer(command) => peer::run(command),
+        Command::Stack(command) => stack::run(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -285,6 +289,7 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("plugins") => plugins::parse(rest).map(Command::Plugins),
         Some("remote") => remote::parse(rest).map(Command::Remote),
         Some("peer") => peer::parse(rest).map(Command::Peer),
+        Some("stack") => stack::parse(rest).map(Command::Stack),
         Some("review") => {
             let mut project = None;
             let mut rest = rest.into_iter();

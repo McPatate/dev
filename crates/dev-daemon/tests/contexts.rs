@@ -856,6 +856,136 @@ fn the_commits_github_rewrote_in_a_stack_are_signed_again_and_pushed() {
 }
 
 #[test]
+fn a_branch_changed_in_a_stack_is_pushed_with_those_above_it_made_again_on_it() {
+    let hub = Hub::new("ctx-restack");
+    let mut client = hub.client();
+    let one = hub.open(&mut client, 1);
+    let root = one.to_str().unwrap().to_owned();
+    // `feature` (#1), and `feature-top` (#9) one commit above it.
+    let seed = hub.dir.join("seed");
+    let base_url = hub.base.to_str().unwrap().to_owned();
+    hub.git(&seed, &["checkout", "-q", "-B", "feature-top", "feature"]);
+    std::fs::write(seed.join("top.txt"), "top\n").unwrap();
+    hub.commit(&seed, "Carol", "the top\n\nWith a body.");
+    hub.git(&seed, &["push", "-q", &base_url, "feature-top"]);
+    let in_stack = |number: u64, branch: &str| {
+        json!({ "number": number, "title": branch, "state": "open", "draft": false,
+                "merged_at": null, "head": { "ref": branch } })
+    };
+    hub.answer("stack", &json!({ "number": 38, "position": 1, "size": 2 }));
+    hub.answer(
+        "stack-prs",
+        &json!({ "number": 38, "base": { "ref": "main" },
+                 "pull_requests": [in_stack(1, "feature"), in_stack(9, "feature-top")] }),
+    );
+    let there =
+        |format: &str, rev: &str| hub.git(&hub.base, &["log", &format!("--format={format}"), rev]);
+
+    // Nothing new here: nothing to do.
+    let current = client.call("dev/stack/restack", json!({ "root": root }));
+    assert_eq!(current, json!({ "state": "current" }));
+
+    // A tree of a workspace on the upper branch, with a change not committed.
+    let nine = found(
+        "acme/widget",
+        9,
+        "feature-top",
+        "me",
+        "2026-12-01T10:00:00Z",
+    );
+    hub.answer("search", &search(vec![nine], vec![], vec![]));
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "w", "repo": "acme/widget", "branch": "feature-top" }),
+    );
+    let upper = PathBuf::from(made["trees"][0]["path"].as_str().unwrap());
+    let mut view: Value =
+        serde_json::from_str(&std::fs::read_to_string(hub.answers.join("view-1.json")).unwrap())
+            .unwrap();
+    view["headRefName"] = "feature-top".into();
+    hub.answer("view-9", &view);
+    hub.git(
+        &hub.base,
+        &["update-ref", "refs/pull/9/head", "feature-top"],
+    );
+    let upper_was = hub.git(&upper, &["rev-parse", "HEAD"]);
+    std::fs::write(upper.join("top.txt"), "being edited\n").unwrap();
+
+    // A commit on the lower branch: pushed, the upper one made again on it.
+    std::fs::write(one.join("fix.txt"), "a fix\n").unwrap();
+    hub.git(&one, &["add", "fix.txt"]);
+    hub.commit(&one, "Me", "a fix");
+    let here = hub.git(&one, &["rev-parse", "HEAD"]);
+    let done = client.call("dev/stack/restack", json!({ "root": root }));
+    assert_eq!(done["state"], "restacked", "{done}");
+    assert_eq!(
+        done["branches"],
+        json!([{ "number": 1, "branch": "feature" }, { "number": 9, "branch": "feature-top" }])
+    );
+    // The tree with the change is left as it was, and named with why.
+    let skipped = done["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{done}");
+    assert_eq!(
+        (&skipped[0]["path"], &skipped[0]["branch"]),
+        (&json!(upper), &json!("feature-top"))
+    );
+    let why = skipped[0]["why"].as_str().unwrap();
+    assert!(why.contains("uncommitted changes"), "{why}");
+    assert_eq!(hub.git(&upper, &["rev-parse", "HEAD"]), upper_was);
+    assert_eq!(there("%H", "feature^!"), here);
+    assert_eq!(
+        there("%H", "feature-top~1^!"),
+        here,
+        "the upper branch is on it"
+    );
+    assert_eq!(there("%an %s", "feature-top^!").trim(), "Carol the top");
+    assert_eq!(there("%b", "feature-top^!").trim(), "With a body.");
+    let files = hub.git(&hub.base, &["ls-tree", "--name-only", "feature-top"]);
+    assert!(
+        files.contains("fix.txt") && files.contains("top.txt"),
+        "{files}"
+    );
+
+    // Without the change, the tree follows what was pushed.
+    hub.git(&upper, &["checkout", "-q", "top.txt"]);
+    hub.git(
+        &hub.base,
+        &["update-ref", "refs/pull/9/head", "feature-top"],
+    );
+    let synced = client.call(
+        "dev/pr/sync",
+        json!({ "root": upper, "number": 9, "repo": "acme/widget" }),
+    );
+    assert_eq!(synced["state"], "reset", "{synced}");
+    assert_eq!(
+        hub.git(&upper, &["rev-parse", "HEAD"]),
+        there("%H", "feature-top^!")
+    );
+
+    // A commit the upper branch does not apply on: nothing is pushed.
+    let top = there("%H", "feature-top^!");
+    std::fs::write(one.join("top.txt"), "another top\n").unwrap();
+    hub.git(&one, &["add", "top.txt"]);
+    hub.commit(&one, "Me", "in the way");
+    let conflict = client.call("dev/stack/restack", json!({ "root": root }));
+    assert_eq!(
+        (&conflict["state"], &conflict["branch"], &conflict["commit"]),
+        (
+            &json!("conflict"),
+            &json!("feature-top"),
+            &json!(top.trim())
+        )
+    );
+    assert_eq!(there("%H", "feature^!"), here, "nor the lower branch");
+    assert_eq!(there("%H", "feature-top^!"), top);
+
+    // Uncommitted changes: what is committed is what a restack pushes.
+    std::fs::write(one.join("fix.txt"), "not committed\n").unwrap();
+    let error = client.error("dev/stack/restack", json!({ "root": root }));
+    assert!(error.contains("uncommitted changes"), "{error}");
+}
+
+#[test]
 fn a_clone_made_blobless_is_made_whole_when_the_daemon_starts() {
     let mut hub = Hub::new("ctx-whole");
     let old = hub.data.join("repos/acme/old");
@@ -3823,4 +3953,31 @@ fn a_pr_s_tree_is_brought_to_the_head_github_has_also_after_a_rebase_there() {
     assert_eq!(head(&hub), pushed);
     let backup = hub.git(&one, &["rev-parse", "refs/dev/backup/pr-1"]);
     assert_eq!(backup.trim(), mine);
+
+    // Amended there, its content changed: the commit here is no longer in the
+    // PR by its patch, but it was pushed, so it is no work of this tree's own.
+    let was = head(&hub);
+    std::fs::write(seed.join("feature.txt"), "f1\nf2\nf3 amended\n").unwrap();
+    hub.git(&seed, &["add", "feature.txt"]);
+    hub.git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Ada",
+            "commit",
+            "-q",
+            "--amend",
+            "--no-edit",
+        ],
+    );
+    let pushed = push(&hub);
+    let synced = sync(&mut client, false);
+    assert_eq!(
+        (&synced["state"], &synced["mine"]),
+        (&json!("reset"), &json!(0)),
+        "{synced}"
+    );
+    assert_eq!(head(&hub), pushed);
+    let backup = hub.git(&one, &["rev-parse", "refs/dev/backup/pr-1"]);
+    assert_eq!(backup.trim(), was);
 }

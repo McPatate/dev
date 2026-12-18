@@ -759,6 +759,13 @@ async fn handle(
             poll::contexts_changed(daemon);
             done
         }
+        "dev/stack/restack" => {
+            let root = github_pr_path(daemon, params).await?;
+            let done = contexts::resign::restack(daemon, &root, parse(params)?).await?;
+            poll::learn(daemon).await;
+            poll::contexts_changed(daemon);
+            done
+        }
         "dev/pr/stack" => {
             contexts::checks::stack(&github_pr_path(daemon, params).await?, parse(params)?).await?
         }

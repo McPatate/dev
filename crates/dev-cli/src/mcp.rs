@@ -35,13 +35,16 @@ The trees are shared with the user, who reads and edits them as you do: none is 
 or yours alone. A branch is changed in the tree that has it checked out, by commits on that \
 local branch, pushed from there: the user sees them in their own git before GitHub does. \
 Never build commits elsewhere (a detached HEAD, another tree) and push them to a branch a \
-tree has checked out: that tree no longer matches GitHub and the user cannot pull. When a \
-tree has uncommitted changes or commits you did not make, leave it as it is and say so.\n\n\
-The user follows what happens to the branches they review. On a branch that is pushed, add \
-commits rather than amend: a pull request is squashed when it merges. When you do rewrite \
-commits that are pushed (amend, rebase, force push), as the branches above a change in a \
-stack need, bring every tree on those branches to what you pushed, and say in your reply \
-which branches and why.";
+tree has checked out: that tree no longer matches GitHub. Commits you did not make in a tree \
+are the user's or another session's (git log tells whose): build on them. Uncommitted \
+changes that are not yours are the user's work in progress: ask before you change or move \
+that tree.\n\n\
+In a stack of pull requests, once you committed to a branch that has others above it, \
+restack pushes it and moves the branches above onto it in one step, and dev brings the \
+trees on them along: do not rebase and push those by hand. It names the trees it left as \
+they were: tell the user of each.\n\n\
+The user follows what happens to the branches they review. When you rewrite commits that are \
+pushed (amend, rebase, force push), say in your reply which branch and why.";
 
 /// Who the server speaks for.
 struct Caller {
@@ -172,6 +175,25 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "restack",
+            "description": "After you committed to the branch of a pull request that has others \
+                above it in a stack of GitHub's: push that branch and, in the same push, the \
+                branches above it with their commits made again on top of it. The trees on \
+                those branches then follow, but for those with uncommitted changes or commits \
+                of their own, which are named: tell the user of them. Nothing is pushed when a \
+                commit does not apply; it says which.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tree": {
+                        "type": "string",
+                        "description": "The path of the tree whose branch you committed to, as workspace gave it.",
+                    },
+                },
+                "required": ["tree"],
+            },
+        },
+        {
             "name": "create_pr",
             "description": "Push the branch of a tree of your workspace and open a draft pull \
                 request of it against its base. Commit first. The tree becomes that PR's, and \
@@ -226,6 +248,7 @@ fn call(caller: &Caller, daemon: &mut Option<Daemon>, params: &Value) -> Value {
         "workspace" => workspace(caller, daemon),
         "add_tree" => add_tree(caller, daemon, arguments),
         "create_pr" => create_pr(daemon, arguments),
+        "restack" => restack(daemon, arguments),
         other => Err(anyhow!("unknown tool {other}")),
     };
     match outcome {
@@ -468,6 +491,16 @@ fn add_tree(caller: &Caller, daemon: &mut Option<Daemon>, arguments: &Value) -> 
     } else {
         format!("{branch} of {repo} is checked out in {tree}: work there, with absolute paths")
     })
+}
+
+fn restack(daemon: &mut Option<Daemon>, arguments: &Value) -> Result<String> {
+    let tree = arguments["tree"]
+        .as_str()
+        .map(str::trim)
+        .filter(|tree| !tree.is_empty())
+        .ok_or_else(|| anyhow!("give tree: the path of the tree whose branch changed"))?;
+    let done = request(daemon, "dev/stack/restack", json!({ "root": tree }))?;
+    Ok(crate::stack::told(&done))
 }
 
 fn create_pr(daemon: &mut Option<Daemon>, arguments: &Value) -> Result<String> {

@@ -38,26 +38,31 @@ struct Commit {
     kept: bool,
 }
 
-/// `dev/pr/resign`: signs again the commits of the open PRs of the stack the
-/// PR is in that are not the user's own signed ones, from the lowest such
-/// commit up, and pushes their branches over what GitHub has, each only if it
-/// is still where it was read. Without `confirm`, only tells what it would do.
-/// `state` is `off` when the user's git signs no commit, `signed` when there
-/// is nothing to sign, `plan` with the `commits` and `branches` it would
-/// rewrite, `resigned` once done, with what became of the `trees` of the
-/// workspaces on those branches. Refused while gpg is locked.
-pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Value, RpcError> {
-    let repo = Repo::open(root).await?;
-    if !super::signing(&repo).await? {
-        return Ok(json!({ "state": "off" }));
-    }
-    let slug = resign
-        .of
-        .repo
-        .clone()
-        .or_else(|| super::comments::repo_of(root));
+/// The open PRs of a stack of GitHub's as fetched from it: one line of
+/// commits from its base, and where each branch is on it.
+struct Line {
+    slug: Option<String>,
+    number: Value,
+    base: String,
+    remote: String,
+    open: Vec<(u64, String)>,
+    chain: Vec<Commit>,
+    /// Each open PR: its number, its branch, its tip and where that is in `chain`.
+    tips: Vec<(u64, String, String, usize)>,
+}
+
+/// Where the branches of the stack are fetched to.
+fn at(branch: &str) -> String {
+    format!("{FETCHED}/{branch}")
+}
+
+/// Fetches the stack the PR `of` (the one of `root` when not given) is in and
+/// reads it; `None` when no PR of it is open. Refused when its branches are
+/// not one line of commits.
+async fn line(repo: &Repo, root: &Path, of: &Of) -> Result<Option<Line>, RpcError> {
+    let slug = of.repo.clone().or_else(|| super::comments::repo_of(root));
     let of = Of {
-        number: resign.of.number,
+        number: of.number,
         repo: slug.clone(),
     };
     let stack = checks::stack(root, of).await?;
@@ -72,11 +77,10 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
         .filter_map(|pr| Some((pr["number"].as_u64()?, pr["branch"].as_str()?.to_owned())))
         .collect();
     let Some((_, top)) = open.last() else {
-        return Ok(json!({ "state": "signed" }));
+        return Ok(None);
     };
     let git = async |args: &[&str]| repo.git(args, &[]).await.map(|out| out.trim().to_owned());
-    let remote = super::base_remote(&repo).await?.name;
-    let at = |branch: &str| format!("{FETCHED}/{branch}");
+    let remote = super::base_remote(repo).await?.name;
     let mut fetch = vec!["fetch".to_owned(), "--no-tags".to_owned(), remote.clone()];
     fetch.extend(
         open.iter()
@@ -147,17 +151,70 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
         let index = chain.iter().position(|commit| commit.id == tip);
         tips.push((*number, branch.clone(), tip, index));
     }
-    if !linear || tips.iter().any(|(_, _, _, index)| index.is_none()) {
-        return Err(RpcError::new(
-            "the branches of the stack are not one line of commits on GitHub: nothing was signed",
-        ));
+    let mut placed = Vec::new();
+    for (number, branch, tip, index) in tips {
+        match index {
+            Some(index) if linear => placed.push((number, branch, tip, index)),
+            _ => {
+                return Err(RpcError::new(
+                    "the branches of the stack are not one line of commits on GitHub: nothing was done",
+                ));
+            }
+        }
     }
+    Ok(Some(Line {
+        slug,
+        number: stack["number"].clone(),
+        base: base.to_owned(),
+        remote,
+        open,
+        chain,
+        tips: placed,
+    }))
+}
+
+/// Forgets what [`line`] fetched.
+async fn forget(repo: &Repo, line: &Line) {
+    for branch in line
+        .open
+        .iter()
+        .map(|(_, b)| b.as_str())
+        .chain([line.base.as_str()])
+    {
+        let _ = repo.git(&["update-ref", "-d", &at(branch)], &[]).await;
+    }
+}
+
+/// `dev/pr/resign`: signs again the commits of the open PRs of the stack the
+/// PR is in that are not the user's own signed ones, from the lowest such
+/// commit up, and pushes their branches over what GitHub has, each only if it
+/// is still where it was read. Without `confirm`, only tells what it would do.
+/// `state` is `off` when the user's git signs no commit, `signed` when there
+/// is nothing to sign, `plan` with the `commits` and `branches` it would
+/// rewrite, `resigned` once done, with what became of the `trees` of the
+/// workspaces on those branches. Refused while gpg is locked.
+pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Value, RpcError> {
+    let repo = Repo::open(root).await?;
+    if !super::signing(&repo).await? {
+        return Ok(json!({ "state": "off" }));
+    }
+    let Some(line) = line(&repo, root, &resign.of).await? else {
+        return Ok(json!({ "state": "signed" }));
+    };
+    let Line {
+        slug,
+        remote,
+        chain,
+        tips,
+        ..
+    } = &line;
+    let git = async |args: &[&str]| repo.git(args, &[]).await.map(|out| out.trim().to_owned());
     let Some(first) = chain.iter().position(|commit| !commit.kept) else {
         return Ok(json!({ "state": "signed" }));
     };
-    let moved: Vec<&(u64, String, String, Option<usize>)> = tips
+    let moved: Vec<&(u64, String, String, usize)> = tips
         .iter()
-        .filter(|(_, _, _, index)| index.is_some_and(|index| index >= first))
+        .filter(|(_, _, _, index)| *index >= first)
         .collect();
     let branches: Vec<Value> = moved
         .iter()
@@ -186,38 +243,41 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
     for (_, branch, tip, _) in &moved {
         push.push(format!("--force-with-lease=refs/heads/{branch}:{tip}"));
     }
-    push.push(remote);
+    push.push(remote.clone());
     for (_, branch, _, index) in &moved {
-        let new = &made[index.unwrap_or(first) - first];
+        let new = &made[index - first];
         push.push(format!("{new}:refs/heads/{branch}"));
     }
     git(&push.iter().map(String::as_str).collect::<Vec<_>>())
         .await
         .map_err(|error| RpcError::new(format!("the signed commits were not pushed: {error:#}")))?;
-    for (_, branch) in open
-        .iter()
-        .map(|(n, b)| (n, b.as_str()))
-        .chain([(&0, base)])
-    {
-        let _ = git(&["update-ref", "-d", &at(branch)]).await;
-    }
+    forget(&repo, &line).await;
     tracing::info!(
         "signed {commits} commits of stack #{} again, on {} branches",
-        stack["number"],
+        line.number,
         moved.len()
     );
 
-    // The trees on those branches follow, where nothing of their own is lost.
+    let on: Vec<(u64, String)> = moved.iter().map(|(n, b, _, _)| (*n, b.clone())).collect();
+    let trees = follow(daemon, slug.as_deref(), &on).await;
+    Ok(json!({ "state": "resigned", "commits": commits, "branches": branches, "trees": trees }))
+}
+
+/// Brings the trees of the workspaces on the branches `moved` (each with its
+/// PR's number) of the repository `slug` to what was pushed there, where
+/// nothing of their own is lost: `{ path, branch, state }` each, or `error`
+/// for one left as it was, as a tree with uncommitted changes is.
+async fn follow(daemon: &Daemon, slug: Option<&str>, moved: &[(u64, String)]) -> Vec<Value> {
     let mut trees = Vec::new();
     for tree in daemon.workspaces.all().iter().flat_map(|w| w.trees.clone()) {
-        let same = match (&tree.repo, &slug) {
+        let same = match (&tree.repo, slug) {
             (Some(theirs), Some(ours)) => super::same_repo(theirs, ours),
             _ => false,
         };
         let Some(branch) = crate::workspaces::link::current(&tree.path).await else {
             continue;
         };
-        let Some((number, _, _, _)) = moved.iter().find(|(_, b, _, _)| *b == branch) else {
+        let Some((number, _)) = moved.iter().find(|(_, b)| *b == branch) else {
             continue;
         };
         if !same {
@@ -226,7 +286,7 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
         let sync = Sync {
             of: Of {
                 number: Some(*number),
-                repo: slug.clone(),
+                repo: slug.map(str::to_owned),
             },
             force: false,
             forward: false,
@@ -238,5 +298,141 @@ pub async fn resign(daemon: &Daemon, root: &Path, resign: Resign) -> Result<Valu
         }
         trees.push(entry);
     }
-    Ok(json!({ "state": "resigned", "commits": commits, "branches": branches, "trees": trees }))
+    trees
+}
+
+/// `dev/stack/restack`: the branch checked out at `root`, of a PR of a stack
+/// of GitHub's, has commits GitHub does not (added, or amended): pushes it,
+/// and with it the branches of the PRs above it, their commits made again on
+/// top of it, each with the author and the message it had, signed when the
+/// user's git signs. All in one push, each branch only if it is still where it
+/// was read; the trees on those branches then follow. `state` is `current`
+/// when GitHub has the branch as it is here, `conflict` (nothing pushed) with
+/// the `branch` and the `commit` that does not apply, else `restacked` with
+/// the `branches` pushed and the `trees`: those in `skipped` were left as they
+/// were (uncommitted changes, commits of their own), each with `why`, and are
+/// the caller's to tell the user of.
+pub async fn restack(daemon: &Daemon, root: &Path, of: Of) -> Result<Value, RpcError> {
+    let repo = Repo::open(root).await?;
+    let git = async |args: &[&str]| repo.git(args, &[]).await.map(|out| out.trim().to_owned());
+    let branch = git(&["branch", "--show-current"]).await?;
+    if branch.is_empty() {
+        return Err(RpcError::new(
+            "this tree is on no branch: nothing to restack from",
+        ));
+    }
+    if !git(&["status", "--porcelain", "--untracked-files=no"])
+        .await?
+        .is_empty()
+    {
+        return Err(RpcError::new(
+            "this tree has uncommitted changes: commit them first, a restack pushes what is committed",
+        ));
+    }
+    let sign = super::signing(&repo).await?;
+    let Some(line) = line(&repo, root, &of).await? else {
+        return Err(RpcError::new("no PR of this stack is open"));
+    };
+    let Some(place) = line.tips.iter().position(|(_, b, _, _)| *b == branch) else {
+        forget(&repo, &line).await;
+        return Err(RpcError::new(format!(
+            "{branch} is not the branch of an open PR of stack #{}",
+            line.number
+        )));
+    };
+    let (_, _, tip, index) = &line.tips[place];
+    let local = git(&["rev-parse", "HEAD"]).await?;
+    if local == *tip {
+        forget(&repo, &line).await;
+        return Ok(json!({ "state": "current" }));
+    }
+    // What the branch stands on is to be under it still: the branch below, as GitHub has it.
+    let under = match place {
+        0 => at(&line.base),
+        _ => line.tips[place - 1].2.clone(),
+    };
+    if git(&["merge-base", "--is-ancestor", &under, &local])
+        .await
+        .is_err()
+    {
+        forget(&repo, &line).await;
+        return Err(RpcError::new(format!(
+            "{branch} here does not build on what GitHub has under it in the stack: restack from the lowest branch that changed"
+        )));
+    }
+
+    let mut parent = local.clone();
+    let mut made = Vec::new();
+    for (offset, commit) in line.chain[index + 1..].iter().enumerate() {
+        let base = format!("--merge-base={}", commit.parents[0]);
+        let merged = git(&["merge-tree", "--write-tree", &base, &parent, &commit.id]).await;
+        let Ok(tree) = merged else {
+            let holder = line
+                .tips
+                .iter()
+                .find(|(_, _, _, at)| *at > index + offset)
+                .map(|(_, branch, _, _)| branch.clone());
+            forget(&repo, &line).await;
+            return Ok(json!({ "state": "conflict", "branch": holder, "commit": commit.id }));
+        };
+        let tree = tree.lines().next().unwrap_or_default().to_owned();
+        let [name, email, date] = &commit.author;
+        let env: [(&str, &OsStr); 3] = [
+            ("GIT_AUTHOR_NAME", name.as_ref()),
+            ("GIT_AUTHOR_EMAIL", email.as_ref()),
+            ("GIT_AUTHOR_DATE", date.as_ref()),
+        ];
+        let mut args = vec!["commit-tree"];
+        args.push(if sign { "-S" } else { "--no-gpg-sign" });
+        args.extend([tree.as_str(), "-p", parent.as_str(), "-F", "-"]);
+        let new = repo.git_stdin_bytes(&args, &commit.message, &env).await?;
+        parent = String::from_utf8_lossy(&new).trim().to_owned();
+        made.push(parent.clone());
+    }
+    let mut push = vec!["push".to_owned(), "--atomic".to_owned()];
+    for (_, branch, tip, _) in &line.tips[place..] {
+        push.push(format!("--force-with-lease=refs/heads/{branch}:{tip}"));
+    }
+    push.push(line.remote.clone());
+    push.push(format!("{local}:refs/heads/{branch}"));
+    for (_, above, _, at) in &line.tips[place + 1..] {
+        push.push(format!("{}:refs/heads/{above}", made[at - index - 1]));
+    }
+    let pushed = git(&push.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    forget(&repo, &line).await;
+    pushed.map_err(|error| RpcError::new(format!("the stack was not pushed: {error:#}")))?;
+    // What this branch tracks follows the push, for the tools that compare with it.
+    if let Ok(upstream) = git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]).await
+        && upstream.starts_with("refs/remotes/")
+    {
+        let _ = git(&["update-ref", &upstream, &local]).await;
+    }
+    tracing::info!(
+        "restacked {} branches of stack #{} on {branch}",
+        line.tips.len() - place - 1,
+        line.number
+    );
+    let above: Vec<(u64, String)> = line.tips[place + 1..]
+        .iter()
+        .map(|(n, b, _, _)| (*n, b.clone()))
+        .collect();
+    let trees = follow(daemon, line.slug.as_deref(), &above).await;
+    let skipped: Vec<Value> = trees
+        .iter()
+        .filter_map(|tree| {
+            let why = match (tree["error"].as_str(), tree["state"].as_str()) {
+                (Some(error), _) => error.to_owned(),
+                (None, Some("diverged")) => {
+                    "it has commits of its own that are not pushed".to_owned()
+                }
+                _ => return None,
+            };
+            Some(json!({ "path": tree["path"], "branch": tree["branch"], "why": why }))
+        })
+        .collect();
+    let branches: Vec<Value> = line.tips[place..]
+        .iter()
+        .map(|(number, branch, _, _)| json!({ "number": number, "branch": branch }))
+        .collect();
+    Ok(json!({ "state": "restacked", "branches": branches, "trees": trees, "skipped": skipped }))
 }
