@@ -729,13 +729,56 @@ local function fenced(lines, info)
   return out
 end
 
---- `block` under the line that names the PR of the context `c` (number `number`, else its
---- own), when there is one: which PR lines or a hunk are of is not in their path.
-local function of_pr(block, c, number)
+--- What the tree holding `path` has checked out, in a line: the PR of the context `c` (number
+--- `number`, else its own) and the tree's branch, for the agent to find it without that tree.
+--- Nil when neither is known.
+local function origin(c, number, path)
   number = number or (c and c.number)
-  if number then
-    local repo = c and c.repo
-    table.insert(block, 1, repo and ("PR #%d of %s"):format(number, repo) or ("PR #%d"):format(number))
+  local ws = require("dev.workspace")
+  local tree = path and ws.tree_at(ws.of(path), path)
+  local branch = tree and conn.val(tree.branch) or c and conn.val(c.branch)
+  local line = number and (c and c.repo and ("PR #%d of %s"):format(number, c.repo) or ("PR #%d"):format(number))
+  if branch then
+    line = line and ("%s, branch %s"):format(line, branch) or ("branch %s"):format(branch)
+  end
+  return line
+end
+
+--- `block` under its `origin`, when there is one: which PR or branch lines or a hunk are of is
+--- not in their path.
+local function of_pr(block, c, number, path)
+  local line = origin(c, number, path)
+  if line then
+    table.insert(block, 1, line)
+  end
+  return block
+end
+
+--- The tree of the workspace at `root` the editor is in, as a line for a prompt that quotes
+--- nothing: the agent knows which tree is asked about. Nil outside a tree of a workspace.
+local function whereabouts(root)
+  local ws = require("dev.workspace")
+  local w = ws.get(root)
+  local tree = w and ws.tree_at(w, ws.focus(root))
+  if not tree then
+    return nil
+  end
+  local line = origin(require("dev.pr.context").github(tree.path), nil, tree.path)
+  local name = ws.agent_path(root, tree.path)
+  if name == tree.path and tree.path == (w.cwd or root) then
+    return line and { line }
+  end
+  return { line and ("In %s: %s"):format(name, line) or ("In %s"):format(name) }
+end
+
+--- `block` (of `whereabouts`), unless the prompt of `key` says it already.
+local function unsaid(key, block)
+  if block and not input.is_empty(key) then
+    for _, l in ipairs(api.nvim_buf_get_lines(input.buf(key), 0, -1, false)) do
+      if l == block[1] then
+        return nil
+      end
+    end
   end
   return block
 end
@@ -758,14 +801,14 @@ local function selection(root)
   local first, last = math.min(from[2], to[2]), math.max(from[2], to[2])
   local name = require("dev.workspace").agent_path(root, path)
   table.insert(block, 1, ("%s:%d-%d"):format(name, first, last))
-  return of_pr(block, require("dev.pr.context").of_file(path))
+  return of_pr(block, require("dev.pr.context").of_file(path), nil, path)
 end
 
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box, after appending the visual selection or, in
 --- normal mode, the review hunk under the cursor.
---- What `<leader>aa` adds to a prompt: the visual selection or, in normal mode, the review hunk
---- under the cursor; nil when there is neither.
+--- What `<leader>aa` quotes in a prompt: the visual selection or, in normal mode, the review hunk
+--- under the cursor; nil when there is neither, and the prompt then gets `whereabouts`.
 local function attachment(root)
   if vim.fn.mode():find("^[vV\22]") then
     return selection(root)
@@ -781,7 +824,7 @@ local function attachment(root)
   if path:sub(1, 1) ~= "/" then
     patch[1], patch[2] = "--- a/" .. path, "+++ b/" .. path
   end
-  return of_pr(fenced(patch, "diff"), require("dev.pr.context").github(tree), number)
+  return of_pr(fenced(patch, "diff"), require("dev.pr.context").github(tree), number, tree)
 end
 
 --- Opens the panel of `root` if needed, on its current session, and starts insert mode at the
@@ -813,7 +856,7 @@ function M.ask(text)
     send(sessions.current(root), { note = text, raw = true })
     return
   end
-  focus_input(root, attachment(root))
+  focus_input(root, attachment(root) or unsaid(sessions.current(root), whereabouts(root)))
 end
 
 --- As `M.ask` without text, into the input of a session asked for first: one the panel does not
@@ -821,8 +864,9 @@ end
 function M.ask_in()
   local root = conn.root()
   local block = attachment(root)
+  local where = not block and whereabouts(root) or nil
   if sessions.supported(root) == false then
-    return focus_input(root, block)
+    return focus_input(root, block or unsaid(sessions.current(root), where))
   end
   local current = sessions.current_name(root)
   local items = vim.tbl_map(function(e)
@@ -851,10 +895,10 @@ function M.ask_in()
     end
     local name = item.session.name
     if name == current then
-      return focus_input(root, block)
+      return focus_input(root, block or unsaid(sessions.current(root), where))
     elseif not block then
       return sessions.go(root, name, function()
-        focus_input(root)
+        focus_input(root, unsaid(sessions.current(root), where))
       end)
     end
     input.append(sessions.key(root, name), block)

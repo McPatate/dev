@@ -2693,10 +2693,43 @@ test("lines quoted from a tree with a PR name it above their place", function()
   api.nvim_feedkeys(vim.keycode("Vj<leader>aa"), "x", false)
   vim.cmd.stopinsert()
   local lines = api.nvim_buf_get_lines(input.buf(home), 0, 5, false)
-  eq({ "PR #12 of acme/widget", "quoted.lua:1-2", "```lua", "one", "two" }, lines)
+  -- With the branch its tree has checked out: the agent finds the lines without that tree.
+  eq({ "PR #12 of acme/widget, branch stack1", "quoted.lua:1-2", "```lua", "one", "two" }, lines)
   api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
   vim.cmd.bwipeout({ quoted, bang = true })
   vim.fn.delete(quoted)
+end)
+
+test("a prompt that quotes nothing names the tree it is asked from, once", function()
+  local file = tree_a .. "/asked.lua"
+  vim.fn.mkdir(tree_a, "p")
+  vim.fn.writefile({ "one" }, file)
+  -- In a window of its own: the last test left the cursor in the prompt, and none shows files.
+  vim.cmd("topleft new")
+  vim.wo.winfixbuf = false
+  vim.cmd.edit(vim.fn.fnameescape(file))
+  local source = api.nvim_get_current_win()
+  local input = require("dev.input")
+  local ws = require("dev.workspace")
+  api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
+  -- The agents of this workspace work in that tree: one below where they work is named first.
+  eq(tree_a, ws.get(home).cwd)
+  local line = "PR #12 of acme/widget, branch stack1"
+  api.nvim_feedkeys(vim.keycode("<leader>aa"), "x", false)
+  vim.cmd.stopinsert()
+  eq(line, api.nvim_buf_get_lines(input.buf(home), 0, 1, false)[1])
+  -- Asked again from the same tree, the prompt says it already.
+  api.nvim_set_current_win(source)
+  api.nvim_feedkeys(vim.keycode("<leader>aa"), "x", false)
+  vim.cmd.stopinsert()
+  local said = vim.tbl_filter(function(l)
+    return l == line
+  end, api.nvim_buf_get_lines(input.buf(home), 0, -1, false))
+  eq(1, #said)
+  api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
+  api.nvim_set_current_win(source)
+  vim.cmd.bwipeout({ file, bang = true })
+  vim.fn.delete(file)
 end)
 
 test("the review tree says a tree's base moved on another host, and B rebases it", function()

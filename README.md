@@ -63,7 +63,7 @@ Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with 
 
 | key | what |
 | --- | --- |
-| `<leader>aa` | ask: opens the prompt, with the selection or the hunk under the cursor attached |
+| `<leader>aa` | ask: opens the prompt, with the selection or the hunk under the cursor attached, else the tree asked from |
 | `<leader>aA` | switch agent |
 | `<leader>am` `<leader>ae` `<leader>aM` | model, effort, permission mode |
 | `<leader>an` `<leader>ab` | new session, list of sessions |
