@@ -53,6 +53,7 @@ usage: dev ps
        dev peer remove NAME
        dev peer open NAME [WORKSPACE]
        dev stack restack [TREE]
+       dev version
        dev --version
 
 commands:
@@ -110,6 +111,10 @@ commands:
           device, as a QR code too; notify sets where a turn that waits for
           a permission, or ends with nobody there, is announced; service
           installs the daemon as a service of the user's that is always up
+  version tell the build of this command, of the daemon and of the daemons of
+          the peers reached: version, commit, time up. Says when a daemon's
+          binary was replaced since it started (a restart runs the new one)
+          and when a daemon is of another commit than this command
   peer    the daemons of other hosts this one reaches, with whether each is
           reachable. add declares one, from the pair URL its `dev remote`
           prints (--prefer: new work goes there while it is reachable), and
@@ -141,6 +146,7 @@ enum Command {
     Help,
     Ps,
     Top,
+    Version,
     Logs {
         name: Option<String>,
         project: Option<PathBuf>,
@@ -163,7 +169,7 @@ fn main() -> ExitCode {
         .nth(1)
         .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
-        let _ = writeln!(io::stdout(), "dev {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(io::stdout(), "dev {}", dev_socket::build());
         return ExitCode::SUCCESS;
     }
     let command = match parse(std::env::args_os().skip(1)) {
@@ -177,6 +183,7 @@ fn main() -> ExitCode {
         Command::Help => writeln!(io::stdout(), "{USAGE}").map_err(Into::into),
         Command::Ps => ps(),
         Command::Top => top(),
+        Command::Version => version(),
         Command::Logs {
             name,
             project,
@@ -251,11 +258,12 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     match command.to_str() {
         Some("help") => Ok(Command::Help),
-        Some(name @ ("ps" | "top" | "mcp" | "archives")) => match rest.first() {
+        Some(name @ ("ps" | "top" | "mcp" | "archives" | "version")) => match rest.first() {
             Some(extra) => Err(format!("unexpected argument {}", extra.display())),
             None if name == "ps" => Ok(Command::Ps),
             None if name == "archives" => Ok(Command::Archives),
             None if name == "mcp" => Ok(Command::Mcp),
+            None if name == "version" => Ok(Command::Version),
             None => Ok(Command::Top),
         },
         Some("logs") => {
@@ -452,6 +460,61 @@ fn aligned<const N: usize>(rows: &[[String; N]]) -> Vec<String> {
             line
         })
         .collect()
+}
+
+/// A daemon's answer to `dev/version` in a line: one too old to have it refuses the request.
+fn daemon_build(answer: Result<Value>, now: u64) -> String {
+    let Ok(v) = answer else {
+        return "a build that does not tell its version: older than this command".into();
+    };
+    let mut line = field(&v["version"]);
+    match v["commit"].as_str() {
+        Some(commit) => {
+            line.push_str(&format!(" ({commit})"));
+            if dev_socket::COMMIT.is_some_and(|ours| ours != commit) {
+                line.push_str(", another commit than this command");
+            }
+        }
+        None => line.push_str(" (commit unknown)"),
+    }
+    line.push_str(&format!(", up {}", elapsed(&v["started"], now)));
+    if v["replaced"] == Value::Bool(true) {
+        line.push_str(", its binary was replaced since: restart it to run the new one");
+    }
+    line
+}
+
+fn version() -> Result<()> {
+    let mut out = io::stdout().lock();
+    let mut rows = vec![["dev".to_owned(), dev_socket::build()]];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match Daemon::connect() {
+        Ok(mut daemon) => {
+            rows.push([
+                "dev-daemon".into(),
+                daemon_build(daemon.request("dev/version", json!({})), now),
+            ]);
+            let peers = daemon.request("dev/peers", json!({})).unwrap_or_default();
+            for peer in peers["peers"].as_array().into_iter().flatten() {
+                let Some(name) = peer["name"].as_str() else {
+                    continue;
+                };
+                let build = if peer["state"] == "connected" {
+                    daemon_build(daemon.request("dev/version", json!({ "host": name })), now)
+                } else {
+                    "not reached".into()
+                };
+                rows.push([format!("dev-daemon of {name}"), build]);
+            }
+        }
+        Err(error) => rows.push(["dev-daemon".into(), format!("{error:#}")]),
+    }
+    for line in aligned(&rows) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
 }
 
 fn top() -> Result<()> {

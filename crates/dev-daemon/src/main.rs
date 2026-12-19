@@ -28,6 +28,7 @@ mod state;
 mod store;
 mod tree;
 mod turn;
+mod version;
 mod wire;
 mod workspaces;
 mod ws;
@@ -138,6 +139,7 @@ async fn run(socket: &Path) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", data.display()))?;
     let config = dev_socket::config_path().ok();
+    version::started();
     let daemon = Arc::new(Daemon::new(
         Registry::load(config.as_deref()),
         compaction::Policy::load(config.as_deref()),

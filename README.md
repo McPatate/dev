@@ -16,7 +16,7 @@ It is built by one person for their own work, mostly with agents. Expect rough e
 - **Review of agent changes**: what an agent changed since you last approved, walked hunk by hunk in the real files, with your LSP and your keys.
 - **Pull requests**: a PR opens in a worktree of its own. Threads and comments show at their lines, CI and merge state show in the review tree, and you approve, merge (a stack with what is under it) and clean up from there. Nothing goes to GitHub without your confirmation.
 - **Several machines**: the same daemon runs on another machine of yours (an always-on box at home), and the editor or the phone follows the agents there.
-- **A CLI**: `dev ps`, `dev top`, `dev logs -f`, `dev review` show what the agents do without an editor.
+- **A CLI**: `dev ps`, `dev top`, `dev logs -f`, `dev review` show what the agents do without an editor. `dev version` tells which build each daemon runs, here and on the peers.
 
 ## Requirements
 

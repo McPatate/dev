@@ -7,6 +7,17 @@ pub mod ws;
 use std::io;
 use std::path::PathBuf;
 
+/// The commit this build is made from, when it was built in a git checkout.
+pub const COMMIT: Option<&str> = option_env!("DEV_COMMIT");
+
+/// This build, as shown to the user: its version, then its commit when known.
+pub fn build() -> String {
+    match COMMIT {
+        Some(commit) => format!("{} ({commit})", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    }
+}
+
 /// The daemon's socket: `$DEV_SOCKET` if set, else `dev/daemon.sock` under
 /// `$XDG_STATE_HOME` (default `~/.local/state`).
 pub fn socket_path() -> io::Result<PathBuf> {

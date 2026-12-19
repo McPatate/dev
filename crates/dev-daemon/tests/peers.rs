@@ -774,6 +774,24 @@ fn a_tree_based_on_a_peer_s_branch_is_told_when_it_moves_and_rebased_onto_it() {
 }
 
 #[test]
+fn a_daemon_tells_its_build_and_that_of_a_peer() {
+    let pair = Pair::new("peer-version");
+    pair.linked("connected");
+    let mut mac = pair.mac.client();
+    for params in [json!({}), json!({ "host": "home" })] {
+        let build = mac.call("dev/version", params.clone());
+        assert_eq!(build["version"], env!("CARGO_PKG_VERSION"), "{params}");
+        assert!(
+            build["started"].as_u64().is_some_and(|at| at > 0),
+            "{build}"
+        );
+        // The binary under test is the one each daemon started from.
+        assert_eq!(build["replaced"], false, "{build}");
+        assert!(build["commit"].is_null() || build["commit"].is_string());
+    }
+}
+
+#[test]
 fn a_link_an_editor_on_a_peer_opens_is_opened_where_the_user_is() {
     let dir = std::env::temp_dir().join(format!("dev-peer-open-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

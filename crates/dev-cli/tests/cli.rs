@@ -301,6 +301,37 @@ fn usage() {
 }
 
 #[test]
+fn version_tells_the_build_of_the_command_and_of_the_daemon() {
+    let fixture = Fixture::new("version");
+    let (output, stdout, stderr) = run(fixture.dev(&["version"]));
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(
+        lines[0].starts_with(&format!("dev         {version}")),
+        "{stdout}"
+    );
+    assert!(
+        lines[1].starts_with(&format!("dev-daemon  {version}")),
+        "{stdout}"
+    );
+    assert!(lines[1].contains(", up "), "{stdout}");
+    // Both built from this checkout: nothing to restart, no other commit.
+    assert!(
+        !lines[1].contains("restart") && !lines[1].contains("another commit"),
+        "{stdout}"
+    );
+
+    // Without a daemon the command still tells its own build.
+    let dir = temp_dir("version-none");
+    let (output, stdout, _) = run(dev(&dir.join("d.sock"), &["version"]));
+    assert!(output.status.success());
+    assert!(stdout.contains("dev-daemon is not running"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ps_and_logs() {
     let fixture = Fixture::new("logs");
     let root = fixture.root();

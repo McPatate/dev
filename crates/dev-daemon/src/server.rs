@@ -24,6 +24,7 @@ use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::store;
 use crate::tree::Tree;
 use crate::turn;
+use crate::version;
 use crate::wire::{self, RpcError};
 use crate::workspaces::{self, bases, trees};
 
@@ -627,6 +628,7 @@ async fn handle(
         "dev/host" => {
             json!({ "id": daemon.peers.id, "agent": std::env::var("SSH_AUTH_SOCK").ok() })
         }
+        "dev/version" => version::report(),
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,
