@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "dev-archive"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "age",
  "anyhow",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "dev-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "dev-socket",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "dev-daemon"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "dev-ls"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "dev-socket",
  "lsp-server",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "dev-socket"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "digest"
@@ -2469,7 +2469,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pi-acp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
