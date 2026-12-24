@@ -122,6 +122,10 @@ pub struct ConversationState {
     shells: Vec<Shell>,
     /// When the running turn started, in unix seconds.
     since: Option<u64>,
+    /// When its last turn ended, since the daemon started.
+    ended: Option<u64>,
+    /// Its last turn ended and no client said since that the user saw it.
+    unread: bool,
     /// The tool calls the main agent made in the current or last turn.
     tools: u64,
     /// The tool calls of the turn not completed or failed yet, in the order they started.
@@ -355,6 +359,8 @@ impl Turn {
                 .keys()
                 .any(|c| !root.remote.is_remote_conn(*c));
             state.push(&root.path, ended);
+            state.ended = Some(now());
+            state.unread = true;
             root.hand_off(state);
             root.notify_turn_ended(
                 &session_name,
@@ -385,6 +391,8 @@ struct Pending {
     /// The rule [`rules::ALWAYS`] makes, with the request's `allow_once` option
     /// it is answered with, when the daemon added that option.
     rule: Option<(Subject, String)>,
+    /// When it was asked, in unix seconds.
+    asked: u64,
 }
 
 /// What a permission request tells of its tool call, for the rules and the
@@ -653,6 +661,14 @@ impl Conversation {
 
     pub fn name(&self) -> String {
         self.state().name.clone()
+    }
+
+    /// `dev/seen`: the user saw the session as it is, so its last turn is not unread.
+    pub fn seen(&self) {
+        let was = std::mem::take(&mut self.state().unread);
+        if was {
+            self.changed.notify_one();
+        }
     }
 
     /// Signals that the context's summary may have changed.
@@ -1272,6 +1288,7 @@ impl Conversation {
                 params,
                 responder,
                 rule,
+                asked: now(),
             },
         );
         self.settle(&mut state);
@@ -2226,6 +2243,17 @@ impl ConversationState {
         }
         if self.approval() == Some("all") {
             summary[APPROVALS] = "all".into();
+        }
+        // What a client orders the sessions by: the one that waits for the user longest
+        // first, then those that ended a turn nobody saw.
+        if let Some(asked) = self.permissions.values().map(|p| p.asked).min() {
+            summary["asked"] = asked.into();
+        }
+        if let Some(ended) = self.ended {
+            summary["ended"] = ended.into();
+        }
+        if self.unread && !self.busy {
+            summary["unread"] = true.into();
         }
         summary
     }

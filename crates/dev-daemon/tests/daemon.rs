@@ -565,8 +565,17 @@ fn roots_lists_active_roots() {
         json!({ "root": root, "raw": true, "note": "second" }),
     );
     client.update(|u| u["kind"] == "queued");
+    // When the permission that waits was asked, and when the turn before ended, are times.
+    let timeless = |mut roots: Value| {
+        for root in roots["roots"].as_array_mut().unwrap() {
+            for key in ["asked", "ended"] {
+                root.as_object_mut().unwrap().remove(key);
+            }
+        }
+        roots
+    };
     assert_eq!(
-        watcher.call("dev/roots", json!({})),
+        timeless(watcher.call("dev/roots", json!({}))),
         json!({ "roots": [
             {
                 "root": root, "agent": "custom", "state": "working", "turns": 0, "queued": 1,
@@ -584,12 +593,14 @@ fn roots_lists_active_roots() {
         {
             "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
             "subagents": [], "review": 1, "review_files": 1, "tree": root,
+            // Nobody said the user saw its last turn.
+            "unread": true,
         },
     ] });
-    assert_eq!(watcher.call("dev/roots", json!({})), idle);
+    assert_eq!(timeless(watcher.call("dev/roots", json!({}))), idle);
 
     let mut late = fixture.client();
-    assert_eq!(late.call("dev/watch", json!({})), idle);
+    assert_eq!(timeless(late.call("dev/watch", json!({}))), idle);
     let third = client.send(
         "dev/send",
         json!({ "root": root, "raw": true, "note": "third" }),
@@ -2478,7 +2489,8 @@ fn top_shows_what_runs_now() {
     assert!(top["pid"].as_u64().is_some(), "{top}");
     assert!(top["cpu"].as_f64().is_some(), "{top}");
     assert!(top["rss"].as_u64().unwrap() > 0, "{top}");
-    for key in ["since", "pid", "cpu", "rss"] {
+    assert!(top["asked"].as_u64().is_some(), "a permission waits: {top}");
+    for key in ["since", "pid", "cpu", "rss", "asked"] {
         top.as_object_mut().unwrap().remove(key);
     }
     top["subagents"][0].as_object_mut().unwrap().remove("since");
@@ -3979,4 +3991,22 @@ fn a_restart_asked_of_the_daemon_starts_it_again_where_it_listened() {
     let after = fixture.client().call("dev/version", json!({}));
     assert_eq!(after["version"], before["version"]);
     assert_eq!(after["replaced"], false);
+}
+
+#[test]
+fn a_turn_that_ended_is_unread_until_a_client_says_it_was_seen() {
+    let fixture = Fixture::new("unread");
+    let mut client = fixture.client();
+    let root = fixture.repo.to_str().unwrap().to_owned();
+    let entry = |client: &mut Client| client.call("dev/roots", json!({}))["roots"][0].clone();
+    client.call("dev/subscribe", json!({ "root": root }));
+    client.turn(json!({ "root": root, "raw": true, "note": "say hi" }));
+    // Followed as it ran is not seen: a client says when the user looked.
+    let ended = entry(&mut client);
+    assert_eq!(ended["unread"], true, "{ended}");
+    assert!(ended["ended"].as_u64().is_some_and(|at| at > 0), "{ended}");
+    client.call("dev/seen", json!({ "root": root }));
+    let seen = entry(&mut client);
+    assert!(seen.get("unread").is_none(), "{seen}");
+    assert_eq!(seen["ended"], ended["ended"]);
 }

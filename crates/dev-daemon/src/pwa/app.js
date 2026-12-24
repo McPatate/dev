@@ -307,6 +307,7 @@
       const key = `${params.root}::${params.session || 'main'}::${params.id}`;
       state.permissions.set(key, params);
       renderAttention();
+      renderWorkspaces();
       return;
     }
     if (method === 'dev/shell/output' || method === 'dev/shell/exit') {
@@ -358,6 +359,7 @@
       renderAttention();
       updateReviewBadge();
       refreshHeldMessages();
+      markSeen();
       history.replaceState(
         null,
         '',
@@ -386,35 +388,79 @@
     return parts[parts.length - 1] || p;
   }
 
+  // The board: every session of every host, those that need the user first (the longest wait
+  // on top), then those at work, those whose last turn nobody saw, then the rest, the latest
+  // first. A workspace nobody prompted yet is one line, its main session.
+  function boardItems() {
+    const items = [];
+    const listed = new Set();
+    const asking = new Set();
+    for (const p of state.permissions.values()) asking.add(`${p.root}::${p.session || 'main'}`);
+    for (const r of state.roots) {
+      listed.add(r.root);
+      const ws = state.workspaces.find((w) => w.home === r.root);
+      const label = labelOf(r.root, r.workspace || (ws && ws.name) || basename(r.root));
+      const sessions = Array.isArray(r.sessions) && r.sessions.length ? r.sessions : [{ ...r, name: 'main' }];
+      for (const s of sessions) {
+        if (s.state === 'closed') continue;
+        const waits = s.asked != null || s.state === 'waiting' || !!s.attention || asking.has(`${r.root}::${s.name}`);
+        items.push({
+          root: r.root,
+          session: s.name,
+          label: s.name === 'main' ? label : `${label} / ${s.name}`,
+          agent: s.agent || '',
+          rank: waits ? 0 : s.state === 'working' ? 1 : s.unread ? 2 : 3,
+          asked: s.asked || 0,
+          ended: s.ended || 0,
+          reviewFiles: s.name === 'main' ? r.review_files || 0 : 0,
+        });
+      }
+    }
+    for (const w of state.workspaces) {
+      if (listed.has(w.home)) continue;
+      listed.add(w.home);
+      items.push({ root: w.home, session: 'main', label: labelOf(w.home, w.name || basename(w.home)), agent: '', rank: 3, asked: 0, ended: 0, reviewFiles: 0 });
+    }
+    if (state.activeRoot && !listed.has(state.activeRoot)) {
+      items.push({ root: state.activeRoot, session: 'main', label: labelOf(state.activeRoot, basename(state.activeRoot)), agent: '', rank: 3, asked: 0, ended: 0, reviewFiles: 0 });
+    }
+    return items.sort((a, b) =>
+      a.rank - b.rank
+      || (a.rank === 0 ? a.asked - b.asked : b.ended - a.ended)
+      || a.label.localeCompare(b.label));
+  }
+
+  const BOARD_SECTIONS = ['Needs you', 'Working', 'Unread', 'Recent'];
+  const BOARD_DOTS = [
+    '<span class="dot-attn">!</span>',
+    '<span class="dot-working">●</span>',
+    '<span class="dot-unread">●</span>',
+    '<span class="dot-idle">·</span>',
+  ];
+
   function renderWorkspaces() {
     const list = $('workspace-list');
     list.innerHTML = '';
-    const seen = new Map();
-    for (const w of state.workspaces) {
-      seen.set(w.home, { root: w.home, label: labelOf(w.home, w.name || basename(w.home)), working: w.sessions?.working || 0 });
-    }
-    for (const r of state.roots) {
-      const prev = seen.get(r.root) || { root: r.root, label: labelOf(r.root, r.workspace || basename(r.root)), working: 0 };
-      if (r.state === 'working') prev.working = Math.max(prev.working, 1);
-      prev.reviewFiles = r.review_files || 0;
-      seen.set(r.root, prev);
-    }
-    if (state.activeRoot && !seen.has(state.activeRoot)) {
-      seen.set(state.activeRoot, { root: state.activeRoot, label: labelOf(state.activeRoot, basename(state.activeRoot)), working: 0 });
-    }
-
-    for (const item of seen.values()) {
+    let section = -1;
+    for (const item of boardItems()) {
+      if (item.rank !== section) {
+        section = item.rank;
+        const head = document.createElement('div');
+        head.className = 'board-section';
+        head.textContent = BOARD_SECTIONS[section];
+        list.appendChild(head);
+      }
       const btn = document.createElement('button');
-      btn.className = `nav-item${item.root === state.activeRoot ? ' active' : ''}`;
-      const status = item.working > 0 ? '<span class="dot-working">●</span>' : '';
-      const rev = item.reviewFiles ? ` · ${item.reviewFiles}f` : '';
+      const active = item.root === state.activeRoot && item.session === state.activeSession;
+      btn.className = `nav-item${active ? ' active' : ''}`;
+      const meta = [item.agent, item.reviewFiles ? `${item.reviewFiles}f` : ''].filter(Boolean).join(' · ');
       btn.innerHTML = `
-        <span class="nav-item-title">${status} ${escapeHtml(item.label)}</span>
-        <span class="nav-item-meta">${escapeHtml(rev)}</span>
+        <span class="nav-item-title">${BOARD_DOTS[item.rank]} ${escapeHtml(item.label)}</span>
+        <span class="nav-item-meta">${escapeHtml(meta)}</span>
       `;
       btn.onclick = () => {
         state.activeRoot = item.root;
-        state.activeSession = 'main';
+        state.activeSession = item.session;
         closeMobileSidebar();
         renderWorkspaces();
         subscribeCurrent();
@@ -422,6 +468,14 @@
       list.appendChild(btn);
     }
   }
+
+  // Tells the daemon the user saw the session shown, so that its last turn is unread nowhere:
+  // only while the page is in front.
+  function markSeen() {
+    if (!state.activeRoot || document.visibilityState !== 'visible') return;
+    rpc('dev/seen', { root: state.activeRoot, session: state.activeSession }).catch(() => {});
+  }
+  document.addEventListener('visibilitychange', markSeen);
 
   function renderSessions() {
     const list = $('session-list');
@@ -675,6 +729,7 @@
       state.sessionInfo.state = 'working';
       renderHeader();
     } else if (ev.kind === 'turn_ended') {
+      markSeen();
       if (!state.sessionInfo) state.sessionInfo = {};
       state.sessionInfo.state = 'idle';
       renderHeader();

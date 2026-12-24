@@ -229,6 +229,14 @@ html, body {
 
 .dot-working { color: var(--yellow); }
 .dot-idle { color: var(--green); }
+.dot-unread { color: var(--accent); }
+.board-section {
+  padding: 8px 10px 2px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
 .dot-attn { color: var(--red); font-weight: 700; }
 
 .btn {

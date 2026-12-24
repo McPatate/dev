@@ -279,6 +279,16 @@ test("activity view streams the turn and updates lines in place", function()
   wait(function()
     return has_line("✗ permission: Reject")() and dev.status() == "OpenCode idle"
   end, "turn end", 8000)
+  -- The daemon says its last turn is unread: shown in the panel of a focused editor, it is seen.
+  eq(0, #received("dev/seen"), "nothing said of a session not unread")
+  require("dev.seen").roots({ { root = root, state = "idle", unread = true } })
+  wait(function()
+    return #received("dev/seen") == 1
+  end, "told seen")
+  eq(root, received("dev/seen")[1].params.root, "the session shown")
+  require("dev.seen").roots({ { root = "/elsewhere", state = "idle", unread = true } })
+  require("dev.seen").mark()
+  eq(1, #received("dev/seen"), "not one the panel does not show, nor twice")
   eq(turn1, lines(), "activity buffer")
   ok(
     seen["○ edit  src/main.lua:2  pending"] and seen["● edit  src/main.lua:2  in_progress"],

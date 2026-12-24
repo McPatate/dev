@@ -796,6 +796,9 @@ local requests = {
     end
     return vim.empty_dict()
   end,
+  ["dev/seen"] = function()
+    return {}
+  end,
   ["dev/reset"] = function()
     retained = {}
     return vim.empty_dict()

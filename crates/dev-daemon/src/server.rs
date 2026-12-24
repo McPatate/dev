@@ -459,6 +459,10 @@ async fn handle(
             conversation.subscribe_quietly(conn, outbox);
             turn::send(daemon, &root, &conversation, send).await?
         }
+        "dev/seen" => {
+            conversation(daemon, params)?.1.seen();
+            json!({})
+        }
         "dev/cancel" => {
             cancel(&conversation(daemon, params)?.1)?;
             json!({})

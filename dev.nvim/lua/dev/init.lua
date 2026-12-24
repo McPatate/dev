@@ -1241,6 +1241,7 @@ local function active(roots)
 end
 
 conn.on_roots_changed = function(roots)
+  require("dev.seen").roots(roots)
   local listed = {}
   for _, r in ipairs(roots) do
     listed[r.root] = true

@@ -227,6 +227,7 @@ local function swap(p, key)
   input.resize(p.input)
   activity.enter(key, p.conv)
   require("dev.agents").refresh()
+  vim.schedule(require("dev.seen").mark)
 end
 
 --- Shows the current session of `root` in every panel of `root`.
@@ -452,6 +453,7 @@ function M.open(root, keep)
   p.autocmds = { closed, entered }
   require("dev.agents").refresh()
   require("dev.tree").auto()
+  vim.schedule(require("dev.seen").mark)
 end
 
 --- Opens or closes the status pane of panel `p` as the harness of the session shown wants it.

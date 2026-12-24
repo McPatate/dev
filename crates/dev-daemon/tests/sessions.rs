@@ -91,12 +91,18 @@ fn main_is_as_it_was_for_a_client_that_names_no_session() {
             .all(|n| n["method"] != "dev/sessions/changed")
     );
 
-    let subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    let mut subscribed = client.call("dev/subscribe", json!({ "root": root }));
+    // When its turn ended is a time.
+    assert!(subscribed["sessions"][0]["ended"].as_u64().is_some());
+    subscribed["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("ended");
     assert_eq!(
         subscribed["sessions"],
         json!([{
             "name": "main", "id": "main", "agent": "custom", "state": "idle", "turns": 1,
-            "queued": 0, "subagents": [], "tree": root,
+            "queued": 0, "subagents": [], "tree": root, "unread": true,
         }])
     );
     let roots = client.call("dev/roots", json!({}));
