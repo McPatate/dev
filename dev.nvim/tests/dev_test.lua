@@ -7245,6 +7245,53 @@ test("permission options: always allow offered, labelled, ordered allow once / a
     "bare names"
   )
   asked[2].cb(asked[2].items[1])
+
+  -- A request to open a link (an MCP server's sign-in, from Codex): allowing it opens nothing,
+  -- so the link is shown, opened from the prompt, and the request asked again.
+  local open, opened = vim.ui.open, {}
+  vim.ui.open = function(url)
+    opened[#opened + 1] = url
+  end
+  options = {
+    { id = "accept", name = "Allow", kind = "allow_once" },
+    { id = "decline", name = "Deny", kind = "reject_once" },
+    { id = "cancel", name = "Cancel", kind = "reject_once" },
+  }
+  local url = "https://example.com/connect?app=github"
+  local input = { serverName = "codex_apps", description = "Sign in to GitHub", url = url }
+  permission.push({
+    root = root,
+    id = "url",
+    title = "Open MCP server URL?",
+    description = input.description,
+    options = options,
+    input = input,
+  })
+  vim.cmd("DevPermission")
+  wait(function()
+    return #asked == 3
+  end, "prompted for the link")
+  eq("dev: Open MCP server URL?\nSign in to GitHub\n" .. url, asked[3].opts.prompt, "the link is shown")
+  eq(
+    { "open the link     in the browser, then answer here", "allow once", "reject", "reject        Cancel" },
+    vim.tbl_map(asked[3].opts.format_item, asked[3].items),
+    "labels of a link request"
+  )
+  replies = #received("dev/permissionReply")
+  asked[3].cb(asked[3].items[1])
+  wait(function()
+    return #asked == 4
+  end, "asked again once the link is opened")
+  eq({ url }, opened, "opened")
+  eq(replies, #received("dev/permissionReply"), "not answered by opening")
+  asked[4].cb(asked[4].items[2])
+  wait(function()
+    return #received("dev/permissionReply") == replies + 1
+  end, "answered")
+  eq("accept", received("dev/permissionReply")[replies + 1].params.option_id, "allowed")
+  -- No link to open in what is not one.
+  eq(nil, permission.link({ input = { url = "file:///etc/passwd" } }), "only what a browser opens")
+  vim.ui.open = open
   vim.ui.select = real
 end)
 

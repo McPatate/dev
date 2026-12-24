@@ -126,6 +126,8 @@ end
 local function label(o)
   if o.id == "dev:always" then
     return rule_label(o)
+  elseif o.id == "dev:open" then
+    return "open the link     in the browser, then answer here"
   end
   local kind = KINDS[o.kind]
   local name = vim.trim(o.name or "")
@@ -162,6 +164,15 @@ local function val(x)
   return x ~= vim.NIL and x or nil
 end
 
+--- The link request `p` asks the user to open (an MCP server's sign-in page, as Codex's adapter
+--- passes it on), if it is one a browser opens.
+local function link(p)
+  local input = val(p.input)
+  local url = type(input) == "table" and val(input.url)
+  return type(url) == "string" and url:match("^https?://%S+$") and url or nil
+end
+M.link = link
+
 --- The first line of `text`, its spaces squeezed.
 local function line_of(text)
   return vim.trim((tostring(text):gsub("%s+", " ")))
@@ -197,6 +208,9 @@ function M.text(p)
   end
   if description and line_of(description) ~= line_of(lines[1]) then
     vim.list_extend(lines, vim.split(vim.trim(description), "\n", { plain = true }))
+  end
+  if link(p) then
+    lines[#lines + 1] = link(p)
   end
   for _, c in ipairs(type(val(p.content)) == "table" and p.content or {}) do
     if c.type == "diff" then
@@ -315,14 +329,28 @@ local function pick(p, items, on_choice)
   }, on_choice)
 end
 
-local function prompt(p)
+local prompt
+function prompt(p)
   p.asked = (p.asked or 0) + 1
   local asked = p.asked
   shown = true
-  pick(p, ordered(p.options), function(choice)
+  local items = ordered(p.options)
+  -- Allowing a link does not open it: the editor does, first, and asks again.
+  if link(p) then
+    table.insert(items, 1, { id = "dev:open" })
+  end
+  pick(p, items, function(choice)
     -- A prompt another picker replaced may never answer, or answer after it was asked again.
     if active ~= p or p.asked ~= asked then
       return
+    end
+    if choice and choice.id == "dev:open" then
+      vim.ui.open(link(p))
+      return vim.schedule(function()
+        if active == p and p.asked == asked then
+          prompt(p)
+        end
+      end)
     end
     active, shown = nil, false
     if choice then

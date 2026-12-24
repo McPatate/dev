@@ -581,6 +581,18 @@
         <div class="attn-buttons"></div>
       `;
       const btnRow = card.querySelector('.attn-buttons');
+      // A request to open a link (an MCP server's sign-in): allowing it opens nothing, so it
+      // is given to open first.
+      const url = p.input && typeof p.input.url === 'string' && /^https?:\/\/\S+$/.test(p.input.url) ? p.input.url : null;
+      if (url) {
+        const a = document.createElement('a');
+        a.className = 'btn compact';
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = 'Open the link';
+        btnRow.appendChild(a);
+      }
       for (const opt of p.options || []) {
         const b = document.createElement('button');
         const isAllow = (opt.kind || '').startsWith('allow') || opt.id === 'always';
