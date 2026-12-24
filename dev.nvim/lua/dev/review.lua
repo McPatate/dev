@@ -63,7 +63,25 @@ local diff_ns = api.nvim_create_namespace("dev.review.diff")
 
 --- `header`: where the header of the hunk under the cursor shows: `winbar`, the bar at the top
 --- of its window, or `statusline`, for a status line that calls `require("dev").hunk()`.
-M.opts = { header = "winbar" }
+--- `cursor`: the cursor takes the colour of `DevQuoteCursor` while it is on a hunk of the review,
+--- which a prompt opened there quotes.
+M.opts = { header = "winbar", cursor = true }
+
+-- Added to 'guicursor' while the cursor is on a hunk: the last part that names a mode wins.
+local TINT = ",n:block-DevQuoteCursor"
+local tinted = false
+
+--- The cursor in the colour that says a prompt would quote what it is on, or as it was. Left
+--- alone where the cursor is not styled at all ('guicursor' empty).
+local function tint(on)
+  on = on and M.opts.cursor and vim.o.guicursor ~= ""
+  if on == tinted then
+    return
+  end
+  tinted = on
+  local plain = vim.o.guicursor:gsub(vim.pesc(TINT), "")
+  vim.o.guicursor = on and plain .. TINT or plain
+end
 
 --- The header of the hunk of the review the cursor is on, `hunk 2/5 · <origin>`; nil off one.
 function M.header()
@@ -79,6 +97,7 @@ function M.highlights()
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
+  api.nvim_set_hl(0, "DevQuoteCursor", { bg = "#58a6ff", fg = "#0d1117", default = true })
 end
 
 local function lines_of(text)
@@ -231,6 +250,7 @@ local function draw()
     pcall(api.nvim_set_option_value, "winbar", "", { scope = "local", win = barred })
   end
   barred = win
+  tint(header ~= nil and not header.quiet)
   if win then
     local text = header.quiet and "" or header.text:gsub("%%", "%%%%")
     -- Refused by a window too low for a bar.

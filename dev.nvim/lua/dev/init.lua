@@ -33,6 +33,9 @@ local defaults = {
   --- the bar at the top of its window, or a status line of yours that calls
   --- `require("dev").hunk()` (lualine: `lualine_x = { function() return require("dev").hunk() end }`).
   hunk_header = "winbar",
+  --- The cursor takes the colour of `DevQuoteCursor` on a hunk of the review, which a prompt
+  --- opened there quotes. Needs a terminal that lets Neovim colour its cursor.
+  quote_cursor = true,
   --- Show the landing page when nvim starts with no file, unless another start screen is set up.
   landing = true,
   --- The sessions strip right of the conversation: `width` a share of the editor's columns
@@ -1765,6 +1768,7 @@ function M.setup(opts)
   end
   panel.opts.height = M.opts.height
   review.opts.header = M.opts.hunk_header
+  review.opts.cursor = M.opts.quote_cursor
   agents.opts.width = M.opts.strip.width
   if M.opts.statusline ~= false then
     statusline.opts = {

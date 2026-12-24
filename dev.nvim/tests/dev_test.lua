@@ -3623,6 +3623,8 @@ test("the review walks the files of the net diff, and the hunks within each", fu
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = buf })
   eq(shown, review_header(), "the header of the hunk the cursor is on")
   eq(shown, dev.hunk(), "told to a status line too")
+  -- The cursor says so too: a prompt opened here quotes the hunk.
+  ok(vim.o.guicursor:find(",n:block-DevQuoteCursor", 1, true), "the cursor is tinted on a hunk: " .. vim.o.guicursor)
   -- Shown in a status line of the user's, it has no bar of its own.
   require("dev.review").opts.header = "statusline"
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
@@ -3637,6 +3639,7 @@ test("the review walks the files of the net diff, and the hunks within each", fu
   vim.api.nvim_win_set_buf(main_win, buf)
   eq(nil, review_header(), "header gone when the buffer is left")
   eq("", bar(), "and its bar with it")
+  ok(not vim.o.guicursor:find("DevQuoteCursor", 1, true), "and the cursor as it was: " .. vim.o.guicursor)
   ok(#vim.fn.readfile(root .. "/src/c.lua") == 2, "nothing written")
 end)
 
