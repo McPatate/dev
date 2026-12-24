@@ -22,6 +22,7 @@ mod rules;
 mod server;
 mod session;
 mod sessions;
+mod shell;
 mod snapshot;
 mod spend;
 mod state;
@@ -94,6 +95,11 @@ fn main() -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     drop(lock);
     runtime.shutdown_background();
+    if result.is_ok()
+        && let Some(error) = version::restart()
+    {
+        bail!("cannot start the daemon again: {error}");
+    }
     result
 }
 

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
@@ -41,4 +42,34 @@ pub fn report() -> Value {
         "started": start.map(|s| s.at),
         "replaced": replaced,
     })
+}
+
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// The daemon is to start again once it has shut down: see [`restart`].
+pub fn ask_restart() {
+    RESTART.store(true, Ordering::Relaxed);
+}
+
+/// Replaces the daemon that has shut down by the one installed, if a restart was asked for:
+/// the executable it started from, as it is now, with the same arguments and the same pid, so
+/// that what supervises it (systemd, launchd) sees one process go on. Returns when none was
+/// asked for, or with why it could not start.
+pub fn restart() -> Option<std::io::Error> {
+    use std::os::unix::process::CommandExt;
+    if !RESTART.load(Ordering::Relaxed) {
+        return None;
+    }
+    let binary = match START.get().and_then(|s| s.binary.as_ref()) {
+        Some((path, _)) => path.clone(),
+        None => match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => return Some(error),
+        },
+    };
+    Some(
+        std::process::Command::new(binary)
+            .args(std::env::args_os().skip(1))
+            .exec(),
+    )
 }

@@ -3911,3 +3911,72 @@ fn cancel_ends_a_turn_steered_by_a_second_prompt() {
         [json!("first\n[linger]"), json!("after")]
     );
 }
+
+#[test]
+fn a_shell_of_the_host_is_opened_typed_into_and_found_again() {
+    let fixture = Fixture::with_env("shell", "", &[("SHELL", "/bin/sh")]);
+    let mut client = fixture.client();
+    let printed = |client: &mut Client, wanted: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let open = client.call("dev/shell/open", json!({ "cols": 80, "rows": 24 }));
+            let output = open["output"].as_str().unwrap().to_owned();
+            if output.contains(wanted) {
+                return output;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never printed {wanted:?}: {output:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // Its prompt: it reads what is typed from then on.
+    printed(&mut client, "$");
+    client.call(
+        "dev/shell/input",
+        json!({ "data": "echo shell-$((6*7))\n" }),
+    );
+    printed(&mut client, "shell-42");
+    // It was told of what the shell printed as it came.
+    let told =
+        |client: &Client, method: &str| client.notifications.iter().any(|m| m["method"] == method);
+    assert!(told(&client, "dev/shell/output"));
+
+    // Another connection finds it as it is, and what was printed.
+    let mut other = fixture.client();
+    printed(&mut other, "shell-42");
+    other.call(
+        "dev/shell/input",
+        json!({ "data": "cd /tmp && echo in-$(basename $PWD)\n" }),
+    );
+    printed(&mut client, "in-tmp");
+
+    client.call("dev/shell/close", json!({}));
+    other.find(|m| m["method"] == "dev/shell/exit");
+    let refused = client.call_raw("dev/shell/input", json!({ "data": "x" }));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no shell runs")
+    );
+}
+
+#[test]
+fn a_restart_asked_of_the_daemon_starts_it_again_where_it_listened() {
+    use std::io::Read;
+    let fixture = Fixture::new("restart");
+    let mut client = fixture.client();
+    let before = client.call("dev/version", json!({}));
+    // Ends with the daemon that runs now.
+    let mut held = std::os::unix::net::UnixStream::connect(&fixture.socket).unwrap();
+    held.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    client.call("dev/restart", json!({}));
+    assert_eq!(held.read(&mut [0; 16]).unwrap(), 0, "the daemon went on");
+
+    let after = fixture.client().call("dev/version", json!({}));
+    assert_eq!(after["version"], before["version"]);
+    assert_eq!(after["replaced"], false);
+}

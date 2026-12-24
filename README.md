@@ -102,7 +102,7 @@ Workspaces, clones and worktrees live under `~/.local/share/dev`, conversations 
 
 ## Other machines and the phone
 
-`dev remote enable` opens the daemon to your other devices, protected by a token, and prints a QR code for the phone's web app. `dev peer add NAME URL` on another machine makes its workspaces reachable from the editor (`:DevPeer`), and `dev peer open NAME` opens Neovim there over ssh.
+`dev remote enable` opens the daemon to your other devices, protected by a token, and prints a QR code for the phone's web app. The web app follows the agents, starts a workspace of its own on any host, and has a shell of each host for line by line commands. `dev restart` starts a daemon again as the build installed now, as does the web app. `dev peer add NAME URL` on another machine makes its workspaces reachable from the editor (`:DevPeer`), and `dev peer open NAME` opens Neovim there over ssh.
 
 ## Security
 

@@ -19,6 +19,7 @@ use crate::mirror;
 use crate::peers;
 use crate::session;
 use crate::sessions;
+use crate::shell;
 use crate::snapshot::Repo;
 use crate::state::{Daemon, Outbox, Outgoing, Root};
 use crate::store;
@@ -404,8 +405,12 @@ async fn request(
             wire::error_response(&id, &error)
         }
     };
+    let restart = method == "dev/restart" && message.get("error").is_none();
+    if restart {
+        version::ask_restart();
+    }
     let _ = outbox.send(Outgoing::Message(message));
-    if method == "dev/shutdown" {
+    if method == "dev/shutdown" || restart {
         let (done, flushed) = oneshot::channel();
         let _ = outbox.send(Outgoing::Flush(done));
         let _ = flushed.await;
@@ -629,6 +634,9 @@ async fn handle(
             json!({ "id": daemon.peers.id, "agent": std::env::var("SSH_AUTH_SOCK").ok() })
         }
         "dev/version" => version::report(),
+        "dev/shell/open" => shell::open(outbox, &parse(params)?)?,
+        "dev/shell/input" => shell::input(parse(params)?)?,
+        "dev/shell/close" => shell::close(),
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,
@@ -882,6 +890,22 @@ async fn handle(
         }
         "dev/remote/testNotify" => daemon.remote.test_notify().await?,
         "dev/shutdown" => json!({}),
+        // Refused while agents are at work, which it would stop, unless `force`.
+        "dev/restart" => {
+            let busy: Vec<String> = daemon
+                .roots()
+                .iter()
+                .filter(|root| root.busy())
+                .map(|root| root.path.display().to_string())
+                .collect();
+            if !busy.is_empty() && params["force"] != Value::Bool(true) {
+                return Err(RpcError::new(format!(
+                    "agents are at work in {}: a restart stops them (force it to restart anyway)",
+                    busy.join(", ")
+                )));
+            }
+            json!({})
+        }
         _ => return Err(RpcError::method_not_found(method)),
     };
     Ok(Some(result))

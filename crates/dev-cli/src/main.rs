@@ -54,6 +54,7 @@ usage: dev ps
        dev peer open NAME [WORKSPACE]
        dev stack restack [TREE]
        dev version
+       dev restart [--force] [--host PEER]
        dev --version
 
 commands:
@@ -115,6 +116,9 @@ commands:
           the peers reached: version, commit, time up. Says when a daemon's
           binary was replaced since it started (a restart runs the new one)
           and when a daemon is of another commit than this command
+  restart start the daemon again, as the build installed now: of this host, or
+          of the peer PEER. It stops the agents: refused while some are at
+          work, unless --force
   peer    the daemons of other hosts this one reaches, with whether each is
           reachable. add declares one, from the pair URL its `dev remote`
           prints (--prefer: new work goes there while it is reachable), and
@@ -147,6 +151,10 @@ enum Command {
     Ps,
     Top,
     Version,
+    Restart {
+        force: bool,
+        host: Option<String>,
+    },
     Logs {
         name: Option<String>,
         project: Option<PathBuf>,
@@ -184,6 +192,7 @@ fn main() -> ExitCode {
         Command::Ps => ps(),
         Command::Top => top(),
         Command::Version => version(),
+        Command::Restart { force, host } => restart(force, host),
         Command::Logs {
             name,
             project,
@@ -298,6 +307,21 @@ fn parse(raw_args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("remote") => remote::parse(rest).map(Command::Remote),
         Some("peer") => peer::parse(rest).map(Command::Peer),
         Some("stack") => stack::parse(rest).map(Command::Stack),
+        Some("restart") => {
+            let (mut force, mut host) = (false, None);
+            let mut rest = rest.into_iter();
+            while let Some(arg) = rest.next() {
+                match arg.to_str() {
+                    Some("--force") => force = true,
+                    Some("--host") => match rest.next().and_then(|h| h.into_string().ok()) {
+                        Some(name) => host = Some(name),
+                        None => return Err("--host needs a PEER".into()),
+                    },
+                    _ => return Err(format!("unexpected argument {}", arg.display())),
+                }
+            }
+            Ok(Command::Restart { force, host })
+        }
         Some("review") => {
             let mut project = None;
             let mut rest = rest.into_iter();
@@ -482,6 +506,21 @@ fn daemon_build(answer: Result<Value>, now: u64) -> String {
         line.push_str(", its binary was replaced since: restart it to run the new one");
     }
     line
+}
+
+fn restart(force: bool, host: Option<String>) -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let mut params = json!({ "force": force });
+    if let Some(host) = &host {
+        params["host"] = json!(host);
+    }
+    daemon.request("dev/restart", params)?;
+    let whose = host.map_or_else(|| "the daemon".to_owned(), |h| format!("the daemon of {h}"));
+    writeln!(
+        io::stdout(),
+        "{whose} starts again: `dev version` tells its build"
+    )?;
+    Ok(())
 }
 
 fn version() -> Result<()> {
