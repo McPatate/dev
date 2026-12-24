@@ -37,8 +37,19 @@
       <div class="sidebar-section">
         <div class="section-title">
           <span>Workspaces</span>
-          <button id="refresh-ws" class="icon-btn" title="Refresh">↻</button>
+          <div class="inline-actions">
+            <button id="new-ws" class="chip-btn" title="A new workspace of its own, empty: on this host or a peer">+ new</button>
+            <button id="refresh-ws" class="icon-btn" title="Refresh">↻</button>
+          </div>
         </div>
+        <form id="new-ws-form" class="new-ws hidden">
+          <select id="new-ws-host" aria-label="Host"></select>
+          <input id="new-ws-name" type="text" maxlength="64" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Name">
+          <div class="inline-actions">
+            <button type="submit" class="chip-btn">Create</button>
+            <button type="button" id="new-ws-cancel" class="chip-btn">Cancel</button>
+          </div>
+        </form>
         <div id="workspace-list" class="nav-list"></div>
       </div>
       <div class="sidebar-section">
@@ -72,6 +83,7 @@
           <button class="tab" data-tab="review">Review <span id="review-count" class="pill hidden">0</span></button>
           <button class="tab" data-tab="prs">PRs</button>
           <button class="tab" data-tab="top">Top</button>
+          <button class="tab" data-tab="shell">Shell</button>
         </nav>
       </header>
 
@@ -133,6 +145,23 @@
           <button id="btn-refresh-top" class="chip-btn">↻ Refresh</button>
         </div>
         <div id="top-list" class="top-list"></div>
+      </section>
+
+      <section id="tab-shell" class="tab-view hidden">
+        <div class="top-toolbar">
+          <select id="shell-host" class="compact-select" aria-label="Host"></select>
+          <div class="inline-actions">
+            <button id="btn-shell-end" class="chip-btn" title="End the shell and what runs in it">End shell</button>
+            <button id="btn-restart-daemon" class="chip-btn danger-text" title="Start this host's daemon again, as the build installed now">Restart daemon</button>
+          </div>
+        </div>
+        <pre id="shell-out" class="shell-out mono"></pre>
+        <form id="shell-form" class="shell-form">
+          <input id="shell-input" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" aria-label="Command" placeholder="command">
+          <button type="button" class="chip-btn" data-keys="&#3;" title="Interrupt">^C</button>
+          <button type="button" class="chip-btn" data-keys="&#4;" title="End of input">^D</button>
+          <button type="submit" class="btn primary compact">⏎</button>
+        </form>
       </section>
     </main>
   </div>

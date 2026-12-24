@@ -774,6 +774,38 @@ fn a_tree_based_on_a_peer_s_branch_is_told_when_it_moves_and_rebased_onto_it() {
 }
 
 #[test]
+fn a_workspace_of_its_own_is_made_on_a_peer_and_prompted_there() {
+    let pair = Pair::new("peer-scratch");
+    pair.linked("connected");
+    let mut client = pair.mac.client();
+    // No folder, no tree: a home of the peer's own, with nothing of either host in it.
+    let made = client.call(
+        "dev/workspace/create",
+        json!({ "name": "scratch", "host": "home" }),
+    );
+    let home = made["home"].as_str().unwrap();
+    assert!(Path::new(home).is_dir(), "{made}");
+    let at_mac = client.call("dev/workspaces", json!({}));
+    assert_eq!(at_mac["workspaces"], json!([]), "none on mac");
+    let at_home = client.call("dev/workspaces", json!({ "host": "home" }));
+    assert_eq!(at_home["workspaces"][0]["name"], "scratch");
+    assert_eq!(at_home["workspaces"][0]["trees"], json!([]));
+
+    let root = format!("dev://home{home}");
+    client.call("dev/subscribe", json!({ "root": root }));
+    let send = client.send(
+        "dev/send",
+        json!({ "root": root, "raw": true, "note": "from scratch" }),
+    );
+    let permission = client.permission();
+    client.allow(&permission);
+    let sent = client.response(send);
+    assert!(sent.get("error").is_none(), "{sent}");
+    client.update(|u| u["kind"] == "turn_ended");
+    assert!(Path::new(home).join("agent_output.txt").exists());
+}
+
+#[test]
 fn a_daemon_tells_its_build_and_that_of_a_peer() {
     let pair = Pair::new("peer-version");
     pair.linked("connected");

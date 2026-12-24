@@ -672,3 +672,43 @@ html, body {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   position: sticky; left: 0; padding: 6px 4px 2px; font-family: var(--font-sans);
 }
+
+/* A new workspace, asked for in the sidebar */
+.new-ws { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px 10px; }
+.new-ws select, .new-ws input {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  /* 16px: iOS zooms the page on a smaller field. */
+  font-size: 16px;
+  min-width: 0;
+}
+
+/* Shell Tab */
+.shell-out {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+}
+.shell-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); align-items: center; }
+.shell-form input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  /* 16px: iOS zooms the page on a smaller field. */
+  font-size: 16px;
+}
