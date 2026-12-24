@@ -1347,6 +1347,12 @@ function M.hunk()
   return review.header() or ""
 end
 
+--- For a status line: `QUOTE` while a prompt opened now would quote something (a selection, or
+--- the review hunk under the cursor), else `""`. `DevQuote` is its highlight.
+function M.quote()
+  return (vim.fn.mode():find("^[vV\22]") or review.quotable()) and "QUOTE" or ""
+end
+
 function M.show_status()
   local root = conn.root()
   local st = conn.states[sessions.current(root)]

@@ -69,6 +69,8 @@ M.opts = { header = "winbar", cursor = true }
 
 -- Added to 'guicursor' while the cursor is on a hunk: the last part that names a mode wins.
 local TINT = ",n:block-DevQuoteCursor"
+-- Whether the cursor was on a hunk when the review was last drawn.
+local quoting = false
 local tinted = false
 
 --- The cursor in the colour that says a prompt would quote what it is on, or as it was. Left
@@ -83,9 +85,27 @@ local function tint(on)
   vim.o.guicursor = on and plain .. TINT or plain
 end
 
+--- Has a status line that tells of the hunk under the cursor (`require("dev").hunk()`, `.quote()`)
+--- drawn again.
+local function restatus()
+  vim.schedule(function()
+    local lualine = package.loaded["lualine"]
+    if lualine then
+      pcall(lualine.refresh)
+    else
+      vim.cmd.redrawstatus()
+    end
+  end)
+end
+
 --- The header of the hunk of the review the cursor is on, `hunk 2/5 · <origin>`; nil off one.
 function M.header()
   return header and not header.quiet and header.text or nil
+end
+
+--- Whether the cursor is on a hunk of the review, which a prompt opened there quotes.
+function M.quotable()
+  return header ~= nil and not header.quiet
 end
 
 function M.highlights()
@@ -98,6 +118,7 @@ function M.highlights()
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
   api.nvim_set_hl(0, "DevQuoteCursor", { bg = "#58a6ff", fg = "#0d1117", default = true })
+  api.nvim_set_hl(0, "DevQuote", { bg = "#f2a7b8", fg = "#1b1b1b", bold = true, default = true })
 end
 
 local function lines_of(text)
@@ -236,16 +257,11 @@ local function draw()
   drawn = {}
   -- Told in the status line instead, by whoever puts `require("dev").hunk()` there.
   local win = M.opts.header == "winbar" and header and api.nvim_win_is_valid(header.win) and header.win or nil
-  if M.opts.header ~= "winbar" then
-    vim.schedule(function()
-      local lualine = package.loaded["lualine"]
-      if lualine then
-        pcall(lualine.refresh)
-      else
-        vim.cmd.redrawstatus()
-      end
-    end)
+  local on = M.quotable()
+  if M.opts.header ~= "winbar" or on ~= quoting then
+    restatus()
   end
+  quoting = on
   if barred and barred ~= win and api.nvim_win_is_valid(barred) then
     pcall(api.nvim_set_option_value, "winbar", "", { scope = "local", win = barred })
   end

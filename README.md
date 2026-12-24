@@ -92,6 +92,12 @@ None is required. dev uses what it finds.
   lualine_c = { "filename", function() return require("dev").hunk() end }
   ```
 
+  `require("dev").quote()` says `QUOTE` while `<leader>aa` would quote something (a selection, or the review hunk under the cursor), in the highlight `DevQuote`:
+
+  ```lua
+  lualine_a = { "mode", { function() return require("dev").quote() end, color = "DevQuote" } }
+  ```
+
 - [lazygit](https://github.com/jesseduffield/lazygit): dev works in plain git worktrees, so any git tool shows the same state and you can always step in by hand
 
 ## Configuration
