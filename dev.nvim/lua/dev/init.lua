@@ -754,35 +754,6 @@ local function of_pr(block, c, number, path)
   return block
 end
 
---- The tree of the workspace at `root` the editor is in, as a line for a prompt that quotes
---- nothing: the agent knows which tree is asked about. Nil outside a tree of a workspace.
-local function whereabouts(root)
-  local ws = require("dev.workspace")
-  local w = ws.get(root)
-  local tree = w and ws.tree_at(w, ws.focus(root))
-  if not tree then
-    return nil
-  end
-  local line = origin(require("dev.pr.context").github(tree.path), nil, tree.path)
-  local name = ws.agent_path(root, tree.path)
-  if name == tree.path and tree.path == (w.cwd or root) then
-    return line and { line }
-  end
-  return { line and ("In %s: %s"):format(name, line) or ("In %s"):format(name) }
-end
-
---- `block` (of `whereabouts`), unless the prompt of `key` says it already.
-local function unsaid(key, block)
-  if block and not input.is_empty(key) then
-    for _, l in ipairs(api.nvim_buf_get_lines(input.buf(key), 0, -1, false)) do
-      if l == block[1] then
-        return nil
-      end
-    end
-  end
-  return block
-end
-
 --- The visual selection of the current buffer: a fenced block with its place for a file under
 --- `root`, else a blockquote; ends visual mode.
 local function selection(root)
@@ -807,8 +778,8 @@ end
 --- Sends `text` as a plain prose prompt; without text, opens the panel if needed and starts
 --- insert mode at the end of its input box, after appending the visual selection or, in
 --- normal mode, the review hunk under the cursor.
---- What `<leader>aa` quotes in a prompt: the visual selection or, in normal mode, the review hunk
---- under the cursor; nil when there is neither, and the prompt then gets `whereabouts`.
+--- What `<leader>aa` adds to a prompt: the visual selection or, in normal mode, the review hunk
+--- under the cursor; nil when there is neither.
 local function attachment(root)
   if vim.fn.mode():find("^[vV\22]") then
     return selection(root)
@@ -856,7 +827,7 @@ function M.ask(text)
     send(sessions.current(root), { note = text, raw = true })
     return
   end
-  focus_input(root, attachment(root) or unsaid(sessions.current(root), whereabouts(root)))
+  focus_input(root, attachment(root))
 end
 
 --- As `M.ask` without text, into the input of a session asked for first: one the panel does not
@@ -864,9 +835,8 @@ end
 function M.ask_in()
   local root = conn.root()
   local block = attachment(root)
-  local where = not block and whereabouts(root) or nil
   if sessions.supported(root) == false then
-    return focus_input(root, block or unsaid(sessions.current(root), where))
+    return focus_input(root, block)
   end
   local current = sessions.current_name(root)
   local items = vim.tbl_map(function(e)
@@ -895,10 +865,10 @@ function M.ask_in()
     end
     local name = item.session.name
     if name == current then
-      return focus_input(root, block or unsaid(sessions.current(root), where))
+      return focus_input(root, block)
     elseif not block then
       return sessions.go(root, name, function()
-        focus_input(root, unsaid(sessions.current(root), where))
+        focus_input(root)
       end)
     end
     input.append(sessions.key(root, name), block)

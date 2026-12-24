@@ -2700,7 +2700,7 @@ test("lines quoted from a tree with a PR name it above their place", function()
   vim.fn.delete(quoted)
 end)
 
-test("a prompt that quotes nothing names the tree it is asked from, once", function()
+test("a prompt opened with nothing selected and no hunk under the cursor gets nothing added", function()
   local file = tree_a .. "/asked.lua"
   vim.fn.mkdir(tree_a, "p")
   vim.fn.writefile({ "one" }, file)
@@ -2710,23 +2710,10 @@ test("a prompt that quotes nothing names the tree it is asked from, once", funct
   vim.cmd.edit(vim.fn.fnameescape(file))
   local source = api.nvim_get_current_win()
   local input = require("dev.input")
-  local ws = require("dev.workspace")
   api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
-  -- The agents of this workspace work in that tree: one below where they work is named first.
-  eq(tree_a, ws.get(home).cwd)
-  local line = "PR #12 of acme/widget, branch stack1"
   api.nvim_feedkeys(vim.keycode("<leader>aa"), "x", false)
   vim.cmd.stopinsert()
-  eq(line, api.nvim_buf_get_lines(input.buf(home), 0, 1, false)[1])
-  -- Asked again from the same tree, the prompt says it already.
-  api.nvim_set_current_win(source)
-  api.nvim_feedkeys(vim.keycode("<leader>aa"), "x", false)
-  vim.cmd.stopinsert()
-  local said = vim.tbl_filter(function(l)
-    return l == line
-  end, api.nvim_buf_get_lines(input.buf(home), 0, -1, false))
-  eq(1, #said)
-  api.nvim_buf_set_lines(input.buf(home), 0, -1, false, {})
+  eq({ "" }, api.nvim_buf_get_lines(input.buf(home), 0, -1, false))
   api.nvim_set_current_win(source)
   vim.cmd.bwipeout({ file, bang = true })
   vim.fn.delete(file)
