@@ -504,6 +504,7 @@
 
   function renderHeader() {
     const ws = state.workspaces.find((w) => w.home === state.activeRoot);
+    $('btn-delete-ws').classList.toggle('hidden', !scratch(ws));
     const wsLabel = (ws && ws.name) || basename(state.activeRoot) || 'dev';
     $('active-title').textContent = `${wsLabel} / ${state.activeSession}`;
 
@@ -2152,6 +2153,44 @@
     } catch (err) {
       showToast(err.message);
     }
+  };
+
+  // A workspace made for a conversation and nothing else: dev made its home and it holds no
+  // tree, so deleting it loses a conversation and what the agent left in that home.
+  function scratch(ws) {
+    return !!ws && ws.kind === 'made' && !(ws.trees || []).length;
+  }
+
+  $('btn-delete-ws').onclick = async () => {
+    const root = state.activeRoot;
+    const ws = state.workspaces.find((w) => w.home === root);
+    if (!scratch(ws)) return;
+    const host = hostOf(root);
+    const label = labelOf(root, ws.name);
+    if (!confirm(`Delete the workspace ${label}? Its conversation and the files in its folder go, and an agent at work there is stopped.`)) return;
+    const params = { workspace: host ? root.slice(`dev://${host}`.length) : root, confirm: true, force: true };
+    if (host) params.host = host;
+    try {
+      await rpc('dev/workspace/delete', params);
+    } catch (err) {
+      return showToast(err.message);
+    }
+    state.activeRoot = null;
+    state.activeSession = 'main';
+    state.sessions = [];
+    state.sessionInfo = null;
+    const [rootsRes, wsRes] = await Promise.all([
+      rpc('dev/roots').catch(() => ({ roots: localRoots })),
+      rpc('dev/workspaces').catch(() => ({ workspaces: localWorkspaces })),
+    ]);
+    localRoots = rootsRes.roots || [];
+    localWorkspaces = wsRes.workspaces || [];
+    mergeLists();
+    await loadPeers();
+    renderWorkspaces();
+    renderSessions();
+    renderHeader();
+    showToast(`deleted ${label}`);
   };
 
   $('btn-refresh-top').onclick = refreshTop;
