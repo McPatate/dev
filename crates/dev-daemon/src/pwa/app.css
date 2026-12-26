@@ -1,6 +1,6 @@
 :root {
   --top-inset: env(safe-area-inset-top, 0px);
-  --header-inset: calc(var(--top-inset) + min(9px, var(--top-inset)));
+  --header-inset: calc(var(--top-inset) + clamp(14px, 4dvh, 32px));
   --bottom-inset: env(safe-area-inset-bottom, 0px);
   --bottom-gap: max(4px, calc(var(--bottom-inset) - 16px));
   --bg: #191827;
@@ -181,12 +181,11 @@ html, body {
   padding: calc(3px + var(--header-inset)) 8px 3px 12px;
   background-color: var(--panel);
   background-image:
-    radial-gradient(ellipse 32% 43% at 61% 0%, #ffa6bf, transparent),
-    radial-gradient(ellipse 41% 56% at 35% -4%, #ab8bff, transparent),
-    radial-gradient(ellipse 39% 42% at 87% 5%, #63d8cdad, transparent);
+    radial-gradient(ellipse 32% 82% at 61% 0%, #ffa6bf, transparent),
+    radial-gradient(ellipse 41% 106% at 35% -8%, #ab8bff, transparent),
+    radial-gradient(ellipse 39% 80% at 87% 10%, #63d8cdad, transparent);
   background-repeat: no-repeat;
-  background-size: 100% 194px;
-  background-position: center calc(var(--top-inset) - 59px);
+  background-size: 100% var(--header-inset);
   border-bottom: 1px solid var(--border);
 }
 @media (max-width: 560px) {
@@ -608,7 +607,7 @@ html, body {
 .composer, .main-pane > .quote-preview {
   position: relative;
   flex: none;
-  margin: 0 8px min(8px, var(--bottom-gap));
+  margin: 0 8px 4px;
   background: var(--panel);
   border-radius: 16px;
   padding: 2px;
