@@ -586,7 +586,10 @@ html, body {
   min-height: 1lh;
   max-height: 3lh;
 }
-.composer textarea:focus { max-height: clamp(3lh, 32dvh, 8lh); }
+.composer textarea:focus {
+  max-height: clamp(3lh, 32dvh, 8lh);
+  max-height: clamp(3lh, round(down, calc(var(--visible-height, 100dvh) * var(--draft-share, .32)), 1lh), 8lh);
+}
 .composer .btn { border-radius: 12px; padding: 9px 12px; }
 .composer .primary { background: transparent; border-color: transparent; color: var(--accent); }
 .composer .primary:hover { background: var(--panel-2); }
@@ -627,9 +630,18 @@ html, body {
   border: none;
   padding-inline: 14px;
 }
-.composer-row:has(#btn-now:not(.hidden)) { flex-wrap: wrap; row-gap: 0; }
-.composer-row:has(#btn-now:not(.hidden)) textarea { flex-basis: 100%; }
-#btn-cancel { margin-right: auto; }
+.composer-row:has(#btn-now:not(.hidden)) { flex-wrap: wrap; row-gap: 0; padding: 2px; }
+.composer-row:has(#btn-now:not(.hidden)) .follow-pill {
+  position: static;
+  min-width: 40px;
+  min-height: 40px;
+  font-size: 0;
+}
+.composer-row:has(#btn-now:not(.hidden)) .follow-pill::after { content: '↓'; font-size: 18px; }
+#btn-cancel:not(.hidden) ~ #btn-send { margin-left: auto; }
+.composer-row:has(#btn-now:not(.hidden)) textarea { flex-basis: 100%; --draft-share: .25; }
+#btn-cancel { background: transparent; border-color: transparent; color: #ff8c86; }
+#btn-cancel:active { background: rgba(248, 81, 73, .15); }
 @media (pointer: coarse), (max-width: 780px) {
   .quote-preview button, .composer .btn { min-width: 44px; min-height: 44px; }
 }
@@ -824,12 +836,13 @@ html, body {
 }
 
 /* Shell Tab */
-.app-shell:has(#tab-shell:not(.hidden)) {
-  height: var(--terminal-height, 100dvh);
+.app-shell:has(#tab-shell:not(.hidden), #tab-chat:not(.hidden)) {
+  height: var(--visible-height, 100dvh);
   position: fixed;
-  top: var(--terminal-top, 0);
+  top: var(--visible-top, 0);
 }
 #tab-shell .top-toolbar { padding: 6px 8px; gap: 6px; }
+#btn-shell-end { min-height: 36px; }
 #shell-host { min-width: 0; flex: 1; }
 #tab-shell .inline-actions { flex: none; }
 .shell-out { flex: 1; min-height: 0; overflow: hidden; }

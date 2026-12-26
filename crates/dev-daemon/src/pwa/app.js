@@ -2152,8 +2152,11 @@
     $('btn-actions').textContent = all ? '⚙ all' : '⚙ last';
   };
 
+  let transcriptHeight;
   $('transcript').addEventListener('scroll', () => {
     const el = $('transcript');
+    // A resize can emit scroll before ResizeObserver restores the bottom position.
+    if (state.atBottom && el.clientHeight !== transcriptHeight) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     state.atBottom = dist < 36;
     if (state.atBottom) state.unseenOutput = false;
@@ -2161,6 +2164,19 @@
   });
 
   $('follow-pill').onclick = () => scrollToBottom(false);
+
+  // The software keyboard can shrink the visual viewport without changing 100dvh.
+  if (window.visualViewport) {
+    const viewport = window.visualViewport;
+    const app = document.getElementById('app');
+    const sync = () => {
+      app.style.setProperty('--visible-height', viewport.height + 'px');
+      app.style.setProperty('--visible-top', viewport.offsetTop + 'px');
+    };
+    viewport.addEventListener('resize', sync);
+    viewport.addEventListener('scroll', sync);
+    sync();
+  }
 
   const promptBox = $('prompt-input');
   document.addEventListener('pointerdown', (e) => {
@@ -2186,6 +2202,7 @@
     }
   }).observe(promptBox);
   new ResizeObserver(() => {
+    transcriptHeight = $('transcript').clientHeight;
     if (state.atBottom && !suggestion) scrollToBottom(true);
   }).observe($('transcript'));
 

@@ -19,19 +19,7 @@ export function createTerminal(out, rpc, onSelection) {
     if (out.clientWidth && out.clientHeight) fit.fit();
   }).observe(out);
 
-  // The software keyboard can shrink the visual viewport without changing 100dvh.
-  if (window.visualViewport) {
-    const viewport = window.visualViewport;
-    const app = document.getElementById('app');
-    const sync = () => {
-      app.style.setProperty('--terminal-height', viewport.height + 'px');
-      app.style.setProperty('--terminal-top', viewport.offsetTop + 'px');
-    };
-    viewport.addEventListener('resize', sync);
-    viewport.addEventListener('scroll', sync);
-    sync();
-  }
-
+  const toggle = document.getElementById('btn-shell-end');
   let session;
   function stop(reason) {
     setCtrl(false);
