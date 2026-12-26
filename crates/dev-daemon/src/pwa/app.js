@@ -123,6 +123,7 @@
   }
 
   function showToast(msg, ms = 4500) {
+    if (msg === 'connection lost' || msg === 'not connected to dev-daemon') return;
     const bar = $('toast-bar');
     bar.textContent = msg;
     bar.classList.remove('hidden');
@@ -152,9 +153,10 @@
   }
 
   function setConnStatus(kind, label) {
-    const el = $('conn-badge');
-    el.className = `badge conn-${kind}`;
-    el.textContent = label;
+    const button = $('conn-status');
+    button.className = `conn-${kind}`;
+    button.setAttribute('aria-label', `Connection status: ${label}`);
+    $('conn-details').textContent = label;
   }
 
   async function boot() {
@@ -206,19 +208,26 @@
     if (state.ws) {
       try { state.ws.close(); } catch (_) {}
     }
-    setConnStatus('connecting', 'connecting');
+    setConnStatus('connecting', state.ws ? 'Reconnecting to daemon…' : 'Connecting to daemon…');
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     state.ws = ws;
 
     ws.onopen = async () => {
-      setConnStatus('ok', 'live');
+      setConnStatus('connecting', 'Connected. Syncing…');
       try {
+        // A daemon of another build serves another page than this one: load it. What was
+        // typed is kept as a draft.
+        const build = await rpc('dev/version').then((v) => v.commit).catch(() => null);
+        if (build && state.build && build !== state.build) return location.reload();
+        state.build = build || state.build;
+        if (ws.readyState !== WebSocket.OPEN) return;
         const [agentsRes, watchRes, wsRes] = await Promise.all([
           rpc('dev/agents'),
           rpc('dev/watch'),
           rpc('dev/workspaces').catch(() => ({ workspaces: [] })),
         ]);
+        setConnStatus('ok', 'Live · Connected to daemon');
         state.agents = agentsRes.agents || [];
         localRoots = watchRes.roots || [];
         localWorkspaces = wsRes.workspaces || [];
@@ -239,7 +248,7 @@
           await subscribeCurrent();
         }
       } catch (e) {
-        showToast(`init error: ${e.message}`);
+        if (ws.readyState === WebSocket.OPEN) setConnStatus('connecting', `Sync failed · ${e.message}`);
       }
     };
 
@@ -261,7 +270,7 @@
     };
 
     ws.onclose = async () => {
-      setConnStatus('off', 'offline');
+      setConnStatus('off', 'Connection lost · Retrying automatically');
       for (const [, waiter] of state.pending) {
         waiter.reject(new Error('connection lost'));
       }

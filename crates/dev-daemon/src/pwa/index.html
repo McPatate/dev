@@ -31,7 +31,6 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <span class="brand">&gt;_ dev</span>
-        <span id="conn-badge" class="badge conn-connecting">connecting</span>
         <button id="sidebar-close" class="icon-btn mobile-only" aria-label="Close menu">✕</button>
       </div>
       <div class="sidebar-section">
@@ -86,6 +85,8 @@
           <button class="tab" data-tab="top">Top</button>
           <button class="tab" data-tab="shell">Shell</button>
         </nav>
+        <button id="conn-status" type="button" class="conn-connecting" popovertarget="conn-details" aria-label="Connection status: connecting"></button>
+        <div id="conn-details" popover role="status">Connecting to daemon…</div>
       </header>
 
       <div id="attention-bar" class="attention-bar hidden"></div>
