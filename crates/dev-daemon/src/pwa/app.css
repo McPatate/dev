@@ -455,9 +455,9 @@ html, body {
   white-space: pre-wrap;
   word-break: break-word;
 }
-.ev-unconfirmed .ev-from-tag { color: var(--yellow); }
-.ev-unconfirmed .inline-actions { justify-content: flex-end; margin-top: 6px; }
-.ev-unconfirmed button, .ev-queued button { min-height: 40px; }
+.ev-unconfirmed .ev-from-tag { color: var(--yellow); font-size: 13px; line-height: 1.4; }
+.ev-unconfirmed .inline-actions { flex-wrap: wrap; justify-content: flex-end; margin-top: 6px; }
+.ev-unconfirmed button { min-height: 44px; }
 .ev-sending {
   opacity: 0.5;
   border: 1px dashed var(--muted);

@@ -791,7 +791,12 @@
     for (const item of queued.values()) showQueued(item);
     updateQueue();
     for (const send of sends.values()) {
-      if (send.root === state.activeRoot && send.session === state.activeSession) state.events.push(send);
+      if (send.root !== state.activeRoot || send.session !== state.activeSession) continue;
+      if (send.checking && state.ws?.readyState === WebSocket.OPEN) {
+        send.checking = false;
+        send.failed = true;
+      }
+      state.events.push(send);
     }
     flushTranscript();
     scrollToBottom(true);
@@ -1012,7 +1017,7 @@
     if (ev.kind === 'failed' || (ev.kind === 'sending' && ev.failed)) {
       const div = document.createElement('div');
       div.className = 'ev-prompt ev-unconfirmed';
-      const status = ev.error ? `Not sent · ${ev.error}` : 'Delivery unconfirmed';
+      const status = ev.error ? `Not sent · ${ev.error}` : 'No receipt after reconnecting. Sending again may create a duplicate.';
       div.innerHTML = `<div class="ev-from-tag">${escapeHtml(status)}</div>${escapeHtml(ev.text)}<div class="inline-actions"><button class="chip-btn">Edit</button></div>`;
       const actions = div.lastElementChild;
       const root = state.activeRoot;
@@ -1026,6 +1031,16 @@
         if (ev.client_id) dismiss();
       };
       if (ev.client_id) {
+        const retry = document.createElement('button');
+        retry.className = 'chip-btn';
+        retry.textContent = ev.error ? 'Retry' : 'Send again';
+        retry.onclick = () => {
+          if (!sends.has(ev.client_id)) return;
+          if (state.ws?.readyState !== WebSocket.OPEN) return offlineNotice('Waiting for a connection');
+          sendPrompt(root, session, ev.text, !!ev.steer, ev.agent);
+          dismiss();
+        };
+        actions.appendChild(retry);
         const button = document.createElement('button');
         button.className = 'chip-btn';
         button.textContent = 'Dismiss';
@@ -1037,7 +1052,7 @@
     if (ev.kind === 'sending') {
       const div = document.createElement('div');
       div.className = 'ev-prompt ev-sending';
-      div.innerHTML = `<div class="ev-from-tag">sending…</div>${escapeHtml(ev.text || '')}`;
+      div.innerHTML = `<div class="ev-from-tag">${ev.checking ? 'Waiting to reconnect and check delivery…' : 'sending…'}</div>${escapeHtml(ev.text || '')}`;
       return div;
     }
     if (ev.kind === 'message') {
@@ -2315,11 +2330,18 @@
     submitPrompt(false);
   };
 
+  function offlineNotice(message) {
+    const details = $('conn-details');
+    details.textContent = message;
+    if (!details.matches(':popover-open')) details.showPopover();
+  }
+
   async function submitPrompt(steer) {
     const root = state.activeRoot;
     const session = state.activeSession;
     if (!root) return showToast('Pick a workspace first');
     const agent = $('sel-agent').value || undefined;
+    if (state.ws?.readyState !== WebSocket.OPEN) return offlineNotice('Offline · your draft is still here. Send when connected.');
     const fromDraft = !!promptBox.value.trim();
     let text = promptBox.value;
     if (!fromDraft) {
@@ -2345,7 +2367,7 @@
   async function sendPrompt(root, session, text, steer, agent, fromDraft = false) {
     const current = () => root === state.activeRoot && session === state.activeSession;
     const client_id = sender + ++sendId;
-    const sending = { kind: 'sending', root, session, client_id, text };
+    const sending = { kind: 'sending', root, session, client_id, text, steer, agent };
     sends.set(client_id, sending);
     try { localStorage.setItem(sendKey(client_id), JSON.stringify(sending)); } catch (_) {}
     if (fromDraft) {
@@ -2364,11 +2386,16 @@
       settleSending(client_id);
     } catch (err) {
       if (sends.has(client_id)) {
-        sending.failed = true;
-        if (err.message !== 'connection lost') sending.error = err.message;
+        if (err.message === 'connection lost') {
+          sending.checking = true;
+        } else {
+          sending.failed = true;
+          sending.error = err.message;
+          try { localStorage.setItem(sendKey(client_id), JSON.stringify(sending)); } catch (_) {}
+        }
         state.dirtyFull = true;
       }
-      if (!/cancelled|removed from the queue/.test(err.message)) showToast(err.message);
+      if (!sends.has(client_id) && !/cancelled|removed from the queue/.test(err.message)) showToast(err.message);
     }
     if (current() && state.dirtyFull) flushTranscript();
   }
