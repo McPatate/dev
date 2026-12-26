@@ -778,6 +778,7 @@
   function ingestReplay(events) {
     queued.clear();
     $('queue').replaceChildren();
+    queueDirty = true;
     state.events = [];
     state.toolMap.clear();
     state.eventNodes = [];
@@ -788,8 +789,6 @@
     for (const ev of events) {
       appendOrMergeEvent(ev, false);
     }
-    for (const item of queued.values()) showQueued(item);
-    updateQueue();
     for (const send of sends.values()) {
       if (send.root !== state.activeRoot || send.session !== state.activeSession) continue;
       if (send.checking && state.ws?.readyState === WebSocket.OPEN) {
@@ -897,14 +896,8 @@
 
     acknowledge(ev);
     if (k === 'queued') {
-      if (!queued.has(ev.id)) {
-        const item = { event: ev };
-        queued.set(ev.id, item);
-        if (live) {
-          showQueued(item);
-          updateQueue();
-        }
-      }
+      queued.set(ev.id, ev);
+      queueDirty = true;
       return;
     }
     if (k === 'unqueued') {
@@ -960,46 +953,75 @@
     state.events.push(Object.assign({}, ev));
   }
 
-  function updateQueue(scroll = true) {
-    const list = $('queue');
-    list.style.setProperty('--count', `"${queued.size}"`);
-    if (scroll && queued.size > 1 && !list.querySelector('details[open]')) list.scrollTop = list.scrollHeight;
-  }
+  let queueDirty = false;
 
   function removeQueued(id) {
-    const item = queued.get(id);
-    if (queued.delete(id)) updateQueue(false);
-    item?.node?.remove();
-    return item?.event.note;
+    const event = queued.get(id);
+    if (queued.delete(id)) queueDirty = true;
+    return event?.note;
   }
 
-  function showQueued(item) {
-    const ev = item.event;
-    const div = document.createElement('div');
-    div.className = 'ev-queued';
-    const note = ev.note || '';
-    const body = `<details><summary>${escapeHtml(note || 'Sketch')}</summary></details>`;
+  // Match the daemon's hand-off: only consecutive ordinary prompts go together.
+  function queueGroups() {
+    const groups = [];
+    for (const ev of queued.values()) {
+      const note = ev.note || '';
+      const merge = ev.mode === 'raw' && !ev.from && !!note.trim() && !note.trimStart().startsWith('/');
+      const last = groups.at(-1);
+      if (merge && last?.merge) {
+        last.ids.push(ev.id);
+        last.note += '\n\n' + note;
+      } else {
+        groups.push({ ids: [ev.id], note, merge });
+      }
+    }
+    return groups;
+  }
+
+  function renderQueue() {
+    queueDirty = false;
+    const list = $('queue');
+    const open = new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.id));
+    const groups = queueGroups();
     const root = state.activeRoot;
     const session = state.activeSession;
-    const canSteer = ev.mode === 'raw' && !ev.from && note.trim() && !note.trimStart().startsWith('/');
-    div.innerHTML = `${body}<div class="queue-actions">
-      <button class="chip-btn" title="Remove from queue and edit">Edit</button>
-      ${canSteer ? '<button class="chip-btn send-now">Send now</button>' : ''}
-    </div>`;
-    const buttons = div.querySelectorAll('button');
-    for (const button of buttons) button.onclick = async () => {
-      for (const b of buttons) b.disabled = true;
-      try {
-        await rpc('dev/unqueue', { root, session, id: ev.id });
-      } catch (e) {
-        for (const b of buttons) b.disabled = false;
-        return showToast(e.message);
+    list.replaceChildren();
+    for (const group of groups) {
+      const { ids, note, merge } = group;
+      const div = document.createElement('div');
+      div.className = 'ev-queued';
+      const label = ids.length > 1 ? `Queued · ${ids.length} messages` : 'Queued';
+      div.innerHTML = `<details><summary data-label="${label}">${escapeHtml(note || 'Sketch')}</summary></details>
+        <div class="queue-actions">
+          <button class="chip-btn" title="Remove from queue and edit">Edit</button>
+          ${merge ? '<button class="chip-btn send-now">Send now</button>' : ''}
+        </div>`;
+      const details = div.querySelector('details');
+      details.dataset.id = ids[0];
+      details.open = open.has(details.dataset.id);
+      for (const button of div.querySelectorAll('button')) button.onclick = async () => {
+        for (const b of div.querySelectorAll('button')) b.disabled = true;
+        await takeQueued(group, button.classList.contains('send-now'), root, session);
+        for (const b of div.querySelectorAll('button')) b.disabled = false;
+      };
+      list.appendChild(div);
+    }
+    if (!open.size) list.scrollTop = list.scrollHeight;
+  }
+
+  async function takeQueued({ ids, note }, steer, root, session) {
+    const target = ids.length === 1 ? { id: ids[0] } : { ids };
+    try {
+      await rpc('dev/unqueue', { root, session, ...target });
+    } catch (e) {
+      if (e.message === 'connection lost') {
+        editMessage(note, root, session);
+        return showToast('Saved a draft. Check the queue before resending.');
       }
-      if (button.classList.contains('send-now')) sendPrompt(root, session, note, true);
-      else editMessage(note, root, session);
-    };
-    item.node = div;
-    $('queue').appendChild(div);
+      return showToast(e.message === 'no such queued send' ? 'The queue changed before you tapped.' : e.message);
+    }
+    if (steer) sendPrompt(root, session, note, true);
+    else editMessage(note, root, session);
   }
 
   function buildEventNode(ev) {
@@ -1117,6 +1139,7 @@
   }
 
   function flushTranscript() {
+    if (queueDirty) renderQueue();
     const container = $('transcript');
     if (state.dirtyFull) {
       state.dirtyFull = false;
@@ -2342,26 +2365,11 @@
     if (!root) return showToast('Pick a workspace first');
     const agent = $('sel-agent').value || undefined;
     if (state.ws?.readyState !== WebSocket.OPEN) return offlineNotice('Offline · your draft is still here. Send when connected.');
-    const fromDraft = !!promptBox.value.trim();
-    let text = promptBox.value;
-    if (!fromDraft) {
-      if (!steer) return;
-      const waiting = Array.from(queued.values(), item => item.event).filter(ev =>
-        ev.client_id?.startsWith(sender) && ev.note && !ev.note.trimStart().startsWith('/'));
-      if (!waiting.length) return showToast('No messages queued from this tab');
-      // A turn may have started while we tapped. Only resend notes we took out.
-      const notes = await Promise.all(waiting.map(async ev => {
-        try {
-          await rpc('dev/unqueue', { root, session, id: ev.id });
-          return ev.note;
-        } catch (err) {
-          showToast(err.message);
-        }
-      }));
-      text = notes.filter(Boolean).join('\n\n');
-      if (!text) return;
-    }
-    return sendPrompt(root, session, text, steer, agent, fromDraft);
+    if (promptBox.value.trim()) return sendPrompt(root, session, promptBox.value, steer, agent, true);
+    if (!steer) return;
+    const group = queueGroups().find(g => g.merge);
+    if (!group) return showToast('No messages queued');
+    return takeQueued(group, true, root, session);
   }
 
   async function sendPrompt(root, session, text, steer, agent, fromDraft = false) {

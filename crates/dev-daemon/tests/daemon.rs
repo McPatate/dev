@@ -503,6 +503,40 @@ fn unqueue_removes_a_waiting_send() {
 }
 
 #[test]
+fn unqueue_claims_a_group_or_nothing_before_the_turn_ends() {
+    let fixture = Fixture::without_steering("unqueue-group");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let raw = |note| json!({"root": root, "raw": true, "note": note});
+    let first = client.send("dev/send", raw("first"));
+    let permission = client.permission();
+    let mut pending = Vec::new();
+    for note in ["a", "b", "/help"] {
+        let request = client.send("dev/send", raw(note));
+        let id = client.update(|u| u["kind"] == "queued" && u["note"] == note)["id"].clone();
+        pending.push((request, id));
+    }
+    let (a, b, cmd) = (&pending[0].1, &pending[1].1, &pending[2].1);
+    for ids in [json!([]), json!([a, a]), json!([b, a]), json!([a, b, cmd])] {
+        let res = client.call_raw("dev/unqueue", json!({"root":root,"ids":ids}));
+        assert_eq!(error_message(&res), "no such queued send");
+    }
+    let group = client.send("dev/unqueue", json!({"root":root,"ids":[a,b]}));
+    assert_eq!(client.response(group)["result"], json!({}));
+    let command = client.send("dev/unqueue", json!({"root":root,"id":cmd}));
+    assert_eq!(client.response(command)["result"], json!({}));
+    for (request, _) in pending {
+        assert_eq!(
+            error_message(&client.response(request)),
+            "removed from the queue"
+        );
+    }
+    client.allow(&permission);
+    assert_eq!(client.response(first)["result"]["stop_reason"], "end_turn");
+    assert_eq!(client.started_notes(), [json!("first")]);
+}
+
+#[test]
 fn reset_drops_waiting_sends() {
     let fixture = Fixture::without_steering("reset");
     let root = fixture.root();

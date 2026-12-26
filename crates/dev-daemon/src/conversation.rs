@@ -877,14 +877,28 @@ impl Conversation {
         self.settle(state);
     }
 
-    /// Removes the waiting send `id`, failing its request; false if it is not waiting.
-    pub fn unqueue(&self, id: u64) -> bool {
+    /// Claims consecutive prompts under the same lock as hand_off. A stale
+    /// edit must never take only part of the text shown to the user.
+    pub fn unqueue(&self, ids: &[u64]) -> bool {
         let mut state = self.state();
-        let Some(index) = state.queue.iter().position(|w| w.id == id) else {
+        let Some(&first) = ids.first() else {
             return false;
         };
-        let waiter = state.queue.remove(index).expect("index from position");
-        state.drop_waiter(&self.path, waiter, UNQUEUED);
+        let Some(index) = state.queue.iter().position(|w| w.id == first) else {
+            return false;
+        };
+        if !ids.iter().enumerate().all(|(offset, id)| {
+            state
+                .queue
+                .get(index + offset)
+                .is_some_and(|w| w.id == *id && (ids.len() == 1 || w.merges.is_some()))
+        }) {
+            return false;
+        }
+        let removed: Vec<_> = state.queue.drain(index..index + ids.len()).collect();
+        for waiter in removed {
+            state.drop_waiter(&self.path, waiter, UNQUEUED);
+        }
         self.changed.notify_one();
         true
     }

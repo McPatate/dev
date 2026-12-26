@@ -139,8 +139,10 @@ struct PluginHarness {
 }
 
 #[derive(Deserialize)]
-struct Unqueue {
-    id: Value,
+#[serde(untagged)]
+enum Unqueue {
+    Group { ids: Vec<u64> },
+    Single { id: Value },
 }
 
 #[derive(Deserialize)]
@@ -486,10 +488,14 @@ async fn handle(
         }
         "dev/unqueue" => {
             let (_, root) = conversation(daemon, params)?;
-            let Unqueue { id } = parse(params)?;
-            let id = numeric_id(&id)
-                .ok_or_else(|| RpcError::invalid_params("id must be a queued send id"))?;
-            if !root.unqueue(id) {
+            let ids = match parse(params)? {
+                Unqueue::Single { id } => vec![
+                    numeric_id(&id)
+                        .ok_or_else(|| RpcError::invalid_params("id must be a queued send id"))?,
+                ],
+                Unqueue::Group { ids } => ids,
+            };
+            if !root.unqueue(&ids) {
                 return Err(RpcError::new("no such queued send"));
             }
             json!({})

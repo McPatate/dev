@@ -615,7 +615,6 @@ html, body {
 }
 .queue-dock { position: relative; flex: none; margin: 0 8px; }
 #queue:not(:empty) {
-  counter-reset: position;
   max-height: clamp(54px, calc(var(--visible-height, 100dvh) * .22), 190px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -624,7 +623,6 @@ html, body {
   margin-bottom: 6px;
 }
 .ev-queued {
-  counter-increment: position;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -635,10 +633,9 @@ html, body {
 .ev-queued details { flex: 1; min-width: 0; }
 .ev-queued summary { display: block; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ev-queued summary::-webkit-details-marker { display: none; }
-.ev-queued summary::before { content: 'Queued  ›'; display: block; color: var(--muted); font-size: 11px; }
+.ev-queued summary::before { content: attr(data-label) '  ›'; display: block; color: var(--muted); font-size: 11px; }
 .ev-queued details[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
-.ev-queued:not(:only-child) summary::before { content: 'Queued ' counter(position) '/' var(--count) '  ›'; }
-.ev-queued details[open] summary::before { content: 'Queued  ⌄'; }
+.ev-queued details[open] summary::before { content: attr(data-label) '  ⌄'; }
 .ev-queued:has(details[open]) { flex-wrap: wrap; }
 .ev-queued details[open] { flex-basis: 100%; }
 .ev-queued details[open] + .queue-actions { margin-left: auto; }
