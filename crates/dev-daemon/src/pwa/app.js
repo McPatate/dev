@@ -346,6 +346,7 @@
     if (changed) ingestReplay([]);
     clearSuggestion();
     promptBox.value = loadDraft();
+    fitPrompt();
     try {
       const res = await rpc('dev/subscribe', { root, session });
       if (request !== subscription) return;
@@ -812,6 +813,7 @@
     saveDraft(value, root, session);
     if (current) {
       promptBox.value = value;
+      fitPrompt();
       promptBox.focus();
     }
   }
@@ -1413,6 +1415,7 @@
     const box = $('prompt-input');
     box.value = box.value ? `${box.value}\n\n${snippet}\n` : `${snippet}\n`;
     saveDraft(box.value);
+    fitPrompt();
     box.focus();
   }
 
@@ -2151,21 +2154,32 @@
   document.addEventListener('pointerdown', (e) => {
     if (document.activeElement === promptBox && !e.target.closest('#composer')) promptBox.blur();
   });
-  if (!CSS.supports('field-sizing', 'content')) {
-    const fit = () => {
+  const autoSize = CSS.supports('field-sizing', 'content');
+  function fitPrompt() {
+    if (!autoSize) {
       promptBox.style.height = 'auto';
       promptBox.style.height = promptBox.scrollHeight + 'px';
-    };
-    promptBox.addEventListener('input', fit);
-    promptBox.addEventListener('focus', fit);
-    window.addEventListener('resize', fit);
+    }
+    if (document.activeElement !== promptBox) promptBox.scrollTop = promptBox.scrollHeight;
   }
+  promptBox.parentElement.addEventListener('click', e => {
+    if (e.target === promptBox.parentElement) promptBox.focus();
+  });
+  promptBox.addEventListener('blur', () => requestAnimationFrame(fitPrompt));
+  let promptWidth;
+  new ResizeObserver(([entry]) => {
+    if (promptWidth !== entry.contentRect.width) {
+      promptWidth = entry.contentRect.width;
+      fitPrompt();
+    }
+  }).observe(promptBox);
   new ResizeObserver(() => {
     if (state.atBottom && !suggestion) scrollToBottom(true);
   }).observe($('transcript'));
 
   $('prompt-input').addEventListener('input', (e) => {
     saveDraft(e.target.value);
+    if (!autoSize) fitPrompt();
   });
 
   $('prompt-input').addEventListener('keydown', (e) => {
