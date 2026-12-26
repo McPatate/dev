@@ -366,6 +366,14 @@ html, body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.ev-sending {
+  opacity: 0.5;
+  border-style: dashed;
+}
+.ev-sending .ev-from-tag {
+  color: var(--muted, inherit);
+  font-weight: 400;
+}
 .ev-from-tag {
   font-size: 11px;
   color: var(--accent);

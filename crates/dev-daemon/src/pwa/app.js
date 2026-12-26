@@ -753,11 +753,21 @@
     }
   }
 
+  // A prompt on its way shows greyed until the daemon says what became of it: queued, steered
+  // into the run or started as one.
+  function settleSending(note) {
+    const at = state.events.findIndex((x) => x.kind === 'sending' && x.text === (note || '').trim());
+    if (at < 0) return;
+    state.events.splice(at, 1);
+    state.dirtyFull = true;
+  }
+
   function appendOrMergeEvent(ev, live) {
     if (ev.parent) return; // Subagent internal tool calls stay summarized under parent Agent call
     const k = ev.kind;
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
 
+    if (k === 'queued' || k === 'turn_started' || k === 'steered') settleSending(ev.note);
     if (k === 'unqueued') {
       state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.id));
       state.dirtyFull = true;
@@ -826,6 +836,12 @@
         ? `<div class="ev-from-tag">steered</div>`
         : '';
       div.innerHTML = `${tag}${escapeHtml(ev.text || '')}`;
+      return div;
+    }
+    if (ev.kind === 'sending') {
+      const div = document.createElement('div');
+      div.className = 'ev-prompt ev-sending';
+      div.innerHTML = `<div class="ev-from-tag">sending…</div>${escapeHtml(ev.text || '')}`;
       return div;
     }
     if (ev.kind === 'message') {
@@ -1996,6 +2012,21 @@
     box.value = '';
     saveDraft('');
 
+    const sending = { kind: 'sending', text };
+    const shown = () => {
+      state.dirtyFull = true;
+      flushTranscript();
+    };
+    const gone = () => {
+      const at = state.events.indexOf(sending);
+      if (at < 0) return;
+      state.events.splice(at, 1);
+      shown();
+    };
+    state.events.push(sending);
+    shown();
+    scrollToBottom(false);
+
     const chosenAgent = $('sel-agent').value || undefined;
     // dev/send resolves when the turn finishes, so handle errors asynchronously
     // and restore text if rejected before it starts or queues!
@@ -2005,7 +2036,8 @@
       raw: true,
       note: text,
       agent: chosenAgent,
-    }).catch((err) => {
+    }).then(gone).catch((err) => {
+      gone();
       // Restore text only if the send was rejected (not user-cancelled mid-turn)
       if (!String(err.message).includes('cancelled') && !String(err.message).includes('removed from the queue')) {
         box.value = box.value ? `${backup}\n${box.value}` : backup;
