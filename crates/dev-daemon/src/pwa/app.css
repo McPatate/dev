@@ -410,7 +410,7 @@ html, body {
   overflow-x: hidden;
   overscroll-behavior-x: none;
   touch-action: pan-y;
-  padding: 12px 14px 6px;
+  padding: 12px 14px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -572,15 +572,17 @@ html, body {
 
 .follow-pill {
   position: absolute;
-  right: 14px;
-  bottom: calc(100% + 6px);
+  right: 4px;
+  bottom: calc(100% + 10px);
+  width: 44px;
+  height: 44px;
+  padding: 0;
   background: var(--panel-2);
-  color: var(--muted);
+  color: var(--fg);
   border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  border-radius: 50%;
+  box-shadow: 0 3px 12px #100f204d;
+  font: 22px var(--font-sans);
   cursor: pointer;
   z-index: 5;
 }
@@ -666,13 +668,6 @@ html, body {
   padding-inline: 14px;
 }
 .composer-row:has(#btn-now:not(.hidden)) { flex-wrap: wrap; row-gap: 0; padding: 2px; }
-.composer-row:has(#btn-now:not(.hidden)) .follow-pill {
-  position: static;
-  min-width: 40px;
-  min-height: 40px;
-  font-size: 0;
-}
-.composer-row:has(#btn-now:not(.hidden)) .follow-pill::after { content: '↓'; font-size: 18px; }
 #btn-cancel:not(.hidden) ~ #btn-send { margin-left: auto; }
 .composer-row:has(#btn-now:not(.hidden)) textarea { flex-basis: 100%; --draft-share: .25; }
 #btn-now { color: var(--green); background: rgba(120, 230, 198, .13); }

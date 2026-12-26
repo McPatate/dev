@@ -1258,13 +1258,8 @@
   function updateFollowPill() {
     const pill = $('follow-pill');
     pill.classList.toggle('hidden', state.atBottom);
-    if (state.unseenOutput) {
-      pill.textContent = '↓ new output';
-      pill.classList.add('unseen');
-    } else {
-      pill.textContent = '↓';
-      pill.classList.remove('unseen');
-    }
+    pill.classList.toggle('unseen', state.unseenOutput);
+    pill.setAttribute('aria-label', state.unseenOutput ? 'Jump to new output' : 'Jump to bottom');
   }
 
   // Review & Diff Tab
@@ -2198,6 +2193,7 @@
     updateFollowPill();
   });
 
+  $('follow-pill').onmousedown = e => e.preventDefault();
   $('follow-pill').onclick = () => scrollToBottom(false);
 
   // The software keyboard can shrink the visual viewport without changing 100dvh.
