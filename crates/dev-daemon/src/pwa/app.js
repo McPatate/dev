@@ -2207,6 +2207,7 @@
     const sync = () => {
       app.style.setProperty('--visible-height', viewport.height + 'px');
       app.style.setProperty('--visible-top', viewport.offsetTop + 'px');
+      app.classList.toggle('keyboard-open', window.innerHeight - viewport.height > 100);
     };
     viewport.addEventListener('resize', sync);
     viewport.addEventListener('scroll', sync);

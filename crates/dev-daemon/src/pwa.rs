@@ -25,8 +25,8 @@ pub const MANIFEST_JSON: &str = r##"{
   "description": "Remote control, session steering, permissions, and diff review for dev-daemon",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0d1117",
-  "theme_color": "#0d1117",
+  "background_color": "#191827",
+  "theme_color": "#191827",
   "icons": [
     {
       "src": "/icon.svg",
@@ -39,10 +39,10 @@ pub const MANIFEST_JSON: &str = r##"{
 "##;
 
 pub const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="26" fill="#0d1117"/>
-  <rect x="10" y="10" width="108" height="108" rx="20" fill="#161b22" stroke="#30363d" stroke-width="3"/>
-  <path d="M36 44 L58 64 L36 84" fill="none" stroke="#58a6ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="66" y1="84" x2="94" y2="84" stroke="#3fb950" stroke-width="9" stroke-linecap="round"/>
+  <rect width="128" height="128" rx="26" fill="#191827"/>
+  <rect x="10" y="10" width="108" height="108" rx="20" fill="#242237" stroke="#45405c" stroke-width="3"/>
+  <path d="M36 44 L58 64 L36 84" fill="none" stroke="#c6b1ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="66" y1="84" x2="94" y2="84" stroke="#78e6c6" stroke-width="9" stroke-linecap="round"/>
 </svg>
 "##;
 

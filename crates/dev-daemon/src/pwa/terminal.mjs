@@ -9,7 +9,7 @@ export function createTerminal(out, rpc, onSelection) {
     fontFamily: 'ui-monospace, Menlo, Monaco, monospace',
     scrollback: 2000,
     disableStdin: true,
-    theme: { background: '#0d1117', foreground: '#e6edf3', cursor: '#58a6ff' },
+    theme: { background: '#191827', foreground: '#f6f2ff', cursor: '#c6b1ff' },
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
