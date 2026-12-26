@@ -80,19 +80,19 @@
     return `dev:draft:${root || ''}:${session || 'main'}`;
   }
 
-  function saveDraft(text) {
-    if (!state.activeRoot) return;
+  function saveDraft(text, root = state.activeRoot, session = state.activeSession) {
+    if (!root) return;
     try {
-      const key = draftKey(state.activeRoot, state.activeSession);
+      const key = draftKey(root, session);
       if (text) localStorage.setItem(key, text);
       else localStorage.removeItem(key);
     } catch (_) {}
   }
 
-  function loadDraft() {
-    if (!state.activeRoot) return '';
+  function loadDraft(root = state.activeRoot, session = state.activeSession) {
+    if (!root) return '';
     try {
-      return localStorage.getItem(draftKey(state.activeRoot, state.activeSession)) || '';
+      return localStorage.getItem(draftKey(root, session)) || '';
     } catch (_) {
       return '';
     }
@@ -332,24 +332,34 @@
     if (method === 'dev/update') {
       if (params.root === state.activeRoot && (params.session || 'main') === state.activeSession) {
         applyLiveUpdate(params.update);
+      } else if (params.update) {
+        acknowledge(params.update);
       }
     }
   }
 
+  let subscription;
   async function subscribeCurrent() {
-    if (!state.activeRoot) return;
-    $('prompt-input').value = loadDraft();
+    const root = state.activeRoot;
+    const session = state.activeSession;
+    if (!root) return;
+    const changed = subscription?.root !== root || subscription.session !== session;
+    const request = { root, session };
+    subscription = request;
+    if (changed) ingestReplay([]);
+    clearSuggestion();
+    promptBox.value = loadDraft();
     try {
-      const res = await rpc('dev/subscribe', {
-        root: state.activeRoot,
-        session: state.activeSession,
-      });
-      state.sessionInfo = res.session || null;
-      state.sessions = (res.sessions && res.sessions.sessions) || res.sessions || [];
-      if (!Array.isArray(state.sessions)) {
-        const listed = await rpc('dev/session/list', { root: state.activeRoot }).catch(() => ({ sessions: [] }));
-        state.sessions = listed.sessions || [];
+      const res = await rpc('dev/subscribe', { root, session });
+      if (request !== subscription) return;
+      let sessions = res.sessions?.sessions || res.sessions || [];
+      if (!Array.isArray(sessions)) {
+        const listed = await rpc('dev/session/list', { root }).catch(() => ({ sessions: [] }));
+        if (request !== subscription) return;
+        sessions = listed.sessions || [];
       }
+      state.sessionInfo = res.session || null;
+      state.sessions = sessions;
       // Sync permissions for this session
       for (const [k, p] of state.permissions) {
         if (p.root === state.activeRoot && (p.session || 'main') === state.activeSession) {
@@ -537,6 +547,7 @@
     }
     $('active-subtitle').textContent = parts.join(' · ');
     $('btn-cancel').classList.toggle('hidden', !busy);
+    $('btn-now').classList.toggle('hidden', !busy);
     $('btn-send').textContent = busy ? 'Queue' : 'Send';
   }
 
@@ -716,6 +727,9 @@
     for (const ev of events) {
       appendOrMergeEvent(ev, false);
     }
+    for (const send of sends.values()) {
+      if (send.root === state.activeRoot && send.session === state.activeSession) state.events.push(send);
+    }
     flushTranscript();
     scrollToBottom(true);
   }
@@ -762,13 +776,47 @@
     }
   }
 
-  // A prompt on its way shows greyed until the daemon says what became of it: queued, steered
-  // into the run or started as one.
-  function settleSending(note) {
-    const at = state.events.findIndex((x) => x.kind === 'sending' && x.text === (note || '').trim());
-    if (at < 0) return;
-    state.events.splice(at, 1);
-    state.dirtyFull = true;
+  // A send may outlive its WebSocket. Keep it separate from the editable draft
+  // until its client_id is acknowledged, including by replay after a reconnect.
+  const sends = new Map();
+  const sendKey = id => `dev:send:${id}`;
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith('dev:send:')) continue;
+      const send = JSON.parse(localStorage.getItem(key));
+      sends.set(send.client_id, { ...send, failed: true });
+    }
+  } catch (_) {}
+
+  function settleSending(id) {
+    const send = sends.get(id);
+    if (!send) return;
+    sends.delete(id);
+    try { localStorage.removeItem(sendKey(id)); } catch (_) {}
+    const at = state.events.indexOf(send);
+    if (at >= 0) {
+      state.events.splice(at, 1);
+      state.dirtyFull = true;
+    }
+  }
+
+  function acknowledge(ev) {
+    if (!sends.size) return;
+    if (ev.kind === 'queued' || ev.kind === 'turn_started' || ev.kind === 'steered') {
+      settleSending(ev.client_id);
+      for (const merged of ev.merged || []) settleSending(merged.client_id);
+    }
+  }
+
+  function editMessage(text, root, session) {
+    const current = root === state.activeRoot && session === state.activeSession;
+    const draft = current ? promptBox.value : loadDraft(root, session);
+    const value = draft ? `${draft}\n\n${text}` : text;
+    saveDraft(value, root, session);
+    if (current) {
+      promptBox.value = value;
+      promptBox.focus();
+    }
   }
 
   function appendOrMergeEvent(ev, live) {
@@ -776,9 +824,16 @@
     const k = ev.kind;
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
 
-    if (k === 'queued' || k === 'turn_started' || k === 'steered') settleSending(ev.note);
+    acknowledge(ev);
     if (k === 'unqueued') {
-      state.events = state.events.filter((x) => !(x.kind === 'queued' && x.id === ev.id));
+      const at = state.events.findIndex(x => x.kind === 'queued' && x.id === ev.id);
+      if (at < 0) return;
+      const queued = state.events[at];
+      if (ev.error && queued.note) {
+        state.events[at] = { kind: 'failed', text: queued.note, error: ev.error };
+      } else {
+        state.events.splice(at, 1);
+      }
       state.dirtyFull = true;
       return;
     }
@@ -847,6 +902,31 @@
       div.innerHTML = `${tag}${escapeHtml(ev.text || '')}`;
       return div;
     }
+    if (ev.kind === 'failed' || (ev.kind === 'sending' && ev.failed)) {
+      const div = document.createElement('div');
+      div.className = 'ev-prompt ev-unconfirmed';
+      const status = ev.error ? `Not sent · ${ev.error}` : 'Delivery unconfirmed';
+      div.innerHTML = `<div class="ev-from-tag">${escapeHtml(status)}</div>${escapeHtml(ev.text)}<div class="inline-actions"><button class="chip-btn">Edit</button></div>`;
+      const actions = div.lastElementChild;
+      const root = state.activeRoot;
+      const session = state.activeSession;
+      const dismiss = () => {
+        settleSending(ev.client_id);
+        flushTranscript();
+      };
+      actions.firstElementChild.onclick = () => {
+        editMessage(ev.text, root, session);
+        if (ev.client_id) dismiss();
+      };
+      if (ev.client_id) {
+        const button = document.createElement('button');
+        button.className = 'chip-btn';
+        button.textContent = 'Dismiss';
+        button.onclick = dismiss;
+        actions.appendChild(button);
+      }
+      return div;
+    }
     if (ev.kind === 'sending') {
       const div = document.createElement('div');
       div.className = 'ev-prompt ev-sending';
@@ -899,18 +979,22 @@
     if (ev.kind === 'queued') {
       const div = document.createElement('div');
       div.className = 'ev-queued';
-      div.innerHTML = `
-        <span>⏳ queued: ${escapeHtml((ev.note || '').slice(0, 120))}</span>
-        <button class="chip-btn">Unqueue</button>
-      `;
-      div.querySelector('button').onclick = async () => {
-        const restored = ev.note || '';
+      const note = ev.note || '';
+      const [preview] = note.match(/^.{0,120}/su);
+      const body = preview.length < note.length
+        ? `<details><summary>⏳ queued<span>: ${escapeHtml(preview)}…</span></summary>${escapeHtml(note)}</details>`
+        : `<span>⏳ queued: ${escapeHtml(note)}</span>`;
+      const root = state.activeRoot;
+      const session = state.activeSession;
+      div.innerHTML = `${body}<button class="chip-btn" title="Remove from queue and edit">Edit</button>`;
+      const edit = div.querySelector('button');
+      edit.onclick = async () => {
+        edit.disabled = true;
         try {
-          await rpc('dev/unqueue', { root: state.activeRoot, session: state.activeSession, id: ev.id });
-          const box = $('prompt-input');
-          box.value = box.value ? `${box.value}\n${restored}` : restored;
-          saveDraft(box.value);
+          await rpc('dev/unqueue', { root, session, id: ev.id });
+          editMessage(note, root, session);
         } catch (e) {
+          edit.disabled = false;
           showToast(e.message);
         }
       };
@@ -1137,10 +1221,8 @@
 
   function updateFollowPill() {
     const pill = $('follow-pill');
-    if (state.atBottom) {
-      pill.textContent = '-';
-      pill.classList.remove('unseen');
-    } else if (state.unseenOutput) {
+    pill.classList.toggle('hidden', state.atBottom);
+    if (state.unseenOutput) {
       pill.textContent = '↓ new output';
       pill.classList.add('unseen');
     } else {
@@ -1246,7 +1328,7 @@
       const prefix = r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' ';
       div.innerHTML = `<span class="diff-ln">${ln || ''}</span><span>${prefix} ${escapeHtml(r.text)}</span>`;
       div.onclick = () => {
-        if (ln) quoteIntoPrompt(`[${path} L${ln}]\n\`\`\`\n${r.text}\n\`\`\``);
+        if (ln && document.getSelection().isCollapsed) quoteIntoPrompt(`[${path} L${ln}]\n\`\`\`\n${r.text}\n\`\`\``);
       };
       frag.appendChild(div);
     }
@@ -1336,6 +1418,58 @@
     saveDraft(box.value);
     box.focus();
   }
+
+  const preview = $('quote-preview');
+  let suggestion = '';
+
+  function clearSuggestion() {
+    suggestion = '';
+    preview.classList.add('hidden');
+    $('quote-text').textContent = '';
+  }
+
+  document.addEventListener('selectionchange', () => {
+    const sel = document.getSelection();
+    if (!sel?.rangeCount || sel.isCollapsed || document.activeElement.matches('textarea, input')) {
+      return clearSuggestion();
+    }
+    const node = sel.getRangeAt(0).commonAncestorContainer;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el?.closest('#transcript, #review-diff, #prs-list, #shell-out') ||
+        el.closest('button, select, input, textarea')) return clearSuggestion();
+    const text = sel.toString();
+    if (!text.trim()) return clearSuggestion();
+
+    const path = el.closest('#review-diff') && state.selectedReviewFile;
+    if (path || el.closest('pre, code, [class*="diff"]')) {
+      let width = 3;
+      for (const [run] of text.matchAll(/`{3,}/g)) width = Math.max(width, run.length + 1);
+      const fence = '`'.repeat(width);
+      suggestion = (path ? `[${path}]\n` : '') + `${fence}\n${text}\n${fence}`;
+    } else {
+      suggestion = text.trim().split('\n').map(line => `> ${line}`).join('\n');
+    }
+    $('quote-text').textContent = text.trim();
+    preview.classList.remove('hidden');
+  });
+
+  function resolveSuggestion(accept) {
+    const snippet = suggestion;
+    clearSuggestion();
+    document.getSelection().removeAllRanges();
+    if (accept && snippet) quoteIntoPrompt(snippet);
+  }
+
+  // Keep the native selection until the click, including on touch screens.
+  preview.onpointerdown = (e) => e.preventDefault();
+  $('quote-accept').onclick = () => resolveSuggestion(true);
+  $('quote-dismiss').onclick = () => resolveSuggestion(false);
+  document.addEventListener('keydown', (e) => {
+    if (!suggestion || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (e.key !== 'Tab' && e.key !== 'Escape') return;
+    e.preventDefault();
+    resolveSuggestion(e.key === 'Tab');
+  });
 
   async function refreshTop() {
     try {
@@ -1902,6 +2036,9 @@
   }
 
   function switchTab(tabName) {
+    clearSuggestion();
+    if (tabName === 'chat') $('composer').prepend(preview);
+    else document.querySelector('.main-pane').append(preview);
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     $('tab-chat').classList.toggle('hidden', tabName !== 'chat');
     $('tab-review').classList.toggle('hidden', tabName !== 'review');
@@ -2098,6 +2235,23 @@
 
   $('follow-pill').onclick = () => scrollToBottom(false);
 
+  const promptBox = $('prompt-input');
+  document.addEventListener('pointerdown', (e) => {
+    if (document.activeElement === promptBox && !e.target.closest('#composer')) promptBox.blur();
+  });
+  if (!CSS.supports('field-sizing', 'content')) {
+    const fit = () => {
+      promptBox.style.height = 'auto';
+      promptBox.style.height = promptBox.scrollHeight + 'px';
+    };
+    promptBox.addEventListener('input', fit);
+    promptBox.addEventListener('focus', fit);
+    window.addEventListener('resize', fit);
+  }
+  new ResizeObserver(() => {
+    if (state.atBottom && !suggestion) scrollToBottom(true);
+  }).observe($('transcript'));
+
   $('prompt-input').addEventListener('input', (e) => {
     saveDraft(e.target.value);
   });
@@ -2105,56 +2259,67 @@
   $('prompt-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      $('composer').requestSubmit();
+      $('composer').requestSubmit($('btn-now'));
     }
   });
 
-  // Never lose user input: persist draft first, restore on any RPC error!
+  const sender = `web-${crypto.getRandomValues(new Uint32Array(2)).join('-')}-`;
+  let sendId = 0;
+
   $('composer').onsubmit = async (e) => {
     e.preventDefault();
-    if (!state.activeRoot) return showToast('Pick a workspace first');
-    const box = $('prompt-input');
-    const text = box.value.trim();
-    if (!text) return;
-
-    saveDraft(box.value);
-    const backup = box.value;
-    box.value = '';
-    saveDraft('');
-
-    const sending = { kind: 'sending', text };
-    const shown = () => {
-      state.dirtyFull = true;
+    const root = state.activeRoot;
+    const session = state.activeSession;
+    if (!root) return showToast('Pick a workspace first');
+    const steer = e.submitter === $('btn-now');
+    const agent = $('sel-agent').value || undefined;
+    const current = () => root === state.activeRoot && session === state.activeSession;
+    const fromDraft = !!promptBox.value.trim();
+    let text = promptBox.value;
+    if (!fromDraft) {
+      if (!steer) return;
+      const waiting = state.events.filter(ev => ev.kind === 'queued' &&
+        ev.client_id?.startsWith(sender) && ev.note && !ev.note.trimStart().startsWith('/'));
+      if (!waiting.length) return showToast('No messages queued from this tab');
+      // A turn may have started while we tapped. Only resend notes we took out.
+      const notes = await Promise.all(waiting.map(async ev => {
+        try {
+          await rpc('dev/unqueue', { root, session, id: ev.id });
+          return ev.note;
+        } catch (err) {
+          showToast(err.message);
+        }
+      }));
+      text = notes.filter(Boolean).join('\n\n');
+      if (!text) return;
+    }
+    const client_id = sender + ++sendId;
+    const sending = { kind: 'sending', root, session, client_id, text };
+    sends.set(client_id, sending);
+    try { localStorage.setItem(sendKey(client_id), JSON.stringify(sending)); } catch (_) {}
+    if (fromDraft) {
+      promptBox.value = '';
+      promptBox.style.height = '';
+      saveDraft('');
+    }
+    if (current()) {
+      state.events.push(sending);
       flushTranscript();
-    };
-    const gone = () => {
-      const at = state.events.indexOf(sending);
-      if (at < 0) return;
-      state.events.splice(at, 1);
-      shown();
-    };
-    state.events.push(sending);
-    shown();
-    scrollToBottom(false);
+      scrollToBottom(false);
+    }
 
-    const chosenAgent = $('sel-agent').value || undefined;
-    // dev/send resolves when the turn finishes, so handle errors asynchronously
-    // and restore text if rejected before it starts or queues!
-    rpc('dev/send', {
-      root: state.activeRoot,
-      session: state.activeSession,
-      raw: true,
-      note: text,
-      agent: chosenAgent,
-    }).then(gone).catch((err) => {
-      gone();
-      // Restore text only if the send was rejected (not user-cancelled mid-turn)
-      if (!String(err.message).includes('cancelled') && !String(err.message).includes('removed from the queue')) {
-        box.value = box.value ? `${backup}\n${box.value}` : backup;
-        saveDraft(box.value);
+    try {
+      await rpc('dev/send', { root, session, raw: true, note: text.trim(), agent, steer, client_id });
+      settleSending(client_id);
+    } catch (err) {
+      if (sends.has(client_id)) {
+        sending.failed = true;
+        if (err.message !== 'connection lost') sending.error = err.message;
+        state.dirtyFull = true;
       }
-      showToast(err.message);
-    });
+      if (!/cancelled|removed from the queue/.test(err.message)) showToast(err.message);
+    }
+    if (current() && state.dirtyFull) flushTranscript();
   };
 
   $('btn-cancel').onclick = () => {
