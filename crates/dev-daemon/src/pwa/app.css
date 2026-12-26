@@ -416,6 +416,13 @@ html, body {
   gap: 10px;
 }
 .transcript > :first-child { margin-top: auto; }
+.transcript > :not(.ev-prompt) + .ev-prompt,
+.transcript > :not(.ev-message) + .ev-message,
+.transcript > :not(.ev-thought) + .ev-thought,
+.transcript > :not(.ev-tool) + .ev-tool,
+.transcript > :not(.ev-note) + .ev-note,
+.transcript > :not(.ev-error) + .ev-error,
+.transcript > :not(.ev-queued) + .ev-queued { margin-top: 8px; }
 /* A flex child is as wide as its longest word unless told otherwise. */
 .transcript > * {
   min-width: 0;
@@ -559,7 +566,8 @@ html, body {
 .ev-queued details[open] summary { color: var(--muted); }
 .queue-actions { display: flex; gap: 6px; margin-left: auto; }
 .queue-actions .chip-btn { min-height: 44px; }
-.queue-actions .send-now { color: var(--accent); }
+.queue-actions .send-now { color: var(--muted); background: transparent; }
+.ev-queued:has(~ .ev-queued .send-now) .send-now { display: none; }
 .ev-queued > :first-child { flex: 1 1 180px; overflow-wrap: anywhere; }
 .ev-queued {
   display: flex;
@@ -600,7 +608,7 @@ html, body {
 .composer, .main-pane > .quote-preview {
   position: relative;
   flex: none;
-  margin: 0 8px var(--bottom-gap);
+  margin: 0 8px min(8px, var(--bottom-gap));
   background: var(--panel);
   border-radius: 16px;
   padding: 2px;
@@ -620,7 +628,7 @@ html, body {
   border: none;
   outline: none;
   padding: 0 12px;
-  margin: 7px 0;
+  margin: 11px 0;
   font: 16px/22px var(--font-sans);
   resize: none;
   field-sizing: content;
@@ -629,9 +637,9 @@ html, body {
 }
 .composer textarea:focus {
   max-height: clamp(3lh, 32dvh, 8lh);
-  max-height: clamp(3lh, round(down, calc(var(--visible-height, 100dvh) * var(--draft-share, .32)), 1lh), 8lh);
+  max-height: clamp(3lh, round(down, calc(var(--visible-height, 100dvh) * .32), 1lh), 8lh);
 }
-.composer .btn { border-radius: 12px; padding: 9px 12px; }
+.composer .btn { min-height: 44px; border-radius: 12px; padding: 9px 10px; }
 .composer .primary { background: transparent; border-color: transparent; color: var(--green); }
 .composer .primary:hover { background: var(--panel-2); }
 .quote-preview {
@@ -670,9 +678,8 @@ html, body {
   border: none;
   padding-inline: 14px;
 }
-.composer-row:has(#btn-cancel:not(.hidden)) { flex-wrap: wrap; row-gap: 0; padding: 2px; }
-#btn-cancel:not(.hidden) ~ #btn-send { margin-left: auto; }
-.composer-row:has(#btn-cancel:not(.hidden)) textarea { flex-basis: 100%; --draft-share: .25; }
+.composer-row { align-items: flex-end; }
+#btn-cancel:not(.hidden) ~ #btn-send { color: var(--muted); }
 #btn-cancel { background: transparent; border-color: transparent; color: var(--red); }
 #btn-cancel:active { background: rgba(255, 116, 154, .15); }
 @media (pointer: coarse), (max-width: 780px) {

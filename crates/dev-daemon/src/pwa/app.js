@@ -461,17 +461,16 @@
           rank: waits ? 0 : s.state === 'working' ? 1 : s.unread ? 2 : 3,
           asked: s.asked || 0,
           ended: s.ended || 0,
-          reviewFiles: s.name === 'main' ? r.review_files || 0 : 0,
         });
       }
     }
     for (const w of state.workspaces) {
       if (listed.has(w.home)) continue;
       listed.add(w.home);
-      items.push({ root: w.home, session: 'main', label: labelOf(w.home, w.name || basename(w.home)), agent: '', rank: 3, asked: 0, ended: 0, reviewFiles: 0 });
+      items.push({ root: w.home, session: 'main', label: labelOf(w.home, w.name || basename(w.home)), agent: '', rank: 3, asked: 0, ended: 0 });
     }
     if (state.activeRoot && !listed.has(state.activeRoot)) {
-      items.push({ root: state.activeRoot, session: 'main', label: labelOf(state.activeRoot, basename(state.activeRoot)), agent: '', rank: 3, asked: 0, ended: 0, reviewFiles: 0 });
+      items.push({ root: state.activeRoot, session: 'main', label: labelOf(state.activeRoot, basename(state.activeRoot)), agent: '', rank: 3, asked: 0, ended: 0 });
     }
     return items.sort((a, b) =>
       a.rank - b.rank
@@ -502,7 +501,7 @@
       const btn = document.createElement('button');
       const active = item.root === state.activeRoot && item.session === state.activeSession;
       btn.className = `nav-item${active ? ' active' : ''}`;
-      const meta = [sessionAgent(item.root, item), item.reviewFiles ? `${item.reviewFiles}f` : ''].filter(Boolean).join(' · ');
+      const meta = sessionAgent(item.root, item);
       btn.innerHTML = `
         <span class="nav-item-title">${BOARD_DOTS[item.rank]} ${escapeHtml(item.label)}</span>
         <span class="nav-item-meta">${escapeHtml(meta)}</span>
