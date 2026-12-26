@@ -825,23 +825,34 @@ async fn handle_http_or_ws(
             )
             .await
         }
-        ("GET", "/app.css") => {
+        ("GET", "/app.css" | "/xterm/xterm.css") => {
+            let css = if req.path == "/app.css" {
+                pwa::APP_CSS
+            } else {
+                pwa::XTERM_CSS
+            };
             write_http_response(
                 &mut write_half,
                 "200 OK",
                 "text/css; charset=utf-8",
                 &[],
-                pwa::APP_CSS.as_bytes(),
+                css.as_bytes(),
             )
             .await
         }
-        ("GET", "/app.js") => {
+        ("GET", "/app.js" | "/terminal.mjs" | "/xterm/xterm.mjs" | "/xterm/addon-fit.mjs") => {
+            let script = match req.path.as_str() {
+                "/terminal.mjs" => pwa::TERMINAL,
+                "/xterm/xterm.mjs" => pwa::XTERM,
+                "/xterm/addon-fit.mjs" => pwa::FIT,
+                _ => pwa::APP_JS,
+            };
             write_http_response(
                 &mut write_half,
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 &[],
-                pwa::APP_JS.as_bytes(),
+                script.as_bytes(),
             )
             .await
         }

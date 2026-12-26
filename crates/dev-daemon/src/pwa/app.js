@@ -270,6 +270,7 @@
     };
 
     ws.onclose = async () => {
+      shell.view?.stop('Disconnected');
       setConnStatus('off', 'Connection lost · Retrying automatically');
       for (const [, waiter] of state.pending) {
         waiter.reject(new Error('connection lost'));
@@ -321,12 +322,8 @@
     }
     if (method === 'dev/shell/output' || method === 'dev/shell/exit') {
       if ((params.host || '') !== shell.host) return;
-      if (method === 'dev/shell/exit') {
-        shell.open = false;
-        shellFeed('\r\n[the shell ended]\r\n');
-      } else {
-        shellFeed(params.data || '');
-      }
+      if (method === 'dev/shell/exit') shell.view?.stop('Shell ended');
+      else shell.view?.write(params.data || '');
       return;
     }
     if (method === 'dev/update') {
@@ -1430,6 +1427,7 @@
 
   document.addEventListener('selectionchange', () => {
     const sel = document.getSelection();
+    if (shell.view?.selected()) return;
     if (!sel?.rangeCount || sel.isCollapsed || document.activeElement.matches('textarea, input')) {
       return clearSuggestion();
     }
@@ -1455,6 +1453,7 @@
 
   function resolveSuggestion(accept) {
     const snippet = suggestion;
+    shell.view?.clearSelection();
     clearSuggestion();
     document.getSelection().removeAllRanges();
     if (accept && snippet) quoteIntoPrompt(snippet);
@@ -2036,6 +2035,7 @@
   }
 
   function switchTab(tabName) {
+    shell.view?.clearSelection();
     clearSuggestion();
     if (tabName === 'chat') $('composer').prepend(preview);
     else document.querySelector('.main-pane').append(preview);
@@ -2055,125 +2055,37 @@
     }
   }
 
-  // A shell of a host, for where there is no terminal: what it prints is shown as text, not by
-  // a terminal emulator. Line by line commands, not full-screen programs.
-  // `lines`: each one its characters, so that one written over another leaves the rest whole.
-  const shell = { host: '', open: false, lines: [[]], col: 0, cut: '', drawn: false };
-  const SHELL_ESCAPES = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]/g;
-  const SHELL_CUT = /\x1b(?:\[[0-?]*[ -\/]*|\][^\x07\x1b]*\x1b?)?$/;
-
-  function shellFeed(data) {
-    data = shell.cut + data;
-    const cut = SHELL_CUT.exec(data);
-    shell.cut = cut ? cut[0] : '';
-    if (cut) data = data.slice(0, cut.index);
-    const put = (text) => {
-      for (const ch of text) {
-        const last = shell.lines.length - 1;
-        if (ch === '\n') {
-          shell.lines.push([]);
-          shell.col = 0;
-        } else if (ch === '\r') {
-          shell.col = 0;
-        } else if (ch === '\b') {
-          shell.col = Math.max(0, shell.col - 1);
-        } else if (ch === '\t' || ch >= ' ') {
-          const line = shell.lines[last];
-          while (line.length < shell.col) line.push(' ');
-          line[shell.col] = ch;
-          shell.col += 1;
-        }
-      }
-    };
-    // Of what a terminal obeys, the moves a shell redraws its line with are followed: along
-    // the line, and erasing its end. The rest is left out.
-    let at = 0;
-    for (const m of data.matchAll(SHELL_ESCAPES)) {
-      put(data.slice(at, m.index));
-      at = m.index + m[0].length;
-      const move = /^\x1b\[(\d*)([CDGKJ])$/.exec(m[0]);
-      if (!move) continue;
-      const last = shell.lines.length - 1;
-      const n = parseInt(move[1] || '0', 10);
-      if (move[2] === 'C') shell.col += n || 1;
-      else if (move[2] === 'D') shell.col = Math.max(0, shell.col - (n || 1));
-      else if (move[2] === 'G') shell.col = Math.max(0, (n || 1) - 1);
-      else if (n === 0) shell.lines[last].length = Math.min(shell.lines[last].length, shell.col);
-    }
-    put(data.slice(at));
-    if (shell.lines.length > 2000) shell.lines.splice(0, shell.lines.length - 2000);
-    if (shell.drawn) return;
-    shell.drawn = true;
-    requestAnimationFrame(() => {
-      shell.drawn = false;
-      const out = $('shell-out');
-      out.textContent = shell.lines.map((l) => l.join('').trimEnd()).join('\n');
-      out.scrollTop = out.scrollHeight;
-    });
-  }
+  const shell = { host: '', view: null };
 
   function shellParams(more) {
     return shell.host ? { host: shell.host, ...more } : { ...more };
-  }
-
-  async function openShell() {
-    const out = $('shell-out');
-    const size = parseFloat(getComputedStyle(out).fontSize) || 13;
-    const cols = Math.max(40, Math.floor((out.clientWidth - 16) / (size * 0.602)));
-    shell.lines = [[]];
-    shell.col = 0;
-    shell.cut = '';
-    try {
-      const res = await rpc('dev/shell/open', shellParams({ cols, rows: 40 }));
-      shell.open = true;
-      shellFeed(res.output || '');
-    } catch (e) {
-      shell.open = false;
-      shellFeed(`[no shell: ${e.message}]\r\n`);
-    }
   }
 
   async function showShell() {
     const sel = $('shell-host');
     const hosts = [''].concat(peer.hosts);
     if (!hosts.includes(shell.host)) shell.host = '';
-    sel.innerHTML = '';
-    for (const host of hosts) sel.add(new Option(host || 'this host', host));
+    sel.replaceChildren(...hosts.map(host => new Option(host || 'this host', host)));
     sel.value = shell.host;
-    await openShell();
-    $('shell-input').focus();
-  }
-
-  async function shellType(data) {
-    if (!shell.open) await openShell();
-    if (!shell.open) return false;
     try {
-      await rpc('dev/shell/input', shellParams({ data }));
-      return true;
+      const { createTerminal } = await import('/terminal.mjs');
+      if ($('tab-shell').classList.contains('hidden')) return;
+      shell.view ??= createTerminal($('shell-out'), rpc, (text) => {
+        if (!text) return clearSuggestion();
+        suggestion = `\`\`\`\n${text}\n\`\`\``;
+        $('quote-text').textContent = text;
+        preview.classList.remove('hidden');
+      });
+      shell.view.open(shellParams());
     } catch (e) {
       showToast(e.message);
-      return false;
     }
   }
 
   $('shell-host').onchange = () => {
     shell.host = $('shell-host').value;
-    openShell();
+    shell.view?.open(shellParams());
   };
-  $('shell-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const box = $('shell-input');
-    const line = box.value;
-    box.value = '';
-    // Typed text is not lost: back in the box when the shell did not get it.
-    if (!(await shellType(`${line}\n`)) && !box.value) box.value = line;
-  };
-  document.querySelectorAll('#shell-form [data-keys]').forEach((btn) => {
-    btn.onclick = () => {
-      shellType(btn.dataset.keys);
-      $('shell-input').focus();
-    };
-  });
   $('btn-shell-end').onclick = async () => {
     await rpc('dev/shell/close', shellParams()).catch((e) => showToast(e.message));
   };

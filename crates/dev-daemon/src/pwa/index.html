@@ -10,6 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/xterm/xterm.css">
   <link rel="stylesheet" href="/app.css">
   <title>dev · Remote Control</title>
 </head>
@@ -162,13 +163,19 @@
             <button id="btn-restart-daemon" class="chip-btn danger-text" title="Start this host's daemon again, as the build installed now">Restart daemon</button>
           </div>
         </div>
-        <pre id="shell-out" class="shell-out mono"></pre>
-        <form id="shell-form" class="shell-form">
-          <input id="shell-input" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" aria-label="Command" placeholder="command">
-          <button type="button" class="chip-btn" data-keys="&#3;" title="Interrupt">^C</button>
-          <button type="button" class="chip-btn" data-keys="&#4;" title="End of input">^D</button>
-          <button type="submit" class="btn primary compact">⏎</button>
-        </form>
+        <div id="shell-out" class="shell-out"></div>
+        <div id="shell-keys" role="group" aria-label="Terminal keys">
+          <button data-key="ctrl" aria-pressed="false">Ctrl</button>
+          <button data-key="esc">Esc</button>
+          <button data-key="tab">Tab</button>
+          <button data-key="interrupt" aria-label="Interrupt">^C</button>
+          <button data-key="search" aria-label="Search history">^R</button>
+          <button data-key="D" aria-label="Left">←</button>
+          <button data-key="A" aria-label="Previous command">↑</button>
+          <button data-key="B" aria-label="Next command">↓</button>
+          <button data-key="C" aria-label="Right">→</button>
+          <button data-key="enter" aria-label="Enter">↵</button>
+        </div>
       </section>
     </main>
   </div>

@@ -1,8 +1,23 @@
-//! Embedded zero-dependency Mobile Web PWA served by `dev-daemon`'s remote listener.
+//! Embedded web app served by `dev-daemon`'s remote listener.
 
 pub const INDEX_HTML: &str = include_str!("pwa/index.html");
 pub const APP_CSS: &str = include_str!("pwa/app.css");
 pub const APP_JS: &str = include_str!("pwa/app.js");
+
+pub const TERMINAL: &str = include_str!("pwa/terminal.mjs");
+pub const XTERM: &str = concat!(
+    "/*\n",
+    include_str!("pwa/xterm/LICENSE"),
+    "*/\n",
+    include_str!("pwa/xterm/xterm.mjs")
+);
+pub const FIT: &str = concat!(
+    "/*\n",
+    include_str!("pwa/xterm/LICENSE-fit"),
+    "*/\n",
+    include_str!("pwa/xterm/addon-fit.mjs")
+);
+pub const XTERM_CSS: &str = include_str!("pwa/xterm/xterm.css");
 
 pub const MANIFEST_JSON: &str = r##"{
   "name": "dev · Remote Control",

@@ -89,6 +89,19 @@ fn remote_auth_csrf_pwa_and_full_turn_over_websocket() {
     );
     assert!(js_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(js_resp.contains("WebSocket"));
+    for (path, mime) in [
+        ("terminal.mjs", "application/javascript"),
+        ("xterm/xterm.mjs", "application/javascript"),
+        ("xterm/addon-fit.mjs", "application/javascript"),
+        ("xterm/xterm.css", "text/css"),
+    ] {
+        let response = raw_http(
+            &addr,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{path}");
+        assert!(response.contains(mime), "{path}");
+    }
 
     // 2. Unauthenticated and bad-token WebSocket upgrades are rejected.
     let unauth_url = RemoteUrl::parse(&format!("ws://{addr}")).unwrap();

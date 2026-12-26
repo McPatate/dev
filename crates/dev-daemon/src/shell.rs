@@ -69,8 +69,6 @@ fn command(cols: u16, rows: u16) -> Command {
     }
     command
         .env("DEV_SHELL", shell)
-        // What prompts and tools expect of a terminal. The client shows text: it follows the
-        // moves along a line and leaves the rest out.
         .env("TERM", "xterm-256color")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

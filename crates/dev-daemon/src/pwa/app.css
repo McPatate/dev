@@ -822,28 +822,44 @@ html, body {
 }
 
 /* Shell Tab */
-.shell-out {
-  flex: 1;
-  min-height: 0;
-  margin: 0;
-  padding: 8px;
-  overflow: auto;
-  font-size: 12px;
-  line-height: 1.35;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  background: var(--bg);
+.app-shell:has(#tab-shell:not(.hidden)) {
+  height: var(--terminal-height, 100dvh);
+  position: fixed;
+  top: var(--terminal-top, 0);
 }
-.shell-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); align-items: center; }
-.shell-form input {
+#tab-shell .top-toolbar { padding: 6px 8px; gap: 6px; }
+#shell-host { min-width: 0; flex: 1; }
+#tab-shell .inline-actions { flex: none; }
+.shell-out { flex: 1; min-height: 0; overflow: hidden; }
+.shell-out .xterm { height: 100%; padding: 4px; touch-action: none; }
+.shell-out .xterm-helper-textarea { font-size: 16px; }
+#shell-keys {
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+}
+#shell-keys button {
   flex: 1;
   min-width: 0;
-  background: var(--bg);
+  padding: 0;
+  height: 44px;
+  border: none;
+  border-radius: 8px;
   color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 8px 10px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  /* 16px: iOS zooms the page on a smaller field. */
-  font-size: 16px;
+  background: var(--panel-2);
+  font: 14px var(--font-mono);
+  touch-action: manipulation;
+}
+#shell-keys button:active, #shell-keys button[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+#shell-keys button:nth-last-child(-n+5) {
+  font: 20px var(--font-sans);
+}
+@media (max-width: 480px) {
+  #shell-keys { display: grid; grid-template-columns: repeat(5, 1fr); }
+}
+@media (max-height: 480px) {
+  #tab-shell .top-toolbar { padding-block: 2px; }
+  #shell-keys { display: flex; overflow-x: auto; }
+  #shell-keys button { min-width: 44px; }
+  #shell-keys button:nth-last-child(-n+5) { order: -1; }
 }

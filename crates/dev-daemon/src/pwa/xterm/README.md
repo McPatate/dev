@@ -1,0 +1,1 @@
+Vendored from the npm packages `@xterm/xterm@6.0.0` (lib/xterm.mjs, css/xterm.css, LICENSE) and `@xterm/addon-fit@0.11.0` (lib/addon-fit.mjs, LICENSE as LICENSE-fit). The modules load on the first visit to Shell.
