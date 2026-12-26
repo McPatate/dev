@@ -547,8 +547,8 @@ impl<W: Write> Renderer<W> {
     fn paint(&self, code: &str, text: &str) -> String {
         if self.color {
             let code = match (self.truecolor, code) {
-                (true, ACCENT) => "38;2;255;171;130",
-                (true, GREEN) => "38;2;166;230;219",
+                (true, ACCENT) => "38;2;255;115;153",
+                (true, GREEN) => "38;2;128;255;204",
                 _ => code,
             };
             format!("\x1b[{code}m{text}\x1b[0m")

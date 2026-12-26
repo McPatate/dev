@@ -127,8 +127,8 @@ function M.highlights()
   for group, link in pairs(links) do
     api.nvim_set_hl(0, group, { link = link, default = true })
   end
-  api.nvim_set_hl(0, "DevQuoteCursor", { bg = "#96bfe6", fg = "#151e30", default = true })
-  api.nvim_set_hl(0, "DevQuote", { bg = "#ffab82", fg = "#151e30", bold = true, default = true })
+  api.nvim_set_hl(0, "DevQuoteCursor", { bg = "#83bcff", fg = "#111532", default = true })
+  api.nvim_set_hl(0, "DevQuote", { bg = "#ff7399", fg = "#111532", bold = true, default = true })
 end
 
 local function lines_of(text)
