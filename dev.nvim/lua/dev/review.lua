@@ -63,8 +63,8 @@ local diff_ns = api.nvim_create_namespace("dev.review.diff")
 
 --- `header`: where the header of the hunk under the cursor shows: `winbar`, the bar at the top
 --- of its window, or `statusline`, for a status line that calls `require("dev").hunk()`.
---- `cursor`: the cursor takes the colour of `DevQuoteCursor` while it is on a hunk of the review,
---- which a prompt opened there quotes.
+--- `cursor`: the cursor takes the colour of `DevQuoteCursor` while it is on a hunk of the review
+--- or over a selection, which a prompt opened there quotes.
 M.opts = { header = "winbar", cursor = true }
 
 -- Added to 'guicursor' while the cursor is on a hunk: the last part that names a mode wins.
@@ -83,6 +83,16 @@ local function tint(on)
   tinted = on
   local plain = vim.o.guicursor:gsub(vim.pesc(TINT), "")
   vim.o.guicursor = on and plain .. TINT or plain
+end
+
+-- Kept in 'guicursor': a selection is quoted wherever it is made.
+local SELECTING = ",v:block-DevQuoteCursor"
+
+--- The cursor takes that colour over a selection too, which a prompt quotes as it does a hunk.
+function M.cursors()
+  if M.opts.cursor and vim.o.guicursor ~= "" and not vim.o.guicursor:find(SELECTING, 1, true) then
+    vim.o.guicursor = vim.o.guicursor .. SELECTING
+  end
 end
 
 --- Has a status line that tells of the hunk under the cursor (`require("dev").hunk()`, `.quote()`)
