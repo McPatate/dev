@@ -185,7 +185,7 @@ html, body {
     radial-gradient(ellipse 41% 56% at 35% -4%, #ab8bff, transparent),
     radial-gradient(ellipse 39% 42% at 87% 5%, #63d8cdad, transparent);
   background-repeat: no-repeat;
-  background-size: 100% 140px;
+  background-size: 100% 194px;
   background-position: center calc(var(--top-inset) - 59px);
   border-bottom: 1px solid var(--border);
 }
@@ -557,9 +557,13 @@ html, body {
 .ev-queued details[open] summary span { display: none; }
 .ev-queued summary { cursor: pointer; }
 .ev-queued details[open] summary { color: var(--muted); }
-.ev-queued .chip-btn { flex: none; }
+.queue-actions { display: flex; gap: 6px; margin-left: auto; }
+.queue-actions .chip-btn { min-height: 44px; }
+.queue-actions .send-now { color: var(--accent); }
+.ev-queued > :first-child { flex: 1 1 180px; overflow-wrap: anywhere; }
 .ev-queued {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
@@ -628,8 +632,7 @@ html, body {
   max-height: clamp(3lh, round(down, calc(var(--visible-height, 100dvh) * var(--draft-share, .32)), 1lh), 8lh);
 }
 .composer .btn { border-radius: 12px; padding: 9px 12px; }
-.composer .primary { background: transparent; border-color: transparent; color: var(--accent); }
-.composer-row:not(:has(#btn-now:not(.hidden))) .primary { color: var(--green); }
+.composer .primary { background: transparent; border-color: transparent; color: var(--green); }
 .composer .primary:hover { background: var(--panel-2); }
 .quote-preview {
   align-items: center;
@@ -663,14 +666,13 @@ html, body {
 .quote-preview button:hover { background: var(--panel-2); }
 #quote-dismiss { font-size: 22px; color: var(--muted); }
 #quote-accept { background: rgba(185, 153, 255, 0.14); }
-#quote-accept, #btn-now {
+#quote-accept {
   border: none;
   padding-inline: 14px;
 }
-.composer-row:has(#btn-now:not(.hidden)) { flex-wrap: wrap; row-gap: 0; padding: 2px; }
+.composer-row:has(#btn-cancel:not(.hidden)) { flex-wrap: wrap; row-gap: 0; padding: 2px; }
 #btn-cancel:not(.hidden) ~ #btn-send { margin-left: auto; }
-.composer-row:has(#btn-now:not(.hidden)) textarea { flex-basis: 100%; --draft-share: .25; }
-#btn-now { color: var(--green); background: rgba(120, 230, 198, .13); }
+.composer-row:has(#btn-cancel:not(.hidden)) textarea { flex-basis: 100%; --draft-share: .25; }
 #btn-cancel { background: transparent; border-color: transparent; color: var(--red); }
 #btn-cancel:active { background: rgba(255, 116, 154, .15); }
 @media (pointer: coarse), (max-width: 780px) {

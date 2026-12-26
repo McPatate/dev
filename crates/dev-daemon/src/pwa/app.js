@@ -36,7 +36,7 @@
   // Workspaces of the daemon's peers: a root of host NAME is spelled dev://NAME/path, and the
   // daemon relays what is asked of it. Only `root` comes back spelled so: other paths are
   // the peer's own.
-  const peer = { roots: {}, workspaces: {}, hosts: [] };
+  const peer = { defaults: new Map(), roots: {}, workspaces: {}, hosts: [] };
   let localRoots = [];
   let localWorkspaces = [];
 
@@ -61,14 +61,21 @@
     peer.roots = {};
     peer.workspaces = {};
     await Promise.all(hosts.map(async (host) => {
-      const [watch, ws] = await Promise.all([
+      const [watch, ws, agents] = await Promise.all([
         rpc('dev/watch', { host }).catch(() => ({ roots: [] })),
         rpc('dev/workspaces', { host }).catch(() => ({ workspaces: [] })),
+        rpc('dev/agents', { host }).catch(() => ({})),
       ]);
+      peer.defaults.set(host, agents.default);
       peer.roots[host] = watch.roots || [];
       peer.workspaces[host] = (ws.workspaces || []).map((w) => ({ ...w, home: qualify(host, w.home) }));
     }));
     mergeLists();
+  }
+
+  function sessionAgent(root, info) {
+    const host = hostOf(root);
+    return info?.agent || (host ? peer.defaults.get(host) : state.defaultAgent) || '';
   }
 
   function labelOf(root, label) {
@@ -231,6 +238,7 @@
         ]);
         setConnStatus('ok', 'Live · Connected to daemon');
         state.agents = agentsRes.agents || [];
+        state.defaultAgent = agentsRes.default;
         localRoots = watchRes.roots || [];
         localWorkspaces = wsRes.workspaces || [];
         mergeLists();
@@ -449,7 +457,7 @@
           root: r.root,
           session: s.name,
           label: s.name === 'main' ? label : `${label} / ${s.name}`,
-          agent: s.agent || '',
+          agent: s.agent,
           rank: waits ? 0 : s.state === 'working' ? 1 : s.unread ? 2 : 3,
           asked: s.asked || 0,
           ended: s.ended || 0,
@@ -494,7 +502,7 @@
       const btn = document.createElement('button');
       const active = item.root === state.activeRoot && item.session === state.activeSession;
       btn.className = `nav-item${active ? ' active' : ''}`;
-      const meta = [item.agent, item.reviewFiles ? `${item.reviewFiles}f` : ''].filter(Boolean).join(' · ');
+      const meta = [sessionAgent(item.root, item), item.reviewFiles ? `${item.reviewFiles}f` : ''].filter(Boolean).join(' · ');
       btn.innerHTML = `
         <span class="nav-item-title">${BOARD_DOTS[item.rank]} ${escapeHtml(item.label)}</span>
         <span class="nav-item-meta">${escapeHtml(meta)}</span>
@@ -532,7 +540,7 @@
       const branch = s.isolated && s.isolated.branch ? ` ⎇ ${s.isolated.branch}` : '';
       btn.innerHTML = `
         <span class="nav-item-title">${dot} ${escapeHtml(s.name + branch)}</span>
-        <span class="nav-item-meta">${escapeHtml(s.agent || '')}</span>
+        <span class="nav-item-meta">${escapeHtml(sessionAgent(state.activeRoot, s))}</span>
       `;
       btn.onclick = () => {
         state.activeSession = s.name;
@@ -558,7 +566,8 @@
     const info = state.sessionInfo;
     const busy = info && info.state === 'working';
     const parts = [];
-    if (info && info.agent) parts.push(info.agent);
+    const agent = info && sessionAgent(state.activeRoot, info);
+    if (agent) parts.push(agent);
     if (state.ws && state.ws.readyState !== WebSocket.OPEN) setAgentStatus('Offline');
     else if (info?.waiting) setAgentStatus('Needs permission', 'waiting');
     else if (busy) setAgentStatus('Working', 'working');
@@ -578,7 +587,6 @@
     }
     $('active-subtitle').textContent = parts.length ? ' · ' + parts.join(' · ') : '';
     $('btn-cancel').classList.toggle('hidden', !busy);
-    $('btn-now').classList.toggle('hidden', !busy);
     $('btn-send').textContent = busy ? 'Queue' : 'Send';
   }
 
@@ -596,9 +604,7 @@
 
   function renderConfigSelectors() {
     const info = state.sessionInfo;
-    if (info && info.agent) {
-      $('sel-agent').value = info.agent;
-    }
+    $('sel-agent').value = sessionAgent(state.activeRoot, info);
     const options = (info && info.config) || [];
     bindConfigSelect('sel-model', options.find((o) => o.category === 'model' || o.id === 'model'));
     bindConfigSelect('sel-effort', options.find((o) => o.category === 'thought_level' || o.id === 'effort' || o.id === 'reasoning_effort'));
@@ -784,6 +790,7 @@
     }
     if (ev.kind === 'turn_started') {
       if (!state.sessionInfo) state.sessionInfo = {};
+      if (ev.agent) state.sessionInfo.agent = ev.agent;
       state.sessionInfo.state = 'working';
       renderHeader();
     } else if (ev.kind === 'turn_ended') {
@@ -1022,17 +1029,22 @@
         : `<span>⏳ queued: ${escapeHtml(note)}</span>`;
       const root = state.activeRoot;
       const session = state.activeSession;
-      div.innerHTML = `${body}<button class="chip-btn" title="Remove from queue and edit">Edit</button>`;
-      const edit = div.querySelector('button');
-      edit.onclick = async () => {
-        edit.disabled = true;
+      const canSteer = ev.mode === 'raw' && !ev.from && note.trim() && !note.trimStart().startsWith('/');
+      div.innerHTML = `${body}<div class="queue-actions">
+        <button class="chip-btn" title="Remove from queue and edit">Edit</button>
+        ${canSteer ? '<button class="chip-btn send-now">Send now</button>' : ''}
+      </div>`;
+      const buttons = div.querySelectorAll('button');
+      for (const button of buttons) button.onclick = async () => {
+        for (const b of buttons) b.disabled = true;
         try {
           await rpc('dev/unqueue', { root, session, id: ev.id });
-          editMessage(note, root, session);
         } catch (e) {
-          edit.disabled = false;
-          showToast(e.message);
+          for (const b of buttons) b.disabled = false;
+          return showToast(e.message);
         }
+        if (button.classList.contains('send-now')) sendPrompt(root, session, note, true);
+        else editMessage(note, root, session);
       };
       return div;
     }
@@ -1526,7 +1538,7 @@
           const rssMb = s.rss ? ` · ${Math.round(s.rss / 1048576)} MB` : '';
           const cpu = s.cpu !== undefined ? ` · CPU ${s.cpu}%` : '';
           card.innerHTML = `
-            <div style="font-weight:600">${escapeHtml(labelOf(r.root, basename(r.root)))} / ${escapeHtml(s.session || 'main')} <span class="muted">(${escapeHtml(s.agent || '')})</span></div>
+            <div style="font-weight:600">${escapeHtml(labelOf(r.root, basename(r.root)))} / ${escapeHtml(s.session || 'main')} <span class="muted">(${escapeHtml(sessionAgent(r.root, s))})</span></div>
             <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(s.state || 'idle')}${cpu}${rssMb}</div>
           `;
           list.appendChild(card);
@@ -2246,21 +2258,23 @@
   $('prompt-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      $('composer').requestSubmit($('btn-now'));
+      submitPrompt(true);
     }
   });
 
   const sender = `web-${crypto.getRandomValues(new Uint32Array(2)).join('-')}-`;
   let sendId = 0;
 
-  $('composer').onsubmit = async (e) => {
+  $('composer').onsubmit = (e) => {
     e.preventDefault();
+    submitPrompt(false);
+  };
+
+  async function submitPrompt(steer) {
     const root = state.activeRoot;
     const session = state.activeSession;
     if (!root) return showToast('Pick a workspace first');
-    const steer = e.submitter === $('btn-now');
     const agent = $('sel-agent').value || undefined;
-    const current = () => root === state.activeRoot && session === state.activeSession;
     const fromDraft = !!promptBox.value.trim();
     let text = promptBox.value;
     if (!fromDraft) {
@@ -2280,6 +2294,11 @@
       text = notes.filter(Boolean).join('\n\n');
       if (!text) return;
     }
+    return sendPrompt(root, session, text, steer, agent, fromDraft);
+  }
+
+  async function sendPrompt(root, session, text, steer, agent, fromDraft = false) {
+    const current = () => root === state.activeRoot && session === state.activeSession;
     const client_id = sender + ++sendId;
     const sending = { kind: 'sending', root, session, client_id, text };
     sends.set(client_id, sending);
@@ -2307,7 +2326,7 @@
       if (!/cancelled|removed from the queue/.test(err.message)) showToast(err.message);
     }
     if (current() && state.dirtyFull) flushTranscript();
-  };
+  }
 
   $('btn-cancel').onclick = () => {
     if (!state.activeRoot) return;
@@ -2322,7 +2341,7 @@
       await subscribeCurrent();
     } catch (e) {
       showToast(e.message);
-      if (state.sessionInfo && state.sessionInfo.agent) $('sel-agent').value = state.sessionInfo.agent;
+      $('sel-agent').value = sessionAgent(state.activeRoot, state.sessionInfo);
     }
   };
 
