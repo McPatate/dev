@@ -479,6 +479,10 @@ impl Root {
         }
         entry["review"] = review.hunks.into();
         entry["review_files"] = review.files.into();
+        if review.additions != 0 || review.deletions != 0 {
+            entry["review_additions"] = review.additions.into();
+            entry["review_deletions"] = review.deletions.into();
+        }
     }
 
     /// Sends its sessions to the connections subscribed to one of them with

@@ -75,6 +75,8 @@ pub struct Review {
     pub hunks: u64,
     /// Binary and large files included, as `dev/review` lists them.
     pub files: u64,
+    pub additions: u64,
+    pub deletions: u64,
 }
 
 impl Review {
@@ -82,6 +84,8 @@ impl Review {
         Self {
             hunks: total(changes),
             files: changes.len() as u64,
+            additions: changes.iter().map(|c| c.additions).sum(),
+            deletions: changes.iter().map(|c| c.deletions).sum(),
         }
     }
 }
@@ -1681,6 +1685,8 @@ pub(crate) struct Change {
     /// The hunks of its diff, one at least: a binary file, an empty one or a mere
     /// change of mode counts as one.
     pub(crate) hunks: u64,
+    additions: u64,
+    deletions: u64,
     pub(crate) binary: bool,
     /// Its blob on each side, if any.
     pub(crate) blobs: [Option<String>; 2],
@@ -1732,6 +1738,8 @@ pub(crate) async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>
                 _ => "M",
             },
             hunks: 0,
+            additions: 0,
+            deletions: 0,
             binary: false,
             blobs: [blob(old), blob(new)],
             mode: mode.to_owned(),
@@ -1743,16 +1751,24 @@ pub(crate) async fn net(repo: &Repo, from: &str, to: &str) -> Result<Vec<Change>
     let mut sections = Vec::new();
     for line in patch.split(|&b| b == b'\n') {
         if line.starts_with(b"diff --git ") {
-            sections.push((0, false));
-        } else if let Some((hunks, binary)) = sections.last_mut() {
+            sections.push((0, false, 0, 0));
+        } else if let Some((hunks, binary, added, deleted)) = sections.last_mut() {
             *hunks += u64::from(line.starts_with(b"@@ "));
             *binary |= line.starts_with(b"Binary files ");
+            if *hunks > 0 {
+                *added += u64::from(line.first() == Some(&b'+'));
+                *deleted += u64::from(line.first() == Some(&b'-'));
+            }
         }
     }
     let mut sections = sections.into_iter();
     for (change, typechange) in changes.iter_mut().zip(typechanges) {
-        for (hunks, binary) in sections.by_ref().take(if typechange { 2 } else { 1 }) {
+        for (hunks, binary, added, deleted) in
+            sections.by_ref().take(if typechange { 2 } else { 1 })
+        {
             change.hunks += hunks;
+            change.additions += added;
+            change.deletions += deleted;
             change.binary |= binary;
         }
         change.hunks = change.hunks.max(1);

@@ -458,6 +458,7 @@
           session: s.name,
           label: s.name === 'main' ? label : `${label} / ${s.name}`,
           agent: s.agent,
+          review: s.name === 'main' ? r : null,
           rank: waits ? 0 : s.state === 'working' ? 1 : s.unread ? 2 : 3,
           asked: s.asked || 0,
           ended: s.ended || 0,
@@ -486,6 +487,23 @@
     '<span class="dot-idle">·</span>',
   ];
 
+  function compactLines(n) {
+    if (n < 1000) return String(n);
+    for (const [scale, unit] of [[1000, 'k'], [1e6, 'M'], [1e9, 'B']]) {
+      if (n < scale * .95) return `.${Math.round(n * 10 / scale)}${unit}`;
+      const count = Math.round(n / scale);
+      if (count < 100) return count + unit;
+    }
+    return '∞';
+  }
+
+  function reviewStats(review) {
+    const { review_additions: added, review_deletions: deleted } = review || {};
+    if (!Number.isSafeInteger(added) || !Number.isSafeInteger(deleted) || !(added || deleted)) return '';
+    const label = `Awaiting review · ${added} lines added, ${deleted} removed`;
+    return `<span class="review-stats" title="${label}" aria-label="${label}"><span>+${compactLines(added)}</span>/<span>-${compactLines(deleted)}</span></span>`;
+  }
+
   function renderWorkspaces() {
     const list = $('workspace-list');
     list.innerHTML = '';
@@ -504,7 +522,7 @@
       const meta = sessionAgent(item.root, item);
       btn.innerHTML = `
         <span class="nav-item-title">${BOARD_DOTS[item.rank]} ${escapeHtml(item.label)}</span>
-        <span class="nav-item-meta">${escapeHtml(meta)}</span>
+        <span class="nav-item-meta">${escapeHtml(meta)}${reviewStats(item.review)}</span>
       `;
       btn.onclick = () => {
         state.activeRoot = item.root;

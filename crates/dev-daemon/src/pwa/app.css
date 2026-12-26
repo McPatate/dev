@@ -160,6 +160,9 @@ html, body {
   color: var(--muted);
   white-space: nowrap;
 }
+.review-stats { margin-left: 5px; font-variant-numeric: tabular-nums; }
+.review-stats > :first-child { color: var(--green); }
+.review-stats > :last-child { color: var(--red); }
 .sidebar-footer {
   padding: 10px 12px;
   border-top: 1px solid var(--border);

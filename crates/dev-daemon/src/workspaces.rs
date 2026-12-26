@@ -691,6 +691,8 @@ pub fn review(daemon: &Daemon, layout: &Layout) -> Review {
         let review = daemon.tree(tree).review().unwrap_or_default();
         total.hunks += review.hunks;
         total.files += review.files;
+        total.additions += review.additions;
+        total.deletions += review.deletions;
     }
     total
 }

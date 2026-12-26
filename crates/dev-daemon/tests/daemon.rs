@@ -593,6 +593,7 @@ fn roots_lists_active_roots() {
         {
             "root": root, "agent": "custom", "state": "idle", "turns": 2, "queued": 0,
             "subagents": [], "review": 1, "review_files": 1, "tree": root,
+            "review_additions": 1, "review_deletions": 0,
             // Nobody said the user saw its last turn.
             "unread": true,
         },
@@ -1326,7 +1327,10 @@ fn an_approval_is_taken_back_file_by_file_across_a_restart() {
         (to_strings(&["M a.txt 1", "D gone.txt 1", "A new.txt 1"]), 3)
     );
     assert_eq!(review_file(&mut client, &root, "a.txt")["before"], "a2\n");
-    assert_eq!(client.call("dev/roots", json!({}))["roots"][0]["review"], 3);
+    let listed = &client.call("dev/roots", json!({}))["roots"][0];
+    assert_eq!(listed["review"], 3);
+    assert_eq!(listed["review_additions"], 2);
+    assert_eq!(listed["review_deletions"], 2);
     let again = unapprove(&mut client, json!(["a.txt", "b.txt"]));
     assert_eq!(
         again,
