@@ -198,6 +198,25 @@ html, body {
   text-overflow: ellipsis;
 }
 
+#agent-status { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; height: 16px; }
+#active-subtitle { vertical-align: middle; }
+#agent-status.working { color: var(--accent); font-weight: 600; }
+#agent-status.waiting { color: var(--yellow); }
+#agent-status.working::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border: 2px solid rgba(88, 166, 255, .25);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  animation: agent-spin 900ms linear infinite;
+}
+@keyframes agent-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  #agent-status.working::before { animation: none; }
+}
+
 .tabs { display: flex; gap: 4px; }
 .tab {
   background: transparent;

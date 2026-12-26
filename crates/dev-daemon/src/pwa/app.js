@@ -157,6 +157,8 @@
     button.className = `conn-${kind}`;
     button.setAttribute('aria-label', `Connection status: ${label}`);
     $('conn-details').textContent = label;
+    if (kind !== 'ok') setAgentStatus(kind === 'off' ? 'Offline' : 'Connecting…');
+    else if (!state.activeRoot) setAgentStatus('Idle');
   }
 
   async function boot() {
@@ -294,6 +296,14 @@
       if (params.host) peer.roots[params.host] = params.roots || [];
       else localRoots = params.roots || [];
       mergeLists();
+      const root = (params.roots || []).find(r => r.root === state.activeRoot);
+      const active = root?.sessions?.find(s => s.name === state.activeSession)
+        || (state.activeSession === 'main' ? root : null);
+      if (active) {
+        state.sessionInfo ??= {};
+        state.sessionInfo.state = active.state === 'waiting' ? 'working' : active.state;
+        state.sessionInfo.waiting = active.asked != null || active.state === 'waiting';
+      }
       renderWorkspaces();
       renderHeader();
       renderAttention();
@@ -316,6 +326,11 @@
     if (method === 'dev/permission') {
       const key = `${params.root}::${params.session || 'main'}::${params.id}`;
       state.permissions.set(key, params);
+      if (params.root === state.activeRoot && (params.session || 'main') === state.activeSession) {
+        state.sessionInfo ??= {};
+        state.sessionInfo.waiting = true;
+        renderHeader();
+      }
       renderAttention();
       renderWorkspaces();
       return;
@@ -345,7 +360,12 @@
     const changed = subscription?.root !== root || subscription.session !== session;
     const request = { root, session };
     subscription = request;
-    if (changed) ingestReplay([]);
+    if (changed) {
+      state.sessionInfo = null;
+      ingestReplay([]);
+      renderHeader();
+    }
+    setAgentStatus('Syncing…');
     clearSuggestion();
     promptBox.value = loadDraft();
     fitPrompt();
@@ -358,7 +378,7 @@
         if (request !== subscription) return;
         sessions = listed.sessions || [];
       }
-      state.sessionInfo = res.session || null;
+      state.sessionInfo = { ...res.session, waiting: !!res.permissions?.length };
       state.sessions = sessions;
       // Sync permissions for this session
       for (const [k, p] of state.permissions) {
@@ -385,6 +405,8 @@
         `#root=${encodeURIComponent(state.activeRoot)}&session=${encodeURIComponent(state.activeSession)}`
       );
     } catch (e) {
+      if (request !== subscription) return;
+      if (state.ws?.readyState === WebSocket.OPEN) setAgentStatus('Unavailable');
       showToast(e.message);
     }
   }
@@ -521,6 +543,12 @@
     }
   }
 
+  function setAgentStatus(label, kind = '') {
+    const status = $('agent-status');
+    if (status.className !== kind) status.className = kind;
+    if (status.textContent !== label) status.textContent = label;
+  }
+
   function renderHeader() {
     const ws = state.workspaces.find((w) => w.home === state.activeRoot);
     $('btn-delete-ws').classList.toggle('hidden', !scratch(ws));
@@ -531,7 +559,10 @@
     const busy = info && info.state === 'working';
     const parts = [];
     if (info && info.agent) parts.push(info.agent);
-    parts.push(busy ? 'working…' : 'idle');
+    if (state.ws && state.ws.readyState !== WebSocket.OPEN) setAgentStatus('Offline');
+    else if (info?.waiting) setAgentStatus('Needs permission', 'waiting');
+    else if (busy) setAgentStatus('Working', 'working');
+    else setAgentStatus('Idle');
     // Commands the agent left running: `dev/roots` lists them, by session.
     const all = localRoots.concat(...Object.values(peer.roots));
     const told = all.find((r) => r.root === state.activeRoot);
@@ -545,7 +576,7 @@
       const pct = Math.round(((info.usage.used || 0) / info.usage.size) * 100);
       parts.push(`ctx ${pct}%`);
     }
-    $('active-subtitle').textContent = parts.join(' · ');
+    $('active-subtitle').textContent = parts.length ? ' · ' + parts.join(' · ') : '';
     $('btn-cancel').classList.toggle('hidden', !busy);
     $('btn-now').classList.toggle('hidden', !busy);
     $('btn-send').textContent = busy ? 'Queue' : 'Send';
@@ -682,6 +713,9 @@
               option_id: opt.id,
             });
             state.permissions.delete(`${p.root}::${p.session || 'main'}::${p.id}`);
+            if (state.sessionInfo) state.sessionInfo.waiting = Array.from(state.permissions.values()).some(
+              perm => perm.root === state.activeRoot && (perm.session || 'main') === state.activeSession);
+            renderHeader();
             renderAttention();
           } catch (e) {
             showToast(e.message);
@@ -756,6 +790,7 @@
       markSeen();
       if (!state.sessionInfo) state.sessionInfo = {};
       state.sessionInfo.state = 'idle';
+      state.sessionInfo.waiting = false;
       renderHeader();
       updateReviewBadge();
     }
