@@ -270,7 +270,7 @@
     };
 
     ws.onclose = async () => {
-      shell.view?.stop('Disconnected');
+      if (shell.view?.running) shell.view.stop('Disconnected');
       setConnStatus('off', 'Connection lost · Retrying automatically');
       for (const [, waiter] of state.pending) {
         waiter.reject(new Error('connection lost'));
@@ -322,8 +322,10 @@
     }
     if (method === 'dev/shell/output' || method === 'dev/shell/exit') {
       if ((params.host || '') !== shell.host) return;
-      if (method === 'dev/shell/exit') shell.view?.stop('Shell ended');
-      else shell.view?.write(params.data || '');
+      if (method === 'dev/shell/exit') {
+        shell.ended = true;
+        shell.view?.stop('Shell ended');
+      } else shell.view?.write(params.data || '');
       return;
     }
     if (method === 'dev/update') {
@@ -2058,7 +2060,7 @@
     }
   }
 
-  const shell = { host: '', view: null };
+  const shell = { host: '', view: null, ended: false };
 
   function shellParams(more) {
     return shell.host ? { host: shell.host, ...more } : { ...more };
@@ -2067,7 +2069,10 @@
   async function showShell() {
     const sel = $('shell-host');
     const hosts = [''].concat(peer.hosts);
-    if (!hosts.includes(shell.host)) shell.host = '';
+    if (!hosts.includes(shell.host)) {
+      shell.host = '';
+      shell.ended = false;
+    }
     sel.replaceChildren(...hosts.map(host => new Option(host || 'this host', host)));
     sel.value = shell.host;
     try {
@@ -2079,17 +2084,24 @@
         $('quote-text').textContent = text;
         preview.classList.remove('hidden');
       });
-      shell.view.open(shellParams());
+      if (!shell.ended) shell.view.open(shellParams());
     } catch (e) {
+      $('btn-shell-end').disabled = false;
+      $('btn-shell-end').textContent = 'Retry';
       showToast(e.message);
     }
   }
 
   $('shell-host').onchange = () => {
     shell.host = $('shell-host').value;
+    shell.ended = false;
     shell.view?.open(shellParams());
   };
   $('btn-shell-end').onclick = async () => {
+    if (!shell.view?.running) {
+      shell.ended = false;
+      return showShell();
+    }
     await rpc('dev/shell/close', shellParams()).catch((e) => showToast(e.message));
   };
   $('btn-restart-daemon').onclick = async () => {

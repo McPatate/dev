@@ -36,6 +36,9 @@ export function createTerminal(out, rpc, onSelection) {
   function stop(reason) {
     setCtrl(false);
     session = null;
+    toggle.textContent = 'New shell';
+    toggle.title = 'Open a shell on this host';
+    toggle.disabled = false;
     term.options.disableStdin = true;
     term.writeln(`\r\n[${reason}]`);
   }
@@ -48,6 +51,8 @@ export function createTerminal(out, rpc, onSelection) {
     setCtrl(false);
     const next = { target, pending: '', sending: false, output: '' };
     session = next;
+    toggle.disabled = true;
+    toggle.textContent = 'Opening…';
     term.options.disableStdin = true;
     term.reset();
     fit.fit();
@@ -57,6 +62,9 @@ export function createTerminal(out, rpc, onSelection) {
       // Replaying the old screen must not send terminal query replies to a live shell.
       term.write(res.output || '', () => {
         if (session !== next) return;
+        toggle.textContent = 'End shell';
+        toggle.title = 'End the shell and what runs in it';
+        toggle.disabled = false;
         term.options.disableStdin = false;
         term.write(next.output);
         next.output = null;
@@ -173,5 +181,5 @@ export function createTerminal(out, rpc, onSelection) {
     if (moves) type(arrow(delta < 0 ? 'D' : 'C').repeat(moves));
   });
 
-  return { open, stop, write, selected: () => term.hasSelection(), clearSelection: () => term.clearSelection() };
+  return { open, stop, write, get running() { return !!session; }, selected: () => term.hasSelection(), clearSelection: () => term.clearSelection() };
 }
