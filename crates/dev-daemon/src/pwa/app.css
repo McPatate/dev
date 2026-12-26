@@ -620,7 +620,7 @@ html, body {
 .composer, .main-pane > .quote-preview {
   position: relative;
   flex: none;
-  margin: 0 8px 4px;
+  margin: 0 8px;
   background: var(--panel);
   border-radius: 16px;
   padding: 2px;
