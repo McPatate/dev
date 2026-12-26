@@ -584,7 +584,7 @@
     const busy = info && info.state === 'working';
     const parts = [];
     const agent = info && sessionAgent(state.activeRoot, info);
-    if (agent) parts.push(agent);
+    $('active-subtitle').textContent = agent ? ' · ' + agent : '';
     if (state.ws && state.ws.readyState !== WebSocket.OPEN) setAgentStatus('Offline');
     else if (info?.waiting) setAgentStatus('Needs permission', 'waiting');
     else if (busy) setAgentStatus('Working', 'working');
@@ -600,9 +600,9 @@
     if (shells.length) parts.push(`${shells.length} in background`);
     if (info && info.usage && info.usage.size) {
       const pct = Math.round(((info.usage.used || 0) / info.usage.size) * 100);
-      parts.push(`ctx ${pct}%`);
+      parts.push(`${pct}% of context used`);
     }
-    $('active-subtitle').textContent = parts.length ? ' · ' + parts.join(' · ') : '';
+    $('session-details').textContent = parts.join(' · ');
     $('btn-cancel').classList.toggle('hidden', !busy);
     $('btn-send').textContent = busy ? 'Queue' : 'Send';
   }
@@ -773,7 +773,11 @@
   }
 
   // Transcript rendering with rAF-coalesced incremental DOM patching
+  const queued = new Map();
+
   function ingestReplay(events) {
+    queued.clear();
+    $('queue').replaceChildren();
     state.events = [];
     state.toolMap.clear();
     state.eventNodes = [];
@@ -784,6 +788,8 @@
     for (const ev of events) {
       appendOrMergeEvent(ev, false);
     }
+    for (const item of queued.values()) showQueued(item);
+    updateQueue();
     for (const send of sends.values()) {
       if (send.root === state.activeRoot && send.session === state.activeSession) state.events.push(send);
     }
@@ -885,26 +891,25 @@
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
 
     acknowledge(ev);
-    if (k === 'unqueued') {
-      const at = state.events.findIndex(x => x.kind === 'queued' && x.id === ev.id);
-      if (at < 0) return;
-      const queued = state.events[at];
-      if (ev.error && queued.note) {
-        state.events[at] = { kind: 'failed', text: queued.note, error: ev.error };
-      } else {
-        state.events.splice(at, 1);
+    if (k === 'queued') {
+      if (!queued.has(ev.id)) {
+        const item = { event: ev };
+        queued.set(ev.id, item);
+        if (live) {
+          showQueued(item);
+          updateQueue();
+        }
       }
-      state.dirtyFull = true;
+      return;
+    }
+    if (k === 'unqueued') {
+      const note = removeQueued(ev.id);
+      if (ev.error && note) state.events.push({ kind: 'failed', text: note, error: ev.error });
       return;
     }
     if (k === 'turn_started') {
-      if (ev.queue_id !== undefined) {
-        // The prompts that waited behind it went with it, in its note.
-        const ran = [ev.queue_id].concat((ev.merged || []).map((m) => m.queue_id));
-        const before = state.events.length;
-        state.events = state.events.filter((x) => !(x.kind === 'queued' && ran.includes(x.id)));
-        if (state.events.length !== before) state.dirtyFull = true;
-      }
+      if (ev.queue_id !== undefined) removeQueued(ev.queue_id);
+      for (const merged of ev.merged || []) removeQueued(merged.queue_id);
       state.events.push({ kind: 'prompt', text: ev.note || '(sketch)', from: ev.from });
       return;
     }
@@ -948,6 +953,48 @@
       }
     }
     state.events.push(Object.assign({}, ev));
+  }
+
+  function updateQueue(scroll = true) {
+    const list = $('queue');
+    list.style.setProperty('--count', `"${queued.size}"`);
+    if (scroll && queued.size > 1 && !list.querySelector('details[open]')) list.scrollTop = list.scrollHeight;
+  }
+
+  function removeQueued(id) {
+    const item = queued.get(id);
+    if (queued.delete(id)) updateQueue(false);
+    item?.node?.remove();
+    return item?.event.note;
+  }
+
+  function showQueued(item) {
+    const ev = item.event;
+    const div = document.createElement('div');
+    div.className = 'ev-queued';
+    const note = ev.note || '';
+    const body = `<details><summary>${escapeHtml(note || 'Sketch')}</summary></details>`;
+    const root = state.activeRoot;
+    const session = state.activeSession;
+    const canSteer = ev.mode === 'raw' && !ev.from && note.trim() && !note.trimStart().startsWith('/');
+    div.innerHTML = `${body}<div class="queue-actions">
+      <button class="chip-btn" title="Remove from queue and edit">Edit</button>
+      ${canSteer ? '<button class="chip-btn send-now">Send now</button>' : ''}
+    </div>`;
+    const buttons = div.querySelectorAll('button');
+    for (const button of buttons) button.onclick = async () => {
+      for (const b of buttons) b.disabled = true;
+      try {
+        await rpc('dev/unqueue', { root, session, id: ev.id });
+      } catch (e) {
+        for (const b of buttons) b.disabled = false;
+        return showToast(e.message);
+      }
+      if (button.classList.contains('send-now')) sendPrompt(root, session, note, true);
+      else editMessage(note, root, session);
+    };
+    item.node = div;
+    $('queue').appendChild(div);
   }
 
   function buildEventNode(ev) {
@@ -1034,35 +1081,6 @@
       const div = document.createElement('div');
       div.className = 'ev-error';
       div.textContent = ev.message || 'error';
-      return div;
-    }
-    if (ev.kind === 'queued') {
-      const div = document.createElement('div');
-      div.className = 'ev-queued';
-      const note = ev.note || '';
-      const [preview] = note.match(/^.{0,120}/su);
-      const body = preview.length < note.length
-        ? `<details><summary>⏳ queued<span>: ${escapeHtml(preview)}…</span></summary>${escapeHtml(note)}</details>`
-        : `<span>⏳ queued: ${escapeHtml(note)}</span>`;
-      const root = state.activeRoot;
-      const session = state.activeSession;
-      const canSteer = ev.mode === 'raw' && !ev.from && note.trim() && !note.trimStart().startsWith('/');
-      div.innerHTML = `${body}<div class="queue-actions">
-        <button class="chip-btn" title="Remove from queue and edit">Edit</button>
-        ${canSteer ? '<button class="chip-btn send-now">Send now</button>' : ''}
-      </div>`;
-      const buttons = div.querySelectorAll('button');
-      for (const button of buttons) button.onclick = async () => {
-        for (const b of buttons) b.disabled = true;
-        try {
-          await rpc('dev/unqueue', { root, session, id: ev.id });
-        } catch (e) {
-          for (const b of buttons) b.disabled = false;
-          return showToast(e.message);
-        }
-        if (button.classList.contains('send-now')) sendPrompt(root, session, note, true);
-        else editMessage(note, root, session);
-      };
       return div;
     }
     return null;
@@ -2218,7 +2236,7 @@
   // A run of actions shows its last ones; the chip shows them all.
   $('btn-actions').onclick = () => {
     const all = $('transcript').classList.toggle('all-actions');
-    $('btn-actions').textContent = all ? '⚙ all' : '⚙ last';
+    $('btn-actions').textContent = all ? 'Show recent actions' : 'Show all actions';
   };
 
   let transcriptHeight;
@@ -2306,7 +2324,7 @@
     let text = promptBox.value;
     if (!fromDraft) {
       if (!steer) return;
-      const waiting = state.events.filter(ev => ev.kind === 'queued' &&
+      const waiting = Array.from(queued.values(), item => item.event).filter(ev =>
         ev.client_id?.startsWith(sender) && ev.note && !ev.note.trimStart().startsWith('/'));
       if (!waiting.length) return showToast('No messages queued from this tab');
       // A turn may have started while we tapped. Only resend notes we took out.
@@ -2516,6 +2534,7 @@
       return showToast(err.message);
     }
     state.activeRoot = null;
+    ingestReplay([]);
     state.activeSession = 'main';
     state.sessions = [];
     state.sessionInfo = null;

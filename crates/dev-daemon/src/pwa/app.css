@@ -201,7 +201,19 @@ html, body {
   .topbar .tab { flex: 1; padding: 8px 2px; white-space: nowrap; }
   #menu-btn { width: 44px; height: 44px; align-items: center; justify-content: center; }
 }
-.topbar-title { flex: 1; min-width: 0; }
+.topbar-title {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.topbar-title > span { display: block; }
 .title-main {
   font-weight: 600;
   white-space: nowrap;
@@ -280,7 +292,7 @@ html, body {
 .conn-ok { color: var(--green); }
 .conn-connecting { color: var(--yellow); }
 .conn-off { color: var(--red); }
-#conn-details {
+#conn-details, #config-strip {
   inset: calc(50px + var(--header-inset)) 10px auto auto;
   margin: 0;
   max-width: calc(100vw - 20px);
@@ -387,14 +399,17 @@ html, body {
   flex-direction: column;
   position: relative;
 }
-.config-strip {
-  display: flex;
-  gap: 6px;
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--border);
-  overflow-x: auto;
-  background: var(--bg);
+#config-strip:popover-open {
+  display: grid;
+  gap: 8px;
+  width: min(320px, 94vw);
+  inset-inline: 0;
+  margin-inline: auto;
+  max-height: calc(100dvh - var(--header-inset) - 60px);
 }
+.config-strip label { display: flex; align-items: center; justify-content: space-between; }
+.config-strip label:has(.hidden), #session-details:empty { display: none; }
+.config-strip :is(select, button) { min-height: 44px; font-size: 16px; }
 .compact-select {
   background: var(--panel);
   color: var(--fg);
@@ -423,8 +438,7 @@ html, body {
 .transcript > :not(.ev-thought) + .ev-thought,
 .transcript > :not(.ev-tool) + .ev-tool,
 .transcript > :not(.ev-note) + .ev-note,
-.transcript > :not(.ev-error) + .ev-error,
-.transcript > :not(.ev-queued) + .ev-queued { margin-top: 8px; }
+.transcript > :not(.ev-error) + .ev-error { margin-top: 8px; }
 /* A flex child is as wide as its longest word unless told otherwise. */
 .transcript > * {
   min-width: 0;
@@ -572,27 +586,39 @@ html, body {
   padding: 7px 10px;
   white-space: pre-wrap;
 }
-.ev-queued details, .ev-queued span { min-width: 0; white-space: pre-wrap; }
-.ev-queued details[open] summary span { display: none; }
-.ev-queued summary { cursor: pointer; }
-.ev-queued details[open] summary { color: var(--muted); }
-.queue-actions { display: flex; gap: 6px; margin-left: auto; }
-.queue-actions .chip-btn { min-height: 44px; }
-.queue-actions .send-now { color: var(--muted); background: transparent; }
-.ev-queued:has(~ .ev-queued .send-now) .send-now { display: none; }
-.ev-queued > :first-child { flex: 1 1 180px; overflow-wrap: anywhere; }
-.ev-queued {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  background: rgba(255, 182, 121, 0.12);
-  border: 1px solid rgba(255, 182, 121, 0.22);
-  border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 12px;
+.queue-dock { position: relative; flex: none; margin: 0 8px; }
+#queue:not(:empty) {
+  counter-reset: position;
+  max-height: clamp(54px, calc(var(--visible-height, 100dvh) * .22), 190px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 12px;
+  background: var(--panel);
+  margin-bottom: 6px;
 }
+.ev-queued {
+  counter-increment: position;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 12px;
+  font-size: 13px;
+}
+.ev-queued + .ev-queued { border-top: 1px solid var(--border); }
+.ev-queued details { flex: 1; min-width: 0; }
+.ev-queued summary { display: block; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ev-queued summary::-webkit-details-marker { display: none; }
+.ev-queued summary::before { content: 'Queued  ›'; display: block; color: var(--muted); font-size: 11px; }
+.ev-queued details[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ev-queued:not(:only-child) summary::before { content: 'Queued ' counter(position) '/' var(--count) '  ›'; }
+.ev-queued details[open] summary::before { content: 'Queued  ⌄'; }
+.ev-queued:has(details[open]) { flex-wrap: wrap; }
+.ev-queued details[open] { flex-basis: 100%; }
+.ev-queued details[open] + .queue-actions { margin-left: auto; }
+.queue-actions { display: flex; gap: 4px; }
+.queue-actions .chip-btn { min-height: 44px; border: 0; background: transparent; color: var(--muted); }
+.queue-actions .chip-btn:active { background: var(--panel-2); }
+.queue-actions .chip-btn:disabled { opacity: .5; }
 
 .follow-pill {
   position: absolute;

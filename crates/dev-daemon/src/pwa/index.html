@@ -75,12 +75,23 @@
     <main class="main-pane">
       <header class="topbar">
         <button id="menu-btn" class="icon-btn mobile-only" aria-label="Open menu">☰</button>
-        <div class="topbar-title">
-          <div id="active-title" class="title-main">Select a workspace</div>
-          <div class="title-sub muted">
+        <button class="topbar-title" type="button" popovertarget="config-strip" title="Session settings">
+          <span class="title-main"><span id="active-title">Select a workspace</span> ⌄</span>
+          <span class="title-sub muted">
             <span id="agent-status" role="status">Idle</span><span id="active-subtitle"></span>
-          </div>
+          </span>
+        </button>
+        <div class="config-strip" id="config-strip" popover aria-label="Session settings">
+          <strong>Session settings</strong>
+          <div class="muted" id="session-details"></div>
+          <label>Agent<select id="sel-agent" class="compact-select" title="Agent harness"></select></label>
+          <label>Model<select id="sel-model" class="compact-select hidden" title="Model"></select></label>
+          <label>Effort<select id="sel-effort" class="compact-select hidden" title="Effort"></select></label>
+          <label>Permissions<select id="sel-mode" class="compact-select hidden" title="Permission mode"></select></label>
+          <button id="btn-tell" class="chip-btn" title="Send message to sibling session">Message another session</button>
+          <button id="btn-actions" class="chip-btn" title="Show every action of the agent, or the last ones of each run">Show all actions</button>
         </div>
+
         <nav class="tabs">
           <button class="tab active" data-tab="chat">Chat</button>
           <button class="tab" data-tab="review">Review <span id="review-count" class="pill hidden">0</span></button>
@@ -96,24 +107,18 @@
       <div id="toast-bar" class="toast-bar hidden"></div>
 
       <section id="tab-chat" class="tab-view active">
-        <div class="config-strip" id="config-strip">
-          <select id="sel-agent" class="compact-select" title="Agent harness"></select>
-          <select id="sel-model" class="compact-select hidden" title="Model"></select>
-          <select id="sel-effort" class="compact-select hidden" title="Effort"></select>
-          <select id="sel-mode" class="compact-select hidden" title="Permission mode"></select>
-          <button id="btn-tell" class="chip-btn" title="Send message to sibling session">→ tell</button>
-          <button id="btn-actions" class="chip-btn" title="Show every action of the agent, or the last ones of each run">⚙ last</button>
-        </div>
-
         <div id="transcript" class="transcript"></div>
 
+        <div class="queue-dock">
+          <button type="button" id="follow-pill" class="follow-pill hidden" aria-label="Jump to bottom">↓</button>
+          <section id="queue" aria-label="Queued messages"></section>
+        </div>
         <form id="composer" class="composer">
           <div id="quote-preview" class="quote-preview hidden" role="group" aria-label="Suggested quote">
             <span id="quote-text"></span>
             <button type="button" id="quote-accept" title="Insert quote">Quote</button>
             <button type="button" id="quote-dismiss" title="Dismiss quote" aria-label="Dismiss quote">×</button>
           </div>
-          <button type="button" id="follow-pill" class="follow-pill hidden" aria-label="Jump to bottom">↓</button>
           <div class="composer-row">
             <textarea id="prompt-input" rows="1" aria-label="Message" placeholder="Message…"></textarea>
             <button type="button" id="btn-cancel" class="btn danger hidden">Stop</button>
