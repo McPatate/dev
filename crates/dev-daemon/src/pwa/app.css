@@ -458,6 +458,16 @@ html, body {
   font-weight: 600;
   margin-bottom: 3px;
 }
+.hex-color { white-space: nowrap; }
+.swatch {
+  display: inline-block;
+  width: .9em;
+  height: .9em;
+  vertical-align: -.06em;
+  margin-right: .25em;
+  border: 1px solid #ffffff50;
+  border-radius: 3px;
+}
 .ev-message {
   line-height: 1.5;
   word-break: break-word;

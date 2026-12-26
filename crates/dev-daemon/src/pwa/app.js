@@ -959,7 +959,7 @@
         : ev.steered
         ? `<div class="ev-from-tag">steered</div>`
         : '';
-      div.innerHTML = `${tag}${escapeHtml(ev.text || '')}`;
+      div.innerHTML = `${tag}${swatches(escapeHtml(ev.text || ''))}`;
       return div;
     }
     if (ev.kind === 'failed' || (ev.kind === 'sending' && ev.failed)) {
@@ -1144,6 +1144,16 @@
       .replace(/"/g, '&quot;');
   }
 
+  function swatches(escaped) {
+    return escaped.replace(/(?<![\w&#/])(█[ \t]*)?(#[\da-f]{6}(?:[\da-f]{2})?|#[\da-f]{3,4})\b/gi,
+      (_, block, hex) => {
+        const sample = block
+          ? `<span style="color:${hex}">${block}</span>`
+          : `<span class="swatch" style="background-color:${hex}" aria-hidden="true"></span>`;
+        return `<span class="hex-color">${sample}${hex}</span>`;
+      });
+  }
+
   // Markdown as agents write it, to HTML: headings, lists, quotes, tables, rules, fenced code,
   // and in a line bold, italics, strike, code and links. All text is escaped before any tag
   // is made, and a fence left open (a reply still streaming) is code to its end.
@@ -1151,7 +1161,7 @@
     const kept = [];
     const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
     let s = escapeHtml(text)
-      .replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`))
+      .replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${swatches(code)}</code>`))
       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
         keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`))
       .replace(/https?:\/\/(?:(?!&(?:gt|lt|quot);)\S)+/g, (found) => {
@@ -1162,7 +1172,7 @@
       .replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![\w*])/g, '$1<em>$2</em>')
       .replace(/(^|[^\w_])_([^\s_](?:[^_\n]*[^\s_])?)_(?![\w_])/g, '$1<em>$2</em>')
       .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
+    return swatches(s).replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
   }
 
   const MD_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
