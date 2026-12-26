@@ -986,17 +986,118 @@
       .replace(/"/g, '&quot;');
   }
 
+  // Markdown as agents write it, to HTML: headings, lists, quotes, tables, rules, fenced code,
+  // and in a line bold, italics, strike, code and links. All text is escaped before any tag
+  // is made, and a fence left open (a reply still streaming) is code to its end.
+  function mdInline(text) {
+    const kept = [];
+    const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
+    let s = escapeHtml(text)
+      .replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`))
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
+        keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`))
+      .replace(/https?:\/\/(?:(?!&(?:gt|lt|quot);)\S)+/g, (found) => {
+        const url = found.replace(/[.,;:!?)\]*_]+$/, '');
+        return keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`) + found.slice(url.length);
+      })
+      .replace(/\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![\w*])/g, '$1<em>$2</em>')
+      .replace(/(^|[^\w_])_([^\s_](?:[^_\n]*[^\s_])?)_(?![\w_])/g, '$1<em>$2</em>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
+  }
+
+  const MD_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  const MD_RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+  const MD_TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  const mdCells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+
   function renderMarkdownLite(text) {
-    const parts = String(text).split(/```([\s\S]*?)```/g);
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
     let html = '';
-    for (let i = 0; i < parts.length; i++) {
-      if (i % 2 === 1) {
-        const raw = parts[i].replace(/^[a-zA-Z0-9_+-]+\n/, '');
-        html += `<pre>${escapeHtml(raw)}</pre>`;
-      } else {
-        html += escapeHtml(parts[i]).replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    let para = [];
+    const lists = []; // open lists, outermost first: { indent, tag }
+    const endPara = () => {
+      if (para.length) html += `<p>${para.map(mdInline).join('<br>')}</p>`;
+      para = [];
+    };
+    const endLists = (downTo = -1) => {
+      while (lists.length && lists[lists.length - 1].indent > downTo) html += `</li></${lists.pop().tag}>`;
+    };
+    const endAll = () => {
+      endPara();
+      endLists();
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const fence = /^\s*(```+|~~~+)/.exec(line);
+      if (fence) {
+        endPara();
+        const body = [];
+        for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+        html += `<pre>${escapeHtml(body.join('\n'))}</pre>`;
+        continue;
       }
+      if (!line.trim()) {
+        endPara();
+        // A list goes on over a blank line when an item or an indented line follows.
+        const next = lines[i + 1] || '';
+        if (lists.length && !MD_ITEM.test(next) && !/^\s+\S/.test(next)) endLists();
+        continue;
+      }
+      const item = MD_ITEM.exec(line);
+      if (item && !MD_RULE.test(line)) {
+        endPara();
+        const indent = item[1].length;
+        const tag = /\d/.test(item[2]) ? 'ol' : 'ul';
+        endLists(indent);
+        const top = lists[lists.length - 1];
+        if (top && top.indent === indent && top.tag === tag) {
+          html += '</li><li>';
+        } else {
+          if (top && top.indent === indent) endLists(indent - 1);
+          lists.push({ indent, tag });
+          html += `<${tag}><li>`;
+        }
+        html += mdInline(item[3]);
+        continue;
+      }
+      if (lists.length && /^\s+\S/.test(line)) {
+        html += `<br>${mdInline(line.trim())}`;
+        continue;
+      }
+      const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (heading) {
+        endAll();
+        html += `<h${heading[1].length}>${mdInline(heading[2])}</h${heading[1].length}>`;
+        continue;
+      }
+      if (MD_RULE.test(line)) {
+        endAll();
+        html += '<hr>';
+        continue;
+      }
+      if (/^\s*>/.test(line)) {
+        endAll();
+        const quoted = [];
+        for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quoted.push(lines[i].replace(/^\s*>\s?/, ''));
+        i--;
+        html += `<blockquote>${renderMarkdownLite(quoted.join('\n'))}</blockquote>`;
+        continue;
+      }
+      if (line.includes('|') && MD_TABLE_RULE.test(lines[i + 1] || '') && (lines[i + 1] || '').includes('-')) {
+        endAll();
+        const row = (cells, tag) => `<tr>${cells.map((c) => `<${tag}>${mdInline(c)}</${tag}>`).join('')}</tr>`;
+        html += `<div class="md-table"><table><thead>${row(mdCells(line), 'th')}</thead><tbody>`;
+        for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) html += row(mdCells(lines[i]), 'td');
+        i--;
+        html += '</tbody></table></div>';
+        continue;
+      }
+      endLists();
+      para.push(line);
     }
+    endAll();
     return html;
   }
 
