@@ -3,16 +3,16 @@
   --header-inset: calc(var(--top-inset) + clamp(14px, 4dvh, 32px));
   --bottom-inset: env(safe-area-inset-bottom, 0px);
   --bottom-gap: max(4px, calc(var(--bottom-inset) - 16px));
-  --bg: #191827;
-  --panel: #242237;
-  --panel-2: #322f49;
-  --border: #45405c;
-  --fg: #f6f2ff;
-  --muted: #bcb6d2;
-  --accent: #c6b1ff;
-  --green: #78e6c6;
-  --yellow: #ffce94;
-  --red: #ff94ad;
+  --bg: #151e30;
+  --panel: #202d43;
+  --panel-2: #2a3a53;
+  --border: #455773;
+  --fg: #f9f2e7;
+  --muted: #b6c5d9;
+  --accent: #ffab82;
+  --green: #a6e6db;
+  --yellow: #ffd591;
+  --red: #ff9693;
   --diff-add-bg: rgba(90, 224, 181, 0.16);
   --diff-del-bg: rgba(255, 116, 154, 0.16);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -146,8 +146,8 @@ html, body {
 }
 .nav-item:hover { background: var(--panel-2); }
 .nav-item.active {
-  background: rgba(185, 153, 255, 0.14);
-  border-color: rgba(185, 153, 255, 0.4);
+  background: rgba(255, 171, 130, 0.14);
+  border-color: rgba(255, 171, 130, 0.4);
 }
 .nav-item-title {
   overflow: hidden;
@@ -184,9 +184,9 @@ html, body {
   padding: calc(3px + var(--header-inset)) 8px 3px 12px;
   background-color: var(--panel);
   background-image:
-    radial-gradient(ellipse 32% 82% at 61% 0%, #ffa6bf, transparent),
-    radial-gradient(ellipse 41% 106% at 35% -8%, #ab8bff, transparent),
-    radial-gradient(ellipse 39% 80% at 87% 10%, #63d8cdad, transparent);
+    radial-gradient(ellipse 32% 82% at 61% 0%, #ffab82, transparent),
+    radial-gradient(ellipse 41% 106% at 35% -8%, #789ad4, transparent),
+    radial-gradient(ellipse 39% 80% at 87% 10%, #a6e6db, transparent);
   background-repeat: no-repeat;
   background-size: 100% var(--header-inset);
   border-bottom: 1px solid var(--border);
@@ -223,7 +223,7 @@ html, body {
   content: "";
   width: 9px;
   height: 9px;
-  border: 2px solid rgba(185, 153, 255, .25);
+  border: 2px solid rgba(255, 171, 130, .25);
   border-top-color: currentColor;
   border-right-color: currentColor;
   border-radius: 50%;
@@ -246,7 +246,7 @@ html, body {
 }
 .tab.active {
   color: var(--accent);
-  background: rgba(185, 153, 255, .16);
+  background: rgba(255, 171, 130, .16);
   font-weight: 600;
 }
 .pill {
@@ -434,7 +434,7 @@ html, body {
 .ev-prompt {
   align-self: flex-end;
   max-width: 90%;
-  background: rgba(185, 153, 255, 0.17);
+  background: rgba(255, 171, 130, 0.17);
   border: 1px solid transparent;
   border-radius: 12px 12px 3px 12px;
   padding: 8px 12px;
@@ -626,7 +626,7 @@ html, body {
   padding: 2px;
 }
 .composer textarea::placeholder { color: var(--muted); opacity: 1; }
-.composer:focus-within { box-shadow: inset 0 0 0 1px rgba(185, 153, 255, .45); }
+.composer:focus-within { box-shadow: inset 0 0 0 1px rgba(255, 171, 130, .45); }
 .composer-row, .quote-preview {
   display: flex;
   gap: 4px;
@@ -685,7 +685,7 @@ html, body {
 }
 .quote-preview button:hover { background: var(--panel-2); }
 #quote-dismiss { font-size: 22px; color: var(--muted); }
-#quote-accept { background: rgba(185, 153, 255, 0.14); }
+#quote-accept { background: rgba(255, 171, 130, 0.14); }
 #quote-accept {
   border: none;
   padding-inline: 14px;

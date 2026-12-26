@@ -124,11 +124,11 @@ function M.highlights()
   local links = {
     DevInputHint = "Comment",
     DevInputQueue = "DiagnosticInfo",
-    DevInputSpinner = "DiagnosticWarn",
+    DevInputSpinner = "DevRunning",
     DevInputPrompt = "DevPromptMark",
     DevInputReview = "DiagnosticWarn",
     DevInputAttention = "DiagnosticInfo",
-    DevInputDone = "DiagnosticOk",
+    DevInputDone = "DevDone",
     DevInputSession = "Title",
   }
   require("dev.attach").highlights()

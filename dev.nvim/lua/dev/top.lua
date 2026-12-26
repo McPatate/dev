@@ -21,7 +21,7 @@ function M.highlights()
   local links = {
     DevTopHeader = "Title",
     DevTopCurrent = "CursorLine",
-    DevTopWorking = "DiagnosticWarn",
+    DevTopWorking = "DevRunning",
     DevTopIdle = "Comment",
     DevTopPermission = "DiagnosticInfo",
   }

@@ -9,7 +9,7 @@ const DIM: &str = "2";
 const RED: &str = "31";
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
-const CYAN: &str = "36";
+const ACCENT: &str = "36";
 
 const THOUGHT: &str = "┊ ";
 
@@ -195,6 +195,7 @@ impl Tool {
 pub struct Renderer<W: Write> {
     out: W,
     color: bool,
+    truecolor: bool,
     root: PathBuf,
     view: View,
     /// The subagents of the replayed updates, then of the live ones too.
@@ -214,6 +215,10 @@ impl<W: Write> Renderer<W> {
         Self {
             out,
             color,
+            truecolor: matches!(
+                std::env::var("COLORTERM").as_deref(),
+                Ok("truecolor" | "24bit")
+            ),
             root,
             view,
             subagents,
@@ -291,7 +296,7 @@ impl<W: Write> Renderer<W> {
             "message_sent" | "message_received" => {
                 let line = message_line(update);
                 self.end_line()?;
-                self.line(&self.paint(CYAN, &line))
+                self.line(&self.paint(ACCENT, &line))
             }
             "message_released" | "message_dropped" | "draft_taken" => {
                 let what = match text("kind") {
@@ -374,7 +379,7 @@ impl<W: Write> Renderer<W> {
         if self.printed {
             writeln!(self.out)?;
         }
-        let marker = self.paint(CYAN, "❯");
+        let marker = self.paint(ACCENT, "❯");
         let note = update["note"].as_str().filter(|n| !n.trim().is_empty());
         let stat = update["diff_stat"]
             .as_str()
@@ -541,6 +546,11 @@ impl<W: Write> Renderer<W> {
 
     fn paint(&self, code: &str, text: &str) -> String {
         if self.color {
+            let code = match (self.truecolor, code) {
+                (true, ACCENT) => "38;2;255;171;130",
+                (true, GREEN) => "38;2;166;230;219",
+                _ => code,
+            };
             format!("\x1b[{code}m{text}\x1b[0m")
         } else {
             text.to_owned()

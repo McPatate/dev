@@ -190,6 +190,11 @@ function M.highlights()
     api.nvim_set_hl(0, "DevPromptStat", { link = "Comment", default = true })
     api.nvim_set_hl(0, "DevPromptAttachment", { link = "Special", default = true })
   end
+  if vim.o.background == "dark" then
+    for group, color in pairs({ DevPromptMark = "#ffab82", DevRunning = "#ffab82", DevDone = "#a6e6db" }) do
+      api.nvim_set_hl(0, group, { fg = color, default = true })
+    end
+  end
   local links = {
     DevPromptMark = "Title",
     DevFooter = "Comment",
