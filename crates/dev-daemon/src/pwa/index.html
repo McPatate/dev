@@ -187,11 +187,21 @@
         <div class="top-toolbar">
           <select id="shell-host" class="compact-select" aria-label="Host"></select>
           <div class="inline-actions">
+            <button id="btn-shell-select" class="chip-btn" disabled>Select</button>
             <button id="btn-shell-paste" class="chip-btn" disabled>Paste</button>
             <button id="btn-shell-end" class="chip-btn" disabled>Opening…</button>
             <button id="btn-restart-daemon" class="chip-btn danger-text" title="Start this host's daemon again, as the build installed now">Restart<span> daemon</span></button>
           </div>
         </div>
+        <dialog id="shell-select" aria-label="Select shell output">
+          <div class="inline-actions">
+            <button id="copy-selection" class="chip-btn" disabled>Copy</button>
+            <button id="copy-output" class="chip-btn">Copy all</button>
+            <button id="close-selection" class="chip-btn" autofocus>Done</button>
+          </div>
+          <small id="selection-hint" class="muted" role="status"></small>
+          <pre id="shell-snapshot" tabindex="0"></pre>
+        </dialog>
         <dialog id="shell-paste" aria-labelledby="paste-label">
           <form method="dialog">
             <label id="paste-label" for="paste-text">Paste into shell</label>

@@ -64,6 +64,64 @@ async function copyLink(url) {
   copyLink.timer = setTimeout(() => { notice.hidden = true; }, 1400);
 }
 
+// Keep the text stable while the live PTY scrolls. Join soft wraps, including
+// spaces at the right margin, but retain real newlines.
+function setupSelection(term) {
+  const button = document.getElementById('btn-shell-select');
+  const dialog = document.getElementById('shell-select');
+  const snapshot = document.getElementById('shell-snapshot');
+  const hint = document.getElementById('selection-hint');
+  const copy = document.getElementById('copy-selection');
+  const help = 'Press and hold or drag to select text.';
+  button.disabled = false;
+  button.onclick = () => {
+    const buf = term.buffer.active;
+    const rows = [];
+    let top = buf.viewportY;
+    while (top > 0 && buf.getLine(top)?.isWrapped) top--;
+    for (let i = 0; i < buf.length; i++) {
+      const wrapped = buf.getLine(i + 1)?.isWrapped;
+      rows.push(buf.getLine(i).translateToString(!wrapped) + (wrapped ? '' : '\n'));
+    }
+    const visible = document.createElement('span');
+    visible.textContent = rows.slice(top).join('').replace(/\n+$/, '');
+    snapshot.replaceChildren(rows.slice(0, top).join(''), visible);
+    hint.textContent = help;
+    copy.disabled = true;
+    dialog.showModal();
+    snapshot.scrollTop = visible.offsetTop - snapshot.offsetTop;
+  };
+  document.getElementById('close-selection').onclick = () => dialog.close();
+  dialog.onclose = () => snapshot.replaceChildren();
+  document.addEventListener('selectionchange', () => {
+    if (!dialog.open) return;
+    const sel = document.getSelection();
+    copy.disabled = !sel || sel.isCollapsed || !snapshot.contains(sel.anchorNode) || !snapshot.contains(sel.focusNode);
+  });
+  snapshot.onpointerdown = () => { hint.textContent = help; };
+  copy.onpointerdown = e => e.preventDefault();
+  async function copySelected() {
+    const text = document.getSelection().toString();
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else if (!document.execCommand('copy')) throw new Error();
+      hint.textContent = 'Copied';
+    } catch {
+      hint.textContent = 'Use Copy in the selection menu.';
+    }
+  }
+  copy.onclick = copySelected;
+  document.getElementById('copy-output').onclick = () => {
+    const range = document.createRange();
+    range.selectNodeContents(snapshot);
+    const sel = document.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    copySelected();
+  };
+}
+
 export function createTerminal(out, rpc, onSelection) {
   const term = new Terminal({
     cursorBlink: true,
@@ -77,6 +135,7 @@ export function createTerminal(out, rpc, onSelection) {
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(out);
+  setupSelection(term);
   term.onSelectionChange(() => onSelection(term.getSelection()));
   new ResizeObserver(() => {
     if (out.clientWidth && out.clientHeight) fit.fit();

@@ -1070,18 +1070,37 @@ html, body {
 #tab-shell .chip-btn { min-height: 44px; }
 #btn-shell-paste, #shell-paste [value="insert"] { color: var(--accent); }
 #tab-shell button:disabled { opacity: .5; }
-@media (max-width: 380px) {
+@media (max-width: 480px) {
   #btn-restart-daemon span { display: none; }
   #tab-shell .top-toolbar button { padding-inline: 6px; }
 }
-#shell-paste {
+#shell-select, #shell-paste {
   width: min(360px, 92vw);
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 16px;
   color: var(--fg);
 }
-#shell-paste::backdrop { background: #0008; }
+#shell-select {
+  width: min(94vw, 850px);
+  padding: 12px;
+}
+#shell-select .inline-actions { margin-bottom: 6px; }
+#close-selection { margin-left: auto; }
+#copy-selection, #btn-shell-select { color: var(--accent); }
+#shell-snapshot {
+  margin: 8px 0 0;
+  height: 62dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.5 var(--font-mono);
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+#shell-select::backdrop, #shell-paste::backdrop { background: #0008; }
 #shell-paste form { display: grid; gap: 12px; }
 #paste-text {
   min-width: 0;
