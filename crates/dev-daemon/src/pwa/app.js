@@ -2384,12 +2384,18 @@
     const viewport = window.visualViewport;
     const app = document.getElementById('app');
     const sync = () => {
-      app.style.setProperty('--visible-height', viewport.height + 'px');
-      app.style.setProperty('--visible-top', viewport.offsetTop + 'px');
+      // A standalone iPhone can report a visual viewport short by the status bar
+      // even with viewport-fit=cover. Only reclaim that strip on a full-screen phone.
+      const gap = screen.height - viewport.height;
+      const full = navigator.standalone && screen.width === window.innerWidth &&
+        viewport.scale === 1 && gap >= 0 && gap < 100;
+      app.style.setProperty('--visible-height', (full ? screen.height : viewport.height) + 'px');
+      app.style.setProperty('--visible-top', (full ? 0 : viewport.offsetTop) + 'px');
       app.classList.toggle('keyboard-open', window.innerHeight - viewport.height > 100);
     };
     viewport.addEventListener('resize', sync);
     viewport.addEventListener('scroll', sync);
+    window.addEventListener('pageshow', sync);
     sync();
   }
 
@@ -2598,12 +2604,24 @@
   promptBox.parentElement.addEventListener('click', e => {
     if (e.target === promptBox.parentElement) promptBox.focus();
   });
+  promptBox.addEventListener('focus', () => {
+    if (promptBox.scrollHeight <= promptBox.clientHeight) return;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== promptBox || promptBox.selectionStart !== promptBox.selectionEnd) return;
+      const end = promptBox.value.length;
+      promptBox.setSelectionRange(end, end);
+      promptBox.scrollTop = promptBox.scrollHeight;
+    });
+  });
   promptBox.addEventListener('blur', () => requestAnimationFrame(fitPrompt));
   let promptWidth;
   new ResizeObserver(([entry]) => {
     if (promptWidth !== entry.contentRect.width) {
       promptWidth = entry.contentRect.width;
       fitPrompt();
+    }
+    if (document.activeElement === promptBox && promptBox.selectionStart === promptBox.value.length) {
+      promptBox.scrollTop = promptBox.scrollHeight;
     }
   }).observe(promptBox);
   // Reserve the floating controls' height only at the end of the scrollback.

@@ -310,6 +310,7 @@ html, body {
 }
 
 #previous-session {
+  position: relative;
   flex: 0 0 44px;
   height: 44px;
   font-size: 23px;
@@ -647,10 +648,27 @@ html, body {
   padding: 8px 12px;
   white-space: pre-wrap;
 }
+@media (display-mode: standalone) {
+  #tab-chat { --composer-gap: var(--bottom-gap); }
+}
+.main-pane::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: #070d1d;
+  opacity: 0;
+  z-index: 6;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .main-pane::after { transition: opacity 150ms ease; }
+}
+.main-pane:has(#prompt-input:focus)::after { opacity: .24; }
+.composer:has(#prompt-input:focus) { z-index: 7; }
 #chat-controls {
   position: absolute;
   inset: auto 9px 0;
-  padding-bottom: 4px;
+  padding-bottom: var(--composer-gap, 4px);
   pointer-events: none;
   --lift: 0 2px 12px #080f2080, 0 0 0 1px #ffffff0d;
 }
