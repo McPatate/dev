@@ -360,6 +360,41 @@
     }
   }
 
+  // Keep the pair per browser tab, including across a daemon reload.
+  let recent = [];
+  try {
+    recent = JSON.parse(sessionStorage.getItem('dev:recent') || '[]').filter(s => s?.root && s.session);
+  } catch (_) {}
+
+  function saveRecent(pair) {
+    recent = pair;
+    try { sessionStorage.setItem('dev:recent', JSON.stringify(pair)); } catch (_) {}
+  }
+
+  function renderPrevious(items) {
+    const button = $('previous-session');
+    const previous = recent.find(s => s.root !== state.activeRoot || s.session !== state.activeSession);
+    button.classList.toggle('hidden', !previous);
+    if (!previous) return;
+    const { root, session } = previous;
+    const item = items.find(s => s.root === root && s.session === session);
+    const label = item?.label || labelOf(root, basename(root) + ' / ' + session);
+    button.classList.toggle('waiting', item?.rank === 0);
+    button.title = 'Switch to ' + label + (item?.rank === 0 ? ' · Needs you' : '');
+    button.setAttribute('aria-label', button.title);
+    button.onclick = () => {
+      switchTab('chat');
+      openSession(root, session);
+    };
+  }
+
+  function openSession(root, session) {
+    state.activeRoot = root;
+    state.activeSession = session;
+    closeMobileSidebar();
+    subscribeCurrent();
+  }
+
   let subscription;
   async function subscribeCurrent() {
     const root = state.activeRoot;
@@ -371,6 +406,7 @@
     if (changed) {
       state.sessionInfo = null;
       ingestReplay([]);
+      renderWorkspaces();
       renderHeader();
     }
     setAgentStatus('Syncing…');
@@ -388,6 +424,9 @@
       }
       state.sessionInfo = { ...res.session, waiting: !!res.permissions?.length };
       state.sessions = sessions;
+      if (recent[0]?.root !== root || recent[0]?.session !== session) {
+        saveRecent([request, ...recent.slice(0, 1)]);
+      }
       // Sync permissions for this session
       for (const [k, p] of state.permissions) {
         if (p.root === state.activeRoot && (p.session || 'main') === state.activeSession) {
@@ -508,7 +547,9 @@
     const list = $('workspace-list');
     list.innerHTML = '';
     let section = -1;
-    for (const item of boardItems()) {
+    const items = boardItems();
+    renderPrevious(items);
+    for (const item of items) {
       if (item.rank !== section) {
         section = item.rank;
         const head = document.createElement('div');
@@ -524,13 +565,7 @@
         <span class="nav-item-title">${BOARD_DOTS[item.rank]} ${escapeHtml(item.label)}</span>
         <span class="nav-item-meta">${escapeHtml(meta)}${reviewStats(item.review)}</span>
       `;
-      btn.onclick = () => {
-        state.activeRoot = item.root;
-        state.activeSession = item.session;
-        closeMobileSidebar();
-        renderWorkspaces();
-        subscribeCurrent();
-      };
+      btn.onclick = () => openSession(item.root, item.session);
       list.appendChild(btn);
     }
   }
@@ -559,11 +594,7 @@
         <span class="nav-item-title">${dot} ${escapeHtml(s.name + branch)}</span>
         <span class="nav-item-meta">${escapeHtml(sessionAgent(state.activeRoot, s))}</span>
       `;
-      btn.onclick = () => {
-        state.activeSession = s.name;
-        closeMobileSidebar();
-        subscribeCurrent();
-      };
+      btn.onclick = () => openSession(state.activeRoot, s.name);
       list.appendChild(btn);
     }
   }
@@ -690,12 +721,7 @@
           <button class="btn compact primary">Open</button>
         </div>
       `;
-      card.querySelector('button').onclick = () => {
-        state.activeRoot = bg.root;
-        state.activeSession = bg.name;
-        renderWorkspaces();
-        subscribeCurrent();
-      };
+      card.querySelector('button').onclick = () => openSession(bg.root, bg.name);
       bar.appendChild(card);
     }
 
@@ -2574,6 +2600,8 @@
     } catch (err) {
       return showToast(err.message);
     }
+    saveRecent(recent.filter(s => s.root !== root));
+    subscription = null;
     state.activeRoot = null;
     ingestReplay([]);
     state.activeSession = 'main';
@@ -2597,6 +2625,7 @@
   $('btn-refresh-prs').onclick = refreshPrs;
 
   $('btn-logout').onclick = async () => {
+    saveRecent([]);
     await postJson('/api/logout', {}).catch(() => {});
     if (state.ws) state.ws.close();
     showAuthScreen();

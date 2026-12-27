@@ -295,6 +295,15 @@ html, body {
   font-weight: 700;
 }
 
+#previous-session {
+  flex: 0 0 44px;
+  height: 44px;
+  font-size: 23px;
+  line-height: 1;
+  border-radius: 12px;
+}
+#previous-session:active { background: var(--panel); }
+#previous-session.waiting { color: var(--accent); }
 #conn-status {
   flex: 0 0 44px;
   height: 44px;
