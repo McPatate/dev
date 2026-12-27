@@ -318,6 +318,17 @@ html, body {
 }
 #previous-session:active { background: var(--panel); }
 #previous-session.waiting { color: var(--accent); }
+#previous-session.unread::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--panel-2);
+}
 #conn-status {
   flex: 0 0 44px;
   height: 44px;

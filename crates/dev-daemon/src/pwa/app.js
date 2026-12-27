@@ -381,7 +381,8 @@
     const item = items.find(s => s.root === root && s.session === session);
     const label = item?.label || labelOf(root, basename(root) + ' / ' + session);
     button.classList.toggle('waiting', item?.rank === 0);
-    button.title = 'Switch to ' + label + (item?.rank === 0 ? ' · Needs you' : '');
+    button.classList.toggle('unread', !!item?.unread);
+    button.title = 'Switch to ' + label + (item?.rank === 0 ? ' · Needs you' : '') + (item?.unread ? ' · Unread' : '');
     button.setAttribute('aria-label', button.title);
     button.onclick = () => {
       switchTab('chat');
@@ -502,6 +503,7 @@
           label: s.name === 'main' ? label : `${label} / ${s.name}`,
           agent: s.agent,
           review: s.name === 'main' ? r : null,
+          unread: s.unread,
           rank: waits ? 0 : s.state === 'working' ? 1 : s.unread ? 2 : 3,
           asked: s.asked || 0,
           ended: s.ended || 0,
