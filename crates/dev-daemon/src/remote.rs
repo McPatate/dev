@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::notify::{self, Alert, NotifyConfig};
 use crate::pwa;
@@ -81,6 +82,7 @@ pub struct Remote {
     config_path: Option<PathBuf>,
     token_path: PathBuf,
     state: Mutex<State>,
+    last_input: Mutex<Instant>,
     /// Held across a rebind, so two reloads cannot interleave theirs.
     binding: tokio::sync::Mutex<()>,
     /// Bumped whenever the listener slot changed. A watch, not a `Notify`:
@@ -99,6 +101,7 @@ impl Remote {
         Arc::new(Self {
             config_path,
             token_path,
+            last_input: Mutex::new(Instant::now()),
             state: Mutex::new(State {
                 section,
                 bound: None,
@@ -531,12 +534,83 @@ pub async fn serve(daemon: Arc<Daemon>) {
     }
 }
 
-/// Holds an OS idle-sleep inhibitor (`caffeinate -i` on macOS, `systemd-inhibit` on Linux)
-/// reactively while any session is running a turn or `prevent_sleep` is enabled.
+const BATTERY_IDLE: Duration = Duration::from_secs(30 * 60);
+
+pub fn note_input(daemon: &Daemon, method: &str) {
+    if cfg!(target_os = "macos") && is_input(method) {
+        *lock(&daemon.remote.last_input) = Instant::now();
+        daemon.wake_changed();
+    }
+}
+
+fn is_input(method: &str) -> bool {
+    matches!(
+        method,
+        "dev/interaction"
+            | "dev/send"
+            | "dev/cancel"
+            | "dev/permissionReply"
+            | "dev/shell/input"
+            | "dev/unqueue"
+            | "dev/approve"
+            | "dev/unapprove"
+            | "dev/setConfig"
+            | "dev/switch"
+            | "dev/workspace/create"
+            | "dev/session/create"
+    )
+}
+
+// pmset can report AC while the battery controller reports discharge.
+fn external_power(battery: &[u8]) -> bool {
+    let report = String::from_utf8_lossy(battery);
+    report.trim().is_empty() // Desktop Mac without a battery.
+        || report.lines().any(|line| line.trim() == r#""ExternalConnected" = Yes"#)
+}
+
+async fn on_ac_power() -> bool {
+    let output = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AppleSmartBattery", "-d", "1"])
+        .kill_on_drop(true)
+        .output();
+    matches!(tokio::time::timeout(Duration::from_secs(3), output).await,
+        Ok(Ok(out)) if out.status.success() && external_power(&out.stdout))
+}
+
+async fn battery_policy(
+    last_input: Instant,
+    power: &mut Option<(Instant, bool)>,
+) -> (bool, Instant) {
+    let deadline = last_input + BATTERY_IDLE;
+    if Instant::now() < deadline {
+        return (true, deadline);
+    }
+    if let Some((check, plugged)) = *power
+        && Instant::now() < check
+    {
+        return (plugged, check);
+    }
+    let plugged = on_ac_power().await;
+    let check = Instant::now() + Duration::from_secs(60);
+    *power = Some((check, plugged));
+    (plugged, check)
+}
+
+/// Only check power after the grace period. Agent updates can wake this task
+/// many times per second, so cache the result until the next power check.
 pub async fn keepalive(daemon: Arc<Daemon>) {
     let mut guard: Option<Child> = None;
+    let mut power = None;
     loop {
-        let want = daemon.remote.always_prevent_sleep() || daemon.roots().iter().any(|r| r.busy());
+        let requested =
+            daemon.remote.always_prevent_sleep() || daemon.roots().iter().any(|r| r.busy());
+        let (want, wake_at) = if cfg!(target_os = "macos") && requested {
+            let input = *lock(&daemon.remote.last_input);
+            let (hold, wake) = battery_policy(input, &mut power).await;
+            (hold, Some(wake))
+        } else {
+            (requested, None)
+        };
         match (want, guard.is_some()) {
             (true, false) => {
                 guard = spawn_sleep_inhibitor();
@@ -550,6 +624,7 @@ pub async fn keepalive(daemon: Arc<Daemon>) {
         }
         tokio::select! {
             () = daemon.wait_changed() => {}
+            () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now)), if wake_at.is_some() => {}
             () = daemon.shutdown.notified() => {
                 if let Some(mut child) = guard.take() {
                     let _ = child.kill().await;
@@ -1111,6 +1186,44 @@ async fn run_ws_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn battery_idle_expires_and_input_renews_it() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let mut battery = Some((later, external_power(br#"  "ExternalConnected" = No"#)));
+        let stale = now - Duration::from_secs(1800);
+        assert_eq!(battery_policy(stale, &mut battery).await, (false, later));
+        assert_eq!(
+            battery_policy(now, &mut battery).await,
+            (true, now + Duration::from_secs(1800))
+        );
+        let mut ac = Some((later, external_power(br#"  "ExternalConnected" = Yes"#)));
+        assert_eq!(battery_policy(stale, &mut ac).await, (true, later));
+        assert!(external_power(b""));
+    }
+
+    #[test]
+    fn background_updates_do_not_extend_the_battery_grace_period() {
+        for method in [
+            "dev/subscribe",
+            "dev/seen",
+            "dev/hippo/status",
+            "dev/watch",
+            "dev/top",
+            "dev/roots",
+        ] {
+            assert!(!is_input(method));
+        }
+        for method in [
+            "dev/interaction",
+            "dev/send",
+            "dev/shell/input",
+            "dev/permissionReply",
+        ] {
+            assert!(is_input(method));
+        }
+    }
 
     #[test]
     fn a_link_goes_to_the_connections_from_the_user_s_address() {

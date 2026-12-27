@@ -110,6 +110,8 @@ Workspaces, clones and worktrees live under `~/.local/share/dev`, conversations 
 
 `dev remote enable` opens the daemon to your other devices, protected by a token, and prints a QR code for the phone's web app. The web app follows the agents, starts a workspace of its own on any host, and opens a terminal on each host. In Shell, type directly at the prompt. Tap a position on the command line to edit there, use ↑ and ↓ for history, or tap ^R to search it. Tap Ctrl then a key to use your shell’s bindings. Tap Ctrl again to disarm it. `dev restart` starts a daemon again as the build installed now, as does the web app. `dev peer add NAME URL` on another machine makes its workspaces reachable from the editor (`:DevPeer`), and `dev peer open NAME` opens Neovim there over ssh.
 
+On a Mac running on battery, dev releases its idle sleep hold after 30 minutes without input, even during a turn. The timer starts when the daemon starts. Web gestures, prompts, shell input and approval decisions renew it. Background updates and reconnects do not. Plugging in restores the normal remote sleep policy within a minute. Other apps can still keep the Mac awake.
+
 ## Security
 
 dev runs agents with your permissions on your machine and acts on GitHub with your `gh` login. The remote listener speaks plain HTTP with a bearer token: use it on a network you trust or behind a VPN such as WireGuard, never on the open internet. Reports of problems are welcome as issues.

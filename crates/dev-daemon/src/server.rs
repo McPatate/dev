@@ -391,6 +391,7 @@ async fn request(
     params: Value,
 ) {
     tracing::debug!(conn, method, "request");
+    crate::remote::note_input(&daemon, &method);
     let mut params = params;
     if let Some(host) = peers::route(&mut params) {
         daemon
@@ -461,6 +462,7 @@ async fn handle(
     params: &Value,
 ) -> Result<Option<Value>, RpcError> {
     let result = match method {
+        "dev/interaction" => Value::Null,
         "dev/agents" => daemon.registry.to_json(),
         "dev/roots" => daemon.summary(),
         "dev/hippo/status" => hippo_status().await?,

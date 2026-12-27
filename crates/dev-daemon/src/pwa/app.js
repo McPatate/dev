@@ -148,6 +148,20 @@
     return { ok: res.ok, status: res.status, data };
   }
 
+  // Report gestures, never the keys or text. Automatic scrolling and reconnects are idle.
+  let lastGesture = -Infinity;
+  function interaction(event) {
+    if (!event.isTrusted || state.ws?.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (now - lastGesture < 5000) return;
+    lastGesture = now;
+    const host = hostOf(state.activeRoot);
+    rpc('dev/interaction', host ? { host } : {}).catch(() => {});
+  }
+  for (const type of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) {
+    document.addEventListener(type, interaction, { capture: true, passive: true });
+  }
+
   function rpc(method, params = {}) {
     return new Promise((resolve, reject) => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
