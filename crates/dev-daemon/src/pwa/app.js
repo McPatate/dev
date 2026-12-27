@@ -2395,13 +2395,9 @@
     const viewport = window.visualViewport;
     const app = document.getElementById('app');
     const sync = () => {
-      // A standalone iPhone can report a visual viewport short by the status bar
-      // even with viewport-fit=cover. Only reclaim that strip on a full-screen phone.
-      const gap = screen.height - viewport.height;
-      const full = navigator.standalone && screen.width === window.innerWidth &&
-        viewport.scale === 1 && gap >= 0 && gap < 100;
-      app.style.setProperty('--visible-height', (full ? screen.height : viewport.height) + 'px');
-      app.style.setProperty('--visible-top', (full ? 0 : viewport.offsetTop) + 'px');
+      // iOS can clip a standalone app below the visual viewport even with viewport-fit=cover.
+      app.style.setProperty('--visible-height', viewport.height + 'px');
+      app.style.setProperty('--visible-top', viewport.offsetTop + 'px');
       app.classList.toggle('keyboard-open', window.innerHeight - viewport.height > 100);
     };
     viewport.addEventListener('resize', sync);
