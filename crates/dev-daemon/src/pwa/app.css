@@ -943,7 +943,33 @@ html, body {
   top: var(--visible-top, 0);
 }
 #tab-shell .top-toolbar { padding: 7px 9px; gap: 7px; }
-#btn-shell-end { min-height: 36px; }
+#tab-shell .chip-btn { min-height: 44px; }
+#btn-shell-paste, #shell-paste [value="insert"] { color: var(--accent); }
+#tab-shell button:disabled { opacity: .5; }
+@media (max-width: 380px) {
+  #btn-restart-daemon span { display: none; }
+  #tab-shell .top-toolbar button { padding-inline: 6px; }
+}
+#shell-paste {
+  width: min(360px, 92vw);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: var(--fg);
+}
+#shell-paste::backdrop { background: #0008; }
+#shell-paste form { display: grid; gap: 12px; }
+#paste-text {
+  min-width: 0;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font: 16px var(--font-mono);
+}
+#shell-paste .inline-actions { justify-content: flex-end; gap: 10px; }
+#shell-paste button { min-width: 80px; }
 #shell-host { min-width: 0; flex: 1; }
 #tab-shell .inline-actions { flex: none; }
 .shell-out { flex: 1; min-height: 0; overflow: hidden; }

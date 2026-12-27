@@ -165,10 +165,22 @@
         <div class="top-toolbar">
           <select id="shell-host" class="compact-select" aria-label="Host"></select>
           <div class="inline-actions">
+            <button id="btn-shell-paste" class="chip-btn" disabled>Paste</button>
             <button id="btn-shell-end" class="chip-btn" disabled>Opening…</button>
-            <button id="btn-restart-daemon" class="chip-btn danger-text" title="Start this host's daemon again, as the build installed now">Restart daemon</button>
+            <button id="btn-restart-daemon" class="chip-btn danger-text" title="Start this host's daemon again, as the build installed now">Restart<span> daemon</span></button>
           </div>
         </div>
+        <dialog id="shell-paste" aria-labelledby="paste-label">
+          <form method="dialog">
+            <label id="paste-label" for="paste-text">Paste into shell</label>
+            <textarea id="paste-text" rows="3" placeholder="Press and hold here, then choose Paste" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" autofocus></textarea>
+            <small class="muted" hidden>Line breaks or control characters may run commands immediately.</small>
+            <div class="inline-actions">
+              <button value="cancel" class="chip-btn">Cancel</button>
+              <button value="insert" class="chip-btn" disabled>Insert</button>
+            </div>
+          </form>
+        </dialog>
         <div id="shell-out" class="shell-out"></div>
         <div id="shell-keys" role="group" aria-label="Terminal keys">
           <button data-key="ctrl" aria-pressed="false">Ctrl</button>

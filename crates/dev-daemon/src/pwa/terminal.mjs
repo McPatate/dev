@@ -20,8 +20,52 @@ export function createTerminal(out, rpc, onSelection) {
   }).observe(out);
 
   const toggle = document.getElementById('btn-shell-end');
+  const paste = document.getElementById('btn-shell-paste');
+  const dialog = document.getElementById('shell-paste');
+  const field = document.getElementById('paste-text');
+  const insert = dialog.querySelector('[value="insert"]');
+  const needsReview = text => /[\x00-\x1f\x7f]/.test(text);
   let session;
+
+  function resetPaste() {
+    paste.disabled = true;
+    dialog.close();
+    field.value = '';
+  }
+
+  field.oninput = () => {
+    insert.disabled = !field.value;
+    dialog.querySelector('small').hidden = !needsReview(field.value);
+  };
+  dialog.onclose = () => { field.value = ''; };
+  insert.onclick = e => {
+    e.preventDefault();
+    const text = field.value;
+    dialog.close();
+    term.paste(text);
+    term.focus();
+  };
+  paste.onclick = async () => {
+    const active = session;
+    if (!active || term.options.disableStdin) return;
+    setCtrl(false);
+    let text = '';
+    // On HTTP the clipboard is only accessible through the native Paste menu.
+    try { text = await navigator.clipboard?.readText() || ''; } catch (_) {}
+    if (active !== session || !out.clientWidth) return;
+    if (text && !needsReview(text)) {
+      term.paste(text);
+      term.focus();
+      return;
+    }
+    field.value = text;
+    field.oninput();
+    dialog.showModal();
+    field.focus();
+  };
+
   function stop(reason) {
+    resetPaste();
     setCtrl(false);
     session = null;
     toggle.textContent = 'New shell';
@@ -37,6 +81,7 @@ export function createTerminal(out, rpc, onSelection) {
       return;
     }
     setCtrl(false);
+    resetPaste();
     const next = { target, pending: '', sending: false, output: '' };
     session = next;
     toggle.disabled = true;
@@ -54,6 +99,7 @@ export function createTerminal(out, rpc, onSelection) {
         toggle.title = 'End the shell and what runs in it';
         toggle.disabled = false;
         term.options.disableStdin = false;
+        paste.disabled = false;
         term.write(next.output);
         next.output = null;
         if (out.clientWidth) term.focus();
