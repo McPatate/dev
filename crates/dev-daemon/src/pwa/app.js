@@ -1201,8 +1201,13 @@
   }
 
   function swatches(escaped) {
-    return escaped.replace(/(?<![\w&#/])(█[ \t]*)?(#[\da-f]{6}(?:[\da-f]{2})?|#[\da-f]{3,4})\b/gi,
-      (_, block, hex) => {
+    return escaped.replace(/(?<![\w&#/])(█[ \t]*)?(#[\da-f]{6})\b/gi,
+      (match, block, hex, offset) => {
+        // Bare numeric references can be GitHub issues or PRs, even at six digits.
+        if (!block && /^#\d+$/.test(hex) &&
+            !/\b(?:colou?r|background|hex|fill|stroke)\s*[:=]?\s*$/i.test(escaped.slice(Math.max(0, offset - 32), offset))) {
+          return match;
+        }
         const sample = block
           ? `<span style="color:${hex}">${block}</span>`
           : `<span class="swatch" style="background-color:${hex}" aria-hidden="true"></span>`;
