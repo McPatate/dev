@@ -4,7 +4,6 @@
   --bottom-inset: env(safe-area-inset-bottom, 0px);
   --bottom-gap: max(4px, calc(var(--bottom-inset) - 16px));
   --bg: #151e30;
-  --chat-bg: #0c1221;
   --panel: #202d43;
   --panel-2: #2a3a53;
   --border: #455773;
@@ -284,7 +283,7 @@ html, body {
 }
 .tab.active {
   color: var(--accent);
-  background: var(--chat-bg);
+  background: rgba(255, 171, 130, .16);
   font-weight: 600;
 }
 .pill {
@@ -418,7 +417,6 @@ html, body {
 }
 
 /* Chat Tab */
-#tab-chat { background: var(--chat-bg); }
 .tab-view {
   flex: 1;
   min-height: 0;
