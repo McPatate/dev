@@ -455,13 +455,15 @@ html, body {
 }
 
 .transcript {
-  flex: 1;
+  position: absolute;
+  inset: 0;
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior-x: none;
   touch-action: pan-y;
-  padding: 14px 16px 21px;
+  padding: 14px 16px calc(21px + var(--controls-height, 54px));
+  scroll-padding-bottom: var(--controls-height, 54px);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -620,7 +622,16 @@ html, body {
   padding: 8px 12px;
   white-space: pre-wrap;
 }
-.queue-dock { position: relative; flex: none; margin: 0 9px; }
+#chat-controls {
+  position: absolute;
+  inset: auto 9px 0;
+  padding-bottom: 4px;
+  pointer-events: none;
+  --lift: 0 2px 12px #080f2080, 0 0 0 1px #ffffff0d;
+}
+#chat-controls :is(.composer, #queue, .follow-pill) { pointer-events: auto; }
+#chat-controls :is(.composer, #queue:not(:empty)) { box-shadow: var(--lift); }
+.queue-dock { position: relative; }
 #queue:not(:empty) {
   max-height: clamp(54px, calc(var(--visible-height, 100dvh) * .22), 190px);
   overflow-y: auto;
@@ -677,13 +688,13 @@ html, body {
 .composer, .main-pane > .quote-preview {
   position: relative;
   flex: none;
-  margin: 0 9px;
   background: var(--panel);
   border-radius: 16px;
   padding: 3px;
 }
 .composer textarea::placeholder { color: var(--muted); opacity: 1; }
-.composer:focus-within { box-shadow: inset 0 0 0 1px rgba(255, 171, 130, .45); }
+.main-pane > .quote-preview { margin: 0 9px; }
+.composer:focus-within { outline: 1px solid rgba(255, 171, 130, .45); outline-offset: -1px; }
 .composer-row, .quote-preview {
   display: flex;
   gap: 5px;

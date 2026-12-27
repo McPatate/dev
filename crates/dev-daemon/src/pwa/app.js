@@ -2360,10 +2360,16 @@
       fitPrompt();
     }
   }).observe(promptBox);
-  new ResizeObserver(() => {
+  // Reserve the floating controls' height only at the end of the scrollback.
+  const chatResize = new ResizeObserver(() => {
+    const height = $('chat-controls').offsetHeight;
+    if (!height) return;
+    $('transcript').style.setProperty('--controls-height', height + 'px');
     transcriptHeight = $('transcript').clientHeight;
     if (state.atBottom && !suggestion) scrollToBottom(true);
-  }).observe($('transcript'));
+  });
+  chatResize.observe($('transcript'), { box: 'border-box' });
+  chatResize.observe($('chat-controls'));
 
   $('prompt-input').addEventListener('input', (e) => {
     saveDraft(e.target.value);

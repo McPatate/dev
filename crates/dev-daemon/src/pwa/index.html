@@ -110,22 +110,24 @@
       <section id="tab-chat" class="tab-view active">
         <div id="transcript" class="transcript"></div>
 
-        <div class="queue-dock">
-          <button type="button" id="follow-pill" class="follow-pill hidden" aria-label="Jump to bottom">↓</button>
-          <section id="queue" aria-label="Queued messages"></section>
+        <div id="chat-controls">
+          <div class="queue-dock">
+            <button type="button" id="follow-pill" class="follow-pill hidden" aria-label="Jump to bottom">↓</button>
+            <section id="queue" aria-label="Queued messages"></section>
+          </div>
+          <form id="composer" class="composer">
+            <div id="quote-preview" class="quote-preview hidden" role="group" aria-label="Suggested quote">
+              <span id="quote-text"></span>
+              <button type="button" id="quote-accept" title="Insert quote">Quote</button>
+              <button type="button" id="quote-dismiss" title="Dismiss quote" aria-label="Dismiss quote">×</button>
+            </div>
+            <div class="composer-row">
+              <textarea id="prompt-input" rows="1" aria-label="Message" placeholder="Message…"></textarea>
+              <button type="button" id="btn-cancel" class="btn danger hidden">Stop</button>
+              <button type="submit" id="btn-send" class="btn primary">Send</button>
+            </div>
+          </form>
         </div>
-        <form id="composer" class="composer">
-          <div id="quote-preview" class="quote-preview hidden" role="group" aria-label="Suggested quote">
-            <span id="quote-text"></span>
-            <button type="button" id="quote-accept" title="Insert quote">Quote</button>
-            <button type="button" id="quote-dismiss" title="Dismiss quote" aria-label="Dismiss quote">×</button>
-          </div>
-          <div class="composer-row">
-            <textarea id="prompt-input" rows="1" aria-label="Message" placeholder="Message…"></textarea>
-            <button type="button" id="btn-cancel" class="btn danger hidden">Stop</button>
-            <button type="submit" id="btn-send" class="btn primary">Send</button>
-          </div>
-        </form>
       </section>
 
       <section id="tab-review" class="tab-view hidden">
