@@ -2428,7 +2428,11 @@
     const result = await rpc('dev/hippo/status', host ? { host } : {}).catch(() => null);
     if (request !== hippoRequest) return;
     renderHippo(result, host);
-    if (!result || result.status || result.line) hippoTimer = setTimeout(refreshHippo, 15000);
+    if (!result || result.status || result.line) {
+      // Hippo's activity reactions last six seconds.
+      const visibleBuddy = result?.status?.buddy && $('hippo-buddy').getClientRects().length;
+      hippoTimer = setTimeout(refreshHippo, visibleBuddy ? 3000 : 15000);
+    }
   }
   const hippoObserver = new IntersectionObserver(entries => {
     for (const entry of entries) {
