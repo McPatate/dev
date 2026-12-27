@@ -198,7 +198,7 @@ export function createTerminal(out, rpc, onSelection) {
   }
 
   async function open(target) {
-    if (session && target.host === session.target.host) {
+    if (session && target.host === session.target.host && target.workspace === session.target.workspace) {
       term.focus();
       return;
     }
@@ -209,11 +209,15 @@ export function createTerminal(out, rpc, onSelection) {
     toggle.disabled = true;
     toggle.textContent = 'Opening…';
     term.options.disableStdin = true;
+    term.clearSelection();
     term.reset();
     fit.fit();
     try {
       const res = await rpc('dev/shell/open', { ...target, cols: term.cols, rows: term.rows });
       if (session !== next) return;
+      if (target.workspace && res.workspace !== target.workspace) {
+        return stop('Update the host daemon to use workspace shells');
+      }
       // Replaying the old screen must not send terminal query replies to a live shell.
       term.write(res.output || '', () => {
         if (session !== next) return;

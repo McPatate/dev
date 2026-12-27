@@ -3963,6 +3963,51 @@ fn cancel_ends_a_turn_steered_by_a_second_prompt() {
 }
 
 #[test]
+fn shell_output_input_and_exit_are_scoped_to_the_workspace() {
+    let fixture = Fixture::with_env("workspace-shell", "", &[("SHELL", "/bin/sh")]);
+    let mut client = fixture.client();
+    let a = json!({"workspace":"/tmp"});
+    let b = json!({"workspace":"/"});
+    client.call("dev/shell/open", a.clone());
+    client.call(
+        "dev/shell/input",
+        json!({"workspace":"/tmp","data":"echo marker-$((6*7))\n"}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = client.call("dev/shell/open", a.clone());
+        assert_eq!(reply["workspace"], "/tmp");
+        if reply["output"].as_str().unwrap().contains("marker-42") {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        client
+            .notifications
+            .iter()
+            .any(|m| m["method"] == "dev/shell/output" && m["params"]["workspace"] == "/tmp")
+    );
+    let separate = client.call("dev/shell/open", b.clone());
+    assert!(!separate["output"].as_str().unwrap().contains("marker-42"));
+    client.call("dev/shell/close", b);
+    assert!(
+        client
+            .notifications
+            .iter()
+            .any(|m| m["method"] == "dev/shell/exit" && m["params"]["workspace"] == "/")
+    );
+    assert!(
+        client.call("dev/shell/open", a.clone())["output"]
+            .as_str()
+            .unwrap()
+            .contains("marker-42")
+    );
+    client.call("dev/shell/close", a);
+}
+
+#[test]
 fn a_shell_of_the_host_is_opened_typed_into_and_found_again() {
     let fixture = Fixture::with_env("shell", "", &[("SHELL", "/bin/sh")]);
     let mut client = fixture.client();

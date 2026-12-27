@@ -1,11 +1,12 @@
 //! A shell of the daemon's user on this host, for a client that has no terminal here: the web
-//! app on a phone. One at a time: a client that opens it while it runs gets what it printed
+//! app on a phone. One per workspace: a client that opens it while it runs gets what it printed
 //! last, and its output from then on, so that a connection lost and made again finds it as it
 //! was.
 //!
 //! It runs under `script`, which gives it a terminal: a prompt, echo, `^C`. The daemon needs no
 //! terminal code of its own for that.
 
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 
@@ -32,12 +33,12 @@ struct Running {
 #[derive(Default)]
 struct State {
     started: u64,
-    running: Option<Running>,
+    running: BTreeMap<String, Running>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     started: 0,
-    running: None,
+    running: BTreeMap::new(),
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -47,6 +48,8 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 #[derive(Deserialize)]
 pub struct Open {
     #[serde(default)]
+    workspace: String,
+    #[serde(default)]
     cols: u16,
     #[serde(default)]
     rows: u16,
@@ -54,11 +57,13 @@ pub struct Open {
 
 #[derive(Deserialize)]
 pub struct Input {
+    #[serde(default)]
+    workspace: String,
     data: String,
 }
 
 /// The command that runs the user's shell in a terminal of `cols` by `rows`.
-fn command(cols: u16, rows: u16) -> Command {
+fn command(workspace: &str, cols: u16, rows: u16) -> Command {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let sized = format!("stty rows {rows} cols {cols} 2>/dev/null; exec \"$DEV_SHELL\" -i");
     let mut command = Command::new("script");
@@ -74,7 +79,10 @@ fn command(cols: u16, rows: u16) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(home) = std::env::var_os("HOME") {
+    let path = std::path::Path::new(workspace);
+    if path.is_absolute() && path.is_dir() {
+        command.current_dir(path);
+    } else if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
     command
@@ -93,9 +101,9 @@ fn text(bytes: &[u8]) -> (String, usize) {
     }
 }
 
-fn printed(id: u64, data: &str) {
+fn printed(workspace: &str, id: u64, data: &str) {
     let mut state = state();
-    let Some(running) = state.running.as_mut().filter(|r| r.id == id) else {
+    let Some(running) = state.running.get_mut(workspace).filter(|r| r.id == id) else {
         return;
     };
     running.printed.push_str(data);
@@ -106,26 +114,34 @@ fn printed(id: u64, data: &str) {
         }
         running.printed.drain(..cut);
     }
-    let message = wire::notification("dev/shell/output", json!({ "data": data }));
+    let message = wire::notification(
+        "dev/shell/output",
+        json!({ "workspace": workspace, "data": data }),
+    );
     running
         .watchers
         .retain(|outbox| outbox.send(Outgoing::Message(message.clone())).is_ok());
 }
 
-fn ended(id: u64) {
+fn ended(workspace: &str, id: u64) {
     let mut state = state();
-    if state.running.as_ref().is_some_and(|r| r.id == id)
-        && let Some(running) = state.running.take()
+    if state.running.get(workspace).is_some_and(|r| r.id == id)
+        && let Some(running) = state.running.remove(workspace)
     {
-        let message = wire::notification("dev/shell/exit", json!({}));
+        let message = wire::notification("dev/shell/exit", json!({"workspace":workspace}));
         for outbox in running.watchers {
             let _ = outbox.send(Outgoing::Message(message.clone()));
         }
     }
 }
 
-fn start(id: u64, cols: u16, rows: u16) -> Result<mpsc::UnboundedSender<Vec<u8>>, RpcError> {
-    let mut child = command(cols, rows)
+fn start(
+    workspace: String,
+    id: u64,
+    cols: u16,
+    rows: u16,
+) -> Result<mpsc::UnboundedSender<Vec<u8>>, RpcError> {
+    let mut child = command(&workspace, cols, rows)
         .spawn()
         .map_err(|error| RpcError::new(format!("cannot run a shell under `script`: {error}")))?;
     let (mut stdin, mut stdout) = match (child.stdin.take(), child.stdout.take()) {
@@ -144,7 +160,7 @@ fn start(id: u64, cols: u16, rows: u16) -> Result<mpsc::UnboundedSender<Vec<u8>>
                         let (data, taken) = text(&held);
                         held.drain(..taken);
                         if !data.is_empty() {
-                            printed(id, &data);
+                            printed(&workspace, id, &data);
                         }
                     }
                     _ => break,
@@ -161,17 +177,22 @@ fn start(id: u64, cols: u16, rows: u16) -> Result<mpsc::UnboundedSender<Vec<u8>>
             }
         }
         let _ = child.kill().await;
-        ended(id);
+        ended(&workspace, id);
     });
     Ok(input)
 }
 
-/// `dev/shell/open`: the shell of this host, started if none runs (`cols` and `rows` are then
+/// `dev/shell/open`: the workspace shell on this host, started if none runs (`cols` and `rows` are then
 /// its terminal's size). Answers `output`, what it printed last; `outbox` gets
 /// `dev/shell/output` for what it prints from now on, and `dev/shell/exit` when it ends.
 pub fn open(outbox: &Outbox, open: &Open) -> Result<Value, RpcError> {
     let mut state = state();
-    if state.running.is_none() {
+    if !state.running.contains_key(&open.workspace) {
+        if state.running.len() >= 32 {
+            return Err(RpcError::new(
+                "32 shells are open on this host. End one before opening another.",
+            ));
+        }
         state.started += 1;
         let id = state.started;
         let cols = if open.cols == 0 {
@@ -184,18 +205,25 @@ pub fn open(outbox: &Outbox, open: &Open) -> Result<Value, RpcError> {
         } else {
             open.rows.clamp(5, 200)
         };
-        state.running = Some(Running {
-            id,
-            input: start(id, cols, rows)?,
-            printed: String::new(),
-            watchers: Vec::new(),
-        });
+        state.running.insert(
+            open.workspace.clone(),
+            Running {
+                id,
+                input: start(open.workspace.clone(), id, cols, rows)?,
+                printed: String::new(),
+                watchers: Vec::new(),
+            },
+        );
     }
-    let running = state.running.as_mut().expect("just started");
+    let running = state
+        .running
+        .get_mut(&open.workspace)
+        .expect("just started");
+    running.watchers.retain(|w| !w.is_closed());
     if !running.watchers.iter().any(|w| w.same_channel(outbox)) {
         running.watchers.push(outbox.clone());
     }
-    Ok(json!({ "output": running.printed }))
+    Ok(json!({ "workspace":open.workspace, "output": running.printed }))
 }
 
 /// `dev/shell/input`: `data` typed into the shell, as its terminal gets it.
@@ -203,7 +231,7 @@ pub fn input(input: Input) -> Result<Value, RpcError> {
     let state = state();
     let running = state
         .running
-        .as_ref()
+        .get(&input.workspace)
         .ok_or_else(|| RpcError::new("no shell runs: open one first"))?;
     running
         .input
@@ -213,11 +241,11 @@ pub fn input(input: Input) -> Result<Value, RpcError> {
 }
 
 /// `dev/shell/close`: ends the shell and what runs in it.
-pub fn close() -> Value {
+pub fn close(workspace: &str) -> Value {
     // Its task ends with the input's sender, and tells the clients.
-    let id = state().running.as_ref().map(|r| r.id);
+    let id = state().running.get(workspace).map(|r| r.id);
     if let Some(id) = id {
-        ended(id);
+        ended(workspace, id);
     }
     json!({})
 }

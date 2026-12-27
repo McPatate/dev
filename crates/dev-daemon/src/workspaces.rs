@@ -1058,6 +1058,7 @@ pub async fn delete(daemon: &Daemon, delete: Delete) -> Result<Value, RpcError> 
     daemon
         .workspaces
         .change(|list| list.retain(|w| w.home != home));
+    crate::shell::close(&home.to_string_lossy());
     if workspace.made {
         daemon.forget(&home);
         if let Err(error) = std::fs::remove_dir_all(&workspace.dir)

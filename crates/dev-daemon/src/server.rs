@@ -684,7 +684,7 @@ async fn handle(
         "dev/version" => version::report(),
         "dev/shell/open" => shell::open(outbox, &parse(params)?)?,
         "dev/shell/input" => shell::input(parse(params)?)?,
-        "dev/shell/close" => shell::close(),
+        "dev/shell/close" => shell::close(params["workspace"].as_str().unwrap_or_default()),
         "dev/workspace/removeTree" => trees::remove(daemon, parse(params)?).await?,
         "dev/workspace/refresh" => trees::refresh(daemon, &home(daemon, params)?).await?,
         "dev/pr/checkout" => trees::checkout(daemon, outbox, parse(params)?).await?,

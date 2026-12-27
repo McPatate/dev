@@ -259,7 +259,7 @@
         mergeLists();
         await loadPeers();
         // A connection made again finds the shell as it was.
-        if (!$('tab-shell').classList.contains('hidden')) showShell();
+        if (!state.activeRoot && !$('tab-shell').classList.contains('hidden')) showShell();
         renderAgentSelect();
         renderWorkspaces();
 
@@ -360,7 +360,7 @@
       return;
     }
     if (method === 'dev/shell/output' || method === 'dev/shell/exit') {
-      if ((params.host || '') !== shell.host) return;
+      if ((params.host || '') !== shell.host || (params.workspace || '') !== shellParams().workspace) return;
       if (method === 'dev/shell/exit') {
         shell.ended = true;
         shell.view?.stop('Shell ended');
@@ -436,6 +436,7 @@
     const request = { root, session };
     if (hostOf(subscription?.root) !== hostOf(root)) renderHippo(null);
     subscription = request;
+    if (!$('tab-shell').classList.contains('hidden')) showShell();
     refreshHippo();
     if (changed) {
       state.sessionInfo = null;
@@ -2298,15 +2299,24 @@
     }
   }
 
-  const shell = { host: '', view: null, ended: false };
+  const shell = { host: '', root: null, view: null, ended: false };
 
-  function shellParams(more) {
-    return shell.host ? { host: shell.host, ...more } : { ...more };
+  function shellParams() {
+    const owner = hostOf(shell.root) || '';
+    let workspace = shell.root || '';
+    if (owner && owner === shell.host) workspace = workspace.slice(('dev://' + owner).length);
+    else if (!owner && shell.host && workspace) workspace = 'dev://' + location.host + workspace;
+    return shell.host ? { host: shell.host, workspace } : { workspace };
   }
 
   async function showShell() {
     const sel = $('shell-host');
     const hosts = [''].concat(peer.hosts);
+    if (shell.root !== state.activeRoot) {
+      shell.root = state.activeRoot;
+      shell.host = hostOf(shell.root) || '';
+      shell.ended = false;
+    }
     if (!hosts.includes(shell.host)) {
       shell.host = '';
       shell.ended = false;
@@ -2954,6 +2964,7 @@
     try {
       const made = await rpc('dev/workspace/create', host ? { name, host } : { name });
       $('new-ws-form').classList.add('hidden');
+      switchTab('chat');
       state.activeRoot = qualify(host, made.home);
       state.activeSession = 'main';
       await reloadWorkspaces();
@@ -2987,6 +2998,7 @@
     }
     saveRecent(recent.filter(s => s.root !== root));
     subscription = null;
+    switchTab('chat');
     state.activeRoot = null;
     renderImages();
     refreshHippo();
