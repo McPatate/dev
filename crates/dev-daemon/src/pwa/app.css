@@ -163,6 +163,20 @@ html, body {
 .review-stats { margin-left: 5px; font-variant-numeric: tabular-nums; }
 .review-stats > :first-child { color: var(--green); }
 .review-stats > :last-child { color: var(--red); }
+#hippo-status {
+  margin: 6px 12px 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#hippo-title { color: var(--fg); margin-right: 6px; }
+#hippo-backup { color: var(--yellow); }
+#hippo-backup.safe { color: var(--green); }
+#hippo-activity { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sidebar-footer {
   padding: 12px 14px;
   border-top: 1px solid var(--border);

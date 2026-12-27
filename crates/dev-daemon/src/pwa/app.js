@@ -256,7 +256,7 @@
         }
         if (state.activeRoot) {
           await subscribeCurrent();
-        }
+        } else refreshHippo();
       } catch (e) {
         if (ws.readyState === WebSocket.OPEN) setConnStatus('connecting', `Sync failed · ${e.message}`);
       }
@@ -282,6 +282,7 @@
     ws.onclose = async () => {
       if (shell.view?.running) shell.view.stop('Disconnected');
       setConnStatus('off', 'Connection lost · Retrying automatically');
+      refreshHippo();
       for (const [, waiter] of state.pending) {
         waiter.reject(new Error('connection lost'));
       }
@@ -402,7 +403,9 @@
     if (!root) return;
     const changed = subscription?.root !== root || subscription.session !== session;
     const request = { root, session };
+    if (hostOf(subscription?.root) !== hostOf(root)) renderHippo(null);
     subscription = request;
+    refreshHippo();
     if (changed) {
       state.sessionInfo = null;
       ingestReplay([]);
@@ -2273,6 +2276,41 @@
     showToast(`${whose} starts again`);
   };
 
+  function renderHippo(line, host) {
+    $('hippo-status').classList.toggle('hidden', !line);
+    if (!line) return;
+    const parts = line.replace(/^🦛\s*/, '').split(' · ');
+    const count = parts.at(-1)?.endsWith(' memories') ? parts.pop() : '';
+    const review = parts.at(-1)?.startsWith('✎ ') ? parts.pop().split(' — ')[0] : '';
+    const backup = parts.pop() || '';
+    $('hippo-title').textContent = host ? '🦛 Hippo · ' + host : '🦛 Hippo';
+    $('hippo-backup').textContent = backup;
+    $('hippo-backup').classList.toggle('safe', backup === '✓ backed up');
+    $('hippo-counts').textContent = [count, review].filter(Boolean).join(' · ');
+    $('hippo-activity').textContent = $('hippo-activity').title = parts.join(' · ');
+  }
+
+  let sidebarVisible = false;
+  let hippoTimer;
+  let hippoRequest = 0;
+  async function refreshHippo() {
+    clearTimeout(hippoTimer);
+    const request = ++hippoRequest;
+    if (!sidebarVisible || document.hidden || state.ws?.readyState !== WebSocket.OPEN) {
+      return renderHippo(null);
+    }
+    const host = hostOf(state.activeRoot);
+    const result = await rpc('dev/hippo/status', host ? { host } : {}).catch(() => null);
+    if (request !== hippoRequest) return;
+    renderHippo(result?.line, host);
+    if (!result || result.line) hippoTimer = setTimeout(refreshHippo, 15000);
+  }
+  new IntersectionObserver(([entry]) => {
+    sidebarVisible = entry.isIntersecting;
+    refreshHippo();
+  }).observe($('sidebar'));
+  document.addEventListener('visibilitychange', refreshHippo);
+
   function closeMobileSidebar() {
     $('sidebar').classList.remove('open');
     $('backdrop').classList.add('hidden');
@@ -2609,6 +2647,7 @@
     saveRecent(recent.filter(s => s.root !== root));
     subscription = null;
     state.activeRoot = null;
+    refreshHippo();
     ingestReplay([]);
     state.activeSession = 'main';
     state.sessions = [];
