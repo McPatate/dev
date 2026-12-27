@@ -181,11 +181,10 @@ html, body {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: calc(4px + var(--header-inset)) 9px 4px 14px;
+  padding: calc(4px + var(--header-inset)) 9px 8px 14px;
   background-color: var(--panel);
   position: relative;
   overflow: clip;
-  border-bottom: 1px solid var(--border);
 }
 .topbar::before, .topbar::after {
   content: "";
@@ -221,7 +220,7 @@ html, body {
   .topbar {
     flex-wrap: wrap;
     gap: 3px 7px;
-    padding: var(--header-inset) 7px 4px;
+    padding: var(--header-inset) 7px 8px;
   }
   .topbar .tabs { order: 1; width: 100%; }
   .topbar .tab { flex: 1; padding: 9px 3px; white-space: nowrap; }
