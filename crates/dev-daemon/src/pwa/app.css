@@ -688,6 +688,7 @@ html, body {
   font-size: 11px;
   line-height: 20px;
 }
+#hippo-buddy { flex: none; width: 30px; height: 18px; image-rendering: pixelated; }
 #hippo-line svg { flex: none; color: var(--accent); fill: var(--bg); }
 #hippo-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #hippo-line.warning #hippo-summary { color: var(--yellow); }

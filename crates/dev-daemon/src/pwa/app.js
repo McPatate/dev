@@ -2312,21 +2312,62 @@
     showToast(`${whose} starts again`);
   };
 
-  function renderHippo(line, host) {
-    $('hippo-status').classList.toggle('hidden', !line);
-    $('hippo-line').classList.toggle('hidden', !line);
-    if (!line) return;
+  let frameTimer;
+  function playBuddy(buddy) {
+    clearTimeout(frameTimer);
+    const canvas = $('hippo-buddy');
+    canvas.classList.toggle('hidden', !buddy);
+    $('hippo-line').querySelector('svg').classList.toggle('hidden', !!buddy);
+    if (!buddy) return;
+    const ctx = canvas.getContext('2d');
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    function draw(index) {
+      const frame = buddy.frames[index];
+      ctx.clearRect(0, 0, 10, 6);
+      frame.pixels.forEach((row, y) => {
+        for (let x = 0; x < row.length; x++) {
+          const color = buddy.palette[row[x]];
+          if (!color) continue;
+          ctx.fillStyle = color;
+          ctx.fillRect(x, y, 1, 1);
+        }
+      });
+      if (!reduced && index + 1 < buddy.frames.length) {
+        frameTimer = setTimeout(() => draw(index + 1), frame.duration_ms);
+      }
+    }
+    draw(0);
+  }
+
+  function legacyHippo(line) {
     const parts = line.replace(/^🦛\s*/, '').split(' · ');
     const count = parts.at(-1)?.endsWith(' memories') ? parts.pop() : '';
     const review = parts.at(-1)?.startsWith('✎ ') ? parts.pop().split(' — ')[0] : '';
     const backup = parts.pop() || '';
+    return { count, review, backup, activity: parts.join(' · '), safe: backup === '✓ backed up',
+      warning: backup.startsWith('⚠') || backup.startsWith('✗') };
+  }
+
+  function renderHippo(result, host) {
+    const data = result?.status;
+    const hidden = !data && !result?.line;
+    $('hippo-status').classList.toggle('hidden', hidden);
+    $('hippo-line').classList.toggle('hidden', hidden);
+    playBuddy(data?.buddy);
+    if (hidden) return;
+    const { count, review, backup, activity, safe, warning } = data ? {
+      count: data.count + ' memories',
+      review: data.review ? '✎ ' + data.review + ' to review' : '',
+      backup: data.backup_text,
+      activity: data.activity ? [data.buddy.name, data.activity.text, data.activity.age].filter(Boolean).join(' ') : '',
+      safe: data.backup === 'safe',
+      warning: ['failed', 'conflict', 'local_only'].includes(data.backup),
+    } : legacyHippo(result.line);
     $('hippo-title').textContent = host ? '🦛 Hippo · ' + host : '🦛 Hippo';
     $('hippo-backup').textContent = backup;
-    $('hippo-backup').classList.toggle('safe', backup === '✓ backed up');
+    $('hippo-backup').classList.toggle('safe', safe);
     $('hippo-counts').textContent = [count, review].filter(Boolean).join(' · ');
-    const activity = parts.join(' · ');
     $('hippo-activity').textContent = $('hippo-activity').title = activity;
-    const warning = backup.startsWith('⚠') || backup.startsWith('✗');
     $('hippo-line').classList.toggle('warning', warning);
     $('hippo-summary').textContent = warning ? backup.split(' — ')[0] : activity || backup;
     $('hippo-review').textContent = review.replace(/^✎ /, '');
@@ -2344,8 +2385,8 @@
     const host = hostOf(state.activeRoot);
     const result = await rpc('dev/hippo/status', host ? { host } : {}).catch(() => null);
     if (request !== hippoRequest) return;
-    renderHippo(result?.line, host);
-    if (!result || result.line) hippoTimer = setTimeout(refreshHippo, 15000);
+    renderHippo(result, host);
+    if (!result || result.status || result.line) hippoTimer = setTimeout(refreshHippo, 15000);
   }
   const hippoObserver = new IntersectionObserver(entries => {
     for (const entry of entries) {

@@ -420,22 +420,35 @@ async fn request(
     }
 }
 
-// The browser can request only the plain status line, never supply a command or vault.
+// Keep the command and vault independent of the browser.
 async fn hippo_status() -> Result<Value, RpcError> {
-    let output = tokio::process::Command::new("hippo")
-        .arg("statusline")
-        .env("NO_COLOR", "1")
-        .env_remove("HIPPO_PIXEL")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(3), output).await {
-        Ok(Ok(out)) if out.status.success() => {
-            Ok(json!({ "line": String::from_utf8_lossy(&out.stdout).trim() }))
+    for args in [&["status", "--json"][..], &["statusline"][..]] {
+        let output = tokio::process::Command::new("hippo")
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("HIPPO_PIXEL")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(std::time::Duration::from_secs(3), output).await {
+            Ok(Ok(out)) if out.status.success() => {
+                if args[0] == "statusline" {
+                    return Ok(json!({ "line": String::from_utf8_lossy(&out.stdout).trim() }));
+                }
+                if let Ok(data) = serde_json::from_slice::<Value>(&out.stdout)
+                    && (data.is_null() || data["version"] == 1)
+                {
+                    return Ok(json!({"status":data}));
+                }
+            }
+            Ok(Ok(_)) => continue, // Older Hippo lacks --json.
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({ "line": null }));
+            }
+            _ => break,
         }
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({ "line": null })),
-        _ => Err(RpcError::new("Hippo status unavailable")),
     }
+    Err(RpcError::new("Hippo status unavailable"))
 }
 
 /// Returns `Ok(None)` when the handler already queued its own response.
