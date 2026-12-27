@@ -2296,6 +2296,7 @@
 
   function renderHippo(line, host) {
     $('hippo-status').classList.toggle('hidden', !line);
+    $('hippo-line').classList.toggle('hidden', !line);
     if (!line) return;
     const parts = line.replace(/^🦛\s*/, '').split(' · ');
     const count = parts.at(-1)?.endsWith(' memories') ? parts.pop() : '';
@@ -2305,16 +2306,21 @@
     $('hippo-backup').textContent = backup;
     $('hippo-backup').classList.toggle('safe', backup === '✓ backed up');
     $('hippo-counts').textContent = [count, review].filter(Boolean).join(' · ');
-    $('hippo-activity').textContent = $('hippo-activity').title = parts.join(' · ');
+    const activity = parts.join(' · ');
+    $('hippo-activity').textContent = $('hippo-activity').title = activity;
+    const warning = backup.startsWith('⚠') || backup.startsWith('✗');
+    $('hippo-line').classList.toggle('warning', warning);
+    $('hippo-summary').textContent = warning ? backup.split(' — ')[0] : activity || backup;
+    $('hippo-review').textContent = review.replace(/^✎ /, '');
   }
 
-  let sidebarVisible = false;
+  const hippoViews = new Set();
   let hippoTimer;
   let hippoRequest = 0;
   async function refreshHippo() {
     clearTimeout(hippoTimer);
     const request = ++hippoRequest;
-    if (!sidebarVisible || document.hidden || state.ws?.readyState !== WebSocket.OPEN) {
+    if (!hippoViews.size || document.hidden || state.ws?.readyState !== WebSocket.OPEN) {
       return renderHippo(null);
     }
     const host = hostOf(state.activeRoot);
@@ -2323,10 +2329,15 @@
     renderHippo(result?.line, host);
     if (!result || result.line) hippoTimer = setTimeout(refreshHippo, 15000);
   }
-  new IntersectionObserver(([entry]) => {
-    sidebarVisible = entry.isIntersecting;
+  const hippoObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) hippoViews.add(entry.target);
+      else hippoViews.delete(entry.target);
+    }
     refreshHippo();
-  }).observe($('sidebar'));
+  });
+  hippoObserver.observe($('sidebar'));
+  hippoObserver.observe($('tab-chat'));
   document.addEventListener('visibilitychange', refreshHippo);
 
   function closeMobileSidebar() {

@@ -672,6 +672,30 @@ html, body {
   pointer-events: none;
   --lift: 0 2px 12px #080f2080, 0 0 0 1px #ffffff0d;
 }
+#hippo-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 3px auto 0;
+  padding: 0 9px;
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 20px;
+}
+#hippo-line svg { flex: none; color: var(--accent); fill: var(--bg); }
+#hippo-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hippo-line.warning #hippo-summary { color: var(--yellow); }
+#hippo-review { flex: none; color: var(--accent); }
+#hippo-review:empty, .keyboard-open #hippo-line { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #hippo-line .eyes { animation: hippo-blink 7s steps(1) infinite; }
+}
+@keyframes hippo-blink { 97% { opacity: 0; } 99% { opacity: 1; } }
 #chat-controls :is(.composer, #queue, .follow-pill) { pointer-events: auto; }
 #chat-controls :is(.composer, #queue:not(:empty)) { box-shadow: var(--lift); }
 .queue-dock { position: relative; }
