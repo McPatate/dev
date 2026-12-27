@@ -490,6 +490,8 @@ html, body {
   touch-action: pan-y;
   padding: 14px 16px calc(21px + var(--controls-height, 54px));
   scroll-padding-bottom: var(--controls-height, 54px);
+  --fade-end: calc(100% - var(--controls-height, 54px));
+  mask-image: linear-gradient(to bottom, black calc(var(--fade-end) - 18px), transparent var(--fade-end));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -677,11 +679,10 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  width: fit-content;
-  max-width: 100%;
-  margin: 3px auto 0;
-  padding: 0 9px;
-  border-radius: 12px;
+  margin-top: 6px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
   background: var(--bg);
   color: var(--muted);
   font-size: 11px;
