@@ -1540,7 +1540,8 @@
   function quoteIntoPrompt(snippet) {
     switchTab('chat');
     const box = $('prompt-input');
-    box.value = box.value ? `${box.value}\n\n${snippet}\n` : `${snippet}\n`;
+    const before = box.value && box.value.replace(/\n*$/, '\n\n');
+    box.value = before + snippet.replace(/\n*$/, '\n\n');
     saveDraft(box.value);
     fitPrompt();
     box.focus();
