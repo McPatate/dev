@@ -191,7 +191,7 @@ function M.highlights()
     api.nvim_set_hl(0, "DevPromptAttachment", { link = "Special", default = true })
   end
   if vim.o.background == "dark" then
-    for group, color in pairs({ DevPromptMark = "#ff7399", DevRunning = "#ff7399", DevDone = "#80ffcc" }) do
+    for group, color in pairs({ DevPromptMark = "#ffab82", DevRunning = "#ffab82", DevDone = "#a6e6db" }) do
       api.nvim_set_hl(0, group, { fg = color, default = true })
     end
   end
