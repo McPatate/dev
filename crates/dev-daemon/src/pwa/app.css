@@ -318,7 +318,7 @@ html, body {
   border-radius: 12px;
 }
 #previous-session:active { background: var(--panel); }
-#previous-session.waiting { color: var(--accent); }
+#previous-session.waiting, #previous-session.unread { color: var(--accent); }
 #previous-session.unread::after {
   content: "";
   position: absolute;

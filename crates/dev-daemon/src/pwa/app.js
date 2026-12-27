@@ -373,6 +373,21 @@
   }
 
   function renderPrevious(items) {
+    // A different client can clear shared unread. Remember turns missed in this tab.
+    let changed = false;
+    for (const entry of recent) {
+      const row = items.find(s => s.root === entry.root && s.session === entry.session);
+      if (!row) continue;
+      const active = entry.root === state.activeRoot && entry.session === state.activeSession;
+      const seen = active && document.visibilityState === 'visible' && !$('tab-chat').classList.contains('hidden');
+      const missed = !seen && !!(entry.missed || (entry.ended != null && row.ended > entry.ended)
+        || (row.unread && !entry.unread));
+      if (entry.ended !== row.ended || entry.unread !== !!row.unread || entry.missed !== missed) {
+        Object.assign(entry, { ended: row.ended, unread: !!row.unread, missed });
+        changed = true;
+      }
+    }
+    if (changed) saveRecent(recent);
     const button = $('previous-session');
     const previous = recent.find(s => s.root !== state.activeRoot || s.session !== state.activeSession);
     button.classList.toggle('hidden', !previous);
@@ -381,8 +396,8 @@
     const item = items.find(s => s.root === root && s.session === session);
     const label = item?.label || labelOf(root, basename(root) + ' / ' + session);
     button.classList.toggle('waiting', item?.rank === 0);
-    button.classList.toggle('unread', !!item?.unread);
-    button.title = 'Switch to ' + label + (item?.rank === 0 ? ' · Needs you' : '') + (item?.unread ? ' · Unread' : '');
+    button.classList.toggle('unread', !!previous.missed);
+    button.title = 'Switch to ' + label + (item?.rank === 0 ? ' · Needs you' : '') + (previous.missed ? ' · Unread' : '');
     button.setAttribute('aria-label', button.title);
     button.onclick = () => {
       switchTab('chat');
@@ -430,7 +445,8 @@
       state.sessionInfo = { ...res.session, waiting: !!res.permissions?.length };
       state.sessions = sessions;
       if (recent[0]?.root !== root || recent[0]?.session !== session) {
-        saveRecent([request, ...recent.slice(0, 1)]);
+        saveRecent([{ root, session }, ...recent.slice(0, 1)]);
+        renderPrevious(boardItems());
       }
       // Sync permissions for this session
       for (const [k, p] of state.permissions) {
@@ -579,7 +595,8 @@
   // Tells the daemon the user saw the session shown, so that its last turn is unread nowhere:
   // only while the page is in front.
   function markSeen() {
-    if (!state.activeRoot || document.visibilityState !== 'visible') return;
+    if (!state.activeRoot || document.visibilityState !== 'visible' || $('tab-chat').classList.contains('hidden')) return;
+    renderPrevious(boardItems());
     rpc('dev/seen', { root: state.activeRoot, session: state.activeSession }).catch(() => {});
   }
   document.addEventListener('visibilitychange', markSeen);
@@ -2228,6 +2245,7 @@
     $('tab-top').classList.toggle('hidden', tabName !== 'top');
     $('tab-prs').classList.toggle('hidden', tabName !== 'prs');
     $('tab-shell').classList.toggle('hidden', tabName !== 'shell');
+    if (tabName === 'chat') markSeen();
     if (tabName === 'shell') return showShell();
     if (tabName === 'prs') {
       refreshPrs();
