@@ -1,6 +1,69 @@
 import { Terminal } from './xterm/xterm.mjs';
 import { FitAddon } from './xterm/addon-fit.mjs';
 
+// xterm uses one-based cell positions for links. Wrapped rows form one line,
+// and wide or combined characters before a URL need not occupy one cell.
+function linksAt(term, row, activate) {
+  const buf = term.buffer.active;
+  if (term.modes.mouseTrackingMode !== 'none') return [];
+  let first = row;
+  while (first > 0 && buf.getLine(first)?.isWrapped) first--;
+  // Don't scan an entire scrollback of unbroken build output on every tap.
+  if ((row - first) * term.cols > 16384) return [];
+  let text = '';
+  const cells = [];
+  for (let y = first; y < buf.length; y++) {
+    const line = buf.getLine(y);
+    if (!line || (y > first && !line.isWrapped)) break;
+    if (text.length > 16384) return [];
+    for (let x = 0; x < term.cols; x++) {
+      const cell = line.getCell(x);
+      if (!cell?.getWidth()) continue;
+      const chars = cell.getChars() || ' ';
+      for (let i = 0; i < chars.length; i++) cells.push({ x: x + 1, y: y + 1 });
+      text += chars;
+    }
+  }
+  const links = [];
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    const url = match[0].replace(/[.,;:!?]+$/, '').replace(/\)$/, end => match[0].includes('(') ? end : '');
+    if (!URL.canParse(url)) continue;
+    const start = cells[match.index];
+    const end = cells[match.index + url.length - 1];
+    if (start.y <= row + 1 && end.y >= row + 1) {
+      links.push({ text: url, range: { start, end }, activate });
+    }
+  }
+  return links;
+}
+
+function openLink(url) {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+async function copyLink(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    // The phone commonly reaches dev over HTTP without the Clipboard API.
+    const input = document.createElement('textarea');
+    input.readOnly = true;
+    input.value = url;
+    input.style.cssText = 'position:fixed;top:0;opacity:0;font-size:16px';
+    document.body.appendChild(input);
+    input.select();
+    input.setSelectionRange(0, url.length);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch (_) {}
+    input.remove();
+    if (!copied) return window.prompt('Copy this link', url);
+  }
+  const notice = document.getElementById('shell-copied');
+  notice.hidden = false;
+  clearTimeout(copyLink.timer);
+  copyLink.timer = setTimeout(() => { notice.hidden = true; }, 1400);
+}
+
 export function createTerminal(out, rpc, onSelection) {
   const term = new Terminal({
     cursorBlink: true,
@@ -173,9 +236,33 @@ export function createTerminal(out, rpc, onSelection) {
   });
 
   const screen = out.querySelector('.xterm-screen');
+  // WebKit can synthesize another mouse activation after a touch.
+  let lastLinkTouch = -Infinity;
+  function activate(event, url) {
+    if (performance.now() - lastLinkTouch > 600) openLink(url);
+  }
+  term.registerLinkProvider({
+    provideLinks(row, done) { done(linksAt(term, row - 1, activate)); },
+  });
+  function touchLink(e) {
+    const rect = screen.getBoundingClientRect();
+    const row = term.buffer.active.viewportY + Math.floor((e.clientY - rect.top) * term.rows / rect.height);
+    const col = Math.floor((e.clientX - rect.left) * term.cols / rect.width) + 1;
+    return linksAt(term, row).find(({ range: { start, end } }) =>
+      (row + 1 > start.y || col >= start.x) && (row + 1 < end.y || col <= end.x))?.text;
+  }
+  out.addEventListener('contextmenu', e => {
+    if (touch?.url) e.preventDefault();
+  });
   let touch;
   out.addEventListener('pointerdown', e => {
-    if (e.pointerType === 'touch') touch = { x: e.clientX, y: e.clientY, scroll: 0 };
+    if (e.pointerType === 'touch') {
+      touch = { x: e.clientX, y: e.clientY, scroll: 0, url: touchLink(e), time: e.timeStamp };
+      if (touch.url) {
+        lastLinkTouch = performance.now();
+        e.preventDefault();
+      }
+    }
   });
   out.addEventListener('pointercancel', () => { touch = null; });
   out.addEventListener('pointermove', e => {
@@ -192,6 +279,13 @@ export function createTerminal(out, rpc, onSelection) {
     const start = touch;
     touch = null;
     if (start.moved || Math.hypot(start.x - e.clientX, start.y - e.clientY) > 10) return;
+    if (start.url) {
+      lastLinkTouch = performance.now();
+      if (touchLink(e) !== start.url) return;
+      if (e.timeStamp - start.time >= 500) copyLink(start.url);
+      else openLink(start.url);
+      return;
+    }
     term.focus();
     const buf = term.buffer.active;
     if (buf.type !== 'normal' || term.modes.mouseTrackingMode !== 'none') return;

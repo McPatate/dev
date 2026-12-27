@@ -972,8 +972,19 @@ html, body {
 #shell-paste button { min-width: 80px; }
 #shell-host { min-width: 0; flex: 1; }
 #tab-shell .inline-actions { flex: none; }
+#shell-copied {
+  position: absolute;
+  top: 68px;
+  align-self: center;
+  z-index: 12;
+  pointer-events: none;
+  padding: 8px 14px;
+  border-radius: 16px;
+  background: var(--panel-2);
+  color: var(--green);
+}
 .shell-out { flex: 1; min-height: 0; overflow: hidden; }
-.shell-out .xterm { height: 100%; padding: 5px; touch-action: none; }
+.shell-out .xterm { height: 100%; padding: 5px; touch-action: none; -webkit-touch-callout: none; }
 .shell-out .xterm-helper-textarea { font-size: 16px; }
 #shell-keys {
   display: flex;
