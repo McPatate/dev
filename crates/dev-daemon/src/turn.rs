@@ -90,7 +90,7 @@ struct Prepared {
     cx: ConnectionTo<Agent>,
     session_id: SessionId,
     generation: u64,
-    prompt: String,
+    prompt: Vec<ContentBlock>,
     started: Value,
     /// The `seq` the handover ahead of the prompt starts after, and its note.
     handover: Option<(u64, Value)>,
@@ -171,7 +171,8 @@ pub async fn send(
             json!({ "kind": "steered", "note": note }),
             params.client_id.as_deref(),
         );
-        if steer(root, &cx, session_id, how, note.clone(), vec![update], None).await {
+        let blocks = crate::images::blocks(daemon, root, note.clone(), note).await?;
+        if steer(root, &cx, session_id, how, blocks, vec![update], None).await {
             return Ok(json!({ "steered": true }));
         }
     }
@@ -267,7 +268,7 @@ pub async fn deliver(
             &cx,
             session_id,
             how,
-            prompt,
+            vec![ContentBlock::from(prompt)],
             updates,
             Some(message.hops),
         )
@@ -429,10 +430,7 @@ async fn run(
         });
         let root = root.clone();
         let sent = cx
-            .prepare_request(PromptRequest::new(
-                session_id,
-                vec![ContentBlock::from(prompt)],
-            ))
+            .prepare_request(PromptRequest::new(session_id, prompt))
             .on_receiving_result(move |result| async move {
                 let mut state = root.state();
                 if let Some(steers) = state.steers.as_mut() {
@@ -572,7 +570,7 @@ async fn steer(
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
     how: Steering,
-    prompt: String,
+    prompt: Vec<ContentBlock>,
     updates: Vec<Value>,
     hops: Option<u32>,
 ) -> bool {
@@ -593,7 +591,7 @@ async fn steer_prompt(
     root: &Arc<Conversation>,
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
-    prompt: String,
+    prompt: Vec<ContentBlock>,
     updates: Vec<Value>,
     hops: Option<u32>,
 ) -> bool {
@@ -617,10 +615,7 @@ async fn steer_prompt(
         steers.answers.push(answered);
         let inner = root.clone();
         let sent = cx
-            .prepare_request(PromptRequest::new(
-                session_id,
-                vec![ContentBlock::from(prompt)],
-            ))
+            .prepare_request(PromptRequest::new(session_id, prompt))
             .on_receiving_result(move |result| async move {
                 let root = inner;
                 let mut state = root.state();
@@ -660,7 +655,7 @@ async fn steer_extension(
     root: &Arc<Conversation>,
     cx: &ConnectionTo<Agent>,
     session_id: SessionId,
-    prompt: String,
+    prompt: Vec<ContentBlock>,
     updates: Vec<Value>,
     hops: Option<u32>,
 ) -> bool {
@@ -668,7 +663,7 @@ async fn steer_extension(
         "_session/steering",
         json!({
             "sessionId": session_id,
-            "prompt": [ContentBlock::from(prompt)],
+            "prompt": prompt,
             "_meta": { "steering": { "idleBehavior": "promptRequired" } },
         }),
     );
@@ -865,6 +860,17 @@ async fn prepare(
     let (prompt, handover) = hand_over(daemon, root, spec, prompt).await?;
     let (prompt, seeded) = seed(root, prompt);
     let (prompt, told) = tell(daemon, root, prompt);
+    let prompt = if params.raw && params.message.is_none() {
+        crate::images::blocks(
+            daemon,
+            root,
+            prompt,
+            started["note"].as_str().unwrap_or_default(),
+        )
+        .await?
+    } else {
+        vec![ContentBlock::from(prompt)]
+    };
     Ok(Prepared {
         agent: spec.id.clone(),
         cx: live.cx,
@@ -1310,6 +1316,7 @@ pub async fn start(
             if let Some(session) = state.session.as_mut() {
                 session.conn = Some((cx.clone(), id.clone()));
                 session.steering = started.steering;
+                session.images = started.images;
                 session.additional = started.additional;
             }
             let forked = forking && started.lost.is_none();

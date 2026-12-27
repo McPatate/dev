@@ -4,6 +4,7 @@ mod contexts;
 mod conversation;
 mod files;
 mod handover;
+mod images;
 mod isolation;
 mod lsp;
 mod mcp;

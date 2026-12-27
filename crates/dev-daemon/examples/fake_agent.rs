@@ -537,6 +537,15 @@ async fn run_turn(
         send(chunk(place))?;
     }
     send(chunk(format!("ECHO:{prompt}")))?;
+    for block in &request.prompt {
+        if let ContentBlock::Image(image) = block {
+            send(chunk(format!(
+                "IMAGE:{}:{}",
+                image.mime_type,
+                image.data.len()
+            )))?;
+        }
+    }
     send(chunk("\nworking on it"))?;
     if prompt.contains("[switch]") {
         let options = {
@@ -1179,6 +1188,10 @@ async fn main() {
                             );
                     }
                     let capabilities = AgentCapabilities::new()
+                        .prompt_capabilities(
+                            agent_client_protocol::v1::schema::PromptCapabilities::new()
+                                .image(true),
+                        )
                         .load_session(load)
                         .session_capabilities(sessions);
                     let mut response = InitializeResponse::new(request.protocol_version)

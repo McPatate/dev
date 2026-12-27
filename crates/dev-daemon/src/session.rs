@@ -42,6 +42,7 @@ pub struct Session {
     pub conn: Option<(ConnectionTo<Agent>, SessionId)>,
     /// The agent accepts `_session/steering` into a running turn.
     pub steering: bool,
+    pub images: bool,
     /// See [`AgentSpec::steering`].
     pub steers: Steering,
     /// See [`AgentSpec::approvals`].
@@ -118,6 +119,7 @@ pub struct Started {
     pub cx: ConnectionTo<Agent>,
     pub session_id: SessionId,
     pub steering: bool,
+    pub images: bool,
     /// Why the session to restore or fork could not be; this one is then new.
     pub lost: Option<String>,
     /// The session's options as [`config`] lists them, once the agent's preferences are applied.
@@ -227,6 +229,7 @@ pub fn spawn(
         generation,
         conn: None,
         steering: false,
+        images: false,
         steers: spec.steering,
         approvals: spec.approvals,
         additional: None,
@@ -453,6 +456,7 @@ async fn drive(
                         cx: cx.clone(),
                         session_id,
                         steering,
+                        images: capabilities.prompt_capabilities.image,
                         lost,
                         config: options.as_deref().map(config),
                         refused,

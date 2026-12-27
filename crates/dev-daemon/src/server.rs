@@ -473,6 +473,10 @@ async fn handle(
             daemon.github.subscribed();
             return Ok(None);
         }
+        "dev/image/put" | "dev/image/get" => {
+            let (_, root) = conversation(daemon, params)?;
+            crate::images::transfer(daemon, &root, params, method == "dev/image/put").await?
+        }
         "dev/send" => {
             let (root, conversation) = conversation(daemon, params)?;
             let send = parse(params)?;

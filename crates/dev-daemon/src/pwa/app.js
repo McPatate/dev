@@ -415,6 +415,7 @@
     setAgentStatus('Syncing…');
     clearSuggestion();
     promptBox.value = loadDraft();
+    renderImages();
     fitPrompt();
     try {
       const res = await rpc('dev/subscribe', { root, session });
@@ -908,6 +909,12 @@
 
   function editMessage(text, root, session) {
     const current = root === state.activeRoot && session === state.activeSession;
+    const images = Array.from(text.matchAll(imagePattern), m => m[1]);
+    if (images.length) {
+      const key = imageKey(root, session);
+      setImages(key, [...draftImages(key), ...images]);
+      text = text.replace(imagePattern, '').trim();
+    }
     const draft = current ? promptBox.value : loadDraft(root, session);
     const value = draft ? `${draft}\n\n${text}` : text;
     saveDraft(value, root, session);
@@ -1020,7 +1027,7 @@
       const div = document.createElement('div');
       div.className = 'ev-queued';
       const label = ids.length > 1 ? `Queued · ${ids.length} messages` : 'Queued';
-      div.innerHTML = `<details><summary data-label="${label}">${escapeHtml(note || 'Sketch')}</summary></details>
+      div.innerHTML = `<details><summary data-label="${label}">${escapeHtml(imageLabel(note) || 'Sketch')}</summary></details>
         <div class="queue-actions">
           <button class="chip-btn" title="Remove from queue and edit">Edit</button>
           ${merge ? '<button class="chip-btn send-now">Send now</button>' : ''}
@@ -1062,14 +1069,23 @@
         : ev.steered
         ? `<div class="ev-from-tag">steered</div>`
         : '';
-      div.innerHTML = `${tag}${swatches(escapeHtml(ev.text || ''))}`;
+      const { activeRoot: root, activeSession: session } = state;
+      const text = ev.text || '';
+      div.innerHTML = tag + swatches(escapeHtml(text.replace(imagePattern, '').replace(/^\n+/, '')));
+      for (const [, id] of text.matchAll(imagePattern)) {
+        const button = document.createElement('button');
+        button.className = 'chip-btn';
+        button.textContent = 'View image';
+        button.onclick = () => readImage(id, root, session).then(viewImage).catch(e => showToast(e.message));
+        div.appendChild(button);
+      }
       return div;
     }
     if (ev.kind === 'failed' || (ev.kind === 'sending' && ev.failed)) {
       const div = document.createElement('div');
       div.className = 'ev-prompt ev-unconfirmed';
       const status = ev.error ? `Not sent · ${ev.error}` : 'No receipt after reconnecting. Sending again may create a duplicate.';
-      div.innerHTML = `<div class="ev-from-tag">${escapeHtml(status)}</div>${escapeHtml(ev.text)}<div class="inline-actions"><button class="chip-btn">Edit</button></div>`;
+      div.innerHTML = `<div class="ev-from-tag">${escapeHtml(status)}</div>${escapeHtml(imageLabel(ev.text))}<div class="inline-actions"><button class="chip-btn">Edit</button></div>`;
       const actions = div.lastElementChild;
       const root = state.activeRoot;
       const session = state.activeSession;
@@ -1103,7 +1119,7 @@
     if (ev.kind === 'sending') {
       const div = document.createElement('div');
       div.className = 'ev-prompt ev-sending';
-      div.innerHTML = `<div class="ev-from-tag">${ev.checking ? 'Waiting to reconnect and check delivery…' : 'sending…'}</div>${escapeHtml(ev.text || '')}`;
+      div.innerHTML = `<div class="ev-from-tag">${ev.checking ? 'Waiting to reconnect and check delivery…' : 'sending…'}</div>${escapeHtml(imageLabel(ev.text))}`;
       return div;
     }
     if (ev.kind === 'message') {
@@ -2379,6 +2395,196 @@
   document.addEventListener('pointerdown', (e) => {
     if (document.activeElement === promptBox && !e.target.closest('#composer')) promptBox.blur();
   });
+  // Draft bytes stay on this device until Send. Only opaque session references
+  // travel through the text queue, so editing and merging keep the same images.
+  const imagePattern = /^\[dev-image:([A-Za-z0-9_-]{43})\]$/gm;
+  const imageLabel = text => (text || '').replace(imagePattern, '📷 Image');
+  const imageKey = (root, session) => 'dev:images:' + draftKey(root, session);
+  const localImages = new Map();
+  const preparing = new Set();
+  const uploading = new Set();
+  let db;
+  async function imageStore(method, ...args) {
+    db ||= new Promise((resolve, reject) => {
+      const open = indexedDB.open('dev-image-drafts', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('images');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const database = await db;
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction('images', method === 'get' ? 'readonly' : 'readwrite');
+      const request = tx.objectStore('images')[method](...args);
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  function draftImages(key) {
+    if (!localImages.has(key)) {
+      let ids = [];
+      try { ids = JSON.parse(localStorage.getItem(key) || '[]'); } catch (_) {}
+      localImages.set(key, ids);
+    }
+    return localImages.get(key);
+  }
+
+  function setImages(key, ids) {
+    localImages.set(key, ids);
+    try {
+      if (ids.length) localStorage.setItem(key, JSON.stringify(ids));
+      else localStorage.removeItem(key);
+    } catch (_) { showToast('Image draft only available in this tab'); }
+    if (!uploading.has(key) && key === imageKey(state.activeRoot, state.activeSession)) renderImages();
+  }
+
+  async function readImage(id, root, session) {
+    if (id.startsWith('local:')) {
+      const url = await imageStore('get', id);
+      if (!url) throw new Error('Image draft missing. Please reattach it.');
+      return url;
+    }
+    const { mime, data } = await rpc('dev/image/get', { root, session, id });
+    return 'data:' + mime + ';base64,' + data;
+  }
+
+  function viewImage(url) {
+    $('image-full').src = url;
+    $('image-view').showModal();
+  }
+  $('image-view').onclick = () => $('image-view').close();
+  $('image-view').onclose = () => $('image-full').removeAttribute('src');
+
+  function renderImages() {
+    const { activeRoot: root, activeSession: session } = state;
+    const key = imageKey(root, session);
+    const tray = $('image-tray');
+    const busy = preparing.has(key) || uploading.has(key);
+    $('btn-attach').disabled = busy;
+    $('btn-attach').textContent = busy ? '…' : '+';
+    $('btn-send').disabled = busy;
+    const signature = JSON.stringify([key, draftImages(key)]);
+    if (tray.dataset.images === signature) return;
+    tray.dataset.images = signature;
+    tray.replaceChildren();
+    for (const id of draftImages(key)) {
+      const item = document.createElement('div');
+      item.innerHTML = '<button type="button" aria-label="View image"><img alt="Image"></button><button type="button" aria-label="Remove image">×</button>';
+      tray.appendChild(item);
+      const img = item.querySelector('img');
+      readImage(id, root, session).then(url => {
+        img.src = url;
+        item.firstChild.onclick = () => viewImage(url);
+      }).catch(() => { img.alt = 'Unavailable'; delete tray.dataset.images; });
+      item.lastChild.onclick = () => {
+        if (uploading.has(key)) return;
+        setImages(key, draftImages(key).filter(x => x !== id));
+        if (id.startsWith('local:')) imageStore('delete', id).catch(() => {});
+      };
+    }
+  }
+
+  async function encodeImage(file) {
+    const image = new Image();
+    image.src = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    await image.decode();
+    const scale = Math.min(1, 2560 / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    if (file.type === 'image/png') {
+      const png = canvas.toDataURL();
+      if (png.length < 4 * 1024 * 1024) return png;
+    }
+    for (const quality of [.91, .75, .55]) {
+      const jpeg = canvas.toDataURL('image/jpeg', quality);
+      if (jpeg.length < 4 * 1024 * 1024) return jpeg;
+    }
+    throw new Error('Image too large');
+  }
+
+  async function attachImages(files) {
+    if (!state.activeRoot) return showToast('Pick a workspace first');
+    const key = imageKey(state.activeRoot, state.activeSession);
+    if (uploading.has(key) || preparing.has(key)) return showToast('Please wait for the other images');
+    preparing.add(key);
+    renderImages();
+    try {
+      for (const file of files) {
+        if (draftImages(key).length >= 8) return showToast('Up to eight images per message');
+        const id = 'local:' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+        await imageStore('put', await encodeImage(file), id);
+        setImages(key, [...draftImages(key), id]);
+      }
+    } catch (_) {
+      showToast('Could not attach the image. Try a PNG or JPEG with +.');
+    } finally {
+      preparing.delete(key);
+      renderImages();
+    }
+  }
+
+  $('btn-attach').onclick = () => $('image-picker').click();
+  $('image-picker').onchange = e => {
+    const files = Array.from(e.target.files);
+    e.target.value = '';
+    attachImages(files);
+  };
+  promptBox.addEventListener('paste', e => {
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+    const files = Array.from(clipboard.files || []).filter(file => file.type.startsWith('image/'));
+    if (!files.length) {
+      for (const item of clipboard.items || []) {
+        const file = item.type.startsWith('image/') && item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (!files.length) return;
+    if (!clipboard.getData('text/plain')) e.preventDefault();
+    attachImages(files);
+  });
+
+  async function sendImages(root, session, key, steer, agent) {
+    const caption = promptBox.value;
+    uploading.add(key);
+    renderImages();
+    try {
+      const refs = [];
+      for (const id of draftImages(key)) {
+        if (!id.startsWith('local:')) { refs.push(id); continue; }
+        const data = (await readImage(id)).split(',')[1];
+        const saved = await rpc('dev/image/put', { root, session, data });
+        setImages(key, draftImages(key).map(x => x === id ? saved.id : x));
+        await imageStore('delete', id).catch(() => {});
+        refs.push(saved.id);
+      }
+      if (root !== state.activeRoot || session !== state.activeSession) {
+        return showToast('Session changed. Images saved in the original draft.');
+      }
+      if (caption !== promptBox.value || draftImages(key).length !== refs.length) {
+        return showToast('Draft changed during upload. Check it and send again.');
+      }
+      const text = [...refs.map(id => '[dev-image:' + id + ']'), promptBox.value].join('\n');
+      setImages(key, []);
+      sendPrompt(root, session, text, steer, agent, true);
+    } catch (e) {
+      showToast('Image not sent. ' + e.message);
+    } finally {
+      uploading.delete(key);
+      renderImages();
+    }
+  }
+
   const autoSize = CSS.supports('field-sizing', 'content');
   function fitPrompt() {
     if (!autoSize) {
@@ -2441,6 +2647,9 @@
     if (!root) return showToast('Pick a workspace first');
     const agent = $('sel-agent').value || undefined;
     if (state.ws?.readyState !== WebSocket.OPEN) return offlineNotice('Offline · your draft is still here. Send when connected.');
+    const key = imageKey(root, session);
+    if (preparing.has(key) || uploading.has(key)) return;
+    if (draftImages(key).length) return sendImages(root, session, key, steer, agent);
     if (promptBox.value.trim()) return sendPrompt(root, session, promptBox.value, steer, agent, true);
     if (!steer) return;
     const group = queueGroups().find(g => g.merge);
@@ -2647,6 +2856,7 @@
     saveRecent(recent.filter(s => s.root !== root));
     subscription = null;
     state.activeRoot = null;
+    renderImages();
     refreshHippo();
     ingestReplay([]);
     state.activeSession = 'main';

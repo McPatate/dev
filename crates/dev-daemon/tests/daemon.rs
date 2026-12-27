@@ -4048,3 +4048,28 @@ fn a_turn_that_ended_is_unread_until_a_client_says_it_was_seen() {
     assert!(seen.get("unread").is_none(), "{seen}");
     assert_eq!(seen["ended"], ended["ended"]);
 }
+
+#[test]
+fn image_references_reach_acp_without_putting_bytes_in_history() {
+    let fixture = Fixture::new("image");
+    let root = fixture.root();
+    let mut client = fixture.client();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3XcAAAAASUVORK5CYII=";
+    let put = client.call("dev/image/put", json!({"root":root,"data":png}));
+    let id = put["id"].as_str().unwrap();
+    let get = client.call("dev/image/get", json!({"root":root,"id":id}));
+    assert_eq!(get["data"], png);
+    let note = format!("[dev-image:{id}]\nwhat colour?");
+    let send = client.send("dev/send", json!({"root":root,"raw":true,"note":note}));
+    let started = client.update(|u| u["kind"] == "turn_started");
+    assert_eq!(started["note"], note);
+    let image = client.update(|u| {
+        u["kind"] == "message" && u["text"].as_str().is_some_and(|s| s.starts_with("IMAGE:"))
+    });
+    assert_eq!(image["text"], format!("IMAGE:image/png:{}", png.len()));
+    let permission = client.permission();
+    client.allow(&permission);
+    assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    let bad = client.send("dev/image/get", json!({"root":root,"id":"../meta.json"}));
+    assert!(client.response(bad)["error"].is_object());
+}
