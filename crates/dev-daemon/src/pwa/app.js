@@ -165,7 +165,7 @@
     button.setAttribute('aria-label', `Connection status: ${label}`);
     $('conn-details').textContent = label;
     if (kind !== 'ok') setAgentStatus(kind === 'off' ? 'Offline' : 'Connecting…');
-    else if (!state.activeRoot) setAgentStatus('Idle');
+    else if (!state.activeRoot) setAgentStatus('Idle', 'idle');
   }
 
   async function boot() {
@@ -209,6 +209,7 @@
   function enterApp() {
     $('auth-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
+    stir(false, true);
     connectWs();
   }
 
@@ -622,9 +623,36 @@
     }
   }
 
+  // Change playback speed without restarting the current swirl.
+  const wash = $('wash');
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let settling;
+  function stir(active, immediate = false) {
+    cancelAnimationFrame(settling);
+    wash.classList.toggle('stirring', active);
+    if (reducedMotion.matches) return;
+    const waves = Array.from(wash.children).flatMap(layer =>
+      layer.getAnimations().filter(a => a.animationName === 'eddy'));
+    if (!waves.length) return;
+    const from = waves[0].playbackRate;
+    const to = active ? 1 : .065;
+    const start = performance.now();
+    function step(now) {
+      const t = immediate ? 1 : Math.min(1, Math.max(0, now - start) / (active ? 550 : 6000));
+      const rate = to + (from - to) * (1 - t) ** 3;
+      for (const wave of waves) wave.playbackRate = rate;
+      if (t < 1) settling = requestAnimationFrame(step);
+    }
+    step(start);
+  }
+  reducedMotion.addEventListener('change', () => stir(wash.classList.contains('stirring'), true));
+
   function setAgentStatus(label, kind = '') {
     const status = $('agent-status');
-    if (status.className !== kind) status.className = kind;
+    if (status.className !== kind) {
+      if ((kind === 'working') !== wash.classList.contains('stirring')) stir(kind === 'working');
+      status.className = kind;
+    }
     if (status.textContent !== label) status.textContent = label;
   }
 
@@ -638,11 +666,11 @@
     const busy = info && info.state === 'working';
     const parts = [];
     const agent = info && sessionAgent(state.activeRoot, info);
-    $('active-subtitle').textContent = agent ? ' · ' + agent : '';
+    $('active-subtitle').textContent = agent || '';
     if (state.ws && state.ws.readyState !== WebSocket.OPEN) setAgentStatus('Offline');
     else if (info?.waiting) setAgentStatus('Needs permission', 'waiting');
     else if (busy) setAgentStatus('Working', 'working');
-    else setAgentStatus('Idle');
+    else setAgentStatus('Idle', 'idle');
     // Commands the agent left running: `dev/roots` lists them, by session.
     const all = localRoots.concat(...Object.values(peer.roots));
     const told = all.find((r) => r.root === state.activeRoot);
