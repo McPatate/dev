@@ -182,7 +182,7 @@ html, body {
   align-items: center;
   gap: 12px;
   padding: calc(4px + var(--header-inset)) 9px 8px 14px;
-  background-color: var(--panel);
+  background-color: var(--panel-2);
   position: relative;
   overflow: clip;
 }
