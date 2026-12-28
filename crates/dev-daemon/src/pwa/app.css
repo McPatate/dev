@@ -239,7 +239,7 @@ html, body {
     width: 124%;
     height: 100%;
     color: #77ffdf;
-    filter: blur(1.6px);
+    filter: blur(clamp(3px, calc(var(--header-inset) * .075), 8px));
     mask-image: linear-gradient(90deg, transparent, black 32% 68%, transparent);
     opacity: 0;
     transition: opacity 2s ease-out;
