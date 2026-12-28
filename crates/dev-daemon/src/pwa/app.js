@@ -2641,12 +2641,82 @@
     return 'data:' + mime + ';base64,' + data;
   }
 
-  function viewImage(url) {
-    $('image-full').src = url;
-    $('image-view').showModal();
+  const viewer = $('image-view');
+  const photo = $('image-full');
+  const fingers = new Map();
+  let scale = 1, panX = 0, panY = 0, tap = null, lastTap = null;
+
+  // Keep the point between the fingers anchored as their distance changes.
+  function zoomTo(next, x = 0, y = 0, dx = 0, dy = 0) {
+    next = Math.max(1, Math.min(10, next));
+    const clamp = (v, overflow) => Math.sign(v) * Math.min(Math.abs(v), Math.max(0, overflow / 2));
+    panX = clamp(x + dx + (panX - x) * next / scale, photo.offsetWidth * next - viewer.clientWidth);
+    panY = clamp(y + dy + (panY - y) * next / scale, photo.offsetHeight * next - viewer.clientHeight);
+    scale = next;
+    photo.style.transform = `translate(${panX}px,${panY}px) scale(${scale})`;
+    $('zoom-fit').textContent = Math.round(scale * 100) + '%';
+    $('zoom-out').disabled = scale === 1;
+    $('zoom-in').disabled = scale === 10;
   }
-  $('image-view').onclick = () => $('image-view').close();
-  $('image-view').onclose = () => $('image-full').removeAttribute('src');
+
+  function viewImage(url) {
+    photo.src = url;
+    viewer.showModal();
+    zoomTo(1);
+  }
+  $('zoom-fit').onclick = () => zoomTo(1);
+  $('zoom-in').onclick = () => zoomTo(scale * 1.5);
+  $('zoom-out').onclick = () => zoomTo(scale / 1.5);
+  $('image-close').onclick = () => viewer.close();
+  viewer.onclose = () => {
+    fingers.clear();
+    tap = lastTap = null;
+    photo.removeAttribute('src');
+  };
+  new ResizeObserver(() => { if (viewer.open) zoomTo(scale); }).observe(viewer);
+
+  function point(e) {
+    const rect = viewer.getBoundingClientRect();
+    return { x: e.clientX - rect.left - rect.width / 2, y: e.clientY - rect.top - rect.height / 2 };
+  }
+  function gesture() {
+    const [a, b = a] = fingers.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, span: Math.hypot(a.x - b.x, a.y - b.y) };
+  }
+  viewer.onpointerdown = (e) => {
+    if (e.target.closest('button') || e.button !== 0 || fingers.size >= 2) return;
+    viewer.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, point(e));
+    tap = fingers.size === 1 ? point(e) : null;
+    if (!tap) lastTap = null;
+  };
+  viewer.onpointermove = (e) => {
+    if (!fingers.has(e.pointerId)) return;
+    const prev = gesture();
+    fingers.set(e.pointerId, point(e));
+    const cur = gesture();
+    if (tap && Math.hypot(cur.x - tap.x, cur.y - tap.y) > 8) tap = null;
+    zoomTo(prev.span ? scale * cur.span / prev.span : scale, prev.x, prev.y, cur.x - prev.x, cur.y - prev.y);
+  };
+  viewer.onlostpointercapture = viewer.onpointercancel = (e) => {
+    if (fingers.delete(e.pointerId)) tap = null;
+  };
+  viewer.onpointerup = (e) => {
+    if (!fingers.delete(e.pointerId) || !tap) return;
+    const { x, y } = tap;
+    tap = null;
+    if (lastTap && e.timeStamp - lastTap.time < 350 && Math.hypot(x - lastTap.x, y - lastTap.y) < 30) {
+      zoomTo(scale > 1 ? 1 : 3, x, y);
+      lastTap = null;
+    } else {
+      lastTap = { x, y, time: e.timeStamp };
+    }
+  };
+  viewer.onwheel = (e) => {
+    e.preventDefault();
+    const { x, y } = point(e);
+    zoomTo(scale * Math.exp(-e.deltaY * 0.005), x, y);
+  };
 
   function renderImages() {
     const { activeRoot: root, activeSession: session } = state;

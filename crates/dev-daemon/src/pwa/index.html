@@ -231,7 +231,15 @@
     </main>
   </div>
 
-  <dialog id="image-view" aria-label="Image preview"><img id="image-full" alt="Attachment"><button aria-label="Close preview">×</button></dialog>
+  <dialog id="image-view" aria-label="Image preview">
+    <img id="image-full" alt="Attachment" draggable="false">
+    <button id="image-close" aria-label="Close preview" autofocus>×</button>
+    <div>
+      <button id="zoom-out" aria-label="Zoom out">−</button>
+      <button id="zoom-fit" aria-label="Reset zoom">100%</button>
+      <button id="zoom-in" aria-label="Zoom in">+</button>
+    </div>
+  </dialog>
   <script src="/app.js"></script>
 </body>
 </html>

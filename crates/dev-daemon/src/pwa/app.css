@@ -852,7 +852,7 @@ html, body {
 }
 #image-tray > div { position: relative; flex: none; }
 #image-tray img { display: block; width: 68px; height: 62px; object-fit: cover; border-radius: 9px; }
-#image-tray button:last-child, #image-view button {
+#image-tray button:last-child {
   position: absolute;
   top: 0;
   right: 0;
@@ -882,9 +882,22 @@ html, body {
   border-radius: 10px;
 }
 .ev-prompt .chat-image img { max-height: 24dvh; }
-#image-view { padding: 0; border: 0; background: transparent; }
+#image-view {
+  padding: 0; border: 0; background: transparent; overflow: hidden;
+  width: 100vw; height: 100dvh; max-width: none; max-height: none;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+#image-view[open] { display: grid; place-items: center; }
+#image-view > div, #image-view #image-close {
+  position: absolute; background: var(--bg); border-radius: 24px;
+}
+#image-view > div { bottom: calc(12px + env(safe-area-inset-bottom)); display: flex; }
+#image-close { top: calc(10px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); }
+#image-view button { min-width: 44px; height: 44px; font-size: 24px; color: var(--fg); }
+#image-view button:disabled { opacity: .4; }
+#image-view #zoom-fit { width: 64px; font-size: 14px; }
 #image-view::backdrop { background: #070a12e6; }
-#image-full { display: block; max-width: 92vw; max-height: 85dvh; }
+#image-full { cursor: grab; display: block; max-width: 92vw; max-height: 85dvh; }
 .ev-prompt .chip-btn { display: block; margin: 4px 0; }
 #btn-cancel:not(.hidden) ~ #btn-send { color: var(--muted); }
 #btn-cancel { background: transparent; border-color: transparent; color: var(--red); }
