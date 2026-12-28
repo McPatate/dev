@@ -510,6 +510,7 @@ html, body {
 .transcript > :not(.ev-error) + .ev-error { margin-top: 9px; }
 /* A flex child is as wide as its longest word unless told otherwise. */
 .transcript > * {
+  flex-shrink: 0;
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -862,6 +863,25 @@ html, body {
   color: var(--fg);
   font-size: 20px;
 }
+.chat-image {
+  display: block;
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: zoom-in;
+}
+.ev-prompt .chat-image:not(:first-child) { margin-top: 8px; }
+.chat-image img {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 40dvh;
+  border-radius: 10px;
+}
+.ev-prompt .chat-image img { max-height: 24dvh; }
 #image-view { padding: 0; border: 0; background: transparent; }
 #image-view::backdrop { background: #070a12e6; }
 #image-full { display: block; max-width: 92vw; max-height: 85dvh; }

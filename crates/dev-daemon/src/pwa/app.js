@@ -1122,7 +1122,46 @@
     else editMessage(note, root, session);
   }
 
+  const previewObserver = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      previewObserver.unobserve(target);
+      target.loadPreview();
+    }
+  }, { root: $('transcript'), rootMargin: '240px' });
+
+  function imagePreview(id, artifact) {
+    const { activeRoot: root, activeSession: session } = state;
+    const button = document.createElement('button');
+    button.className = 'chat-image';
+    button.type = 'button';
+    button.textContent = 'Loading image…';
+    button.disabled = true;
+    button.loadPreview = async () => {
+      button.disabled = true;
+      try {
+        const url = await readImage(id, root, session, artifact);
+        if (!button.isConnected) return;
+        const img = new Image();
+        img.alt = artifact ? 'Agent image' : 'Attachment';
+        img.src = url;
+        await img.decode();
+        if (!button.isConnected) return;
+        button.replaceChildren(img);
+        button.onclick = () => viewImage(url);
+        if (state.atBottom && button.offsetWidth) scrollToBottom(true);
+      } catch {
+        button.textContent = 'Image unavailable · Retry';
+        button.onclick = button.loadPreview;
+      }
+      button.disabled = false;
+    };
+    previewObserver.observe(button);
+    return button;
+  }
+
   function buildEventNode(ev) {
+    if (ev.kind === 'image') return imagePreview(ev.image, true);
     if (ev.kind === 'prompt') {
       const div = document.createElement('div');
       div.className = 'ev-prompt';
@@ -1131,15 +1170,10 @@
         : ev.steered
         ? `<div class="ev-from-tag">steered</div>`
         : '';
-      const { activeRoot: root, activeSession: session } = state;
       const text = ev.text || '';
       div.innerHTML = tag + swatches(escapeHtml(text.replace(imagePattern, '').replace(/^\n+/, '')));
       for (const [, id] of text.matchAll(imagePattern)) {
-        const button = document.createElement('button');
-        button.className = 'chip-btn';
-        button.textContent = 'View image';
-        button.onclick = () => readImage(id, root, session).then(viewImage).catch(e => showToast(e.message));
-        div.appendChild(button);
+        div.appendChild(imagePreview(id, false));
       }
       return div;
     }
@@ -1252,6 +1286,7 @@
       state.dirtyFull = false;
       state.dirtyLast = false;
       state.dirtyTools.clear();
+      previewObserver.disconnect();
       state.eventNodes = [];
       state.toolNodes.clear();
       const frag = document.createDocumentFragment();
@@ -2568,13 +2603,13 @@
     if (!uploading.has(key) && key === imageKey(state.activeRoot, state.activeSession)) renderImages();
   }
 
-  async function readImage(id, root, session) {
+  async function readImage(id, root, session, artifact = false) {
     if (id.startsWith('local:')) {
       const url = await imageStore('get', id);
       if (!url) throw new Error('Image draft missing. Please reattach it.');
       return url;
     }
-    const { mime, data } = await rpc('dev/image/get', { root, session, id });
+    const { mime, data } = await rpc('dev/image/get', { root, session, id, artifact });
     return 'data:' + mime + ';base64,' + data;
   }
 

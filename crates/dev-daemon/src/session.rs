@@ -306,6 +306,7 @@ async fn drive(
                         }
                         return Ok(());
                     }
+                    crate::images::capture(&root, &notification.update, &cwd).await;
                     let background = launches_in_background(&notification.update);
                     if let Some(update) = map_update(notification.update) {
                         let tool = matches!(

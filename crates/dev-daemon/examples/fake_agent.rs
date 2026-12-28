@@ -539,6 +539,32 @@ async fn run_turn(
     send(chunk(format!("ECHO:{prompt}")))?;
     for block in &request.prompt {
         if let ContentBlock::Image(image) = block {
+            if prompt.contains("[show-image]") {
+                let path = cwd.join("preview.png");
+                use base64::Engine;
+                std::fs::write(
+                    &path,
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&image.data)
+                        .unwrap(),
+                )
+                .unwrap();
+                send(SessionUpdate::ToolCall(
+                    ToolCall::new("view", "View Image")
+                        .name("view_image".to_string())
+                        .kind(ToolKind::Read)
+                        .status(ToolCallStatus::Completed)
+                        .raw_input(serde_json::json!({"path":path}))
+                        .locations(vec![ToolCallLocation::new(path)]),
+                ))?;
+                send(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    block.clone(),
+                )))?;
+                send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    "preview",
+                    ToolCallUpdateFields::new().content(vec![ToolCallContent::from(block.clone())]),
+                )))?;
+            }
             send(chunk(format!(
                 "IMAGE:{}:{}",
                 image.mime_type,

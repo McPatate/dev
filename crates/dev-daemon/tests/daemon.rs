@@ -4104,7 +4104,7 @@ fn image_references_reach_acp_without_putting_bytes_in_history() {
     let id = put["id"].as_str().unwrap();
     let get = client.call("dev/image/get", json!({"root":root,"id":id}));
     assert_eq!(get["data"], png);
-    let note = format!("[dev-image:{id}]\nwhat colour?");
+    let note = format!("[dev-image:{id}]\nwhat colour? [show-image]");
     let send = client.send("dev/send", json!({"root":root,"raw":true,"note":note}));
     let started = client.update(|u| u["kind"] == "turn_started");
     assert_eq!(started["note"], note);
@@ -4115,6 +4115,22 @@ fn image_references_reach_acp_without_putting_bytes_in_history() {
     let permission = client.permission();
     client.allow(&permission);
     assert_eq!(client.response(send)["result"]["stop_reason"], "end_turn");
+    let replay = client.call("dev/subscribe", json!({"root":root}));
+    assert!(!replay.to_string().contains(png));
+    let images: Vec<_> = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "image")
+        .collect();
+    assert_eq!(images.len(), 3);
+    for image in images {
+        let get = client.call(
+            "dev/image/get",
+            json!({"root":root,"artifact":true,"id":image["image"]}),
+        );
+        assert_eq!(get["data"], png);
+    }
     let bad = client.send("dev/image/get", json!({"root":root,"id":"../meta.json"}));
     assert!(client.response(bad)["error"].is_object());
 }

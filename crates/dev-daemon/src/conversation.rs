@@ -61,6 +61,7 @@ pub enum Plan {
 pub struct Conversation {
     /// The home of its workspace, which keys it.
     pub path: PathBuf,
+    pub artifacts: PathBuf,
     /// Where its workspace's agents work; shared with the other sessions.
     layout: Arc<Mutex<Layout>>,
     /// Held by a send from its steering attempt until it has entered, so sends
@@ -550,6 +551,7 @@ impl Conversation {
         spend: Arc<Spend>,
         remote: Arc<Remote>,
     ) -> Self {
+        let artifacts = store.artifacts();
         let loaded = store.load();
         let mut state = ConversationState {
             name,
@@ -574,6 +576,7 @@ impl Conversation {
         }
         Self {
             path,
+            artifacts,
             layout,
             gate: tokio::sync::Mutex::default(),
             cancel_handover: Notify::new(),

@@ -550,6 +550,10 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
+    pub fn artifacts(&self) -> PathBuf {
+        self.dir.join("artifacts")
+    }
+
     /// The store of the conversation in `dir` of the root stored as `root`.
     pub fn at(dir: PathBuf, root: &Path) -> Self {
         Self {
