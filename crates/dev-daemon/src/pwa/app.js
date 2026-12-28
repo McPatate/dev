@@ -1006,6 +1006,18 @@
     if (k === 'turn_started') {
       if (ev.queue_id !== undefined) removeQueued(ev.queue_id);
       for (const merged of ev.merged || []) removeQueued(merged.queue_id);
+      if (!ev.from && ev.note?.trim() === '/compact') {
+        const last = state.events.at(-1);
+        const reason = last?.kind === 'note' && last.text?.match(/^(context at .+): compacting it$/);
+        const pending = { kind: 'compaction', command: ev.note, reason: reason?.[1], status: 'requested' };
+        if (reason) {
+          Object.assign(last, pending);
+          state.dirtyFull = true;
+        } else {
+          state.events.push(pending);
+        }
+        return;
+      }
       state.events.push({ kind: 'prompt', text: ev.note || '(sketch)', from: ev.from });
       return;
     }
@@ -1041,8 +1053,11 @@
       return;
     }
     if (k === 'compaction') {
-      const existing = state.events.find((x) => x.kind === 'compaction' && x.id === ev.id);
+      const latest = state.events.findLast((x) => ['compaction', 'prompt', 'turn_ended'].includes(x.kind));
+      const existing = latest?.kind === 'compaction' && latest.status === 'requested' ? latest :
+        state.events.findLast((x) => x.kind === 'compaction' && x.id === ev.id);
       if (existing) {
+        if (existing.status === 'requested') existing.status = 'started';
         Object.assign(existing, ev);
         state.dirtyFull = true;
         return;
@@ -1243,10 +1258,23 @@
       return det;
     }
     if (ev.kind === 'compaction') {
-      const div = document.createElement('div');
-      div.className = 'ev-note mono';
+      const div = document.createElement(ev.command ? 'details' : 'div');
+      div.className = 'ev-note';
       const range = ev.before && ev.after ? ` · ${fmtTokens(ev.before)} → ${fmtTokens(ev.after)}` : '';
-      div.textContent = `◆ context compacted${range}`;
+      const label = {
+        requested: 'Compaction requested', started: 'Compacting conversation…',
+        failed: 'Compaction failed', cancelled: 'Compaction cancelled',
+        completed: 'Conversation compacted',
+      }[ev.status] || 'Conversation compaction';
+      const reason = ev.reason || (ev.command ? 'manual request' : ev.trigger === 'auto' ? 'automatic' : ev.trigger);
+      const line = ev.command ? document.createElement('summary') : div;
+      line.textContent = label + (reason ? ' · ' + reason : '') + range;
+      if (ev.command) {
+        const code = document.createElement('code');
+        code.textContent = ev.command;
+        div.append(line, code);
+      }
+      if (ev.error) div.append(document.createTextNode(' ' + ev.error));
       return div;
     }
     if (ev.kind === 'note') {
