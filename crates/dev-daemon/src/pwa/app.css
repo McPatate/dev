@@ -224,11 +224,13 @@ html, body {
     animation: eddy 4.8s linear infinite;
     translate: 0 13%;
     opacity: .68;
-    transition: translate 6s ease-out, opacity 5s ease-out;
+    transition: translate 6s ease-out, opacity 5s ease-out, color 5s ease-out;
   }
   #wash i:nth-child(2) { animation-duration: 5.7s; animation-direction: reverse; animation-delay: -1s; }
   #wash i:last-child { animation-duration: 3.9s; animation-delay: -2s; }
-  #wash.stirring i { translate: 0 -3%; opacity: 1; transition-duration: .65s; }
+  #wash.stirring i { translate: 0 18%; opacity: 1; color: #699dff; transition-duration: .5s; }
+  #wash.stirring i:nth-child(2) { color: #63f4da; }
+  #wash.stirring i:last-child { color: #ff955d; }
 }
 @keyframes eddy {
   0%, 100% { transform: translate(-24%, 0) scale(.9, 1); }
