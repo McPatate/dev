@@ -80,25 +80,7 @@
 
     <main class="main-pane">
       <header class="topbar">
-        <div id="wash" aria-hidden="true">
-          <i></i><i></i><i></i>
-          <svg viewBox="0 0 480 90" preserveAspectRatio="none">
-            <defs>
-              <linearGradient id="veil" x2="0" y2="1">
-                <stop stop-color="white" stop-opacity="0"/>
-                <stop offset="1" stop-color="white"/>
-              </linearGradient>
-              <mask id="curtain">
-                <path fill="url(#veil)"
-                  d="M-5 -10H485V36C420 36 390 67 320 67S222 31 152 31S55 65 -5 65Z"/>
-              </mask>
-            </defs>
-            <rect width="480" height="90" fill="currentColor" mask="url(#curtain)"/>
-          </svg>
-          <svg viewBox="0 0 480 90" preserveAspectRatio="none">
-            <rect width="480" height="90" fill="currentColor" mask="url(#curtain)"/>
-          </svg>
-        </div>
+        <canvas id="wash" width="192" height="48" aria-hidden="true"></canvas>
         <button id="menu-btn" class="icon-btn mobile-only" aria-label="Open menu">☰</button>
         <button class="topbar-title" type="button" popovertarget="config-strip" title="Session settings">
           <span class="title-main"><span id="active-title">Select a workspace</span> ⌄</span>

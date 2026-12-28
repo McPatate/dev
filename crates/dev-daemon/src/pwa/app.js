@@ -223,7 +223,7 @@
   function enterApp() {
     $('auth-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
-    stir(false, true);
+    stir(false);
     connectWs();
   }
 
@@ -638,29 +638,68 @@
     }
   }
 
-  // Change playback speed without restarting the current swirl.
   const wash = $('wash');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  let settling;
-  function stir(active, immediate = false) {
-    cancelAnimationFrame(settling);
-    wash.classList.toggle('stirring', active);
-    if (reducedMotion.matches) return;
-    const waves = Array.from(wash.children).flatMap(layer =>
-      layer.getAnimations().filter(a => a.animationName === 'eddy'));
-    if (!waves.length) return;
-    const from = waves[0].playbackRate;
-    const to = active ? .38 : .065;
-    const start = performance.now();
-    function step(now) {
-      const t = immediate ? 1 : Math.min(1, Math.max(0, now - start) / (active ? 550 : 6000));
-      const rate = to + (from - to) * (1 - t) ** 3;
-      for (const wave of waves) wave.playbackRate = rate;
-      if (t < 1) settling = requestAnimationFrame(step);
+  const sky = wash.getContext('2d');
+  const field = sky.createImageData(wash.width, wash.height);
+  const palette = getComputedStyle(document.documentElement);
+  const [slate, apricot, seafoam] = ['--border', '--accent', '--green'].map(name =>
+    palette.getPropertyValue(name).trim().slice(1).match(/../g).map(hex => parseInt(hex, 16)));
+  let frame, lastFrame, flow = 0, energy = 0;
+
+  // A single curtain sampled at low resolution. Compress the distance between
+  // nearby strands as a fold passes, keeping the rest of the sky in place.
+  function paintSky(t, strength) {
+    const { width, height, data } = field;
+    const { sin, cos } = Math;
+    for (let x = 0; x < width; x++) {
+      const u = x / width;
+      const bend = 5 * u + .8 * sin(7 * u - t) + .5 * cos(11 * u + .7 * t);
+      const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength;
+      const phase = bend + .8 * fold + .5 * sin(t * .6);
+      const edge = .44 + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold;
+      const warm = .5 + .5 * sin(phase + 2 - .7 * t);
+      const mint = (1 - warm) * (.8 + .2 * cos(phase - .4 * t));
+      const blend = c => slate[c] * (1 - warm - mint) + apricot[c] * warm + seafoam[c] * mint;
+      const r = blend(0), g = blend(1), b = blend(2);
+      const rays = .04 * sin(19 * phase + t) + .025 * cos(37 * phase - t);
+      const light = .34 + strength * (.39 + rays + .22 * fold);
+      for (let y = 0; y < height; y++) {
+        const d = y / height - edge;
+        const glow = light / (1 + d * d * (d < 0 ? 6 : 32));
+        const i = 4 * (y * width + x);
+        data[i] = r;
+        data[i + 1] = g;
+        data[i + 2] = b;
+        data[i + 3] = 255 * glow;
+      }
     }
-    step(start);
+    sky.putImageData(field, 0, 0);
   }
-  reducedMotion.addEventListener('change', () => stir(wash.classList.contains('stirring'), true));
+
+  function animateSky(now) {
+    const active = wash.classList.contains('stirring');
+    const dt = (now - lastFrame) / 1000;
+    if (dt >= (active || energy > .1 ? .031 : .125)) {
+      lastFrame = now;
+      energy += (Number(active) - energy) * (1 - Math.exp(-dt * (active ? 4 : .8)));
+      flow += Math.min(dt, .15) * (.055 + .84 * energy);
+      paintSky(flow, energy);
+    }
+    frame = requestAnimationFrame(animateSky);
+  }
+
+  function stir(active) {
+    wash.classList.toggle('stirring', active);
+    cancelAnimationFrame(frame);
+    if (document.hidden || reducedMotion.matches) return;
+    lastFrame = performance.now();
+    paintSky(flow, energy);
+    frame = requestAnimationFrame(animateSky);
+  }
+  const resumeSky = () => stir(wash.classList.contains('stirring'));
+  reducedMotion.addEventListener('change', resumeSky);
+  document.addEventListener('visibilitychange', resumeSky);
 
   function setAgentStatus(label, kind = '') {
     const status = $('agent-status');
