@@ -650,7 +650,7 @@
       layer.getAnimations().filter(a => a.animationName === 'eddy'));
     if (!waves.length) return;
     const from = waves[0].playbackRate;
-    const to = active ? 1.35 : .065;
+    const to = active ? .38 : .065;
     const start = performance.now();
     function step(now) {
       const t = immediate ? 1 : Math.min(1, Math.max(0, now - start) / (active ? 550 : 6000));

@@ -208,6 +208,7 @@ html, body {
   overflow: hidden;
   mask-image: linear-gradient(black 15%, transparent);
 }
+#wash svg { display: none; }
 #wash i {
   position: absolute;
   top: -85%;
@@ -218,7 +219,7 @@ html, body {
   left: -20%;
 }
 #wash i:nth-child(2) { left: 36%; color: var(--green); }
-#wash i:last-child { left: 9%; color: var(--accent); }
+#wash i:last-of-type { left: 9%; color: var(--accent); }
 @media (prefers-reduced-motion: no-preference) {
   #wash i {
     animation: eddy 4.8s linear infinite;
@@ -227,10 +228,42 @@ html, body {
     transition: translate 6s ease-out, opacity 5s ease-out, color 5s ease-out;
   }
   #wash i:nth-child(2) { animation-duration: 5.7s; animation-direction: reverse; animation-delay: -1s; }
-  #wash i:last-child { animation-duration: 3.9s; animation-delay: -2s; }
-  #wash.stirring i { translate: 0 18%; opacity: 1; color: #699dff; transition-duration: .5s; }
-  #wash.stirring i:nth-child(2) { color: #63f4da; }
-  #wash.stirring i:last-child { color: #ff955d; }
+  #wash i:last-of-type { animation-duration: 3.9s; animation-delay: -2s; }
+  #wash.stirring i { translate: 0 15%; opacity: .8; color: #699dff; transition-duration: .5s; }
+  #wash.stirring i:nth-child(2) { color: #51d9c7; }
+  #wash.stirring i:last-of-type { color: #ff955d; opacity: .65; }
+  #wash svg {
+    display: block;
+    position: absolute;
+    left: -12%;
+    width: 124%;
+    height: 100%;
+    color: #77ffdf;
+    filter: blur(1.6px);
+    mask-image: linear-gradient(90deg, transparent, black 32% 68%, transparent);
+    opacity: 0;
+    transition: opacity 2s ease-out;
+    animation: aurora 8.6s infinite paused;
+  }
+  #wash svg:last-child {
+    color: #ffaf8a;
+    animation-duration: 11.3s;
+    animation-delay: -3.4s;
+    scale: -1 1;
+  }
+  #wash.stirring svg {
+    opacity: .95;
+    transition-duration: .45s;
+    animation-play-state: running;
+  }
+}
+@keyframes aurora {
+  0%, 100% { transform: translate(-24%, -16%) scale(1, .84); }
+  36% { transform: translate(10%, 0) scale(.83, 1.15); animation-timing-function: ease-in; }
+  40% { transform: translate(21%, -35%) scale(.36, .51); animation-timing-function: ease-out; }
+  54% { transform: translate(24%, -10%) scale(.94, .94); }
+  83% { transform: translate(-12%, 3%) scale(.76, 1.1); animation-timing-function: ease-in; }
+  86% { transform: translate(-26%, -34%) scale(.3, .46); animation-timing-function: ease-out; }
 }
 @keyframes eddy {
   0%, 100% { transform: translate(-24%, 0) scale(.9, 1); }
