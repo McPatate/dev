@@ -490,7 +490,7 @@ async fn handle(
         }
         "dev/image/put" | "dev/image/get" => {
             let (_, root) = conversation(daemon, params)?;
-            crate::images::transfer(daemon, &root, params, method == "dev/image/put").await?
+            crate::images::transfer(&root, params, method == "dev/image/put").await?
         }
         "dev/send" => {
             let (root, conversation) = conversation(daemon, params)?;

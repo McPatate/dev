@@ -127,3 +127,34 @@ fn archives_are_uploaded_encrypted_once_and_restored() {
     assert_eq!(std::fs::read(back).unwrap(), secret);
     assert_eq!(files(&restored).len(), 3);
 }
+
+#[test]
+fn images_round_trip_by_transcript_id() {
+    let fixture = Fixture::new("images");
+    let remote = fixture.dir.join("remote");
+    fixture.config(&format!("[archive]\nremote = \"{}\"\n", remote.display()));
+    let upload = dev_socket::ws::new_token().unwrap();
+    let output = dev_socket::ws::new_token().unwrap();
+    let input = format!("root/main/images/{upload}");
+    let artifact = format!("root/7/artifacts/{output}");
+    fixture.archive(&input, b"\x89PNG\r\n\x1a\nprivate upload");
+    fixture.archive(&artifact, b"GIF89aprivate output");
+    fixture.archive(&format!("{input}.tmp"), b"unfinished");
+    fixture.archive(&format!("root/main/other/{upload}"), b"unrelated");
+    fixture.archive("root/main/images/notes", b"unrelated");
+    assert_eq!(fixture.run(&["sync"]).matches("uploaded ").count(), 2);
+    assert!(fixture.run(&["sync"]).contains("nothing to upload"));
+    for file in files(&remote) {
+        let bytes = std::fs::read(file).unwrap();
+        assert!(bytes.starts_with(b"age-encryption.org/v1\n"));
+        assert!(!bytes.windows(7).any(|s| s == b"private"));
+    }
+    let restored = fixture.dir.join("restored");
+    fixture.run(&["restore", restored.to_str().unwrap()]);
+    for path in [input, artifact] {
+        assert_eq!(
+            std::fs::read(restored.join(&path)).unwrap(),
+            std::fs::read(fixture.dir.join("state/archives").join(path)).unwrap()
+        );
+    }
+}

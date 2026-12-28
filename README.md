@@ -80,6 +80,8 @@ Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with 
 
 A conversation is never deleted: when its session or its workspace goes, it is archived. `:DevArchives` lists the archives, to read one or to start a new session that goes on from it; `dev archives` and `dev logs --archive` do the reading in a terminal.
 
+Image bytes live alongside the archives. An upload marked `[dev-image:<id>]` resolves to `images/<id>`, and an agent image event resolves to `artifacts/<id>` under the same root and session. With an archive remote configured, `dev-archive sync` encrypts each file separately and `dev-archive restore <dir>` restores those paths. Sync runs on daemon startup and transcript archival. The current unrotated transcript stays local until archived.
+
 ## Plugins that make it better
 
 None is required. dev uses what it finds.

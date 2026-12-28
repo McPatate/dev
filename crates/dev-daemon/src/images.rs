@@ -9,20 +9,8 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-use crate::{conversation::Conversation, state::Daemon, store};
-
-fn directory(daemon: &Daemon, root: &Conversation) -> PathBuf {
-    store::dir(daemon.sessions_dir(), &root.path)
-        .join("images")
-        .join(root.id())
-}
-
-fn valid(id: &str) -> bool {
-    id.len() == 43
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
+use crate::{conversation::Conversation, store};
+use dev_socket::valid_image_id;
 
 fn mime(bytes: &[u8]) -> Result<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -147,7 +135,7 @@ async fn encoded(root: &Conversation, data: &str) {
 }
 
 async fn save(root: &Conversation, read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
-    let dir = root.artifacts.clone();
+    let dir = root.archive.join("artifacts");
     let result = tokio::task::spawn_blocking(move || -> Result<String> {
         let bytes = read()?;
         ensure!(bytes.len() <= LIMIT);
@@ -163,13 +151,8 @@ async fn save(root: &Conversation, read: impl FnOnce() -> Result<Vec<u8>> + Send
     }
 }
 
-pub async fn transfer(
-    daemon: &Daemon,
-    root: &Conversation,
-    params: &Value,
-    upload: bool,
-) -> Result<Value> {
-    let dir = directory(daemon, root);
+pub async fn transfer(root: &Conversation, params: &Value, upload: bool) -> Result<Value> {
+    let dir = root.archive.join("images");
     if upload {
         let data = params["data"].as_str().context("missing image")?;
         ensure!(data.len() <= 4 * 1024 * 1024, "Image exceeds 3 MiB");
@@ -185,10 +168,10 @@ pub async fn transfer(
     } else {
         let id = params["id"]
             .as_str()
-            .filter(|s| valid(s))
+            .filter(|s| valid_image_id(s))
             .context("invalid image id")?;
         let path = if params["artifact"] == true {
-            root.artifacts.join(id)
+            root.archive.join("artifacts").join(id)
         } else {
             dir.join(id)
         };
@@ -202,7 +185,6 @@ pub async fn transfer(
 
 // Only expand references from this user's note, never handovers or messages from other sessions.
 pub async fn blocks(
-    daemon: &Daemon,
     root: &Conversation,
     mut prompt: String,
     note: &str,
@@ -215,7 +197,7 @@ pub async fn blocks(
         .filter_map(|line| {
             line.strip_prefix("[dev-image:")?
                 .strip_suffix(']')
-                .filter(|s| valid(s))
+                .filter(|s| valid_image_id(s))
                 .map(str::to_owned)
         })
         .collect();
@@ -223,7 +205,7 @@ pub async fn blocks(
         return Ok(vec![ContentBlock::from(prompt)]);
     }
     ensure!(ids.len() <= 8, "At most eight images per turn");
-    let dir = directory(daemon, root);
+    let dir = root.archive.join("images");
     let native = root.state().session.as_ref().is_some_and(|s| s.images);
     tokio::task::spawn_blocking(move || {
         let mut blocks = Vec::new();

@@ -171,7 +171,7 @@ pub async fn send(
             json!({ "kind": "steered", "note": note }),
             params.client_id.as_deref(),
         );
-        let blocks = crate::images::blocks(daemon, root, note.clone(), note).await?;
+        let blocks = crate::images::blocks(root, note.clone(), note).await?;
         if steer(root, &cx, session_id, how, blocks, vec![update], None).await {
             return Ok(json!({ "steered": true }));
         }
@@ -861,13 +861,7 @@ async fn prepare(
     let (prompt, seeded) = seed(root, prompt);
     let (prompt, told) = tell(daemon, root, prompt);
     let prompt = if params.raw && params.message.is_none() {
-        crate::images::blocks(
-            daemon,
-            root,
-            prompt,
-            started["note"].as_str().unwrap_or_default(),
-        )
-        .await?
+        crate::images::blocks(root, prompt, started["note"].as_str().unwrap_or_default()).await?
     } else {
         vec![ContentBlock::from(prompt)]
     };

@@ -15,7 +15,7 @@
 //! # Format (v1)
 //!
 //! An archive `archives/<root>/<session>/<name>.jsonl.gz` of the state
-//! directory becomes the object `v1/<device>/<id>.age`:
+//! directory or a sibling `images/<id>` or `artifacts/<id>` becomes the object `v1/<device>/<id>.age`:
 //!
 //! - `<device>` names this machine's copy of the archives: 16 random hex
 //!   digits kept in `archives/device`.
@@ -37,7 +37,7 @@
 //! reads the archives; without it they are lost: keep a copy elsewhere.
 //!
 //! Without dev: `age -d <id>.age | tail -n +2 | gunzip`, giving the key as
-//! the passphrase.
+//! the passphrase. For images omit the final `gunzip`.
 
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -284,17 +284,28 @@ fn device(archives: &Path) -> Result<String> {
     Ok(id)
 }
 
-/// The compressed archives under `dir`, as paths under `archives`.
+fn is_image(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.nth(2), parts.next(), parts.next()),
+        (Some("images" | "artifacts"), Some(id), None) if dev_socket::valid_image_id(id)
+    )
+}
+
+/// Compressed transcripts and immutable image files under `dir`, as paths under `archives`.
 fn archived(archives: &Path, dir: &Path, found: &mut Vec<String>) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
+    if dir == archives && !dir.try_exists()? {
         return Ok(());
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             archived(archives, &path, found)?;
         } else if let Some(relative) = path.strip_prefix(archives).ok().and_then(Path::to_str)
-            && relative.ends_with(ARCHIVED)
+            && kind.is_file()
+            && (relative.ends_with(ARCHIVED) || is_image(relative))
         {
             found.push(relative.to_owned());
         }
@@ -407,8 +418,17 @@ async fn restore(into: &Path) -> Result<()> {
             bail!("{name}: its path {path:?} leaves the directory");
         }
         let to = into.join(relative);
-        fs::create_dir_all(to.parent().context("a path has a parent")?)?;
-        fs::write(&to, archive)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(to.parent().context("a path has a parent")?)?;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&to)?
+            .write_all(&archive)?;
         println!("restored {path}");
     }
     Ok(())

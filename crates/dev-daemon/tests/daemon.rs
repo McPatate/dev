@@ -4124,7 +4124,19 @@ fn image_references_reach_acp_without_putting_bytes_in_history() {
         .filter(|e| e["kind"] == "image")
         .collect();
     assert_eq!(images.len(), 3);
+    let archive = std::fs::read_dir(fixture.dir.join("archives"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("main"))
+        .find(|path| path.join("images").join(id).is_file())
+        .unwrap();
     for image in images {
+        assert!(
+            archive
+                .join("artifacts")
+                .join(image["image"].as_str().unwrap())
+                .is_file()
+        );
         let get = client.call(
             "dev/image/get",
             json!({"root":root,"artifact":true,"id":image["image"]}),

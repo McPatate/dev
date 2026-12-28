@@ -136,6 +136,7 @@ async fn run(socket: &Path) -> Result<()> {
     tracing::info!(socket = %socket.display(), pid = std::process::id(), "dev-daemon listening");
 
     let sessions = socket.with_file_name("sessions");
+    store::preserve_images(&sessions).context("cannot preserve session images")?;
     let data = contexts::data_dir()?;
     DirBuilder::new()
         .recursive(true)

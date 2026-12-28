@@ -488,6 +488,64 @@ fn archive_dir(dir: &Path) -> Option<PathBuf> {
     Some(state.join(ARCHIVES).join(main.file_name()?).join(session))
 }
 
+/// Older builds kept images in disposable session directories. Link them into
+/// the archive before serving requests, including sessions no one reopens.
+pub fn preserve_images(sessions: &Path) -> io::Result<()> {
+    fn entries(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+        match fs::read_dir(dir) {
+            Ok(entries) => Ok(Some(entries).into_iter().flatten()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None.into_iter().flatten()),
+            Err(e) => Err(e),
+        }
+    }
+    fn link(from: &Path, to: &Path) -> io::Result<()> {
+        for entry in entries(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(dev_socket::valid_image_id)
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            DirBuilder::new().recursive(true).mode(0o700).create(to)?;
+            if let Err(e) = fs::hard_link(entry.path(), to.join(name))
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    for main in entries(sessions)? {
+        let main = main?;
+        if !main.file_type()?.is_dir() {
+            continue;
+        }
+        let root = main.path();
+        let base = sessions.with_file_name(ARCHIVES).join(main.file_name());
+        link(
+            &root.join("artifacts"),
+            &base.join(dev_socket::MAIN_SESSION).join("artifacts"),
+        )?;
+        for entry in entries(&root.join(SESSIONS))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                link(
+                    &entry.path().join("artifacts"),
+                    &base.join(entry.file_name()).join("artifacts"),
+                )?;
+            }
+        }
+        for entry in entries(&root.join("images"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                link(&entry.path(), &base.join(entry.file_name()).join("images"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Moves the transcript stored in `dir` to its archives, where it is
 /// compressed apart; returns the archive's name, `None` without a transcript.
 fn archive(dir: &Path, seq: u64) -> io::Result<Option<String>> {
@@ -550,8 +608,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
-    pub fn artifacts(&self) -> PathBuf {
-        self.dir.join("artifacts")
+    pub fn archive(&self) -> PathBuf {
+        archive_dir(&self.dir).expect("a store lives under the sessions directory")
     }
 
     /// The store of the conversation in `dir` of the root stored as `root`.
@@ -1204,6 +1262,35 @@ pub fn tail(dir: &Path, root: &Path, seq: u64, at: u64) -> io::Result<Tail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_images_survive_session_removal() {
+        let state = std::env::temp_dir().join(dev_socket::ws::new_token().unwrap());
+        let sessions = state.join(SESSIONS);
+        let root = Path::new("/project");
+        let main = dir(&sessions, root);
+        let id = dev_socket::ws::new_token().unwrap();
+        for (session, path) in [("main", main.clone()), ("7", session_dir(&main, 7))] {
+            write_private(&main.join("images").join(session).join(&id), b"input").unwrap();
+            write_private(&path.join("artifacts").join(&id), b"output").unwrap();
+        }
+        preserve_images(&sessions).unwrap();
+        preserve_images(&sessions).unwrap();
+        remove_root(&sessions, root);
+        assert!(!main.exists());
+        for path in [main.clone(), session_dir(&main, 7)] {
+            let archive = Store::at(path, root).archive();
+            assert_eq!(
+                fs::read(archive.join("images").join(&id)).unwrap(),
+                b"input"
+            );
+            assert_eq!(
+                fs::read(archive.join("artifacts").join(&id)).unwrap(),
+                b"output"
+            );
+        }
+        fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn a_tail_reads_what_follows_and_survives_a_rewrite() {
