@@ -1016,6 +1016,32 @@ test("panel: conversation, input and no status pane at the bottom", function()
   eq(main_buf, vim.api.nvim_get_current_buf(), "focus not moved")
 end)
 
+test("image paste keeps the caption editable and saves the attachment in the draft", function()
+  local clip, client = require("dev.clipboard"), require("dev.client")
+  local read, request = clip.read, client.request
+  local buf = input.buf(root)
+  local captured, finish
+  clip.read = function(cb)
+    cb(nil, "aW1hZ2U=")
+  end
+  client.request = function(_, method, params, cb)
+    captured, finish = { method, params.root, params.data }, cb
+  end
+  vim.api.nvim_buf_call(buf, function()
+    vim.cmd("DevPasteImage")
+  end)
+  clip.read, client.request = read, request
+  eq({ "dev/image/put", root, "aW1hZ2U=" }, captured)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "typed during upload" })
+  local id = string.rep("a", 43)
+  finish(nil, { id = id })
+  local marker = "[dev-image:" .. id .. "]"
+  eq({ marker, "typed during upload" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  eq(marker .. "\ntyped during upload", require("dev.history").draft(root))
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  input.save_draft(root)
+end)
+
 test("the input scrolls by whole lines and its status column keeps its width", function()
   local w = panel.input_win()
   eq(false, vim.wo[w].smoothscroll, "no smooth scrolling: no <<< over a line scrolled in part")

@@ -400,6 +400,10 @@ end
 --- Sends what the input of `key` holds. While the agent works it waits for it to be done,
 --- unless `steer`: the agent then gets it at its next step.
 local function submit(key, steer)
+  if vim.b[bufs[key]].dev_pasting then
+    vim.notify("dev: wait for the image to attach before sending")
+    return
+  end
   local buf = bufs[key]
   local text = text_of(buf)
   if text == "" then
@@ -545,6 +549,54 @@ function M.buf(key)
       end
     end,
   })
+  local function paste_image()
+    if vim.b[buf].dev_pasting then
+      return
+    end
+    local count = 0
+    for _, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+      if line:match("^%[dev%-image:[%w_-]+%]$") then
+        count = count + 1
+      end
+    end
+    if count >= 8 then
+      vim.notify("dev: at most eight images per prompt", vim.log.levels.WARN)
+      return
+    end
+    vim.b[buf].dev_pasting = true
+    local function finish(err, result)
+      if bufs[key] ~= buf or not api.nvim_buf_is_loaded(buf) then
+        return vim.notify("dev: input closed before image attached", vim.log.levels.WARN)
+      end
+      vim.b[buf].dev_pasting = nil
+      if err or not result or not result.id then
+        return vim.notify("dev: " .. (err and err.message or "could not attach image"), vim.log.levels.WARN)
+      end
+      -- Keep the reference on its own line, above the caption, even while typing.
+      local at = 0
+      for _, line in ipairs(api.nvim_buf_get_lines(buf, 0, count, false)) do
+        if not line:match("^%[dev%-image:[%w_-]+%]$") then
+          break
+        end
+        at = at + 1
+      end
+      api.nvim_buf_set_lines(buf, at, at, false, { "[dev-image:" .. result.id .. "]" })
+      pad(buf)
+      vim.bo[buf].modified = false
+      M.save_draft(key)
+      resize_all(buf)
+      M.hint(key)
+    end
+    require("dev.clipboard").read(function(err, data)
+      if err then
+        return finish({ message = err })
+      end
+      local params = sessions.params(key, { data = data })
+      require("dev.client").request(params.root, "dev/image/put", params, finish, true)
+    end)
+  end
+  api.nvim_buf_create_user_command(buf, "DevPasteImage", paste_image, {})
+  vim.keymap.set({ "n", "i" }, "<C-g>p", paste_image, { buf = buf, desc = "dev: attach clipboard image" })
   vim.keymap.set("n", "s", send, { buf = buf, desc = "dev: send; waits while the agent works" })
   vim.keymap.set("n", "gs", function()
     submit(key, true)
