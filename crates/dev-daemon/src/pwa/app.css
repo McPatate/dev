@@ -255,15 +255,30 @@ html, body {
 #agent-status.waiting { color: var(--yellow); }
 #agent-status + #active-subtitle:not(:empty)::before { content: " · "; }
 @media (prefers-reduced-motion: no-preference) {
-  #agent-status:is(.idle, .working) {
+  #agent-status.idle {
     position: absolute;
     width: 1px;
     height: 1px;
     overflow: hidden;
     clip-path: inset(50%);
   }
-  #agent-status:is(.idle, .working) + #active-subtitle:not(:empty)::before { content: none; }
-  #agent-status.working + #active-subtitle { color: var(--accent); }
+  #agent-status.idle + #active-subtitle:not(:empty)::before { content: none; }
+  #agent-status.working::before {
+    content: "";
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    margin-right: 5px;
+    vertical-align: -2px;
+    border: 2px solid rgba(255, 171, 130, .25);
+    border-top-color: currentColor;
+    border-right-color: currentColor;
+    border-radius: 50%;
+    animation: agent-spin 900ms linear infinite;
+  }
+}
+@keyframes agent-spin {
+  to { transform: rotate(1turn); }
 }
 
 .tabs { display: flex; gap: 5px; }
