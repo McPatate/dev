@@ -369,7 +369,7 @@
     }
     if (method === 'dev/update') {
       if (params.root === state.activeRoot && (params.session || 'main') === state.activeSession) {
-        applyLiveUpdate(params.update);
+        applyLiveUpdate({ ...params.update, seq: params.seq });
       } else if (params.update) {
         acknowledge(params.update);
       }
@@ -905,9 +905,11 @@
 
   // Transcript rendering with rAF-coalesced incremental DOM patching
   const queued = new Map();
+  const readImages = new Map();
 
   function ingestReplay(events) {
     queued.clear();
+    readImages.clear();
     $('queue').replaceChildren();
     queueDirty = true;
     state.events = [];
@@ -1085,6 +1087,12 @@
         if (ev.status) existing.status = ev.status;
         if (ev.locations) existing.locations = ev.locations;
         if (ev.content) existing.content = ev.content;
+        // The daemon emits the captured image immediately before the tool completion.
+        const prev = state.events.at(-1);
+        if (ev.status === 'completed' && existing.tool_name === 'Read' &&
+            existing.locations?.length === 1 && prev?.kind === 'image' && prev.seq + 1 === ev.seq) {
+          readImages.set(existing.locations[0].path, prev.image);
+        }
         state.dirtyTools.add(ev.id);
       } else if (!live) {
         state.events.push(Object.assign({ kind: 'tool_call' }, ev));
@@ -1102,7 +1110,9 @@
         return;
       }
     }
-    state.events.push(Object.assign({}, ev));
+    const copy = Object.assign({}, ev);
+    if (k === 'message' && readImages.size) copy.snapshots = new Map(readImages);
+    state.events.push(copy);
   }
 
   let queueDirty = false;
@@ -1214,6 +1224,24 @@
     return button;
   }
 
+  // Markdown may reuse a preview already in this conversation. Never fetch its URL or path.
+  function renderMessage(div, ev) {
+    for (const preview of div.querySelectorAll('.chat-image')) previewObserver.unobserve(preview);
+    div.innerHTML = renderMarkdownLite(ev.text || '');
+    if (!ev.snapshots || !ev.text.includes('![')) return;
+    for (const p of div.querySelectorAll('p')) {
+      for (const node of [...p.childNodes]) {
+        if (node.nodeType !== Node.TEXT_NODE) continue;
+        const match = /^!\[([^\]]*)\]\((\/[^\n]+)\)$/.exec(node.data.trim());
+        const id = match && ev.snapshots.get(match[2]);
+        if (!id) continue;
+        const label = document.createElement('small');
+        label.textContent = match[1] ? match[1] + ' · saved preview' : 'Saved preview';
+        node.replaceWith(label, imagePreview(id, true));
+      }
+    }
+  }
+
   function buildEventNode(ev) {
     if (ev.kind === 'image') return imagePreview(ev.image, true);
     if (ev.kind === 'prompt') {
@@ -1275,7 +1303,7 @@
     if (ev.kind === 'message') {
       const div = document.createElement('div');
       div.className = 'ev-message';
-      div.innerHTML = renderMarkdownLite(ev.text || '');
+      renderMessage(div, ev);
       return div;
     }
     if (ev.kind === 'thought') {
@@ -1372,7 +1400,7 @@
       const ev = state.events[idx];
       const node = state.eventNodes[idx];
       if (ev && node) {
-        if (ev.kind === 'message') node.innerHTML = renderMarkdownLite(ev.text || '');
+        if (ev.kind === 'message') renderMessage(node, ev);
         else if (ev.kind === 'thought') patchThoughtNode(node, ev);
       }
     }
