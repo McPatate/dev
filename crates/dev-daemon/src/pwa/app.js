@@ -649,7 +649,7 @@
   const bars = document.querySelectorAll('#agent-status .meter i');
   let beat = 0, tempo = 1 / 1.6, textUntil = 0;
   const wave = u => Math.cos(2 * Math.PI * (beat - .72 * u));
-  let frame, lastFrame, flow = 0, energy = 0;
+  let frame, lastFrame, flow = 0, energy = 0, pulseScale = 1;
 
   // A single curtain sampled at low resolution. Compress the distance between
   // nearby strands as a fold passes, keeping the rest of the sky in place.
@@ -658,7 +658,7 @@
     const { sin, cos } = Math;
     for (let x = 0; x < width; x++) {
       const u = x / width;
-      const pulse = strength * wave(u);
+      const pulse = strength * pulseScale * wave(u);
       const bend = 5 * u + .8 * sin(7 * u - t) + .5 * cos(11 * u + .7 * t);
       const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength;
       const phase = bend + .8 * fold + .5 * sin(t * .6);
@@ -722,7 +722,9 @@
       const step = Math.min(dt, .15);
       flow += step * (.055 + .84 * energy);
       const period = activeTools.size ? .58 : now < textUntil ? .91 : 1.6;
-      tempo += (1 / period - tempo) * (1 - Math.exp(-step / .28));
+      const ease = 1 - Math.exp(-step / .28);
+      tempo += (1 / period - tempo) * ease;
+      pulseScale += ((active && now < textUntil ? .65 : 1) - pulseScale) * ease;
       beat = (beat + step * energy * tempo) % 1;
       if (active) animateMeter(now, step);
       paintSky(flow, energy);
