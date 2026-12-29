@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommandInput, ClientCapabilities, ClientSessionCapabilities,
-    CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, ForkSessionRequest,
-    InitializeRequest, LoadSessionRequest, McpServer, Meta, NewSessionRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, ToolCallLocation, ToolCallStatus,
+    CompactionCapabilities, CompactionStatus, ContentBlock, ContentChunk, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationMode, ForkSessionRequest, InitializeRequest,
+    LoadSessionRequest, McpServer, Meta, NewSessionRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, ToolCallLocation,
+    ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema::Implementation};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -285,6 +287,7 @@ async fn drive(
         mcp,
     } = place;
     let replaying = Arc::new(AtomicBool::new(false));
+    let interactive = side.is_none();
     let connection = Client
         .v1()
         .name("dev")
@@ -330,6 +333,19 @@ async fn drive(
                 }
             },
             agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            {
+                let root = root.clone();
+                async move |request: CreateElicitationRequest, responder, _cx| {
+                    if interactive && let ElicitationMode::Form(form) = request.mode {
+                        root.add_question(generation, request.message, json!(form.requested_schema), responder);
+                        return Ok(());
+                    }
+                    responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             {
@@ -393,7 +409,8 @@ async fn drive(
                 let terminals = json!({ "terminal_output": true }).as_object().cloned();
                 let initialize = InitializeRequest::new(ProtocolVersion::V1)
                     .client_capabilities(
-                        ClientCapabilities::new().session(session).meta(terminals),
+                        ClientCapabilities::new().session(session).meta(terminals)
+                            .elicitation(interactive.then(|| ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))),
                     )
                     .client_info(Implementation::new("dev", env!("CARGO_PKG_VERSION")));
                 let initialized = cx.send_request(initialize).block_task().await?;

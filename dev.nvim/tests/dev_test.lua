@@ -634,6 +634,33 @@ test("thoughts are dimmed", function()
   eq("DevPromptStat", line_group(1), "diff stat line")
 end)
 
+test("questions collect multiple choices and confirm empty forms explicitly", function()
+  local function answer(fields, picks)
+    local result
+    require("dev.question").ask({ title = "Choose", form = { properties = fields } }, function(_, items, cb)
+      cb(items[table.remove(picks, 1)])
+    end, function()
+      return true
+    end, function(choice)
+      result = choice
+    end)
+    wait(function()
+      return result ~= nil
+    end, "answer")
+    return result.answer
+  end
+  local options = { { title = "One", const = "a" }, { title = "Two", const = "b" } }
+  local result = answer({
+    question_0 = { type = "string", oneOf = options },
+    question_0_custom = { type = "string" },
+    question_1 = { type = "array", items = { anyOf = options } },
+    question_2 = { type = "boolean" },
+  }, { 2, 2, 1, 3, 1, 2, 1 })
+  eq({ action = "accept", content = { question_0 = "b", question_1 = { "a", "b" }, question_2 = false } }, result)
+  eq({ action = "decline" }, answer({}, { 2 }))
+  eq("{}", vim.json.encode(answer({}, { 1 }).content))
+end)
+
 test("permission requests queue and round trip", function()
   ok(not overlapped, "two permission prompts were open at once")
   eq({ "dev: Run tests", "dev: Write file" }, selects.permission, "prompts")

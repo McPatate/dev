@@ -420,6 +420,10 @@ function M.config()
     handlers = {
       ["dev/update"] = on_update,
       ["dev/permission"] = on_permission,
+      ["dev/questionDone"] = function(_, params)
+        local key = require("dev.sessions").key(params.root, val(params.session))
+        require("dev.permission").resolved(key, params.id)
+      end,
       ["dev/roots"] = on_roots,
       ["dev/sessions/changed"] = function(_, params)
         require("dev.sessions").changed(params)

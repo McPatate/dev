@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
-    PromptResponse, RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionId,
+    CreateElicitationResponse, ElicitationAction, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use serde_json::{Value, json};
@@ -385,10 +385,30 @@ pub enum Entry {
     },
 }
 
+enum Reply {
+    Permission(Responder<RequestPermissionResponse>),
+    Question(Responder<CreateElicitationResponse>),
+}
+
+impl Reply {
+    fn cancel(self) {
+        match self {
+            Self::Permission(r) => {
+                let _ = r.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled,
+                ));
+            }
+            Self::Question(r) => {
+                let _ = r.respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+            }
+        }
+    }
+}
+
 struct Pending {
     generation: u64,
     params: Value,
-    responder: Responder<RequestPermissionResponse>,
+    responder: Reply,
     /// The rule [`rules::ALWAYS`] makes, with the request's `allow_once` option
     /// it is answered with, when the daemon added that option.
     rule: Option<(Subject, String)>,
@@ -1271,43 +1291,76 @@ impl Conversation {
             options.push(subject.option(&agent));
             rule = Some((subject, once));
         }
+        let mut params = json!({"title":title,"tool_call_id":tool_call_id,"options":options});
+        probe.describe(subject.as_ref(), &mut params);
+        self.enqueue_request(
+            state,
+            Pending {
+                generation,
+                params,
+                responder: Reply::Permission(responder),
+                rule,
+                asked: now(),
+            },
+        );
+    }
+
+    pub fn add_question(
+        self: &Arc<Self>,
+        generation: u64,
+        title: String,
+        form: Value,
+        responder: Responder<CreateElicitationResponse>,
+    ) {
+        let state = self.state();
+        let responder = Reply::Question(responder);
+        if state.session.as_ref().map(|s| s.generation) != Some(generation) {
+            drop(state);
+            responder.cancel();
+            return;
+        }
+        let params = json!({"title":title, "form":form, "options":[]});
+        self.enqueue_request(
+            state,
+            Pending {
+                generation,
+                params,
+                responder,
+                rule: None,
+                asked: now(),
+            },
+        );
+    }
+
+    fn enqueue_request(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, ConversationState>,
+        mut pending: Pending,
+    ) {
         state.next_permission += 1;
         let id = state.next_permission;
-        let params = json!({
-            "root": self.path,
-            "session": state.name,
-            "id": id,
-            "title": title,
-            "tool_call_id": tool_call_id,
-            "options": options,
-        });
-        let mut params = params;
+        let params = &mut pending.params;
+        params["root"] = json!(self.path);
+        params["session"] = json!(state.name);
+        params["id"] = id.into();
         if let Some(agent) = state.agent() {
             params["agent"] = agent.into();
         }
-        probe.describe(subject.as_ref(), &mut params);
         let alert_session = state.name.clone();
         let alert_agent = state.agent().map(str::to_owned);
-        let alert_title = params["title"]
-            .as_str()
-            .unwrap_or("permission requested")
-            .to_owned();
+        let prefix = if params.get("form").is_some() {
+            "needs an answer"
+        } else {
+            "needs permission"
+        };
+        let alert_title = format!("{prefix}: {}", params["title"].as_str().unwrap_or_default());
         let alert_desc = params["description"].as_str().map(str::to_owned);
         let has_local = state
             .subscribers
             .keys()
             .any(|c| !self.remote.is_remote_conn(*c));
         state.broadcast(&wire::notification("dev/permission", params.clone()));
-        state.permissions.insert(
-            id,
-            Pending {
-                generation,
-                params,
-                responder,
-                rule,
-                asked: now(),
-            },
-        );
+        state.permissions.insert(id, pending);
         self.settle(&mut state);
         drop(state);
         self.changed.notify_one();
@@ -1345,7 +1398,7 @@ impl Conversation {
             deep_link: notify::deep_link(base.as_deref(), &self.path, &session),
             session,
             agent,
-            headline: format!("needs permission: {title}"),
+            headline: title,
             detail,
         };
         if !has_local || cfg.permission_grace_secs == 0 {
@@ -1402,10 +1455,25 @@ impl Conversation {
         self.remote.emit_alert(alert);
     }
 
-    /// Answers a pending permission; `None` means cancelled.
-    pub fn answer_permission(self: &Arc<Self>, id: u64, option_id: Option<String>) -> bool {
+    /// Forms require an explicit ACP response. A missing permission option cancels a tool request.
+    pub fn answer_permission(
+        self: &Arc<Self>,
+        id: u64,
+        option_id: Option<String>,
+        answer: Option<CreateElicitationResponse>,
+    ) -> bool {
         let pending = {
             let mut state = self.state();
+            let Some(request) = state.permissions.get(&id) else {
+                return false;
+            };
+            if matches!(request.responder, Reply::Question(_)) != answer.is_some() {
+                return false;
+            }
+            if answer.is_some() {
+                let params = json!({"root":self.path, "session":state.name, "id":id});
+                state.broadcast(&wire::notification("dev/questionDone", params));
+            }
             let pending = state.permissions.remove(&id);
             self.settle(&mut state);
             pending
@@ -1414,6 +1482,15 @@ impl Conversation {
             return false;
         };
         self.changed.notify_one();
+        let responder = match pending.responder {
+            Reply::Question(r) => {
+                if let Some(answer) = answer {
+                    let _ = r.respond(answer);
+                }
+                return true;
+            }
+            Reply::Permission(r) => r,
+        };
         let option_id = match (option_id, pending.rule) {
             (Some(option), Some((subject, once))) if option == rules::ALWAYS => {
                 let agent = pending.params["agent"]
@@ -1438,9 +1515,7 @@ impl Conversation {
             }
             None => RequestPermissionOutcome::Cancelled,
         };
-        let _ = pending
-            .responder
-            .respond(RequestPermissionResponse::new(outcome));
+        let _ = responder.respond(RequestPermissionResponse::new(outcome));
         true
     }
 
@@ -1455,9 +1530,7 @@ impl Conversation {
             self.changed.notify_one();
         }
         for (_, pending) in pending {
-            let _ = pending.responder.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Cancelled,
-            ));
+            pending.responder.cancel();
         }
     }
 

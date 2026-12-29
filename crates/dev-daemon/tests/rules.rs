@@ -324,3 +324,55 @@ fn a_permission_request_carries_what_a_faithful_prompt_shows_bounded() {
     assert_eq!(ids(&asked[1]), ["once", "reject"], "nothing to narrow to");
     assert_eq!(asked[1].get("command"), None);
 }
+
+#[test]
+fn form_replays_and_only_an_explicit_answer_resumes_the_turn() {
+    let fixture = Fixture::with_env("r-form", " --config", &[("DEV_AGENT_APPROVALS", "1")]);
+    let mut client = fixture.client();
+    let root = fixture.root();
+    client.turn(json!({"root":root,"raw":true,"note":"start"}));
+    client.call(
+        "dev/setConfig",
+        json!({"root":root,"id":"approvals","value":"all"}),
+    );
+    let send = client.send(
+        "dev/send",
+        json!({"root":root,"raw":true,"note":"[question]"}),
+    );
+    let mut seen = Vec::new();
+    let mut answered = false;
+    loop {
+        let msg = client.read();
+        if msg["id"] == send && msg.get("method").is_none() {
+            assert!(answered, "{msg}");
+            break;
+        }
+        if msg["method"] == "dev/permission" {
+            let p = &msg["params"];
+            let mut reply = json!({"root":root,"id":p["id"],"option_id":"allow"});
+            if let Some(form) = p.get("form") {
+                assert_eq!(
+                    form["properties"]["question_0"]["oneOf"][0]["const"],
+                    "peach"
+                );
+                let mut other = fixture.client();
+                assert!(other.call_raw("dev/permissionReply", reply)["error"].is_object());
+                let replay = other.call_raw("dev/subscribe", json!({"root":root}));
+                assert_eq!(replay["result"]["permissions"][0], *p);
+                reply = json!({"root":root,"id":p["id"],"answer":{"action":"accept","content":{"question_0":"mint"}}});
+                other.call("dev/permissionReply", reply.clone());
+                assert!(other.call_raw("dev/permissionReply", reply)["error"].is_object());
+                answered = true;
+                continue;
+            }
+            client.send("dev/permissionReply", reply);
+        }
+        seen.push(msg);
+    }
+    assert!(seen.iter().any(|m| m["method"] == "dev/questionDone"));
+    assert!(updates(&seen).iter().any(|u| {
+        u["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("ANSWER:") && s.contains("mint"))
+    }));
+}

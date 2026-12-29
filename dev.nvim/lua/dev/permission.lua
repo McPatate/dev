@@ -252,7 +252,7 @@ local function fzf_pick(fzf, p, items, on_choice)
     picked[lines[i]] = o
     width = math.max(width, vim.api.nvim_strwidth(text))
   end
-  local prompt = "dev permission> "
+  local prompt = p.form and "dev question> " or "dev permission> "
   -- The prompt, a query and the inline match count.
   width = math.max(width, #prompt + 16)
   local room = vim.o.columns - 2 - FZF_COLS
@@ -276,7 +276,7 @@ local function fzf_pick(fzf, p, items, on_choice)
     winopts = {
       width = math.min(width, room) + FZF_COLS,
       height = math.min(FZF_ROWS + #items + #title, most),
-      title = " dev: permission ",
+      title = p.form and " dev: question " or " dev: permission ",
     },
     fzf_opts = {
       ["--with-nth"] = "2..",
@@ -339,7 +339,7 @@ function prompt(p)
   if link(p) then
     table.insert(items, 1, { id = "dev:open" })
   end
-  pick(p, items, function(choice)
+  local function finish(choice)
     -- A prompt another picker replaced may never answer, or answer after it was asked again.
     if active ~= p or p.asked ~= asked then
       return
@@ -354,7 +354,7 @@ function prompt(p)
     end
     active, shown = nil, false
     if choice then
-      local params = require("dev.sessions").params(p.key, { id = p.id, option_id = choice.id })
+      local params = require("dev.sessions").params(p.key, { id = p.id, option_id = choice.id, answer = choice.answer })
       require("dev.client").request(p.root, "dev/permissionReply", params)
       require("dev.activity").permission_done(p.key, p.id, choice)
     else
@@ -364,7 +364,13 @@ function prompt(p)
     vim.schedule(function()
       ask(false)
     end)
-  end)
+  end
+  if p.form then
+    return require("dev.question").ask(p, pick, function()
+      return active == p and p.asked == asked
+    end, finish)
+  end
+  pick(p, items, finish)
 end
 
 --- Milliseconds without a key before a waiting request is prompted for: a picker opening while
@@ -585,16 +591,12 @@ function M.drop(key)
   end, queue)
 end
 
---- Forgets the requests of the sessions of `root`, whose client exited (the daemon restarted or
---- dropped): no answer can reach them. The prompt of the one being asked is closed, as it would
---- take the keys typed next; their lines say they were not answered.
-function M.gone(root)
-  local root_of = require("dev.sessions").root_of
+local function discard(matches, outcome)
   local function lost(p)
-    if root_of(p.key) ~= root then
+    if not matches(p) then
       return false
     end
-    require("dev.activity").permission_done(p.key, p.id, { name = "not answered", kind = "reject" })
+    require("dev.activity").permission_done(p.key, p.id, outcome)
     return true
   end
   queue = vim.tbl_filter(function(p)
@@ -612,6 +614,21 @@ function M.gone(root)
     end
   end
   sync()
+end
+
+function M.gone(root)
+  discard(function(p)
+    return require("dev.sessions").root_of(p.key) == root
+  end, { name = "not answered", kind = "reject" })
+end
+
+function M.resolved(key, id)
+  discard(function(p)
+    return p.key == key and p.id == id
+  end, { name = "Resolved elsewhere", answer = true })
+  vim.schedule(function()
+    ask(false)
+  end)
 end
 
 --- Number of requests of conversation `key` waiting for an answer.

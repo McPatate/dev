@@ -347,6 +347,10 @@
       }
       return;
     }
+    if (method === 'dev/questionDone') {
+      closeQuestion(params);
+      return;
+    }
     if (method === 'dev/permission') {
       const key = `${params.root}::${params.session || 'main'}::${params.id}`;
       state.permissions.set(key, params);
@@ -467,12 +471,15 @@
       // Sync permissions for this session
       for (const [k, p] of state.permissions) {
         if (p.root === state.activeRoot && (p.session || 'main') === state.activeSession) {
+          if (p.dialog && res.permissions?.some(q => q.id === p.id && q.title === p.title &&
+              JSON.stringify(q.form) === JSON.stringify(p.form))) continue;
+          p.dialog?.remove();
           state.permissions.delete(k);
         }
       }
       for (const p of res.permissions || []) {
         const key = `${p.root || state.activeRoot}::${p.session || state.activeSession}::${p.id}`;
-        state.permissions.set(key, p);
+        if (!state.permissions.has(key)) state.permissions.set(key, p);
       }
 
       ingestReplay(res.events || []);
@@ -807,7 +814,10 @@
     const agent = info && sessionAgent(state.activeRoot, info);
     $('active-subtitle').textContent = agent || '';
     if (state.ws && state.ws.readyState !== WebSocket.OPEN) setAgentStatus('Offline');
-    else if (info?.waiting) setAgentStatus('Needs permission', 'waiting');
+    else if (info?.waiting) {
+      const question = [...state.permissions.values()].some(p => p.form && p.root === state.activeRoot && (p.session || 'main') === state.activeSession);
+      setAgentStatus(question ? 'Needs an answer' : 'Needs permission', 'waiting');
+    }
     else if (busy) setAgentStatus('Working', 'working');
     else setAgentStatus('Idle', 'idle');
     // Commands the agent left running: `dev/roots` lists them, by session.
@@ -878,6 +888,143 @@
     };
   }
 
+  function closeQuestion(p) {
+    const key = `${p.root}::${p.session || 'main'}::${p.id}`;
+    const question = state.permissions.get(key);
+    if (!question?.form) return;
+    question.dialog?.remove();
+    state.permissions.delete(key);
+    if (state.sessionInfo) state.sessionInfo.waiting = [...state.permissions.values()].some(
+      q => q.root === state.activeRoot && (q.session || 'main') === state.activeSession);
+    renderHeader();
+    renderAttention();
+    renderWorkspaces();
+  }
+
+  // Keep the live form outside the attention bar, which is rebuilt on every board update.
+  function openQuestion(p) {
+    if (p.dialog) return p.dialog.showModal();
+    const dialog = document.createElement('dialog');
+    p.dialog = dialog;
+    dialog.className = 'question';
+    dialog.setAttribute('aria-label', 'Agent question');
+    document.body.append(dialog);
+    const add = (parent, tag, text) => {
+      const el = document.createElement(tag);
+      if (text != null) el.textContent = text;
+      parent.append(el);
+      return el;
+    };
+    add(dialog, 'small', [basename(p.root), p.session || 'main', p.agent].filter(Boolean).join(' / '));
+    add(dialog, 'div', p.title);
+    const schema = p.form;
+    if (schema.title) add(dialog, 'strong', schema.title);
+    if (schema.description) add(dialog, 'p', schema.description);
+    const pages = [];
+    const read = [];
+    const props = schema.properties || {};
+    const companion = k => /^question_\d+_custom$/.test(k) && Object.hasOwn(props, k.slice(0, -7));
+    let supported = true;
+    function field(page, key) {
+      const f = props[key];
+      const required = schema.required?.includes(key);
+      add(page, 'strong', (f.title || key) + (required ? ' *' : ''));
+      if (f.description) add(page, 'div', f.description);
+      const multi = f.type === 'array';
+      const source = multi ? f.items : f;
+      const choices = f.type === 'boolean' ? [{const:true,title:'Yes'}, {const:false,title:'No'}]
+        : source?.oneOf || source?.anyOf || source?.enum?.map((v,i) => ({const:v,title:source.enumNames?.[i] || v}));
+      if (choices?.length) {
+        const inputs = choices.map(o => {
+          const label = add(page, 'label');
+          const input = add(label, 'input');
+          input.type = multi ? 'checkbox' : 'radio';
+          input.name = 'question-' + read.length;
+          const body = add(label, 'span', o.title || o.const);
+          if (o.description) add(body, 'small', o.description);
+          const preview = o._meta?.['_claude/askUserQuestionOption']?.preview;
+          if (preview) add(body, 'pre', preview);
+          return input;
+        });
+        if (!required && !multi) {
+          const clear = add(page, 'button', 'Clear choice');
+          clear.onclick = () => inputs.forEach(input => input.checked = false);
+        }
+        read.push(() => {
+          const selected = choices.filter((_,i) => inputs[i].checked).map(o => o.const);
+          if ((required && !selected.length) || (selected.length && selected.length < f.minItems) ||
+              (f.maxItems != null && selected.length > f.maxItems)) throw Error('Check the number of choices for ' + (f.title || key));
+          return [key, multi && selected.length ? selected : selected[0]];
+        });
+      } else if (['string','number','integer'].includes(f.type)) {
+        const input = add(page, f.type === 'string' ? 'textarea' : 'input');
+        input.setAttribute('aria-label', f.title || key);
+        input.required = !!required;
+        if (f.type !== 'string') {
+          input.type = 'number';
+          input.step = f.type === 'integer' ? '1' : 'any';
+          if (f.minimum != null) input.min = f.minimum;
+          if (f.maximum != null) input.max = f.maximum;
+        } else {
+          if (f.minLength != null) input.minLength = f.minLength;
+          if (f.maxLength != null) input.maxLength = f.maxLength;
+        }
+        read.push(() => {
+          if (!input.reportValidity()) throw Error('Check ' + (f.title || key));
+          return [key, input.value === '' ? undefined : f.type === 'string' ? input.value : input.valueAsNumber];
+        });
+      } else {
+        supported = false;
+        add(page, 'div', 'Unsupported question type');
+      }
+    }
+    for (const key of Object.keys(props).filter(k => !companion(k))) {
+      const page = add(dialog, 'section');
+      pages.push(page);
+      const start = read.length;
+      field(page, key);
+      if (companion(key + '_custom') && Object.hasOwn(props, key + '_custom')) field(page, key + '_custom');
+      const checks = read.slice(start);
+      page.validate = () => checks.forEach(fn => fn());
+    }
+    const error = add(dialog, 'div');
+    error.setAttribute('role', 'alert');
+    const actions = add(dialog, 'footer');
+    async function send(answer) {
+      actions.inert = true;
+      try {
+        await rpc('dev/permissionReply', {root:p.root, session:p.session || 'main', id:p.id, answer});
+        closeQuestion(p);
+      } catch (e) {
+        error.textContent = e.message;
+        actions.inert = false;
+      }
+    }
+    function show(i) {
+      pages.forEach((page,n) => page.hidden = n !== i);
+      error.textContent = '';
+      actions.replaceChildren();
+      add(actions, 'button', 'Later').onclick = () => dialog.close();
+      add(actions, 'button', 'Decline').onclick = () => send({action:'decline'});
+      if (i) add(actions, 'button', 'Back').onclick = () => show(i - 1);
+      const more = i + 1 < pages.length;
+      const submit = add(actions, 'button', more ? `Next · ${i+1}/${pages.length}` : pages.length ? 'Submit' : 'Accept');
+      submit.disabled = !supported;
+      submit.onclick = () => {
+        try {
+          if (more) {
+            pages[i].validate();
+            return show(i + 1);
+          }
+          send({action:'accept', content:Object.fromEntries(read.map(fn => fn()))});
+        } catch (e) { error.textContent = e.message; }
+      };
+      dialog.scrollTop = 0;
+    }
+    show(0);
+    dialog.showModal();
+  }
+
   function renderAttention() {
     const bar = $('attention-bar');
     bar.innerHTML = '';
@@ -919,6 +1066,14 @@
       const card = document.createElement('div');
       card.className = 'attn-card';
       const where = `${basename(p.root)} / ${p.session || 'main'}`;
+      if (p.form) {
+        const button = document.createElement('button');
+        button.className = 'btn question-open';
+        button.textContent = `Answer · ${where} — ${p.title}`;
+        button.onclick = () => openQuestion(p);
+        bar.append(button);
+        continue;
+      }
       const detail = p.command || p.description || (p.locations && p.locations.map((l) => l.path).join(', ')) || '';
       card.innerHTML = `
         <div class="attn-head">🔒 [${escapeHtml(where)}] ${escapeHtml(p.title || 'Permission requested')}</div>
@@ -1046,6 +1201,9 @@
       state.sessionInfo.state = 'working';
       renderHeader();
     } else if (ev.kind === 'turn_ended') {
+      for (const p of state.permissions.values()) {
+        if (p.form && p.root === state.activeRoot && (p.session || 'main') === state.activeSession) closeQuestion(p);
+      }
       markSeen();
       if (!state.sessionInfo) state.sessionInfo = {};
       state.sessionInfo.state = 'idle';

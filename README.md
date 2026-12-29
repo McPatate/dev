@@ -67,7 +67,7 @@ Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with 
 | `<leader>aA` | switch agent |
 | `<leader>am` `<leader>ae` `<leader>aM` | model, effort, permission mode |
 | `<leader>an` `<leader>ab` | new session, list of sessions |
-| `<leader>ap` | answer a permission request |
+| `<leader>ap` | answer a permission request or reopen a question |
 | `<leader>ac` | cancel what the agent is doing |
 | `<leader>al` | files the agent changed, to review |
 | `<leader>ah` `<leader>aH` | next and previous hunk to review |
@@ -77,6 +77,8 @@ Open Neovim in a repository. Almost every key of dev is under `<leader>a`; with 
 | `<leader>at` | what every agent and subagent does now |
 
 `:DevSessionNew`, `:DevPR`, `:DevPRSubmit`, `:DevPeer`, `:DevPlugins` and the other `:Dev…` commands cover the rest.
+
+When an agent asks a question through an ACP form, use the picker in Neovim or tap **Answer** in the web app. Esc or **Later** leaves the question pending. **Decline** sends a refusal. Automatic permission rules never answer a form.
 
 A conversation is never deleted: when its session or its workspace goes, it is archived. `:DevArchives` lists the archives, to read one or to start a new session that goes on from it; `dev archives` and `dev logs --archive` do the reading in a terminal.
 

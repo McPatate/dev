@@ -2074,7 +2074,12 @@ function M.permission(key, p)
   end
   flush(v)
   edit(v, function()
-    range_hl(v, permission_line(v, p.id, "? permission: " .. require("dev.permission").subject(p)), 1, "DevPermission")
+    range_hl(
+      v,
+      permission_line(v, p.id, (p.form and "? question: " or "? permission: ") .. require("dev.permission").subject(p)),
+      1,
+      "DevPermission"
+    )
   end)
   return true
 end
@@ -2100,7 +2105,7 @@ end
 --- of the tool call it was about.
 function M.permission_done(key, id, option)
   local v = view(key)
-  local text = ("%s permission: %s"):format(
+  local text = (option.answer and "%s question: %s" or "%s permission: %s"):format(
     option.kind and option.kind:match("^reject") and "✗" or "✓",
     oneline(option.name)
   )

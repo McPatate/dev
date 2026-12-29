@@ -114,6 +114,7 @@ struct SessionParams {
 struct PermissionReply {
     id: Value,
     option_id: Option<String>,
+    answer: Option<agent_client_protocol::v1::schema::CreateElicitationResponse>,
 }
 
 #[derive(Deserialize)]
@@ -550,7 +551,7 @@ async fn handle(
             let reply: PermissionReply = parse(params)?;
             let permission = numeric_id(&reply.id)
                 .ok_or_else(|| RpcError::invalid_params("id must be a permission id"))?;
-            if !root.answer_permission(permission, reply.option_id) {
+            if !root.answer_permission(permission, reply.option_id, reply.answer) {
                 return Err(RpcError::new("no such pending permission"));
             }
             json!({})

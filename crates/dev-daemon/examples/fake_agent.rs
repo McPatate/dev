@@ -778,6 +778,19 @@ async fn edit_calls(
             send(chunk(format!("\nPERM:{answer}")))?;
             continue;
         }
+        if line == "[question]" {
+            use agent_client_protocol::v1::schema::CreateElicitationRequest;
+            let request: CreateElicitationRequest = serde_json::from_value(serde_json::json!({
+                "sessionId":session, "mode":"form", "message":"Choose a colour",
+                "requestedSchema":{"type":"object","properties":{
+                    "question_0":{"type":"string","oneOf":[{"const":"peach","title":"Peach"},{"const":"mint","title":"Mint"}]},
+                    "question_0_custom":{"type":"string","title":"Other"}
+                }}
+            })).map_err(agent_client_protocol::Error::into_internal_error)?;
+            let response = cx.send_request(request).block_task().await?;
+            send(chunk(format!("ANSWER:{}", serde_json::json!(response))))?;
+            continue;
+        }
         if line == "[ask]" {
             let ask = ToolCallUpdate::new(
                 format!("ask-{turn}"),
