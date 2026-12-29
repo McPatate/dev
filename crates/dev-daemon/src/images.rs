@@ -136,19 +136,41 @@ async fn encoded(root: &Conversation, data: &str) {
 
 async fn save(root: &Conversation, read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
     let dir = root.archive.join("artifacts");
-    let result = tokio::task::spawn_blocking(move || -> Result<String> {
-        let bytes = read()?;
-        ensure!(bytes.len() <= LIMIT);
-        mime(&bytes)?;
-        let id = dev_socket::ws::new_token()?;
-        store::write_private(&dir.join(&id), &bytes)?;
-        Ok(id)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<String> { store_image(&dir, &read()?) })
+            .await;
     match result {
         Ok(Ok(id)) => root.push(json!({"kind":"image","image":id})),
         _ => root.push(json!({"kind":"note","text":"Could not display this image"})),
     }
+}
+
+/// Attach supplied bytes to an earlier Markdown image. The label is never a file to open.
+pub async fn publish(root: &Conversation, params: &Value) -> Result<Value> {
+    let seq = params["message_seq"]
+        .as_u64()
+        .context("missing message sequence")?;
+    let label = params["label"].as_str().context("missing image label")?;
+    ensure!(
+        label.starts_with('/') && label.len() <= 4096,
+        "invalid image label"
+    );
+    let data = params["data"].as_str().context("missing image")?;
+    ensure!(data.len() <= LIMIT * 4 / 3, "Image exceeds 12 MiB");
+    let dir = root.archive.join("artifacts");
+    let data = data.to_owned();
+    let id =
+        tokio::task::spawn_blocking(move || store_image(&dir, &STANDARD.decode(data)?)).await??;
+    root.push(json!({"kind":"image_link","image":id,"label":label,"message_seq":seq}));
+    Ok(json!({"id":id}))
+}
+
+fn store_image(dir: &Path, bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= LIMIT);
+    mime(bytes)?;
+    let id = dev_socket::ws::new_token()?;
+    store::write_private(&dir.join(&id), bytes)?;
+    Ok(id)
 }
 
 pub async fn transfer(root: &Conversation, params: &Value, upload: bool) -> Result<Value> {
@@ -158,10 +180,7 @@ pub async fn transfer(root: &Conversation, params: &Value, upload: bool) -> Resu
         ensure!(data.len() <= 4 * 1024 * 1024, "Image exceeds 3 MiB");
         let data = data.to_owned();
         tokio::task::spawn_blocking(move || {
-            let bytes = STANDARD.decode(data)?;
-            mime(&bytes)?;
-            let id = dev_socket::ws::new_token()?;
-            store::write_private(&dir.join(&id), &bytes)?;
+            let id = store_image(&dir, &STANDARD.decode(data)?)?;
             Ok(json!({ "id": id }))
         })
         .await?

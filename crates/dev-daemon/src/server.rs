@@ -488,6 +488,13 @@ async fn handle(
             daemon.github.subscribed();
             return Ok(None);
         }
+        "dev/image/publish" => {
+            if daemon.remote.is_remote_conn(conn) {
+                return Err(RpcError::new("publish images from the local socket"));
+            }
+            let (_, root) = conversation(daemon, params)?;
+            crate::images::publish(&root, params).await?
+        }
         "dev/image/put" | "dev/image/get" => {
             let (_, root) = conversation(daemon, params)?;
             crate::images::transfer(&root, params, method == "dev/image/put").await?

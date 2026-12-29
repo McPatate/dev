@@ -4143,6 +4143,28 @@ fn image_references_reach_acp_without_putting_bytes_in_history() {
         );
         assert_eq!(get["data"], png);
     }
+    let label = "/not-a-real-directory/render.png";
+    let published = client.call(
+        "dev/image/publish",
+        json!({
+            "root":root, "message_seq":8510, "label":label, "data":png
+        }),
+    );
+    let get = client.call(
+        "dev/image/get",
+        json!({"root":root,"artifact":true,"id":published["id"]}),
+    );
+    assert_eq!(get["data"], png);
+    let replay = client.call("dev/subscribe", json!({"root":root}));
+    let link = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "image_link")
+        .unwrap();
+    assert_eq!(link["label"], label);
+    assert_eq!(link["image"], published["id"]);
+    assert!(!replay.to_string().contains(png));
     let bad = client.send("dev/image/get", json!({"root":root,"id":"../meta.json"}));
     assert!(client.response(bad)["error"].is_object());
 }

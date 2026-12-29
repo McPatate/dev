@@ -1034,6 +1034,15 @@
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
 
     acknowledge(ev);
+    if (k === 'image_link') {
+      const message = state.events.findLast(x => x.kind === 'message' && x.seq === ev.message_seq);
+      if (message) {
+        message.snapshots ??= new Map();
+        message.snapshots.set(ev.label, ev.image);
+        state.dirtyFull = true;
+      }
+      return;
+    }
     if (k === 'queued') {
       queued.set(ev.id, ev);
       queueDirty = true;
@@ -1070,6 +1079,7 @@
       const last = state.events[state.events.length - 1];
       if (last.kind === k) {
         last.text = (last.text || '') + (ev.text || '');
+        last.seq = ev.seq;
         state.dirtyLast = true;
         return;
       }
