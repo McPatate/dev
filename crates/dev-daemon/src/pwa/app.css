@@ -875,7 +875,7 @@ html, body {
 #image-view::backdrop { background: #070a12e6; }
 #image-full { cursor: grab; display: block; max-width: 92vw; max-height: 85dvh; }
 .ev-prompt .chip-btn { display: block; margin: 4px 0; }
-#btn-cancel:not(.hidden) ~ #btn-send { color: var(--muted); }
+#btn-send:has(+ #btn-cancel:not(.hidden)) { color: var(--muted); }
 #btn-cancel { background: transparent; border-color: transparent; color: var(--red); }
 #btn-cancel:active { background: rgba(255, 116, 154, .15); }
 @media (pointer: coarse), (max-width: 780px) {
