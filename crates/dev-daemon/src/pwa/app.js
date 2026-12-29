@@ -647,9 +647,9 @@
     palette.getPropertyValue(name).trim().slice(1).match(/../g).map(hex => parseInt(hex, 16)));
   const activeTools = new Set();
   const bars = document.querySelectorAll('#agent-status .meter i');
-  let beat = 0, tempo = 1 / 1.6, textUntil = 0;
+  let beat = 0, tempo = 1 / 2.2, textUntil = 0;
   const wave = u => Math.cos(2 * Math.PI * (beat - .72 * u));
-  let frame, lastFrame, flow = 0, energy = 0, pulseScale = 1;
+  let frame, lastFrame, flow = 0, energy = 0, pulseScale = 1, sweep = 1;
 
   // A single curtain sampled at low resolution. Compress the distance between
   // nearby strands as a fold passes, keeping the rest of the sky in place.
@@ -660,7 +660,7 @@
       const u = x / width;
       const pulse = strength * pulseScale * wave(u);
       const bend = 5 * u + .8 * sin(7 * u - t) + .5 * cos(11 * u + .7 * t);
-      const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength;
+      const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength * (1 - .8 * sweep);
       const phase = bend + .8 * fold + .5 * sin(t * .6);
       const edge = .44 + .18 * strength + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold + .045 * pulse;
       const warm = .5 + .5 * sin(phase + 2 - .7 * t);
@@ -702,7 +702,14 @@
     }
 
     const t = now / 1000;
-    const rate = rhythm === 'text' ? 4.6 : rhythm === 'tool' ? 3.2 : 1.8;
+    if (rhythm === 'waiting') {
+      bars.forEach((bar, i) => {
+        const crest = (.5 + .5 * wave(i / (bars.length - 1))) ** 3;
+        bar.style.transform = `scaleY(${.14 + .54 * gain * crest})`;
+      });
+      return;
+    }
+    const rate = rhythm === 'text' ? 4.6 : 3.2;
     const syllable = 2 * Math.PI * rate * t + .8 * Math.sin(7 * t);
     const accent = .72 + .18 * Math.sin(syllable) + .1 * wave(.5);
     bars.forEach((bar, i) => {
@@ -720,9 +727,10 @@
       lastFrame = now;
       energy += (Number(active) - energy) * (1 - Math.exp(-dt * (active ? 4 : .8)));
       const step = Math.min(dt, .15);
-      flow += step * (.055 + .84 * energy);
-      const period = activeTools.size ? .58 : now < textUntil ? .91 : 1.6;
+      const period = activeTools.size ? .58 : now < textUntil ? .91 : 2.2;
       const ease = 1 - Math.exp(-step / .28);
+      sweep += (Number(active && !activeTools.size && now >= textUntil) - sweep) * ease;
+      flow += step * (.055 + .84 * energy * (1 - .65 * sweep));
       tempo += (1 / period - tempo) * ease;
       pulseScale += ((active && now < textUntil ? .65 : 1) - pulseScale) * ease;
       beat = (beat + step * energy * tempo) % 1;
