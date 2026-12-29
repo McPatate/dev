@@ -645,9 +645,10 @@
   const palette = getComputedStyle(document.documentElement);
   const [slate, apricot, seafoam] = ['--border', '--accent', '--green'].map(name =>
     palette.getPropertyValue(name).trim().slice(1).match(/../g).map(hex => parseInt(hex, 16)));
-  const activeTools = new Set();
+  const activeTools = new Map();
   const bars = document.querySelectorAll('#agent-status .meter i');
-  let beat = 0, tempo = 1 / 2.2, textUntil = 0;
+  let beat = 0, tempo = 1 / 2.2;
+  let pendingPrint, printed, printUntil = 0;
   const wave = u => Math.cos(2 * Math.PI * (beat - .72 * u));
   let frame, lastFrame, flow = 0, energy = 0, pulseScale = 1, sweep = 1;
 
@@ -686,8 +687,18 @@
 
   let rhythm = 'waiting', pendingRhythm, changedAt, gain = 1;
 
-  function animateMeter(now, step) {
-    const next = activeTools.size ? 'tool' : now < textUntil ? 'text' : 'waiting';
+  function activityAt(now) {
+    if (now < printUntil && state.atBottom && !$('tab-chat').classList.contains('hidden')) return printed;
+    let shell = false;
+    for (const updated of activeTools.values()) {
+      if (updated === null) continue;
+      if (now - updated < 2000) return 'command';
+      shell = true;
+    }
+    return shell ? 'shell' : activeTools.size ? 'tool' : 'waiting';
+  }
+
+  function animateMeter(now, step, next) {
     if (pendingRhythm !== next) {
       pendingRhythm = next;
       changedAt = now;
@@ -696,7 +707,7 @@
     if (step > .1) {
       rhythm = next;
       gain = 1;
-    } else if (next !== rhythm && now - changedAt >= 75) {
+    } else if (next !== rhythm && (next === 'text' || rhythm === 'text' || now - changedAt >= 75)) {
       gain = Math.max(0, gain - step / .065);
       if (!gain) rhythm = next;
     } else {
@@ -704,23 +715,31 @@
     }
 
     const t = now / 1000;
-    if (rhythm === 'waiting') {
-      bars.forEach((bar, i) => {
-        const crest = (.5 + .5 * wave(i / (bars.length - 1))) ** 3;
-        bar.style.transform = `scaleY(${.14 + .54 * gain * crest})`;
-      });
-      return;
-    }
-    const rate = rhythm === 'text' ? 4.6 : 3.2;
-    const syllable = 2 * Math.PI * rate * t + .8 * Math.sin(7 * t);
-    const accent = .72 + .18 * Math.sin(syllable) + .1 * wave(.5);
+    const syllable = 2 * Math.PI * 4.6 * t + .8 * Math.sin(7 * t);
     bars.forEach((bar, i) => {
-      const band = .5 + .32 * Math.sin(syllable * (.71 + .14 * i) + 4 * i)
-        + .18 * Math.sin(syllable * 1.57 - 2 * i);
-      const level = (.18 + .82 * band) * accent * (1 - .12 * Math.abs(i - 2));
+      const distance = Math.abs(i - 2);
+      let level;
+      if (rhythm === 'text') {
+        const accent = .72 + .18 * Math.sin(syllable) + .1 * wave(.5);
+        const band = .5 + .32 * Math.sin(syllable * (.71 + .14 * i) + 4 * i)
+          + .18 * Math.sin(syllable * 1.57 - 2 * i);
+        level = (.18 + .82 * band) * accent * (1 - .12 * distance);
+      } else if (rhythm === 'thought') {
+        level = .1 + .6 * (.5 + .5 * Math.cos(5 * t - distance * 1.5));
+      } else if (rhythm === 'command') {
+        level = .45 + .34 * Math.sin(18 * t) * (i % 2 ? 1 : -1);
+      } else if (rhythm === 'shell') {
+        level = distance ? .06 : .37 + .3 * Math.cos(3 * t);
+      } else if (rhythm === 'tool') {
+        level = .35 + .26 * Math.cos(9 * t);
+      } else {
+        level = .63 * (.5 + .5 * wave(i / (bars.length - 1))) ** 3;
+      }
       bar.style.transform = `scaleY(${.14 + .86 * gain * level})`;
     });
   }
+
+  const periods = { waiting: 2.2, thought: 1.26, command: .58, shell: 2.1, tool: .7, text: .91 };
 
   function animateSky(now) {
     const active = wash.classList.contains('stirring');
@@ -729,14 +748,14 @@
       lastFrame = now;
       energy += (Number(active) - energy) * (1 - Math.exp(-dt * (active ? 4 : .8)));
       const step = Math.min(dt, .15);
-      const period = activeTools.size ? .58 : now < textUntil ? .91 : 2.2;
+      const mode = active ? activityAt(now) : 'waiting';
       const ease = 1 - Math.exp(-step / .28);
-      sweep += (Number(active && !activeTools.size && now >= textUntil) - sweep) * ease;
+      sweep += (Number(active && (mode === 'waiting' || mode === 'shell')) - sweep) * ease;
       flow += step * (.055 + .075 * energy * (1 - .45 * sweep));
-      tempo += (1 / period - tempo) * ease;
-      pulseScale += ((active && now < textUntil ? .65 : 1) - pulseScale) * ease;
+      tempo += (1 / periods[mode] - tempo) * ease;
+      pulseScale += ((mode === 'text' ? .65 : 1) - pulseScale) * ease;
       beat = (beat + step * energy * tempo) % 1;
-      if (active) animateMeter(now, step);
+      if (active) animateMeter(now, step, mode);
       paintSky(flow, energy);
     }
     frame = requestAnimationFrame(animateSky);
@@ -965,7 +984,8 @@
   const readImages = new Map();
 
   function resetActivity() {
-    textUntil = 0;
+    printUntil = 0;
+    pendingPrint = null;
     activeTools.clear();
   }
 
@@ -1031,6 +1051,12 @@
       requestAnimationFrame(() => {
         state.rafScheduled = false;
         flushTranscript();
+        if (pendingPrint) {
+          printed = pendingPrint;
+          pendingPrint = null;
+          printUntil = document.hidden || !state.atBottom || $('tab-chat').classList.contains('hidden')
+            ? 0 : performance.now() + (printed === 'text' ? 200 : 550);
+        }
         if (state.atBottom) {
           scrollToBottom(false);
         } else {
@@ -1099,11 +1125,16 @@
     if (k === 'turn_started' || k === 'turn_ended') {
       resetActivity();
     } else if (k === 'tool_call' || k === 'tool_call_update') {
-      textUntil = 0;
-      if (ev.status === 'completed' || ev.status === 'failed') activeTools.delete(ev.id);
-      else activeTools.add(ev.id);
-    } else if (live && k === 'message' && !activeTools.size) {
-      textUntil = performance.now() + 900;
+      if (['completed', 'failed', 'cancelled'].includes(ev.status)) {
+        activeTools.delete(ev.id);
+      } else {
+        // ACP updates can omit the tool kind. A quiet shell is still running.
+        const shell = ev.tool_kind === 'execute' || ['Bash', 'Shell', 'shell'].includes(ev.tool_name)
+          || activeTools.get(ev.id) != null;
+        activeTools.set(ev.id, shell ? performance.now() : null);
+      }
+    } else if (live && (k === 'message' || k === 'thought') && ev.text?.trim()) {
+      pendingPrint = k === 'message' ? 'text' : 'thought';
     }
 
     acknowledge(ev);
