@@ -653,7 +653,9 @@
 
   // A single curtain sampled at low resolution. Compress the distance between
   // nearby strands as a fold passes, keeping the rest of the sky in place.
-  function paintSky(t, strength) {
+  function paintSky(t, activity) {
+    // Keep the full beat for the meter and only a hint of it in the sky.
+    const strength = .12 * activity;
     const { width, height, data } = field;
     const { sin, cos } = Math;
     for (let x = 0; x < width; x++) {
@@ -730,7 +732,7 @@
       const period = activeTools.size ? .58 : now < textUntil ? .91 : 2.2;
       const ease = 1 - Math.exp(-step / .28);
       sweep += (Number(active && !activeTools.size && now >= textUntil) - sweep) * ease;
-      flow += step * (.055 + .84 * energy * (1 - .65 * sweep));
+      flow += step * (.055 + .075 * energy * (1 - .45 * sweep));
       tempo += (1 / period - tempo) * ease;
       pulseScale += ((active && now < textUntil ? .65 : 1) - pulseScale) * ease;
       beat = (beat + step * energy * tempo) % 1;
