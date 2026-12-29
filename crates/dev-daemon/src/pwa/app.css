@@ -204,9 +204,9 @@ html, body {
   position: absolute;
   pointer-events: none;
   inset: 0 0 auto;
-  height: min(var(--header-inset), 48px);
+  height: min(var(--header-inset), 72px);
   width: 100%;
-  mask-image: linear-gradient(black 26%, transparent);
+  mask-image: linear-gradient(black 45%, transparent);
   filter: blur(3px);
   transform: scale(1.03, 1.15);
   transform-origin: bottom;

@@ -657,13 +657,13 @@
       const bend = 5 * u + .8 * sin(7 * u - t) + .5 * cos(11 * u + .7 * t);
       const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength;
       const phase = bend + .8 * fold + .5 * sin(t * .6);
-      const edge = .44 + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold;
+      const edge = .44 + .18 * strength + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold;
       const warm = .5 + .5 * sin(phase + 2 - .7 * t);
       const mint = (1 - warm) * (.8 + .2 * cos(phase - .4 * t));
       const blend = c => slate[c] * (1 - warm - mint) + apricot[c] * warm + seafoam[c] * mint;
       const r = blend(0), g = blend(1), b = blend(2);
       const rays = .04 * sin(19 * phase + t) + .025 * cos(37 * phase - t);
-      const light = .34 + strength * (.39 + rays + .22 * fold);
+      const light = .34 + strength * (.5 + rays + .22 * fold);
       for (let y = 0; y < height; y++) {
         const d = y / height - edge;
         const glow = light / (1 + d * d * (d < 0 ? 6 : 32));
