@@ -645,6 +645,10 @@
   const palette = getComputedStyle(document.documentElement);
   const [slate, apricot, seafoam] = ['--border', '--accent', '--green'].map(name =>
     palette.getPropertyValue(name).trim().slice(1).match(/../g).map(hex => parseInt(hex, 16)));
+  const activeTools = new Set();
+  const bars = document.querySelectorAll('#agent-status .meter i');
+  let beat = 0, tempo = 1 / 1.6, textUntil = 0;
+  const wave = u => Math.cos(2 * Math.PI * (beat - .72 * u));
   let frame, lastFrame, flow = 0, energy = 0;
 
   // A single curtain sampled at low resolution. Compress the distance between
@@ -654,16 +658,17 @@
     const { sin, cos } = Math;
     for (let x = 0; x < width; x++) {
       const u = x / width;
+      const pulse = strength * wave(u);
       const bend = 5 * u + .8 * sin(7 * u - t) + .5 * cos(11 * u + .7 * t);
       const fold = (.5 + .5 * cos(7 * u - 1.65 * t + sin(t))) ** 5 * strength;
       const phase = bend + .8 * fold + .5 * sin(t * .6);
-      const edge = .44 + .18 * strength + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold;
+      const edge = .44 + .18 * strength + .13 * sin(phase + t) + .07 * cos(2.6 * phase - t * .8) - .12 * fold + .045 * pulse;
       const warm = .5 + .5 * sin(phase + 2 - .7 * t);
       const mint = (1 - warm) * (.8 + .2 * cos(phase - .4 * t));
       const blend = c => slate[c] * (1 - warm - mint) + apricot[c] * warm + seafoam[c] * mint;
       const r = blend(0), g = blend(1), b = blend(2);
       const rays = .04 * sin(19 * phase + t) + .025 * cos(37 * phase - t);
-      const light = .34 + strength * (.5 + rays + .22 * fold);
+      const light = .34 + strength * (.46 + rays + .22 * fold) + .13 * pulse;
       for (let y = 0; y < height; y++) {
         const d = y / height - edge;
         const glow = light / (1 + d * d * (d < 0 ? 6 : 32));
@@ -683,7 +688,15 @@
     if (dt >= (active || energy > .1 ? .031 : .125)) {
       lastFrame = now;
       energy += (Number(active) - energy) * (1 - Math.exp(-dt * (active ? 4 : .8)));
-      flow += Math.min(dt, .15) * (.055 + .84 * energy);
+      const step = Math.min(dt, .15);
+      flow += step * (.055 + .84 * energy);
+      // Advance the same crest across the bars and the sky without jumping on tempo changes.
+      const period = activeTools.size ? .58 : now < textUntil ? .91 : 1.6;
+      tempo += (1 / period - tempo) * (1 - Math.exp(-step / .28));
+      beat = (beat + step * energy * tempo) % 1;
+      if (active) bars.forEach((bar, i) => {
+        bar.style.transform = `scaleY(${.63 + .37 * wave(i / (bars.length - 1))})`;
+      });
       paintSky(flow, energy);
     }
     frame = requestAnimationFrame(animateSky);
@@ -907,12 +920,9 @@
   const queued = new Map();
   const readImages = new Map();
 
-  const activeTools = new Set();
-  let textPulse;
   function resetActivity() {
-    clearTimeout(textPulse);
+    textUntil = 0;
     activeTools.clear();
-    delete $('agent-status').dataset.activity;
   }
 
   function ingestReplay(events) {
@@ -931,7 +941,6 @@
     for (const ev of events) {
       appendOrMergeEvent(ev, false);
     }
-    if (activeTools.size) $('agent-status').dataset.activity = 'tool';
     for (const send of sends.values()) {
       if (send.root !== state.activeRoot || send.session !== state.activeSession) continue;
       if (send.checking && state.ws?.readyState === WebSocket.OPEN) {
@@ -1043,19 +1052,14 @@
     const k = ev.kind;
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
 
-    if (ev.kind === 'turn_started' || ev.kind === 'turn_ended') {
-      if (live) resetActivity();
-      else activeTools.clear();
-    } else if (ev.kind === 'tool_call' || ev.kind === 'tool_call_update') {
-      clearTimeout(textPulse);
+    if (k === 'turn_started' || k === 'turn_ended') {
+      resetActivity();
+    } else if (k === 'tool_call' || k === 'tool_call_update') {
+      textUntil = 0;
       if (ev.status === 'completed' || ev.status === 'failed') activeTools.delete(ev.id);
       else activeTools.add(ev.id);
-      if (live) $('agent-status').dataset.activity = activeTools.size ? 'tool' : '';
-    } else if (live && ev.kind === 'message' && !activeTools.size) {
-      const status = $('agent-status');
-      if (status.dataset.activity !== 'text') status.dataset.activity = 'text';
-      clearTimeout(textPulse);
-      textPulse = setTimeout(() => delete status.dataset.activity, 900);
+    } else if (live && k === 'message' && !activeTools.size) {
+      textUntil = performance.now() + 900;
     }
 
     acknowledge(ev);

@@ -275,18 +275,7 @@ html, body {
     width: 2px;
     border-radius: 2px;
     background: currentColor;
-    animation: agent-wave var(--beat, 1.6s) ease-in-out infinite;
   }
-  .meter i:nth-child(2) { animation-delay: -1.38s; }
-  .meter i:nth-child(3) { animation-delay: -1.16s; }
-  .meter i:nth-child(4) { animation-delay: -.94s; }
-  .meter i:nth-child(5) { animation-delay: -.72s; }
-  #agent-status[data-activity="tool"] { --beat: .58s; }
-  #agent-status[data-activity="text"] { --beat: .91s; }
-}
-@keyframes agent-wave {
-  0%, 100% { transform: scaleY(.26); }
-  45% { transform: scaleY(1); }
 }
 
 .tabs { display: flex; gap: 5px; }
