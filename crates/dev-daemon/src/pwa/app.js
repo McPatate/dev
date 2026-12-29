@@ -682,6 +682,37 @@
     sky.putImageData(field, 0, 0);
   }
 
+  let rhythm = 'waiting', pendingRhythm, changedAt, gain = 1;
+
+  function animateMeter(now, step) {
+    const next = activeTools.size ? 'tool' : now < textUntil ? 'text' : 'waiting';
+    if (pendingRhythm !== next) {
+      pendingRhythm = next;
+      changedAt = now;
+    }
+    // Skip fleeting states and switch patterns at the bottom of a short fade.
+    if (step > .1) {
+      rhythm = next;
+      gain = 1;
+    } else if (next !== rhythm && now - changedAt >= 75) {
+      gain = Math.max(0, gain - step / .065);
+      if (!gain) rhythm = next;
+    } else {
+      gain = Math.min(1, gain + step / .09);
+    }
+
+    const t = now / 1000;
+    const rate = rhythm === 'text' ? 4.6 : rhythm === 'tool' ? 3.2 : 1.8;
+    const syllable = 2 * Math.PI * rate * t + .8 * Math.sin(7 * t);
+    const accent = .72 + .18 * Math.sin(syllable) + .1 * wave(.5);
+    bars.forEach((bar, i) => {
+      const band = .5 + .32 * Math.sin(syllable * (.71 + .14 * i) + 4 * i)
+        + .18 * Math.sin(syllable * 1.57 - 2 * i);
+      const level = (.18 + .82 * band) * accent * (1 - .12 * Math.abs(i - 2));
+      bar.style.transform = `scaleY(${.14 + .86 * gain * level})`;
+    });
+  }
+
   function animateSky(now) {
     const active = wash.classList.contains('stirring');
     const dt = (now - lastFrame) / 1000;
@@ -690,13 +721,10 @@
       energy += (Number(active) - energy) * (1 - Math.exp(-dt * (active ? 4 : .8)));
       const step = Math.min(dt, .15);
       flow += step * (.055 + .84 * energy);
-      // Advance the same crest across the bars and the sky without jumping on tempo changes.
       const period = activeTools.size ? .58 : now < textUntil ? .91 : 1.6;
       tempo += (1 / period - tempo) * (1 - Math.exp(-step / .28));
       beat = (beat + step * energy * tempo) % 1;
-      if (active) bars.forEach((bar, i) => {
-        bar.style.transform = `scaleY(${.63 + .37 * wave(i / (bars.length - 1))})`;
-      });
+      if (active) animateMeter(now, step);
       paintSky(flow, energy);
     }
     frame = requestAnimationFrame(animateSky);
@@ -704,6 +732,10 @@
 
   function stir(active) {
     wash.classList.toggle('stirring', active);
+    if (!active) {
+      rhythm = pendingRhythm = 'waiting';
+      gain = 0;
+    }
     cancelAnimationFrame(frame);
     if (document.hidden || reducedMotion.matches) return;
     lastFrame = performance.now();
