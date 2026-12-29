@@ -685,7 +685,7 @@
     sky.putImageData(field, 0, 0);
   }
 
-  let rhythm = 'waiting', pendingRhythm, changedAt, gain = 1;
+  let rhythm = 'waiting', pendingRhythm, changedAt, holdUntil = 0, gain = 1;
 
   function activityAt(now) {
     if (now < printUntil && state.atBottom && !$('tab-chat').classList.contains('hidden')) return printed;
@@ -707,9 +707,17 @@
     if (step > .1) {
       rhythm = next;
       gain = 1;
+      holdUntil = 0;
+    } else if (holdUntil) {
+      // Resume with the latest activity without restarting the pause.
+      if (now >= holdUntil) {
+        holdUntil = 0;
+        rhythm = next;
+        gain = Math.min(1, step / .09);
+      }
     } else if (next !== rhythm && (next === 'text' || rhythm === 'text' || now - changedAt >= 75)) {
       gain = Math.max(0, gain - step / .065);
-      if (!gain) rhythm = next;
+      if (!gain) holdUntil = now + 100;
     } else {
       gain = Math.min(1, gain + step / .09);
     }
@@ -765,6 +773,7 @@
     wash.classList.toggle('stirring', active);
     if (!active) {
       rhythm = pendingRhythm = 'waiting';
+      holdUntil = 0;
       gain = 0;
     }
     cancelAnimationFrame(frame);
