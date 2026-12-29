@@ -707,7 +707,7 @@
       if ((kind === 'working') !== wash.classList.contains('stirring')) stir(kind === 'working');
       status.className = kind;
     }
-    if (status.textContent !== label) status.textContent = label;
+    if ($('agent-label').textContent !== label) $('agent-label').textContent = label;
   }
 
   function renderHeader() {
@@ -907,7 +907,16 @@
   const queued = new Map();
   const readImages = new Map();
 
+  const activeTools = new Set();
+  let textPulse;
+  function resetActivity() {
+    clearTimeout(textPulse);
+    activeTools.clear();
+    delete $('agent-status').dataset.activity;
+  }
+
   function ingestReplay(events) {
+    resetActivity();
     queued.clear();
     readImages.clear();
     $('queue').replaceChildren();
@@ -922,6 +931,7 @@
     for (const ev of events) {
       appendOrMergeEvent(ev, false);
     }
+    if (activeTools.size) $('agent-status').dataset.activity = 'tool';
     for (const send of sends.values()) {
       if (send.root !== state.activeRoot || send.session !== state.activeSession) continue;
       if (send.checking && state.ws?.readyState === WebSocket.OPEN) {
@@ -1032,6 +1042,21 @@
     if (ev.parent) return; // Subagent internal tool calls stay summarized under parent Agent call
     const k = ev.kind;
     if (k === 'commands' || k === 'usage' || k === 'config' || k === 'compaction_summary') return;
+
+    if (ev.kind === 'turn_started' || ev.kind === 'turn_ended') {
+      if (live) resetActivity();
+      else activeTools.clear();
+    } else if (ev.kind === 'tool_call' || ev.kind === 'tool_call_update') {
+      clearTimeout(textPulse);
+      if (ev.status === 'completed' || ev.status === 'failed') activeTools.delete(ev.id);
+      else activeTools.add(ev.id);
+      if (live) $('agent-status').dataset.activity = activeTools.size ? 'tool' : '';
+    } else if (live && ev.kind === 'message' && !activeTools.size) {
+      const status = $('agent-status');
+      if (status.dataset.activity !== 'text') status.dataset.activity = 'text';
+      clearTimeout(textPulse);
+      textPulse = setTimeout(() => delete status.dataset.activity, 900);
+    }
 
     acknowledge(ev);
     if (k === 'image_link') {
